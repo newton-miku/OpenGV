@@ -35,7 +35,7 @@ jobs:
           go build -trimpath -ldflags $ldflags -o OpenGV.exe ./cmd/opengv/
         shell: powershell
       - name: Stage config file
-        run: Copy-Item bin\opengv-webinvite.json opengv-webinvite.json
+        run: Copy-Item config\opengv-webinvite.json opengv-webinvite.json
         shell: powershell
       - name: Upload artifact
         uses: actions/upload-artifact@v4
