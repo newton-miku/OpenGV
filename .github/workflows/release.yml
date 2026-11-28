@@ -1,0 +1,112 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-client:
+    name: Build Windows client
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install TDM-GCC (CGO for media/view packages)
+        run: choco install tdm-gcc -y --no-progress
+        shell: powershell
+      - name: Build OpenGV.exe
+        run: |
+          $env:CGO_ENABLED = "1"
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          go build -trimpath -ldflags "-s -w -X main.version=$env:GITHUB_REF_NAME" -o OpenGV.exe ./cmd/opengv/
+        shell: powershell
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-client
+          path: OpenGV.exe
+
+  build-linux-servers:
+    name: Build Linux server binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build server binaries
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/ogv-accountd      ./cmd/ogv-accountd/
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/ogv-invitesignal  ./cmd/ogv-invitesignal/
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/ogv-webcontroller ./cmd/ogv-webcontroller/
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/ogvctl            ./cmd/ogvctl/
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/ogv-p2pcheck      ./cmd/ogv-p2pcheck/
+          sha256sum dist/* > dist/SHA256SUMS.txt
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-servers
+          path: dist/
+
+  release:
+    name: Create GitHub Release
+    needs: [build-windows-client, build-linux-servers]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-client
+          path: release/
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-servers
+          path: release/
+      - name: Rename Windows binary
+        run: mv release/OpenGV.exe "release/OpenGV-${GITHUB_REF_NAME}-windows-amd64.exe"
+      - name: Rename Linux binaries
+        run: |
+          TAG=${GITHUB_REF_NAME}
+          for f in release/ogv-* release/ogvctl; do
+            [ -f "$f" ] && mv "$f" "${f}-${TAG}-linux-amd64"
+          done
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "OpenGV ${{ github.ref_name }}"
+          body: |
+            ## OpenGV ${{ github.ref_name }}
+
+            ### 下载
+
+            | 文件 | 说明 |
+            |------|------|
+            | `OpenGV-*-windows-amd64.exe` | Windows 客户端（被控端 / 控制端）|
+            | `ogv-accountd-*-linux-amd64` | Linux 账户服务 |
+            | `ogv-invitesignal-*-linux-amd64` | Linux 信令服务 |
+            | `ogv-webcontroller-*-linux-amd64` | Linux Web 控制器 |
+            | `ogvctl-*-linux-amd64` | Linux 命令行工具 |
+            | `ogv-p2pcheck-*-linux-amd64` | Linux NAT/P2P 检查工具 |
+
+            ### 快速开始
+            参见 [hosted-web-quickstart.md](docs/hosted-web-quickstart.md)
+
+            ### 变更
+            见 [完整提交历史](https://github.com/newton-miku/OpenGV/commits/${{ github.ref_name }})
+          files: |
+            release/OpenGV-*-windows-amd64.exe
+            release/ogv-*-linux-amd64
+            release/ogvctl-*-linux-amd64
+            release/SHA256SUMS.txt
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}

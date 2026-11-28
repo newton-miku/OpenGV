@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: ["master", "main"]
+    tags-ignore: ["v*"]
+  pull_request:
+    branches: ["master", "main"]
+
+jobs:
+  test-windows:
+    name: Test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install TDM-GCC (CGO)
+        run: |
+          choco install tdm-gcc -y --no-progress
+        shell: powershell
+      - name: go build (Windows CGO)
+        run: |
+          $env:CGO_ENABLED = "1"
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          go build ./cmd/opengv/ ./cmd/benchmark-encode/
+        shell: powershell
+      - name: go test (non-CGO packages)
+        run: |
+          $env:CGO_ENABLED = "0"
+          go test ./internal/account/ ./internal/accountsession/ ./internal/codec/ ./internal/hostedinvite/ ./internal/invitesignal/ ./internal/nat/ ./internal/proto/ ./internal/singlefile/
+        shell: powershell
+
+  test-linux:
+    name: Test (Linux, server packages)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: go vet
+        run: CGO_ENABLED=0 go vet ./internal/account/... ./internal/invitesignal/... ./cmd/ogv-accountd/... ./cmd/ogv-invitesignal/... ./cmd/ogv-webcontroller/... ./cmd/ogv-p2pcheck/... ./cmd/ogvctl/...
+      - name: go test (server packages)
+        run: CGO_ENABLED=0 go test ./internal/account/ ./internal/invitesignal/ ./internal/hostedinvite/ ./internal/nat/ ./internal/proto/ ./internal/singlefile/ ./internal/codec/
