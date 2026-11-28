@@ -82,10 +82,12 @@ button svg, .line-icon, .brand-mark { width: 19px; height: 19px; flex: none; dis
 
 /* The shell is a sibling of the scrollable stage, not a child of the remote input surface. */
 #view-shell { position: relative; isolation: isolate; }
-#tools-shell { position: absolute; z-index: 2; inset: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left)); display: flex; flex-direction: column; align-items: flex-end; gap: 5px; pointer-events: none; }
-#session-tools, #tools-panel { pointer-events: auto; box-shadow: 0 2px 10px rgba(20, 30, 42, .24); }
-#session-tools { flex: none; min-height: 40px; padding-inline: 11px; touch-action: manipulation; }
-#tools-panel { width: min(100%, 460px); min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 12px; border: 1px solid var(--ogv-line); border-radius: 6px; background: var(--ogv-panel); }
+/* Side-tab drawer: pull-tab anchored to the right edge, panel extends leftward */
+#tools-shell { position: absolute; z-index: 2; top: 50%; right: 0; transform: translateY(-50%); display: flex; flex-direction: row-reverse; align-items: flex-start; pointer-events: none; }
+#session-tools { pointer-events: auto; flex: none; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px; width: 32px; min-height: 72px; padding: 10px 0; border: 1px solid var(--ogv-line); border-right: none; border-radius: 6px 0 0 6px; background: var(--ogv-panel); box-shadow: -2px 2px 8px rgba(20,30,42,.18); touch-action: manipulation; writing-mode: vertical-rl; font-size: 12px; }
+#session-tools .line-icon { writing-mode: horizontal-tb; width: 16px; height: 16px; }
+#session-tools::after { display: none; }
+#tools-panel { pointer-events: auto; width: min(calc(100vw - 48px), 320px); min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 12px; border: 1px solid var(--ogv-line); border-right: none; border-radius: 6px 0 0 6px; background: var(--ogv-panel); box-shadow: -2px 2px 8px rgba(20,30,42,.18); }
 #floating-actions { margin-bottom: 9px; } #touch-mode { display: none; }
 .view-tools .legend { margin-right: 6px; } .view-tools button { min-height: 34px; font-size: 13px; } #zoom-label { min-width: 2em; text-align: center; font-variant-numeric: tabular-nums; }
 .hint { margin-top: 6px; font-size: 12px; color: var(--ogv-ink-soft); }
@@ -110,6 +112,7 @@ button svg, .line-icon, .brand-mark { width: 19px; height: 19px; flex: none; dis
 #workspace[data-view="session"]:fullscreen { overflow: hidden; background: #08090b; }
 #workspace[data-view="session"]:fullscreen #invite-card { display: none; }
 #workspace[data-view="session"]:fullscreen :is(#view-shell, #stage) { height: 100%; border-radius: 0; }
+#workspace[data-view="session"]:fullscreen #tools-shell { top: 50%; }
 
 .help-sheet { max-width: var(--invite-width); margin: 14px auto 0; padding: 20px 24px; border: 1px solid var(--ogv-line); border-radius: 6px; background: var(--ogv-panel); }
 .help-head { justify-content: space-between; margin-bottom: 12px; } #guide-close { font-size: 13px; min-height: 34px; } .help-list > div { align-items: flex-start; padding-block: 10px; gap: 14px; } .help-list > div + div { border-top: 1px solid var(--ogv-line); }
@@ -127,6 +130,7 @@ button svg, .line-icon, .brand-mark { width: 19px; height: 19px; flex: none; dis
   .invite-summary { padding: 23px 20px; } .context-line { margin-bottom: 20px; } .invite-motif { width: 40px; height: 40px; margin-bottom: 12px; } #status { font-size: 14px; }
   button, .view-tools button, #guide-close { min-height: 44px; } #session-actions { gap: 6px; } #join { width: 100%; } .arrival-note { margin-top: 20px; }
   #tools-panel { padding: 9px; } .view-tools, #floating-actions { gap: 5px; }
+  #session-tools { min-height: 60px; width: 28px; }
   .help-sheet { padding: 16px; } .help-list > div { display: block; } .help-list dd { margin-top: 4px; }
   .privacy-note { font-size: 12px; }
 }

@@ -44,8 +44,8 @@
         </div>
       </section>
       <div id="view-shell">
-        <div id="tools-shell" hidden>
-          <button type="button" class="disclosure" id="session-tools" disabled aria-expanded="false" aria-controls="tools-panel" aria-keyshortcuts="Shift+Escape"><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 7h10m5 0h3M3 17h3m5 0h10"/><circle cx="15.5" cy="7" r="2.5"/><circle cx="8.5" cy="17" r="2.5"/></svg><span id="tools-caption">会话工具</span></button>
+        <div id="tools-shell">
+          <button type="button" id="session-tools" disabled aria-expanded="false" aria-controls="tools-panel" aria-keyshortcuts="Shift+Escape Ctrl+Shift+F"><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 7h10m5 0h3M3 17h3m5 0h10"/><circle cx="15.5" cy="7" r="2.5"/><circle cx="8.5" cy="17" r="2.5"/></svg><span id="tools-caption">会话工具</span></button>
           <section id="tools-panel" hidden aria-label="会话工具">
             <div id="floating-actions" class="actions" role="group" aria-label="会话操作">
               <button type="button" class="control-button" id="enable-input" disabled aria-pressed="false" aria-controls="screen">启用键鼠</button>
@@ -54,7 +54,7 @@
             <div class="view-tools" role="group" aria-label="本地画面工具">
               <span class="legend">画面工具</span>
               <button type="button" id="zoom-out" disabled aria-label="缩小画面">−</button><span id="zoom-label" aria-live="polite">1×</span><button type="button" id="zoom-in" disabled aria-label="放大画面">＋</button>
-              <button type="button" id="zoom-fit" disabled>适应窗口</button><button type="button" id="fullscreen" disabled aria-pressed="false" aria-describedby="fullscreen-hint">全屏</button>
+              <button type="button" id="zoom-fit" disabled>适应窗口</button><button type="button" id="fullscreen" disabled aria-pressed="false" aria-describedby="fullscreen-hint" aria-keyshortcuts="Ctrl+Shift+F">全屏</button>
               <button type="button" id="stats-toggle" class="disclosure" disabled aria-expanded="false" aria-controls="network-panel">网络状态</button>
             </div>
             <p class="hint">缩放只改变本页的显示；放大后可以滚动查看画面。</p><p id="fullscreen-hint" class="hint" role="status"></p>

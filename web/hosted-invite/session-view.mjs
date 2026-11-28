@@ -125,7 +125,7 @@ export function bindSessionView({ win, doc, release, onStats, onEnd }) {
     // The cancellation button has one trusted listener. Keep that same node on the entry card until a frame is usable.
     const leaveGroup = usable ? floatingActions : entryActions;
     if (leave && leaveGroup && leave.parentElement !== leaveGroup) leaveGroup.appendChild?.(leave);
-    hide(toolsShell, !usable || asking);
+    if (toolsShell) { toolsShell.hidden = false; toolsShell.inert = !usable || asking; }
     if (stage) stage.tabIndex = usable ? 0 : -1;
     if (root) {
       root.dataset.phase = phase; root.dataset.view = usable ? "session" : "invite";
@@ -136,7 +136,7 @@ export function bindSessionView({ win, doc, release, onStats, onEnd }) {
     text(el("phase-label"), phase === "idle" && detail.startsWith("device") ? "设备 ID" : detail === "noInvite" ? "未打开邀请" : phase === "connected" && !usable ? "准备中" : labels[phase]);
     text(el("stage-placeholder"), placeholders[phase]);
     hide(panel, !open); tools?.setAttribute("aria-expanded", String(open)); disable(tools, !usable || asking);
-    text(el("tools-caption"), detail === "armed" && usable ? "释放键鼠" : open ? "收起工具" : "会话工具");
+    text(el("tools-caption"), detail === "armed" && usable ? "释放鼠标" : "工具");
     hide(network, !watchingStats); stats?.setAttribute("aria-expanded", String(watchingStats)); disable(stats, !open);
     hide(prompt, !asking); disable(cancel, !asking || endRequested); disable(confirm, !asking || endRequested);
     for (const node of background) node.inert = asking;
