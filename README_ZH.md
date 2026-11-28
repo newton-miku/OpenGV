@@ -1,0 +1,161 @@
+<div align="center">
+  <h1>OpenGV</h1>
+  <p>一款面向 Windows 桌面的远程协助工具，协助者只需浏览器——无需安装任何客户端。</p>
+  <p>
+    <a href="docs/hosted-web-quickstart.md">自建部署指南</a> ·
+    <a href="docs/desktop-oneclick-share.md">分享与连接</a> ·
+    <a href="../../releases">下载</a> ·
+    <a href="README.md">English</a>
+  </p>
+</div>
+
+<div align="center">
+
+[![Platform](https://img.shields.io/badge/被控端-Windows%2010%2F11%20x64-blue?style=flat)](#下载)
+[![Viewer](https://img.shields.io/badge/协助端-任意现代浏览器-2ea44f?style=flat)](#下载)
+[![Language](https://img.shields.io/badge/语言-Go-00ADD8?style=flat)](go.mod)
+[![License](https://img.shields.io/badge/许可证-MIT-blue?style=flat)](LICENSE)
+
+</div>
+
+---
+
+## 简介
+
+OpenGV 通过一次性邀请链接或九位设备 ID，将 Windows 桌面与浏览器协助端连接起来。
+被控端使用 Win32、DXGI、Media Foundation 和 WASAPI 进行画面采集、编码和音频处理。
+协助端运行在任意现代浏览器中，无需安装。
+可选账户服务器负责设备 ID、身份认证和密码找回，全部组件均可自行部署。
+
+---
+
+## 功能
+
+| 功能 | 说明 |
+|------|------|
+| **浏览器协助端** | 被控端分享一次性邀请链接，协助者在浏览器中即可加入，无需安装 |
+| **设备 ID** | 账户服务器分配九位设备 ID，可从浏览器或桌面端按 ID 连接 |
+| **访客接收** | 被控端无需账号；十位临时验证码每 10 分钟自动轮换 |
+| **局域网模式** | 局域网直连，使用临时验证码，无需账号或联网 |
+| **高质量视频** | H.264 最高 1920×1080 60fps / 12Mbps，自适应画质协商 |
+| **文件传输** | 双向文件传输，配备独立传输窗口 |
+| **剪贴板同步** | 会话期间双向同步文字剪贴板 |
+| **浮动工具栏** | 窗口和全屏模式下均可访问会话控制按钮 |
+| **紧凑邀请链接** | 可选短链格式（46 字符片段），兼容经典格式 |
+| **投屏预览** | 局域网只读屏幕镜像，不传递键鼠操作 |
+| **浏览器按 ID 连接** | 浏览器输入设备 ID 即可发起邀请，无需安装任何客户端 |
+| **桌面协议集成** | Windows 注册表集成 `opengv://open`，可从浏览器唤起已运行的实例 |
+| **完全自建** | 账户服务器、信令服务器和网页端均可独立自建 |
+
+---
+
+## 下载
+
+预编译的 Windows x64 桌面端安装包请前往 [Releases](../../releases) 页面下载。
+
+自建浏览器协助端和账户服务器请参阅 [docs/hosted-web-quickstart.md](docs/hosted-web-quickstart.md)。
+
+| 组件 | 平台 | 说明 |
+|------|------|------|
+| `OpenGV.exe` | Windows 10/11 x64 | 桌面被控端 + 控制端 |
+| 浏览器协助端 | 任意现代浏览器 | 无需安装，打开邀请链接即可 |
+| `ogv-accountd` | Linux (amd64) | 账号、设备 ID、密码找回 |
+| `ogv-invitesignal` | Linux (amd64) | WebSocket 信令服务器 |
+
+---
+
+## 编译
+
+**环境要求：** Go 1.27.3+、MinGW-w64 GCC（用于 cgo）、Windows 10/11。
+
+```bash
+# 桌面端（内嵌账户服务器地址）
+OGV_PUBLIC_STRIP=1 OGV_ACCOUNT_URL=https://your-account-server.example.com \
+  bash tools/build_public_preview.sh
+
+# 单独编译各组件
+go build -o bin/OpenGV.exe        ./cmd/opengv
+go build -o bin/ogv-host.exe      ./cmd/ogv-host
+go build -o bin/ogv-accountd.exe  ./cmd/ogv-accountd
+
+# 浏览器协助端打包
+python tools/build-web-zip.py
+
+# 信令服务器 + 账户服务器打包
+python tools/build-hosted-invite.py
+```
+
+运行完整测试：
+
+```bash
+go test ./...
+```
+
+---
+
+## 快速上手
+
+**局域网远程协助（无需账号）**
+
+1. 在被控端运行 `OpenGV.exe`。
+2. 在 **设置 → 安全** 中开启局域网接收，将显示的地址和验证码告知协助者。
+3. 协助者在自己的 `OpenGV.exe` → 输入地址和验证码 → **连接**。
+
+**浏览器协助（分享链接）**
+
+1. 将 `opengv-webinvite.json` 放在 `OpenGV.exe` 旁（参考 [deploy/opengv-webinvite.example.json](deploy/opengv-webinvite.example.json)）。
+2. 点击桌面端中的 **复制并分享**。
+3. 将复制的消息私下发给协助者，对方在浏览器中打开链接即可。
+4. 协助者申请接入，你在桌面端同意或拒绝。
+
+**按设备 ID 连接**
+
+1. 在账户服务器注册账号。
+2. 九位设备 ID 显示在 **开始协助** 面板中。
+3. 对方在浏览器或桌面端输入设备 ID，再输入你分享的临时验证码即可发起连接。
+
+---
+
+## 自建部署
+
+在 Linux VPS 上部署账户服务器和信令服务器，将浏览器协助端上传至任意静态托管服务或 CDN。
+
+```bash
+# 账户服务器
+ogv-accountd serve \
+  --data-dir /var/lib/opengv/account \
+  --listen 127.0.0.1:18443 \
+  --admin-user admin \
+  --admin-password-file /etc/opengv/admin-password \
+  --allow-registration
+
+# 信令服务器
+ogv-invitesignal \
+  -listen 127.0.0.1:8943 \
+  -signal-host your-domain.example.com \
+  -viewer-origin https://your-web-viewer.example.com
+```
+
+nginx、coturn、systemd 及 EdgeOne CDN 的示例配置见 [`deploy/`](deploy/) 目录。
+完整部署指南：[docs/hosted-web-quickstart.md](docs/hosted-web-quickstart.md)。
+
+---
+
+## 文档
+
+| 文档 | 说明 |
+|------|------|
+| [简单上手](docs/simple-experience.md) | 面向普通用户的初次使用指南 |
+| [桌面分享](docs/desktop-oneclick-share.md) | 一键分享邀请链接、按设备 ID 连接、显式粘贴协助信息 |
+| [网页端快速入门](docs/hosted-web-quickstart.md) | 自建浏览器协助端、账户服务器和信令服务器 |
+| [邀请协议规范](docs/hosted-invite-wire.md) | 信令与邀请格式规范 |
+| [投屏快速入门](docs/cast-quickstart.md) | 局域网只读投屏 |
+| [项目结构](docs/project-structure.md) | 包结构与架构说明 |
+| [公网传输](docs/p2p-roadmap.md) | 直连实现说明与实测证据 |
+| [网页控制器](docs/web-controller.md) | 基于网页的控制端配置 |
+
+---
+
+## 许可证
+
+MIT

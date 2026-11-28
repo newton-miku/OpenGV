@@ -1,0 +1,363 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+	"unsafe"
+
+	"opengv/internal/proto"
+)
+
+// The source is a tiny Go-owned NV12 buffer. No decoder, GPU, socket or desktop
+// is opened. synctest.Wait puts the owner back at its select before each check.
+type memoryDecoder struct {
+	w, h         int
+	path         string
+	pix          []byte
+	feeds, pops  int
+	closes       int
+	stall, ready bool
+	rebuild      atomic.Bool
+	borrowed     bool
+	err          error
+}
+
+func decoderSample(w, h int, path string) *memoryDecoder {
+	return &memoryDecoder{w: w, h: h, path: path, pix: make([]byte, w*h*3/2)}
+}
+
+func (d *memoryDecoder) Feed([]byte) {
+	d.feeds++
+	d.ready = !d.stall
+}
+func (d *memoryDecoder) NextRawSized() (unsafe.Pointer, int, int, int, bool) {
+	if !d.ready {
+		return nil, 0, 0, 0, false
+	}
+	d.borrowed = true
+	return unsafe.Pointer(unsafe.SliceData(d.pix)), d.w, d.h, len(d.pix), true
+}
+func (d *memoryDecoder) Pop() {
+	d.pops++
+	d.ready, d.borrowed = false, false
+}
+func (d *memoryDecoder) Close()               { d.closes++ }
+func (d *memoryDecoder) Path() string         { return d.path }
+func (d *memoryDecoder) RecoveryError() error { return d.err }
+func (d *memoryDecoder) TakeRecoveryRequest() bool {
+	if d.borrowed {
+		panic("recovery attempted while an NV12 pointer was borrowed")
+	}
+	if !d.rebuild.Swap(false) {
+		return false
+	}
+	d.stall, d.ready, d.path = false, false, "system-memory"
+	return true
+}
+
+// The send path retains its real permission checks and proto.WriteMsg framing.
+// Only the two net.Conn methods needed to write into memory are implemented.
+type decodeWire struct {
+	net.Conn
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (w *decodeWire) SetWriteDeadline(time.Time) error { return nil }
+func (w *decodeWire) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.Write(p)
+}
+
+func (w *decodeWire) snapshot() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return bytes.Clone(w.b.Bytes())
+}
+
+func (w *decodeWire) keyframesOnly(t *testing.T, want int) {
+	t.Helper()
+	data := w.snapshot()
+	r := bytes.NewReader(data)
+	for i := 0; i < want; i++ {
+		if kind, err := proto.ReadType(r); err != nil || kind != proto.CtrlKeyframe {
+			t.Fatalf("control #%d = %d, %v; want only IDR", i, kind, err)
+		}
+	}
+	if r.Len() != 0 {
+		t.Fatalf("unexpected trailing control bytes: %x", data[len(data)-r.Len():])
+	}
+}
+
+type decodeRig struct {
+	link   *liveLink
+	wire   *decodeWire
+	units  chan sessionAccessUnit
+	first  chan struct{}
+	done   chan error
+	cancel context.CancelFunc
+}
+
+func startDecodeRig(watch, videoOnly, prefer bool, open openLiveDecoder) *decodeRig {
+	p := &livePresenter{
+		schedule:        func(f func()) { f() },
+		apply:           func(liveSessionModel, liveFrame) []byte { return nil },
+		displayRequests: make(chan int, 1),
+		model:           liveSessionModel{displays: []string{"A", "B"}, displayName: "A", displaySwitchV1: true},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &decodeRig{wire: &decodeWire{}, units: make(chan sessionAccessUnit, 8), first: make(chan struct{}), done: make(chan error, 1), cancel: cancel}
+	r.link = &liveLink{ctrl: r.wire, presenter: p, watchOnly: watch, videoOnly: videoOnly, displayCount: 2, displayResults: make(chan proto.DisplaySwitchResult, 1)}
+	go func() {
+		r.done <- r.link.decodeOnWorker(ctx, proto.ServerInfo{Width: 4, Height: 4, FPS: 60}, r.units, r.first, prefer, open)
+	}()
+	synctest.Wait()
+	return r
+}
+
+func (d *memoryDecoder) open(int, int, int, bool) (liveVideoDecoder, error) { return d, nil }
+
+func (r *decodeRig) send(id uint16, idr bool) {
+	nal := byte(0x41)
+	if idr {
+		nal = 0x65
+	}
+	r.units <- sessionAccessUnit{id: id, data: []byte{0, 0, 1, nal}}
+	synctest.Wait()
+}
+
+func decoderModel(p *livePresenter) liveSessionModel {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.model
+}
+
+func (r *decodeRig) checkPath(t *testing.T, want string, first bool) {
+	t.Helper()
+	m := decoderModel(r.link.presenter)
+	gotFirst := false
+	select {
+	case <-r.first:
+		gotFirst = true
+	default:
+	}
+	if m.conn.DecoderPath != want || m.videoReady != first || gotFirst != first {
+		t.Fatalf("model path=%q ready=%t first=%t; want path=%q first=%t", m.conn.DecoderPath, m.videoReady, gotFirst, want, first)
+	}
+}
+
+func TestSessionDecoderIdleRecoveryByPermission(t *testing.T) {
+	for _, mode := range []struct {
+		name        string
+		watch, view bool
+		requests    int
+	}{{"control", false, false, 1}, {"LAN watch", true, false, 1}, {"video only", true, true, 0}} {
+		t.Run(mode.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := decoderSample(4, 4, "d3d11")
+				d.stall = true // Even a claimed path is not evidence before a valid picture.
+				r := startDecodeRig(mode.watch, mode.view, true, d.open)
+				defer r.cancel()
+				var input *liveInputQueue
+				if !mode.watch {
+					input = newLiveInputQueue(1)
+					r.link.input = input
+				}
+				r.send(7, true)
+				r.checkPath(t, "pending", false)
+				r.wire.keyframesOnly(t, 0)
+				d.rebuild.Store(true)
+				time.Sleep(liveDisplayIDRInterval) // Single AU, then a static picture.
+				synctest.Wait()
+				r.checkPath(t, "pending", false)
+				r.wire.keyframesOnly(t, mode.requests)
+				r.send(7, true)  // Duplicate IDR from the old epoch.
+				r.send(8, false) // The rebuilt transform has no reference picture.
+				if d.feeds != 1 || d.pops != 0 {
+					t.Fatalf("fed stale/dependent AU: feeds=%d pops=%d", d.feeds, d.pops)
+				}
+				r.send(9, true)
+				r.checkPath(t, "system-memory", true)
+				r.wire.keyframesOnly(t, mode.requests)
+				if d.feeds != 2 || d.pops != 1 || r.link.decoded.Load() != 1 || r.link.input != input || r.link.watchOnly != mode.watch || r.link.videoOnly != mode.view {
+					t.Fatal("fallback changed input permissions or counted an unvalidated frame")
+				}
+			})
+		})
+	}
+}
+
+func TestSessionDecoderRetriesThrottledIDRWithoutMoreInput(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := decoderSample(4, 4, "d3d11")
+		r := startDecodeRig(false, false, true, d.open)
+		defer r.cancel()
+		r.send(1, true)
+		r.checkPath(t, "d3d11", true)
+		r.send(3, false) // Gap: consumes the current keyframe-request allowance.
+		d.rebuild.Store(true)
+		r.send(4, true) // Rebuild clears this queued output, but keeps the displayed picture.
+		r.checkPath(t, "pending", true)
+		r.wire.keyframesOnly(t, 1)
+		time.Sleep(liveDisplayIDRInterval)
+		synctest.Wait()
+		r.wire.keyframesOnly(t, 2)
+		time.Sleep(2 * liveDisplayIDRInterval)
+		synctest.Wait()
+		r.wire.keyframesOnly(t, 2) // No unsolicited control loop.
+		r.send(5, true)
+		r.checkPath(t, "system-memory", true)
+		if r.link.decoded.Load() != 2 {
+			t.Fatalf("stale output survived rebuild: decoded=%d", r.link.decoded.Load())
+		}
+	})
+}
+
+func TestSessionDecoderStreamChangeInvalidatesOldHardwarePath(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := decoderSample(4, 4, "d3d11")
+		r := startDecodeRig(true, true, true, d.open)
+		defer r.cancel()
+		r.send(1, true)
+		r.checkPath(t, "d3d11", true)
+		d.path, d.stall = "pending", true // MF changed its output type, no new picture.
+		r.send(2, false)
+		r.checkPath(t, "pending", true)
+		r.wire.keyframesOnly(t, 0)
+		d.path, d.stall = "d3d11", false
+		r.send(3, false)
+		r.checkPath(t, "d3d11", true)
+	})
+}
+
+func TestSessionDecoderSwitchKeepsPreferenceAndResetsEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		path   string
+		prefer bool
+	}{{"system-memory", false}, {"d3d11", true}} {
+		t.Run(tc.path, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var decs []*memoryDecoder
+				var opts []bool
+				r := startDecodeRig(false, false, tc.prefer, func(w, h, fps int, prefer bool) (liveVideoDecoder, error) {
+					if fps != 60 {
+						return nil, errors.New("wrong negotiated frame rate")
+					}
+					path := tc.path
+					if len(decs) != 0 {
+						path = "system-memory" // Preference is not evidence for the new screen.
+					}
+					d := decoderSample(w, h, path)
+					decs, opts = append(decs, d), append(opts, prefer)
+					return d, nil
+				})
+				defer r.cancel()
+				r.send(1, true)
+				r.checkPath(t, tc.path, true)
+				p := r.link.presenter
+				if !p.requestDisplay(1) {
+					t.Fatal("switch request was not queued")
+				}
+				synctest.Wait()
+				reader := bytes.NewReader(r.wire.snapshot())
+				typ, err := proto.ReadType(reader)
+				if typ != proto.CtrlDisplaySwitch || err != nil {
+					t.Fatalf("switch type=%d error=%v", typ, err)
+				}
+				b, err := io.ReadAll(reader)
+				req, parseErr := proto.ParseDisplaySwitchRequest(b)
+				if err != nil || parseErr != nil || req.Index != 1 {
+					t.Fatalf("switch request=%+v error=%v/%v", req, err, parseErr)
+				}
+				r.link.displayResults <- proto.DisplaySwitchResult{ID: req.ID, Index: 1, Status: proto.DisplaySwitchApplied, Width: 6, Height: 4, FirstFrame: 10}
+				synctest.Wait()
+				r.checkPath(t, "pending", true)
+				r.send(9, true)
+				r.send(10, false)
+				m := decoderModel(p)
+				if m.displayIndex != 0 || m.stats.Resolution != "4 × 4" || !slices.Equal(opts, []bool{tc.prefer, tc.prefer}) || decs[1].feeds != 0 {
+					t.Fatalf("switched without valid pixels or lost preference: model=%+v opts=%v", m, opts)
+				}
+				r.send(10, true)
+				r.checkPath(t, "system-memory", true)
+				r.cancel()
+				if err := <-r.done; err != nil || p.model.displayIndex != 1 || p.model.stats.Resolution != "6 × 4" || decs[0].closes != 0 || decs[1].closes != 1 {
+					t.Fatalf("commit/epoch cleanup: err=%v display=%d res=%q closes=%d/%d", err, p.model.displayIndex, p.model.stats.Resolution, decs[0].closes, decs[1].closes)
+				}
+			})
+		})
+	}
+}
+
+func TestSessionDecoderInvalidOutputAndRecoveryError(t *testing.T) {
+	for _, tc := range []struct {
+		name, match string
+		setup       func(*memoryDecoder)
+		pops        int
+	}{
+		{"bad NV12", "NV12", func(d *memoryDecoder) { d.pix = d.pix[:4] }, 1},
+		{"nil output", "NV12", func(d *memoryDecoder) { d.pix = nil }, 1},
+		{"recovery failure without IDR request", "synthetic recovery error", func(d *memoryDecoder) { d.err = errors.New("synthetic recovery error") }, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := decoderSample(4, 4, "d3d11")
+				r := startDecodeRig(true, true, true, d.open)
+				defer r.cancel()
+				tc.setup(d)
+				r.send(1, true)
+				err := <-r.done
+				if err == nil || !strings.Contains(err.Error(), tc.match) || d.pops != tc.pops || d.closes != 1 || r.link.decoded.Load() != 0 {
+					t.Fatalf("err=%v pops=%d closes=%d decoded=%d", err, d.pops, d.closes, r.link.decoded.Load())
+				}
+				r.checkPath(t, "pending", false)
+				r.wire.keyframesOnly(t, 0)
+			})
+		})
+	}
+}
+
+func TestSessionMediaSampleBeforeFirstAndWhenIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		p := &livePresenter{schedule: func(f func()) { f() }, apply: func(liveSessionModel, liveFrame) []byte { return nil }}
+		l := &liveLink{presenter: p, videoOnly: true, watchOnly: true, started: time.Now()}
+		go func() { _ = l.sample(ctx, nil) }()
+		synctest.Wait()
+		sample := func() {
+			time.Sleep(time.Second)
+			synctest.Wait()
+		}
+		sample()
+		if s := decoderModel(p).stats; s.FPS != "" || s.SubmitFPS != "" || s.CoalescedFPS != "" || s.Bitrate != "" || s.Loss != "" || s.Duration != "00:00:01" {
+			t.Fatalf("unobserved rates = %+v", s)
+		}
+		l.bytes.Add(125000)
+		l.completed.Add(4)
+		l.lost.Add(1)
+		l.decoded.Add(4)
+		p.mu.Lock()
+		p.submitted, p.coalesced = 3, 1
+		p.mu.Unlock()
+		sample()
+		if s := decoderModel(p).stats; s.FPS != "4.0 fps" || s.SubmitFPS != "3.0 fps" || s.CoalescedFPS != "1.0 帧/秒" || s.Bitrate != "1.0 Mbps" || s.Loss != "20.0%" || s.RTT != "" || s.FrameInterval != "250.0 ms" {
+			t.Fatalf("counter-based rates = %+v", s)
+		}
+		sample()
+		if s := decoderModel(p).stats; s.FPS != "0.0 fps" || s.SubmitFPS != "0.0 fps" || s.Bitrate != "0.0 Mbps" || s.FrameInterval != "" || s.Loss != "" || s.RTT != "" {
+			t.Fatalf("idle observed interval = %+v", s)
+		}
+	})
+}

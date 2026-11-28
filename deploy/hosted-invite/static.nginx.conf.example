@@ -1,0 +1,27 @@
+# Sample: serve the CONTENTS of opengv-hosted-viewer.zip under /srv/opengv/www/assist/.
+# Replace both example hostnames and certificate paths; never put server keys in this root.
+server {
+    listen 443 ssl;
+    server_name cdn.example.org;
+    ssl_certificate /etc/letsencrypt/live/cdn.example.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/cdn.example.org/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    root /srv/opengv/www;
+    index index.html;
+    include /etc/nginx/mime.types;
+    autoindex off;
+    access_log off;
+    add_header Cache-Control "no-store" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Permissions-Policy "camera=(), microphone=(), display-capture=(), geolocation=(), usb=()" always;
+    add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' wss://signal.example.org; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'" always;
+    location = /assist { return 308 /assist/; }
+    location ~ ^/assist/[a-z0-9_-]+\.m?js$ {
+        types { application/javascript js mjs; }
+        try_files $uri =404;
+    }
+    location /assist/ { try_files $uri $uri/ =404; }
+    location / { return 404; }
+}

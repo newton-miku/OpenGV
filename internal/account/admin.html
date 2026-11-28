@@ -1,0 +1,492 @@
+<!doctype html>
+<html lang="zh-CN" data-bs-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>运行概览 · OpenGV 管理控制台</title>
+  <link rel="stylesheet" href="/admin/vendor/tabler-1.7.5.min.css">
+  <link rel="stylesheet" href="/admin/admin.css">
+  <script src="/admin/admin.js" defer></script>
+</head>
+<body>
+  <div class="page">
+    <header class="navbar d-print-none">
+      <div class="container-fluid gap-2">
+        <div class="d-flex align-items-center gap-3">
+          <button id="menuToggle" type="button" class="btn btn-icon btn-ghost-secondary d-lg-none" aria-controls="sidebar" aria-expanded="false" aria-label="导航菜单"><svg class="icon" width="20" height="20" aria-hidden="true" focusable="false"><use href="/admin/vendor/tabler-icons.svg#menu-2"></use></svg></button>
+          <span class="navbar-brand ogv-brand m-0 p-0"><svg class="ogv-mark" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#2C73F3" d="M3.5 5A2 2 0 0 1 5.5 3h13A2 2 0 0 1 20.5 5v10h-2V6a1 1 0 0 0-1-1h-11a1 1 0 0 0-1 1v7.5h-2z"/><path fill="#198DDC" d="M2 15.5h6.5l2 2H18l2.5-2H22v1.25A3.25 3.25 0 0 1 18.75 20h-13.5A3.25 3.25 0 0 1 2 16.75z"/><path fill="#35CEF3" d="M10 7h4l-1.35 3H16l-5.3 5 .95-3.6H9z"/></svg>OpenGV</span><span class="text-secondary border-start ps-3">管理控制台</span>
+        </div>
+        <form method="post" action="/admin/logout"><button type="submit" class="btn btn-ghost-secondary btn-sm">退出登录</button></form>
+      </div>
+    </header>
+    <div class="console-layout">
+      <aside id="sidebar" class="bg-body border-end" aria-label="管理侧栏">
+        <nav class="p-3" aria-label="主导航">
+          <p class="subheader px-2 mb-2">工作区</p>
+          <div class="nav nav-pills flex-column gap-1">
+            <a class="nav-link gap-2 active" href="#overview" data-section="overview" aria-current="page"><svg class="icon" width="20" height="20" aria-hidden="true" focusable="false"><use href="/admin/vendor/tabler-icons.svg#layout-dashboard"></use></svg>运行概览</a>
+            <a class="nav-link gap-2" href="#devices" data-section="devices"><svg class="icon" width="20" height="20" aria-hidden="true" focusable="false"><use href="/admin/vendor/tabler-icons.svg#devices"></use></svg>设备目录</a>
+            <a class="nav-link gap-2" href="#accounts" data-section="accounts"><svg class="icon" width="20" height="20" aria-hidden="true" focusable="false"><use href="/admin/vendor/tabler-icons.svg#users"></use></svg>账号管理</a>
+            <a class="nav-link gap-2" href="#sessions" data-section="sessions"><svg class="icon" width="20" height="20" aria-hidden="true" focusable="false"><use href="/admin/vendor/tabler-icons.svg#arrows-exchange"></use></svg>信令会话</a>
+          </div>
+          <p class="subheader px-2 mt-4 mb-2">服务管理</p>
+          <div class="nav nav-pills flex-column gap-1">
+            <a class="nav-link gap-2" href="#risk-rules" data-section="risk-rules"><svg class="icon" width="20" height="20" aria-hidden="true" focusable="false"><use href="/admin/vendor/tabler-icons.svg#shield-lock"></use></svg>风控管理</a>
+            <a class="nav-link gap-2" href="#announcements" data-section="announcements"><svg class="icon" width="20" height="20" aria-hidden="true" focusable="false"><use href="/admin/vendor/tabler-icons.svg#list-details"></use></svg>公告管理</a>
+          </div>
+          <p class="subheader px-2 mt-4 mb-2">系统</p>
+          <div class="nav nav-pills flex-column gap-1">
+            <a class="nav-link gap-2" href="#system" data-section="system"><svg class="icon" width="20" height="20" aria-hidden="true" focusable="false"><use href="/admin/vendor/tabler-icons.svg#activity"></use></svg>系统看板</a>
+            <a class="nav-link gap-2" href="#health" data-section="health"><svg class="icon" width="20" height="20" aria-hidden="true" focusable="false"><use href="/admin/vendor/tabler-icons.svg#heartbeat"></use></svg>服务健康</a>
+            <a class="nav-link gap-2" href="#audit" data-section="audit"><svg class="icon" width="20" height="20" aria-hidden="true" focusable="false"><use href="/admin/vendor/tabler-icons.svg#list-details"></use></svg>操作记录</a>
+            <a class="nav-link gap-2" href="#settings" data-section="settings"><svg class="icon" width="20" height="20" aria-hidden="true" focusable="false"><use href="/admin/vendor/tabler-icons.svg#settings"></use></svg>服务设置</a>
+            <a class="nav-link gap-2" href="#security" data-section="security"><svg class="icon" width="20" height="20" aria-hidden="true" focusable="false"><use href="/admin/vendor/tabler-icons.svg#shield-lock"></use></svg>管理员安全</a>
+          </div>
+        </nav>
+      </aside>
+      <main class="workspace py-3 py-lg-4">
+        <div class="container-fluid">
+          <div class="page-header mt-0 mb-3">
+            <div class="d-flex flex-wrap align-items-center justify-content-between gap-2">
+              <h1 id="pageTitle" class="page-title" tabindex="-1">运行概览</h1>
+              <div id="activityTools" class="d-flex flex-wrap align-items-center gap-2">
+                <p id="activityNotice" class="small text-secondary mb-0" role="status">活动尚未读取</p>
+                <button id="refreshActivity" type="button" class="btn btn-sm" title="刷新设备与信令快照">刷新活动</button>
+              </div>
+            </div>
+          </div>
+          <noscript><p class="alert alert-warning">请启用 JavaScript 以读取管理数据。退出登录仍可使用。</p></noscript>
+
+          <section class="view" id="view-overview" aria-labelledby="pageTitle">
+            <h2 id="activityTitle" class="visually-hidden">设备与信令快照</h2>
+            <div class="card mb-3"><div class="card-body">
+              <dl class="datagrid overview-metrics mb-0" aria-labelledby="activityTitle">
+                  <div class="datagrid-item">
+                    <dt class="datagrid-title">设备总数</dt><dd id="deviceCount" class="datagrid-content h1 mb-1">—</dd>
+                    <dd class="metric-action mb-0"><a href="#devices">设备目录</a></dd>
+                  </div>
+                  <div class="datagrid-item">
+                    <dt class="datagrid-title">在线设备</dt><dd id="onlineDevices" class="datagrid-content h1 mb-1">—</dd>
+                    <dd class="metric-action mb-0"><a href="#devices?status=online">在线列表</a></dd>
+                  </div>
+                  <div class="datagrid-item">
+                    <dt class="datagrid-title">未过期的桌面信令</dt><dd id="sessionCount" class="datagrid-content h1 mb-1">—</dd>
+                    <dd class="metric-action mb-0"><a href="#sessions">信令会话</a></dd>
+                  </div>
+              </dl>
+            </div></div>
+            <div class="row g-3 mb-3">
+              <div class="col-xl-6">
+                <section class="card h-100" aria-labelledby="presenceTitle">
+                  <div class="card-header"><h2 class="card-title" id="presenceTitle">设备构成</h2></div>
+                  <div class="card-body">
+                    <dl class="datagrid datagrid-cols-2 mb-0">
+                  <div class="datagrid-item"><dt class="datagrid-title">在线账号设备</dt><dd class="datagrid-content" id="onlineAccountDevices">—</dd></div>
+                  <div class="datagrid-item"><dt class="datagrid-title">在线访客设备</dt><dd class="datagrid-content" id="onlineGuests">—</dd></div>
+                  <div class="datagrid-item"><dt class="datagrid-title">离线登记设备</dt><dd class="datagrid-content" id="offlineEnrolled">—</dd></div>
+                  <div class="datagrid-item"><dt class="datagrid-title">24 小时内登录的登记设备</dt><dd class="datagrid-content" id="recentLoginDevices">—</dd></div>
+                    </dl>
+                    <details class="mt-3 small text-secondary"><summary>登录统计口径</summary><p class="mb-0 mt-2" id="recentLoginNote">访客不计入账号登录记录。</p></details>
+                  </div>
+                </section>
+              </div>
+              <div class="col-xl-6">
+                <section class="card h-100" aria-labelledby="signalDistTitle">
+                  <div class="card-header"><h2 class="card-title" id="signalDistTitle">当前信令状态</h2></div>
+                  <div class="card-body">
+                    <dl class="datagrid mb-3"><div class="datagrid-item"><dt class="datagrid-title">已上报的活跃公网远控</dt><dd class="datagrid-content" id="activeRemoteCount">—</dd></div></dl>
+                    <dl class="datagrid datagrid-cols-2 mb-0" id="signalDistribution">
+                      <div class="datagrid-item"><dt class="datagrid-title">未过期邀请</dt><dd class="datagrid-content">—</dd></div>
+                    </dl>
+                    <details class="mt-3 small text-secondary"><summary>信令与远控的区别</summary><p class="mb-0 mt-2">目标端准入不代表媒体已连通。活跃公网远控以新版控制端看到画面后上报为准，不含 LAN 或旧版。</p></details>
+                  </div>
+                </section>
+              </div>
+            </div>
+            <section class="card mb-3" aria-labelledby="admissionsTitle">
+              <div class="card-header d-flex flex-wrap gap-2"><h2 class="card-title" id="admissionsTitle">获准接入的控制端</h2><span class="small text-secondary ms-auto">UTC+8 自然日</span></div>
+              <div class="card-body">
+                <dl class="datagrid datagrid-cols-2 mb-0">
+                  <div class="datagrid-item"><dt class="datagrid-title">今天</dt><dd class="datagrid-content h2 mb-1" id="admissionsToday">—</dd><dd class="small text-secondary mb-0" id="admissionsTodayNote">等待读取</dd></div>
+                  <div class="datagrid-item"><dt class="datagrid-title">昨天</dt><dd class="datagrid-content h2 mb-1" id="admissionsYesterday">—</dd><dd class="small text-secondary mb-0" id="admissionsYesterdayNote">等待读取</dd></div>
+                </dl>
+                <details class="small text-secondary mt-3"><summary>准入统计口径</summary><p class="mb-0 mt-2">按接收端首次准入的控制端 ID 去重，不代表人数或媒体连接；跨午夜的连接不重复计数。<span id="admissionsCoverage"></span></p></details>
+              </div>
+            </section>
+            <section class="card" aria-labelledby="historyTitle">
+              <div class="card-header d-flex flex-wrap gap-2"><h2 class="card-title" id="historyTitle">采集历史</h2><span class="small text-secondary ms-auto">每分钟采集 · 按小时汇总</span></div>
+              <div class="card-body">
+                <div class="row g-2 align-items-end">
+                  <div class="col-sm-5 col-lg-auto"><label class="form-label" for="historyHours">时间范围</label><select class="form-select" id="historyHours"><option value="24">最近 24 小时</option><option value="168">最近 7 天</option><option value="720">最近 30 天</option></select></div>
+                  <div class="col-sm-7 col-lg-auto"><label class="form-label" for="historyMetric">指标</label><select class="form-select" id="historyMetric">
+                <optgroup label="设备和会话"><option value="onlineDevices">在线设备</option><option value="onlineAccountDevices">在线账号设备</option><option value="onlineGuestDevices">在线访客设备</option><option value="activeRemoteSessions">已上报的活跃公网远控</option><option value="signalingSessions">未过期的桌面信令</option></optgroup>
+                <optgroup label="主机和进程"><option value="cpuPercent">CPU 使用率</option><option value="memoryPercent">内存使用率</option><option value="dataDiskPercent">数据盘使用率</option><option value="heapBytes">Go 堆内存</option><option value="goroutines">Goroutines</option><option value="load1">1 分钟负载</option></optgroup>
+                <optgroup label="HTTP"><option value="http">HTTP 请求量、错误与延迟</option></optgroup>
+                  </select></div>
+                  <div class="col-auto"><button type="button" id="refreshHistory" class="btn">刷新历史</button></div>
+                </div>
+                <p class="small text-secondary mt-3 mb-0" id="historyNotice" role="status">等待读取后台历史…</p>
+              </div>
+              <div id="historyData" hidden>
+                <div class="card-body border-top">
+                  <p class="small text-secondary" id="historyCoverage"></p>
+                  <figure class="mb-3" aria-labelledby="historyLegend">
+                    <figcaption id="historyLegend" class="fw-medium mb-2"></figcaption>
+                    <p class="text-secondary" id="historyEmpty" hidden>所选范围没有该指标的观测值。</p>
+                    <div id="historyPlot" hidden>
+                      <div class="history-scale" aria-hidden="true"><span id="historyCeiling"></span><span id="historyZero"></span></div>
+                      <svg class="history-chart" viewBox="0 0 720 120" preserveAspectRatio="none" aria-hidden="true" focusable="false"><path class="history-grid" d="M0 6H720 M0 60H720 M0 114H720"/><g id="historyPoints"></g></svg>
+                      <div class="history-axis small text-secondary"><time id="historyStart"></time><time id="historyEnd"></time></div>
+                    </div>
+                  </figure>
+                  <details class="small text-secondary"><summary>采集与时间口径</summary>
+                    <p class="mt-2 mb-1" id="historyTableNote">小时桶按 UTC 整点划分，以本地时区显示。— 表示没有观测或指标缺失，0 表示实测为零。当前小时仍在累计。</p>
+                    <p class="mb-0" id="historyMeaning">公网远控仅计新版控制端看到画面后的上报，不含 LAN 和旧版未上报的会话。信令数不是远控数。</p>
+                  </details>
+                </div>
+                <div class="table-responsive" tabindex="0" role="region" aria-label="小时历史明细">
+                  <table class="table table-vcenter card-table text-nowrap" aria-describedby="historyTableNote"><caption class="visually-hidden">按小时采集明细</caption>
+                    <thead id="historyHead"></thead><tbody id="historyRows"></tbody>
+                  </table>
+                </div>
+                <div class="card-footer d-flex flex-wrap align-items-center justify-content-between gap-2"><span class="small text-secondary" id="historyPage" role="status"></span><div class="btn-list"><button type="button" class="btn btn-sm" id="historyPrev" disabled>更早</button><button type="button" class="btn btn-sm" id="historyNext" disabled>更新</button></div></div>
+              </div>
+            </section>
+          </section>
+
+          <section class="view" id="view-devices" aria-labelledby="pageTitle" hidden>
+            <section class="card mb-3" aria-labelledby="deviceListTitle">
+              <div class="card-header d-flex flex-wrap gap-2">
+                <h2 id="deviceListTitle" class="card-title">设备记录</h2>
+                <button id="exportDevices" type="button" class="btn btn-sm ms-auto" aria-describedby="deviceExportNote" disabled>导出摘要（JSON）</button>
+              </div>
+              <div class="card-body">
+                <div class="row g-2 align-items-end" role="group" aria-label="筛选设备">
+                  <div class="col-12 col-md"><label class="form-label" for="deviceQuery">搜索设备</label><input class="form-control" id="deviceQuery" type="search" placeholder="设备 ID、名称或登记账号" autocomplete="off" spellcheck="false"></div>
+                  <div class="col-6 col-md-auto"><label class="form-label" for="deviceStatus">在线状态</label><select class="form-select" id="deviceStatus"><option value="all">全部状态</option><option value="online">在线</option><option value="offline">离线</option></select></div>
+                  <div class="col-6 col-md-auto"><label class="form-label" for="deviceIdentity">设备来源</label><select class="form-select" id="deviceIdentity"><option value="all">全部来源</option><option value="account">账号登记</option><option value="guest">访客 ID</option></select></div>
+                  <div class="col-auto"><button id="deviceClear" type="button" class="btn btn-ghost-secondary">清除筛选</button></div>
+                </div>
+                <span id="deviceScope" class="badge bg-primary-subtle text-primary-emphasis mt-2" role="status" hidden></span>
+              </div>
+              <div class="table-responsive" tabindex="0" role="region" aria-label="设备记录表">
+                <table class="table table-vcenter card-table" id="deviceTable">
+                  <caption class="visually-hidden">账号登记设备与租约有效的访客。登记账号不代表当前登录。</caption>
+                  <thead><tr><th scope="col">设备 ID</th><th scope="col">名称</th><th scope="col">登记账号</th><th scope="col">在线状态</th><th scope="col">最近账号登录（本地）</th><th scope="col">档案</th></tr></thead>
+                  <tbody id="devices"><tr><td colspan="6">等待读取设备记录…</td></tr></tbody>
+                </table>
+              </div>
+              <div class="card-footer d-flex flex-wrap align-items-center justify-content-between gap-2">
+                <div><p id="devicePage" class="mb-0" role="status">—</p><p id="deviceExportNote" class="small text-secondary mb-0" role="status">筛选后可导出设备摘要。</p></div>
+                <div class="btn-list" role="group" aria-label="设备目录分页"><button id="devicePrev" type="button" class="btn btn-sm" disabled>上一页</button><button id="deviceNext" type="button" class="btn btn-sm" disabled>下一页</button></div>
+              </div>
+            </section>
+            <section id="deviceProfile" class="card mb-3" aria-labelledby="deviceProfileTitle" hidden>
+              <div class="card-header d-flex flex-wrap gap-2"><h2 class="card-title" id="deviceProfileTitle" tabindex="-1">设备档案</h2>
+                <div class="btn-list ms-auto"><button id="deviceProfileReload" type="button" class="btn btn-sm">重新读取</button><button id="deviceProfileClose" type="button" class="btn btn-sm btn-ghost-secondary">关闭详情</button></div>
+              </div>
+              <div class="card-body">
+                <p id="deviceProfileNotice" class="small text-secondary" role="status"></p>
+                <dl id="deviceProfileFacts" class="datagrid mb-0"></dl>
+                <details class="small text-secondary mt-3"><summary>档案字段说明</summary><p class="mb-0 mt-2">最近活动 IP 单独记录。档案上报时间不是心跳，不表示当前在线；设备档案 UUID 是 OpenGV 专用标识，不是硬件序列号。</p></details>
+              </div>
+            </section>
+            <section class="card" aria-labelledby="guestLookupTitle"><div class="card-body">
+              <h2 class="card-title mb-2" id="guestLookupTitle">查询离线访客</h2>
+              <p class="small text-secondary mb-3" id="guestProfileHint">离线访客不在设备目录中，可按完整的 9 位 ID 读取已绑定的档案。</p>
+              <form id="guestProfileLookup" class="row g-2 align-items-end" autocomplete="off">
+                <div class="col col-md-auto"><label class="form-label" for="guestProfileId">访客 ID</label><input class="form-control" id="guestProfileId" type="text" inputmode="numeric" pattern="[0-9]{9}" maxlength="9" required autocomplete="off" spellcheck="false" placeholder="9 位数字" aria-describedby="guestProfileHint"></div>
+                <div class="col-auto"><button type="submit" class="btn">查询档案</button></div>
+              </form>
+            </div></section>
+          </section>
+
+          <section class="view" id="view-accounts" aria-labelledby="pageTitle" hidden>
+            <p id="accountNotice" class="small text-secondary" role="status">等待读取账号目录…</p>
+            <div class="row g-3 align-items-start">
+              <div class="col-xl-8">
+                <section class="card" aria-labelledby="accountListTitle">
+                  <div class="card-header d-flex flex-wrap gap-2"><h2 id="accountListTitle" class="card-title">账号目录</h2><button id="reloadAccounts" type="button" class="btn btn-sm ms-auto">刷新目录</button></div>
+                  <div class="card-body">
+                    <label for="accountQuery" class="form-label">搜索账号</label><input class="form-control" id="accountQuery" type="search" placeholder="账号名称" autocomplete="off" spellcheck="false">
+                  </div>
+                  <div class="table-responsive" tabindex="0" role="region" aria-label="账号目录表">
+                  <table class="table table-vcenter card-table"><caption class="visually-hidden">账号目录及登记设备数</caption>
+                    <thead><tr><th scope="col">账号</th><th scope="col">登记数</th><th scope="col">当前登录</th><th scope="col">操作</th></tr></thead>
+                    <tbody id="accounts"><tr><td colspan="4">等待读取账号目录…</td></tr></tbody>
+                  </table>
+                </div>
+                  <div class="card-footer small text-secondary">当前登录按有效登录会话计数，与设备在线数不同。</div>
+                </section>
+              </div>
+              <div class="col-xl-4">
+                <section class="card" aria-labelledby="accountCreateTitle"><div class="card-body">
+                  <h2 id="accountCreateTitle" class="card-title mb-3">开通客户端账号</h2>
+                  <form id="createAccount" method="post">
+                    <div class="mb-3"><label class="form-label" for="newUsername">账号名</label><input class="form-control" id="newUsername" type="text" required maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="newUsernameHelp">
+                      <p class="form-hint" id="newUsernameHelp">3–64 个字符：英文字母、数字、点、短横线或下划线。</p></div>
+                    <div class="mb-3"><label class="form-label" for="newPassword">初始密码</label><input class="form-control" id="newPassword" type="password" required autocomplete="new-password" aria-describedby="newPasswordHelp">
+                      <p class="form-hint" id="newPasswordHelp">12–128 个 UTF-8 字节；一个汉字通常占 3 个字节。</p></div>
+                    <button id="createUser" type="submit" class="btn btn-primary">开通账号</button>
+                  </form>
+                </div></section>
+              </div>
+            </div>
+          </section>
+
+          <section class="view" id="view-sessions" aria-labelledby="pageTitle" hidden>
+            <section class="card" aria-labelledby="sessionListTitle">
+              <div class="card-header"><h2 class="card-title" id="sessionListTitle">未过期的桌面信令</h2></div>
+              <div class="card-body">
+                <div class="row g-2 align-items-end" role="group" aria-label="筛选桌面信令">
+                  <div class="col-md-6"><label class="form-label" for="signalQuery">搜索端点</label><input class="form-control" id="signalQuery" type="search" placeholder="控制端或目标端 ID" autocomplete="off" spellcheck="false"></div>
+                  <div class="col-md-auto"><label class="form-label" for="signalFilter">信令状态</label><select class="form-select" id="signalFilter"><option value="all">全部状态</option><option value="pending">等待回应</option><option value="accepted">已接受邀请</option><option value="declined">已谢绝邀请</option><option value="admitted">目标端已准入</option></select></div>
+                </div>
+              </div>
+              <div class="table-responsive" tabindex="0" role="region" aria-label="桌面信令表">
+                  <table class="table table-vcenter card-table" aria-describedby="signalNote"><caption class="visually-hidden">未过期的桌面信令会话</caption>
+                    <thead><tr><th scope="col">控制端 ID</th><th scope="col">目标端 ID</th><th scope="col">信令状态</th><th scope="col">远控上报</th></tr></thead>
+                    <tbody id="sessions"><tr><td colspan="4">等待读取桌面信令…</td></tr></tbody>
+                  </table>
+                </div>
+              <div class="card-footer small text-secondary" id="signalNote">目标端准入不代表媒体已连通。「远控上报」来自新版控制端首帧确认；不含 LAN 或旧版未上报的会话。</div>
+            </section>
+          </section>
+
+          <section class="view" id="view-risk-rules" aria-labelledby="pageTitle" hidden>
+            <section class="card mb-3" aria-labelledby="riskFormTitle"><div class="card-body">
+              <h2 class="card-title" id="riskFormTitle">新增拒绝访问规则</h2>
+              <p class="text-secondary">接入请求只要命中任一有效规则即被限制。没有规则时不额外限制接入；管理操作、退出、公开公告和健康配置不受此名单影响。</p>
+              <form id="riskForm" method="post" autocomplete="off">
+                <fieldset id="riskFields" disabled><legend class="visually-hidden">拒绝访问规则</legend>
+                  <div class="row g-3 align-items-start">
+                    <div class="col-sm-4 col-lg-2"><label for="riskKind" class="form-label">匹配类型</label><select class="form-select" id="riskKind"><option value="ip">IP / 网段</option><option value="account">账号</option><option value="device">设备 ID</option></select></div>
+                    <div class="col-sm-8 col-lg-5"><label for="riskValue" class="form-label">匹配值</label><input id="riskValue" class="form-control" required autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="riskValueHelp" placeholder="192.0.2.0/24"><p class="form-hint" id="riskValueHelp">单个 IPv4、IPv6 地址或 CIDR 网段。</p></div>
+                    <div class="col-sm-6 col-lg-5"><label for="riskExpiry" class="form-label">到期时间（本地，可选）</label><input id="riskExpiry" type="datetime-local" step="any" class="form-control" aria-describedby="riskExpiryHelp"><p class="form-hint" id="riskExpiryHelp">留空表示永不过期。</p></div>
+                    <div class="col-12"><label for="riskReason" class="form-label">原因（可选，仅管理员可见）</label><input id="riskReason" class="form-control" autocomplete="off" placeholder="便于日后复核的简短说明"></div>
+                  </div>
+                  <button id="riskSubmit" type="submit" class="btn btn-primary mt-3">新增规则</button>
+                </fieldset>
+              </form>
+            </div></section>
+            <section class="card" aria-labelledby="riskListTitle">
+              <div class="card-header d-flex flex-wrap gap-2"><h2 class="card-title" id="riskListTitle">拒绝访问名单</h2><button type="button" class="btn btn-sm ms-auto" id="riskRefresh">刷新名单</button></div>
+              <div class="card-body"><p class="small text-secondary mb-1" id="riskNotice" role="status">等待读取名单…</p><p class="form-hint mb-0">过期规则不再限制接入，但仍保留在名单中。再次添加同一匹配值前，请先解除原规则。</p></div>
+              <div class="table-responsive" tabindex="0" role="region" aria-label="拒绝访问规则表"><table class="table table-vcenter card-table moderation-table"><caption class="visually-hidden">所有规则，含已过期规则；时间为浏览器本地时间</caption>
+                <thead><tr><th scope="col">类型</th><th scope="col">匹配值</th><th scope="col">原因</th><th scope="col">创建时间（本地）</th><th scope="col">有效期限（本地）</th><th scope="col">操作</th></tr></thead><tbody id="riskRows"><tr><td colspan="6">等待读取…</td></tr></tbody>
+              </table></div>
+              <div class="card-footer d-flex flex-wrap align-items-center justify-content-between gap-2"><span class="small text-secondary" id="riskPage" role="status">—</span><div class="btn-list" aria-label="规则分页"><button class="btn btn-sm" type="button" id="riskPrev" disabled>上一页</button><button class="btn btn-sm" type="button" id="riskNext" disabled>下一页</button></div></div>
+            </section>
+          </section>
+
+          <section class="view" id="view-announcements" aria-labelledby="pageTitle" hidden>
+            <section class="card mb-3" aria-labelledby="announcementFormTitle"><div class="card-body">
+              <h2 class="card-title" id="announcementFormTitle">发布公告</h2>
+              <p class="text-secondary">发布后，客户端可读取未到期公告。标题和正文按纯文本显示，不支持富文本。</p>
+              <form id="announcementForm" method="post" autocomplete="off">
+                <fieldset id="announcementFields" disabled><legend class="visually-hidden">公告内容</legend>
+                  <div class="row g-3">
+                    <div class="col-md-7"><label for="announcementTitle" class="form-label">标题</label><input id="announcementTitle" class="form-control" required autocomplete="off" aria-describedby="announcementTitleHelp"><p class="form-hint" id="announcementTitleHelp">最多 96 个字符。</p></div>
+                    <div class="col-md-5"><label for="announcementExpiry" class="form-label">到期时间（本地，可选）</label><input id="announcementExpiry" type="datetime-local" step="any" class="form-control" aria-describedby="announcementExpiryHelp"><p class="form-hint" id="announcementExpiryHelp">留空表示永不过期。</p></div>
+                    <div class="col-12"><label for="announcementBody" class="form-label">正文</label><textarea id="announcementBody" rows="4" required class="form-control" autocomplete="off" aria-describedby="announcementBodyHelp"></textarea><p class="form-hint" id="announcementBodyHelp">最多 2048 个字符，保留换行。离开此页面会清除未提交的内容。</p></div>
+                  </div>
+                  <div class="btn-list mt-3"><button id="announcementSubmit" type="submit" class="btn btn-primary">发布公告</button><button id="announcementCancel" type="button" class="btn btn-ghost-secondary" hidden>取消编辑</button></div>
+                </fieldset>
+              </form>
+            </div></section>
+            <section class="card" aria-labelledby="announcementListTitle">
+              <div class="card-header d-flex flex-wrap gap-2"><h2 class="card-title" id="announcementListTitle">已发布公告</h2><button type="button" class="btn btn-sm ms-auto" id="announcementRefresh">刷新公告</button></div>
+              <div class="card-body"><p class="small text-secondary mb-1" id="announcementNotice" role="status">等待读取公告…</p><p class="form-hint mb-0">最新发布在前，含过期记录。最多保留 128 条；达到上限时先撤回旧公告再发布。</p></div>
+              <div class="table-responsive" tabindex="0" role="region" aria-label="公告列表"><table class="table table-vcenter card-table moderation-table"><caption class="visually-hidden">标题、正文、版本与有效期限</caption>
+                <thead><tr><th scope="col">公告内容</th><th scope="col">发布 / 更新（本地）</th><th scope="col">版本</th><th scope="col">有效期限（本地）</th><th scope="col">操作</th></tr></thead><tbody id="announcementRows"><tr><td colspan="5">等待读取…</td></tr></tbody>
+              </table></div>
+              <div class="card-footer d-flex flex-wrap align-items-center justify-content-between gap-2"><span class="small text-secondary" id="announcementPage" role="status">—</span><div class="btn-list" aria-label="公告分页"><button class="btn btn-sm" type="button" id="announcementPrev" disabled>上一页</button><button class="btn btn-sm" type="button" id="announcementNext" disabled>下一页</button></div></div>
+            </section>
+          </section>
+
+          <section class="view" id="view-system" aria-labelledby="pageTitle" hidden>
+            <section class="card mb-3" aria-labelledby="sysResourceTitle">
+              <div class="card-header d-flex flex-wrap gap-2"><h2 class="card-title" id="sysResourceTitle">主机资源</h2><button type="button" class="btn btn-sm ms-auto" id="systemRefresh">立即刷新</button></div>
+              <div class="card-body">
+                <dl class="datagrid mb-0" aria-label="主机资源快照">
+                  <div class="datagrid-item"><dt class="datagrid-title">CPU 使用率</dt><dd class="datagrid-content h2 mb-1" id="sysCpu">—</dd><dd class="small text-secondary mb-0 resource-detail" id="sysCpuDetail">等待读取主机 CPU 计数</dd></div>
+                  <div class="datagrid-item"><dt class="datagrid-title">平均负载</dt><dd class="datagrid-content h2 mb-1" id="sysLoad">—</dd><dd class="small text-secondary mb-0 resource-detail" id="sysLoadDetail">最近 1、5、15 分钟的平均任务数</dd></div>
+                  <div class="datagrid-item"><dt class="datagrid-title">内存使用率</dt><dd class="datagrid-content h2 mb-1" id="sysMemory">—</dd><dd class="small text-secondary mb-0 resource-detail" id="sysMemoryDetail">等待读取主机内存</dd></div>
+                  <div class="datagrid-item"><dt class="datagrid-title">数据盘占用率</dt><dd class="datagrid-content h2 mb-1" id="sysDisk">—</dd><dd class="small text-secondary mb-0 resource-detail" id="sysDiskDetail">等待读取账户数据所在卷</dd></div>
+                </dl>
+                <p class="small text-secondary mt-3 mb-0" id="systemStatus" role="status">等待读取系统快照</p>
+              </div>
+            </section>
+            <div class="row g-3 align-items-start">
+              <div class="col-xl-8">
+                <section class="card" id="sysTrend" aria-labelledby="sysTrendTitle">
+                  <div class="card-header d-flex flex-wrap gap-2"><h2 class="card-title" id="sysTrendTitle">近 10 分钟趋势</h2><span class="small text-secondary ms-auto" id="sysSampleCount">0 次采样</span></div>
+                  <div class="card-body">
+                    <div class="row g-3 mb-3">
+                    <figure class="col-md-6 mb-0"><figcaption class="d-flex flex-wrap gap-2 justify-content-between"><strong>CPU 使用率</strong><span class="small text-secondary" id="sysCpuHistory">等待采样</span></figcaption>
+                      <div class="sys-chart mt-2" aria-hidden="true">
+                        <div class="sys-y-axis"><span>100%</span><span>50%</span><span>0%</span></div>
+                        <svg id="sysCpuPlot" viewBox="0 0 320 76" preserveAspectRatio="none" focusable="false"><path class="sys-grid-lines" d="M4 4H316 M4 38H316 M4 72H316"/><g id="sysCpuPoints"></g></svg>
+                        <div class="sys-x-axis"><span id="sysCpuStart">—</span><span id="sysCpuEnd">—</span></div>
+                      </div>
+                    </figure>
+                    <figure class="col-md-6 mb-0"><figcaption class="d-flex flex-wrap gap-2 justify-content-between"><strong>内存使用率</strong><span class="small text-secondary" id="sysMemoryHistory">等待采样</span></figcaption>
+                      <div class="sys-chart mt-2" aria-hidden="true">
+                        <div class="sys-y-axis"><span>100%</span><span>50%</span><span>0%</span></div>
+                        <svg id="sysMemoryPlot" viewBox="0 0 320 76" preserveAspectRatio="none" focusable="false"><path class="sys-grid-lines" d="M4 4H316 M4 38H316 M4 72H316"/><g id="sysMemoryPoints"></g></svg>
+                        <div class="sys-x-axis"><span id="sysMemoryStart">—</span><span id="sysMemoryEnd">—</span></div>
+                      </div>
+                    </figure>
+                    </div>
+                    <details><summary>查看采样明细</summary>
+                      <p class="small text-secondary mt-2 mb-2">本页可见时每 15 秒采样，最多保留 40 次，重载后清空。横轴按时间缩放，纵轴为 0–100%；缺值或间隔超过 25 秒时断线。</p>
+                      <div class="table-responsive" tabindex="0" role="region" aria-label="采样明细表">
+                  <table class="table table-vcenter card-table"><caption class="visually-hidden">本页观察的系统样本，最新在前</caption>
+                    <thead><tr><th scope="col">采样时间（本地）</th><th scope="col">CPU</th><th scope="col">内存</th></tr></thead>
+                    <tbody id="sysSamples"><tr><td colspan="3">尚无样本</td></tr></tbody>
+                  </table>
+                </div>
+                    </details>
+                  </div>
+                </section>
+              </div>
+              <div class="col-xl-4">
+                <section class="card" aria-labelledby="sysProcessTitle"><div class="card-body">
+                  <h2 class="card-title mb-3" id="sysProcessTitle">账户服务进程</h2>
+                  <dl class="datagrid mb-0">
+                    <div class="datagrid-item"><dt class="datagrid-title">运行环境</dt><dd class="datagrid-content" id="sysPlatform">—</dd></div>
+                    <div class="datagrid-item"><dt class="datagrid-title">服务运行时间</dt><dd class="datagrid-content" id="sysUptime">—</dd></div>
+                    <div class="datagrid-item"><dt class="datagrid-title">Go 堆对象内存</dt><dd class="datagrid-content" id="sysHeap">—</dd></div>
+                    <div class="datagrid-item"><dt class="datagrid-title">Goroutine 数</dt><dd class="datagrid-content" id="sysRoutines">—</dd></div>
+                  </dl>
+                </div></section>
+              </div>
+            </div>
+          </section>
+
+          <section class="view" id="view-health" aria-labelledby="pageTitle" hidden>
+            <section class="card mb-3" aria-labelledby="healthTitle">
+              <div class="card-header d-flex flex-wrap gap-2"><h2 class="card-title" id="healthTitle">HTTP 请求总览</h2><button id="healthRefresh" type="button" class="btn btn-sm ms-auto">刷新健康数据</button></div>
+              <div class="card-body">
+                <dl class="datagrid mb-0" aria-label="本次进程的请求指标">
+                  <div class="datagrid-item"><dt class="datagrid-title">已完成请求</dt><dd class="datagrid-content" id="healthRequests">—</dd></div>
+                  <div class="datagrid-item"><dt class="datagrid-title">客户端错误（4xx）</dt><dd class="datagrid-content" id="healthClientErrors">—</dd></div>
+                  <div class="datagrid-item"><dt class="datagrid-title">服务器错误（5xx）</dt><dd class="datagrid-content" id="healthServerErrors">—</dd></div>
+                  <div class="datagrid-item"><dt class="datagrid-title">平均处理耗时</dt><dd class="datagrid-content" id="healthAvgLatency">—</dd></div>
+                </dl>
+                <p class="small text-secondary mt-3 mb-0" id="healthNotice" role="status">等待读取请求指标…</p>
+              </div>
+            </section>
+            <div class="row g-3 align-items-start">
+              <div class="col-xl-8">
+                <section class="card" aria-labelledby="bucketsTitle">
+                  <div class="card-header d-flex flex-wrap gap-2"><h2 class="card-title" id="bucketsTitle">每分钟请求</h2><span id="healthBucketCount" class="small text-secondary ms-auto">—</span></div>
+                  <div class="table-responsive bounded-table" tabindex="0" role="region" aria-label="分钟请求指标">
+                  <table class="table table-vcenter card-table"><caption class="visually-hidden">每分钟的请求量、错误数及平均耗时</caption>
+                    <thead><tr><th scope="col">分钟起点（本地）</th><th scope="col">请求</th><th scope="col">4xx</th><th scope="col">5xx</th><th scope="col">平均耗时</th></tr></thead>
+                    <tbody id="healthBuckets"><tr><td colspan="5">等待读取分钟数据…</td></tr></tbody>
+                  </table>
+                </div>
+                  <div class="card-footer small text-secondary">最多保留最近 60 个分钟桶。处理耗时不是设备延迟。</div>
+                </section>
+              </div>
+              <div class="col-xl-4">
+                <section class="card mb-3" aria-labelledby="buildTitle"><div class="card-body">
+                  <h2 class="card-title mb-3" id="buildTitle">运行版本</h2>
+                  <dl class="datagrid mb-0">
+                    <div class="datagrid-item"><dt class="datagrid-title">服务版本</dt><dd class="datagrid-content" id="healthVersion">—</dd></div>
+                    <div class="datagrid-item"><dt class="datagrid-title">Go 运行时</dt><dd class="datagrid-content" id="healthGoVersion">—</dd></div>
+                    <div class="datagrid-item"><dt class="datagrid-title">本次进程启动（本地）</dt><dd class="datagrid-content" id="healthStarted">—</dd></div>
+                  </dl>
+                </div></section>
+                <section class="card" aria-labelledby="networkTitle"><div class="card-body">
+                  <div class="d-flex flex-wrap align-items-baseline gap-2 mb-3"><h2 class="card-title mb-0" id="networkTitle">网络设置摘要</h2><a href="#settings" class="ms-auto">服务设置</a></div>
+                  <dl class="datagrid mb-0"><div class="datagrid-item"><dt class="datagrid-title">STUN 配置</dt><dd class="datagrid-content" id="healthStun">—</dd></div><div class="datagrid-item"><dt class="datagrid-title">TURN 策略</dt><dd class="datagrid-content" id="healthTurn">—</dd></div></dl>
+                  <p class="small text-secondary mt-3 mb-0" id="healthNetwork" role="status">等待读取配置…</p>
+                  <p class="form-hint mb-0">仅列出已发布配置，不代表节点可达性或实际媒体路径。</p>
+                </div></section>
+              </div>
+            </div>
+          </section>
+
+          <section class="view" id="view-audit" aria-labelledby="pageTitle" hidden>
+            <section class="card" aria-labelledby="auditTitle">
+              <div class="card-header d-flex flex-wrap gap-2"><h2 class="card-title" id="auditTitle">最近操作</h2><button id="auditRefresh" type="button" class="btn btn-sm ms-auto">刷新操作记录</button></div>
+              <div class="card-body">
+                <div class="row g-2 align-items-end" role="group" aria-label="筛选管理操作">
+                  <div class="col-6 col-md-4"><label class="form-label" for="auditAction">操作类型</label><select class="form-select" id="auditAction"><option value="all">全部类型</option></select></div>
+                  <div class="col-6 col-md-3"><label class="form-label" for="auditResult">操作结果</label><select class="form-select" id="auditResult"><option value="all">全部结果</option></select></div>
+                  <div class="col-auto"><span id="auditCount" class="text-secondary small" role="status">—</span></div>
+                </div>
+                <p class="small text-secondary mt-3 mb-0" id="auditNotice" role="status">等待读取操作记录…</p>
+              </div>
+              <div class="table-responsive bounded-table" tabindex="0" role="region" aria-label="最近的管理操作">
+                  <table class="table table-vcenter card-table"><caption class="visually-hidden">通过当前筛选的管理操作，最新在前</caption>
+                    <thead><tr><th scope="col">时间（本地）</th><th scope="col">操作</th><th scope="col">结果</th><th scope="col">HTTP 状态</th></tr></thead>
+                    <tbody id="auditEvents"><tr><td colspan="4">等待读取操作记录…</td></tr></tbody>
+                  </table>
+                </div>
+              <div class="card-footer small text-secondary"><p class="mb-1">记录按容量滚动覆盖，服务重启后清空。</p><p class="mb-0" id="auditWindow">仅显示已知操作类型和结果，不含操作者身份、请求内容或密钥。</p></div>
+            </section>
+          </section>
+
+          <section class="view" id="view-security" aria-labelledby="pageTitle" hidden>
+            <div class="row"><div class="col-lg-9 col-xl-6">
+              <section class="card" aria-labelledby="passwordTitle"><div class="card-body">
+                <h2 class="card-title mb-3" id="passwordTitle">更改管理员密码</h2>
+                <p class="text-secondary">更改后，当前网页登录及所有管理 API 会话都会失效。</p>
+                <form id="changeAdminPassword" method="post" action="/v1/admin/password" novalidate>
+                  <fieldset id="passwordFields" disabled>
+                    <legend class="visually-hidden">管理员密码</legend>
+                    <div class="mb-3"><label class="form-label" for="adminCurrentPassword">当前密码</label><input class="form-control" id="adminCurrentPassword" type="password" autocomplete="current-password" required></div>
+                    <div class="mb-3"><label class="form-label" for="adminNewPassword">新密码</label><input class="form-control" id="adminNewPassword" type="password" autocomplete="new-password" aria-describedby="passwordHelp" required>
+                      <p class="form-hint" id="passwordHelp">与当前密码不同的单行密码，12–128 个 UTF-8 字节。</p></div>
+                    <div class="mb-3"><label class="form-label" for="adminConfirmPassword">确认新密码</label><input class="form-control" id="adminConfirmPassword" type="password" autocomplete="new-password" required></div>
+                  </fieldset>
+                  <p class="small text-secondary" id="passwordNotice" role="status" aria-atomic="true">更改成功后，请使用新密码重新登录。</p>
+                  <button id="passwordSubmit" type="submit" class="btn btn-primary" disabled>更改密码并重新登录</button>
+                </form>
+              </div></section>
+            </div></div>
+          </section>
+
+          <section class="view" id="view-settings" aria-labelledby="pageTitle" hidden>
+            <div class="row"><div class="col-xl-9">
+              <section class="card" aria-labelledby="configTitle">
+                <div class="card-header d-flex flex-wrap gap-2"><h2 class="card-title" id="configTitle">连接配置</h2><span id="revision" class="small text-secondary ms-auto">配置版本 —</span></div>
+                <form id="config">
+                  <div class="card-body">
+                    <p id="notice" class="small text-secondary" role="status">等待读取配置…</p>
+                    <fieldset id="configFields" class="mb-4" disabled>
+                      <legend class="h3 mb-3">STUN 节点</legend>
+                      <div class="mb-3"><label class="form-label" for="stun">主 STUN 地址</label>
+                        <input class="form-control" id="stun" type="text" spellcheck="false" placeholder="stun.example.org:3478" aria-describedby="stunHelp">
+                        <p class="form-hint" id="stunHelp">主机:端口。留空并保存可撤下主节点。</p></div>
+                      <div><label class="form-label" for="stunUrls">其他 STUN 节点</label>
+                        <textarea class="form-control" id="stunUrls" rows="3" spellcheck="false" placeholder="stun:stun.example.org:3478" aria-describedby="stunUrlsHelp"></textarea>
+                        <p class="form-hint" id="stunUrlsHelp">每行一个 stun:主机:端口，最多 8 个。清空并保存可撤下。</p></div>
+                    </fieldset>
+                    <fieldset id="turnFields" disabled>
+                      <legend class="h3 mb-3">TURN 中继</legend>
+                      <label class="form-check mb-3"><input class="form-check-input" id="turnEnabled" type="checkbox"><span class="form-check-label">启用 TURN 中继</span></label>
+                      <div class="row g-2 mb-3">
+                        <div class="col-md-7"><label class="form-label" for="turn">中继地址</label><input class="form-control" id="turn" type="text" spellcheck="false" placeholder="turn.example.org:3478"></div>
+                        <div class="col-md-5"><label class="form-label" for="ttl">短期凭证有效期（秒）</label><input class="form-control" id="ttl" type="number" min="60" max="3600" step="1" required aria-describedby="ttlHelp"><p id="ttlHelp" class="form-hint">60 至 3600 秒</p></div>
+                      </div>
+                      <label class="form-check"><input class="form-check-input" id="relayOnly" type="checkbox"><span class="form-check-label">仅使用 TURN 中继</span></label>
+                      <p id="credentialState" class="form-hint mb-0">等待读取凭证状态…</p>
+                    </fieldset>
+                    <details class="mt-3"><summary>查看配置预览</summary><pre id="preview" class="mt-2 mb-0">等待读取配置…</pre></details>
+                  </div>
+                  <div class="card-footer btn-list"><button type="submit" class="btn btn-primary" id="save" disabled>保存并发布</button><button type="button" id="reload" class="btn">重新读取配置</button></div>
+                </form>
+              </section>
+            </div></div>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
+</body>
+</html>

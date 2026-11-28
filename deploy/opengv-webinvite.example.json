@@ -1,0 +1,4 @@
+{
+  "viewerBase": "https://your-web-domain/",
+  "hostSignal": "wss://your-signal-host/v1/host"
+}

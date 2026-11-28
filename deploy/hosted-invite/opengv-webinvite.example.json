@@ -1,0 +1,4 @@
+{
+  "viewerBase": "https://cdn.example.org/assist/",
+  "hostSignal": "wss://signal.example.org/v1/host"
+}

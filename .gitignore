@@ -1,0 +1,67 @@
+# Binaries and executables
+bin/*.exe
+bin/*.log
+bin/*.rollback
+bin/*.json
+*.rollback
+
+# Build outputs
+dist/
+
+# IDE and system files
+.DS_Store
+Thumbs.db
+.idea/
+*.swp
+*.swo
+*~
+.vscode/local-settings.json
+
+# Go
+*.test
+coverage.out
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Node
+node_modules/
+.npm/
+
+# Logs
+*.log
+
+# Runtime secrets (never commit)
+OpenGV-runtime/
+
+# Operational deployment files (contain server IPs / service paths)
+# Only *.example and *.service.example are committed for reference
+deploy/README.md
+deploy/nginx-ogv-account.conf
+deploy/opengv-accountd.service
+deploy/ogv-turn.service
+deploy/turnserver.conf
+deploy/migrate-accountd-mnt.sh
+deploy/accountd-mnt-check.py
+deploy/stage-nginx-opengv-ip.sh
+deploy/stun-supplemental.json
+deploy/hosted-invite/opengv-invitesignal.hubei.service
+deploy/hosted-invite/desktop-profiles/
+deploy/hosted-invite/edgeone.json
+dist/hosted-invite/*-linux-amd64
+dist/hosted-invite/*.exe
+dist/hosted-invite/*.zip
+dist/edgeone/*.zip
+dist/OpenGV-windows-amd64.zip
+
+# Local design and research artifacts (not for public repo)
+_design/
+_archive/
+reports/
+
+# Temporary files
+*.tmp
+*.bak
+*.swp

@@ -1,0 +1,19 @@
+# Install under /etc/systemd/system/ AFTER substituting paths/domains. This runs the broker only.
+[Unit]
+Description=OpenGV invitation rendezvous
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+ExecStart=/opt/opengv/ogv-invitesignal -listen 127.0.0.1:8943 -signal-host signal.example.org -viewer-origin https://cdn.example.org
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

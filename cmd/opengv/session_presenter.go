@@ -1,0 +1,224 @@
+package main
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"opengv/internal/desktopui"
+	"opengv/internal/proto"
+)
+
+type liveSessionModel struct {
+	peerName, displayName, status string
+	conn                          desktopui.SessionConnection
+	stats                         desktopui.SessionStats
+	ended, audioReady, videoReady bool
+	displays                      []string // immutable after negotiation
+	displayIndex                  int
+	displaySwitchV1, displayBusy  bool
+	displayNotice                 string
+	displayNoticeUntil            time.Time
+	quality                       liveQualityState
+	// privacy is what the host confirmed, not what the panel asked for.
+	privacy bool
+}
+
+type liveFrame struct {
+	w, h int
+	pix  []byte
+}
+
+// livePresenter separates the main thread from the decoder. There is at most
+// one pending UI callback: a slower renderer consumes the latest frame, not
+// a growing queue of older ones. The presented backing slice is returned by
+// apply only after the bitmap has stopped referring to it.
+type livePresenter struct {
+	audioMuted       atomic.Bool // UI sets it; the audio thread owns the renderer.
+	qualityRequests  chan proto.QualityChange
+	settingsRequests chan proto.QualitySettings
+	displayRequests  chan int      // main thread produces; decode worker owns transitions
+	readWindowHz     func() uint32 // immutable, captures this window’s HWND; queried only on automatic control
+	mu               sync.Mutex
+	closed, queued   bool
+	model            liveSessionModel
+	pending          liveFrame
+	frameW, frameH   int
+	spare            []byte
+	schedule         func(func())
+	apply            func(liveSessionModel, liveFrame) []byte
+	// control forwards interaction switches to the live transport once it exists.
+	// The UI thread reads it through sendControl, so the handoff uses the mutex.
+	control func(typ uint32, data []byte) error
+	// toolControl is sendTool: tool payloads travel with the blob prefix on both
+	// transports, unlike the interaction switches above.
+	toolControl func(typ uint32, data []byte) error
+	// term and ports belong to the optional tool windows; nil until one opens.
+	term  *terminalState
+	ports *portMapHub
+	// clipOff mirrors the panel switch; the clipboard poller owns the wire side.
+	clipOff              atomic.Bool
+	submitted, coalesced uint64
+}
+
+// setControl publishes the transport to the UI thread. It is called once, before
+// any control can be requested.
+func (p *livePresenter) setControl(fn func(uint32, []byte) error) {
+	p.mu.Lock()
+	p.control = fn
+	p.mu.Unlock()
+}
+
+// sendControl reports whether the switch reached the transport. The panel keeps
+// the peer's confirmation authoritative, so a false return is not an error state.
+func (p *livePresenter) sendControl(typ uint32, data []byte) bool {
+	p.mu.Lock()
+	fn := p.control
+	p.mu.Unlock()
+	if fn == nil {
+		return false
+	}
+	return fn(typ, data) == nil
+}
+
+func (p *livePresenter) update(fn func(*liveSessionModel)) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	fn(&p.model)
+	p.afterChangeLocked()
+}
+
+// requestDisplay is non-blocking and keeps the selected monitor unchanged
+// until the decoder has pixels from the new stream.
+func (p *livePresenter) requestDisplay(index int) bool {
+	p.mu.Lock()
+	m := &p.model
+	if p.closed || m.ended || !m.videoReady || !m.displaySwitchV1 || m.displayBusy ||
+		index < 0 || index >= len(m.displays) || index == m.displayIndex {
+		p.mu.Unlock()
+		return false
+	}
+	select {
+	case p.displayRequests <- index:
+		// PeerInfo Hz has no display epoch. If a user switches before the initial
+		// choice, never assign an old monitor’s high refresh to the new frame.
+		if q := &m.quality; q.automatic && !q.autoDone {
+			q.autoDone, q.autoReason = true, "已手动切换显示屏，沿用被控端"
+		}
+		m.displayBusy, m.displayNotice = true, "正在切换显示屏…"
+		m.displayNoticeUntil = time.Time{}
+		p.afterChangeLocked()
+		return true
+	default:
+		p.mu.Unlock()
+		return false
+	}
+}
+
+func (m *liveSessionModel) displaySettled(notice string) {
+	m.displayBusy, m.displayNotice = false, notice
+	m.displayNoticeUntil = time.Time{}
+	if notice != "" {
+		m.displayNoticeUntil = time.Now().Add(5 * time.Second)
+	}
+}
+
+// frame copies out of the decoder's borrowed buffer before its next Pop.
+// The new monitor's label, resolution and pixels occupy the same UI update.
+func (p *livePresenter) frame(w, h int, pix []byte, commit *liveDisplayCommit) {
+	n, ok := sessionNV12Size(w, h)
+	if !ok || n != len(pix) {
+		return
+	}
+	p.mu.Lock()
+	if p.closed || p.model.ended {
+		p.mu.Unlock()
+		return
+	}
+	first := !p.model.videoReady
+	if first {
+		p.model.videoReady, p.model.status = true, ""
+	}
+	if commit != nil && commit.index >= 0 && commit.index < len(p.model.displays) {
+		p.model.displayIndex = commit.index
+		p.model.displayName = p.model.displays[commit.index]
+		p.model.displaySettled(commit.notice)
+	}
+	resized := p.frameW != w || p.frameH != h
+	if resized {
+		p.frameW, p.frameH = w, h
+		p.model.stats.Resolution = fmt.Sprintf("%d × %d", w, h)
+	}
+	if first || resized || commit != nil {
+		p.tryInitialQualityLocked()
+	}
+	buf := p.pending.pix
+	if buf != nil {
+		p.coalesced++ // A newer frame replaced an unsent frame in the UI mailbox.
+	}
+	if cap(buf) < n {
+		if cap(p.spare) >= n {
+			buf, p.spare = p.spare, buf
+		} else {
+			buf = make([]byte, n)
+		}
+	}
+	buf = buf[:n]
+	copy(buf, pix)
+	p.pending = liveFrame{w, h, buf}
+	p.afterChangeLocked()
+}
+
+// afterChangeLocked unlocks before posting. A test scheduler may run the
+// callback synchronously; production uses Window.Update on the UI thread.
+func (p *livePresenter) afterChangeLocked() {
+	post := !p.queued
+	p.queued = true
+	p.mu.Unlock()
+	if post {
+		p.schedule(p.flush)
+	}
+}
+
+func (p *livePresenter) flush() {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	model, next := p.model, p.pending
+	p.pending = liveFrame{}
+	p.queued = false
+	p.mu.Unlock()
+
+	old := p.apply(model, next)
+	if old != nil || (next.pix != nil && !model.ended) {
+		p.mu.Lock()
+		if next.pix != nil && !model.ended {
+			p.submitted++ // Bitmap update only; this is not a monitor scan-out.
+		}
+		if !p.closed && cap(old) > cap(p.spare) {
+			p.spare = old[:0]
+		}
+		p.mu.Unlock()
+	}
+}
+
+func (p *livePresenter) frameCounts() (submitted, coalesced uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.submitted, p.coalesced
+}
+
+// close is called from the UI thread, like flush. Already queued callbacks
+// and late worker updates then become no-ops.
+func (p *livePresenter) close() {
+	p.mu.Lock()
+	p.closed = true
+	p.pending, p.spare = liveFrame{}, nil
+	p.mu.Unlock()
+}

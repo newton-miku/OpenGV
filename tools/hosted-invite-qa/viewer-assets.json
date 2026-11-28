@@ -1,0 +1,14 @@
+[
+  "index.html",
+  "boot.js",
+  "app.mjs",
+  "protocol.mjs",
+  "input.mjs",
+  "session-view.mjs",
+  "rtc-stats.mjs",
+  "web-id-crypto.mjs",
+  "desktop-launch.mjs",
+  "video-quality.mjs",
+  "style.css",
+  "config.json"
+]

@@ -1,0 +1,147 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"opengv/internal/account"
+	"opengv/internal/desktopui"
+)
+
+// Never project a bearer, a private key or raw collected values into desktopui.
+// This target exists only for the current login or guest receiver run.
+type profileTarget struct {
+	ctx        context.Context
+	token      string
+	guestKey   *account.ViewKey // immutable, nil for an account
+	expires    time.Time
+	renewUntil atomic.Pointer[time.Time] // retains the monotonic clock on a locally measured renewal
+}
+
+func (t *profileTarget) until() time.Time {
+	end := t.expires
+	if t.guestKey != nil {
+		renewal := t.renewUntil.Load()
+		if renewal == nil {
+			return time.Time{}
+		}
+		if renewal.Before(end) {
+			end = *renewal
+		}
+	}
+	return end
+}
+
+func (t *profileTarget) valid() bool {
+	return t != nil && t.ctx != nil && t.ctx.Err() == nil && t.token != "" && time.Now().Before(t.until())
+}
+
+// Only successful existing registration/renewal calls the setter. A window of
+// two heartbeat periods is deliberately shorter than the broker's three. Time
+// starts before the request, not at response arrival. Reporting never renews it.
+func (t *profileTarget) renewed(start time.Time) {
+	until := start.Add(2 * account.DesktopReceiverHeartbeat)
+	t.renewUntil.Store(&until)
+}
+
+type profileReporter interface {
+	ReportDeviceProfile(context.Context, string, account.DeviceProfile) error
+	ReportGuestDeviceProfile(context.Context, string, *account.ViewKey, account.DeviceProfile) error
+}
+
+type deviceProfileShare struct {
+	page      *desktopui.AccountPage
+	post      func(func()) // schedules on the UI thread
+	api       profileReporter
+	collect   func(context.Context) account.DeviceProfile
+	autoShare bool // share automatically after setTarget; set by the controller
+
+	target  *profileTarget // UI thread only
+	cancel  context.CancelFunc
+	workers sync.WaitGroup
+}
+
+func (s *deviceProfileShare) setTarget(t *profileTarget) {
+	if s == nil || s.target == t {
+		return
+	}
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
+	}
+	s.target = t
+	s.page.Profile = desktopui.ProfileShareControls{}
+	if t != nil {
+		// Bind consent to the rendered identity, not whichever target happens
+		// to be current when a queued click is delivered.
+		s.page.Profile.Active = t.valid
+		s.page.Profile.OnShare = func() { s.share(t) }
+		if s.autoShare && t.valid() {
+			s.share(t) // auto-share on first bind for this identity
+		}
+	}
+}
+
+func (s *deviceProfileShare) clearGuest() {
+	if s != nil && s.target != nil && s.target.guestKey != nil {
+		s.setTarget(nil)
+	}
+}
+
+func (s *deviceProfileShare) share(t *profileTarget) {
+	if s.target != t || !t.valid() {
+		return
+	}
+	if s.page.Profile.Busy || s.page.Busy {
+		return
+	}
+	// Isolate both the collector budget and HTTP deadlines from all account,
+	// guest renewal and remote desktop operations. No periodic sends or retries.
+	deadline := time.Now().Add(8 * time.Second)
+	if validUntil := t.until(); validUntil.Before(deadline) {
+		deadline = validUntil
+	}
+	ctx, cancel := context.WithDeadline(t.ctx, deadline)
+	s.cancel = cancel
+	s.page.Profile.Busy, s.page.Profile.Status = true, "正在收集并共享本机设备信息…"
+	s.workers.Go(func() {
+		defer cancel()
+		err := ctx.Err()
+		if err == nil {
+			p := s.collect(ctx)
+			err = ctx.Err()
+			if err == nil && !t.valid() {
+				err = account.ErrSession
+			}
+			if err == nil {
+				if t.guestKey != nil {
+					err = s.api.ReportGuestDeviceProfile(ctx, t.token, t.guestKey, p)
+				} else {
+					err = s.api.ReportDeviceProfile(ctx, t.token, p)
+				}
+			}
+		}
+		s.post(func() {
+			if s.target != t {
+				return
+			} // logout/replaced lease: no stale UI update
+			s.cancel = nil
+			s.page.Profile.Busy = false
+			switch {
+			case err == nil:
+				s.page.Profile.Status = "已共享本机设备信息。再次更新需手动点击。"
+			case errors.Is(err, account.ErrProfileUnavailable):
+				s.page.Profile.Status = "此服务器暂不支持共享设备信息。"
+			case errors.Is(err, account.ErrSession):
+				s.page.Profile.Status = "本次共享未完成：登录或访客租约已失效。"
+			case errors.Is(err, account.ErrBusy):
+				s.page.Profile.Status = "本次未更新，请稍后手动重试。"
+			default:
+				s.page.Profile.Status = "本次共享未确认，请检查网络后手动重试。"
+			}
+		})
+	})
+}

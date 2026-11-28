@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="light">
+  <title>远程协助 · OpenGV Web 主控</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="container masthead-inner">
+      <div class="brand"><svg class="brand-mark" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#2C73F3" d="M3.5 5A2 2 0 0 1 5.5 3h13A2 2 0 0 1 20.5 5v10h-2V6a1 1 0 0 0-1-1h-11a1 1 0 0 0-1 1v7.5h-2z"/><path fill="#198DDC" d="M2 15.5h6.5l2 2H18l2.5-2H22v1.25A3.25 3.25 0 0 1 18.75 20h-13.5A3.25 3.25 0 0 1 2 16.75z"/><path fill="#35CEF3" d="M10 7h4l-1.35 3H16l-5.3 5 .95-3.6H9z"/></svg><strong>OpenGV</strong><span class="brand-sep" aria-hidden="true">/</span><span>Web 主控</span></div>
+      <span class="local-badge"><span class="dot" aria-hidden="true"></span><span id="transport-label">协助控制台</span></span>
+    </div>
+  </header>
+  <main class="container">
+    <div class="intro"><p class="eyebrow"><span class="dash"></span>局域网工作台</p><h1>远程协助</h1><p>连接一台正在提供协助的电脑。对方同意后，你可以先查看画面，再决定是否开启键鼠。</p></div>
+    <div class="workspace">
+      <section class="panel connection" aria-labelledby="connection-title">
+        <div class="section-head"><div><p class="index"><b>01</b> / 会话</p><h2 id="connection-title">连接设备</h2></div></div>
+        <form id="connection-form" autocomplete="off">
+          <label for="host">被控端地址</label>
+          <input id="host" type="text" dir="ltr" required maxlength="64" placeholder="例如 192.168.1.20:47000" spellcheck="false" autocapitalize="none" autocomplete="off" aria-describedby="host-hint" disabled>
+          <p id="host-hint" class="hint">填写局域网 IPv4 或本机地址。省略端口时使用 47000。</p>
+          <label for="password">协助口令</label>
+          <input id="password" type="password" required maxlength="63" autocomplete="off" placeholder="输入对方提供的口令" aria-describedby="password-hint" disabled>
+          <p id="password-hint" class="hint">口令仅用于本次连接，不会保存在页面中。</p>
+          <div class="actions">
+            <button id="connect" type="submit" class="button primary" disabled><span id="connect-label">请求连接</span> <span aria-hidden="true">↗</span></button>
+            <button id="disconnect" type="button" class="button secondary" disabled>断开</button>
+          </div>
+        </form>
+        <div class="session-info" id="status" role="status" aria-live="polite" aria-atomic="true" data-state="idle">
+          <p class="status-line"><span class="status-light" aria-hidden="true"></span><strong id="status-title">正在准备</strong></p>
+          <p id="status-detail">正在检查本机控制台与浏览器能力。</p>
+        </div>
+        <noscript><p class="hint">请启用 JavaScript，使用本机服务提供的完整启动链接重新打开此页。</p></noscript>
+      </section>
+      <section class="panel display" aria-labelledby="display-title">
+        <div class="section-head display-head"><div><p class="index"><b>02</b> / 画面</p><h2 id="display-title">远端桌面</h2></div><span class="mode-chip" id="mode">仅观看</span></div>
+        <div class="stage" id="stage">
+          <canvas id="screen" width="320" height="180" tabindex="-1" data-ready="false" data-frames="0" aria-label="远端桌面画面" aria-describedby="input-note">浏览器不支持画布。</canvas>
+          <div class="standby" id="standby">
+            <svg class="standby-icon" viewBox="0 0 64 56" fill="none" aria-hidden="true" focusable="false"><rect x="7" y="7" width="50" height="34" rx="5" stroke="currentColor" stroke-width="2.2"/><path d="M23 49h18m-9-8v8M16 16h8m-8 0v6m32 10h-8m8 0v-6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+            <strong id="standby-title">尚无远端画面</strong><p id="standby-detail">建立连接后，桌面会显示在这里。</p>
+          </div>
+        </div>
+        <div class="readout" aria-label="画面信息"><span>分辨率 <b id="resolution">—</b></span><span>协商帧率 <b id="fps">—</b></span><span id="stream-health">无视频流</span></div>
+        <div class="control-row"><div><strong>键鼠控制</strong><p id="input-note">默认仅观看。收到画面后可手动开启控制。</p></div><button class="button secondary control-button" id="enable-input" type="button" aria-pressed="false" aria-describedby="input-note" disabled>开启键鼠</button></div>
+      </section>
+    </div>
+    <aside class="guide" aria-label="协助流程"><span class="guide-title">协助流程</span><ol><li><span>1</span> 对方开启协助</li><li><span>2</span> 使用口令发起连接</li><li><span>3</span> 对方确认后查看</li></ol></aside>
+  </main>
+  <footer class="container footer"><span>OpenGV <b>·</b> 本地远程协助</span><span>仅限可信局域网</span></footer>
+</body>
+</html>

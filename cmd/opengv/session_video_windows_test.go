@@ -1,0 +1,557 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+	"unsafe"
+
+	"opengv/internal/ident"
+	"opengv/internal/media"
+	"opengv/internal/nat"
+	"opengv/internal/proto"
+)
+
+const (
+	fixtureWidth                        = 640
+	fixtureHeight                       = 480
+	fixtureFPS                          = 30
+	fixtureNextWidth, fixtureNextHeight = 1280, 720
+	fixtureDisplayName                  = "Synthetic display"
+	fixtureNextName                     = "Synthetic alternate"
+)
+
+// TestMyGoVideoLoopback exercises the production child process on an interactive
+// Windows desktop. The fixture feeds generated pixels, never a captured desktop.
+func TestMyGoVideoLoopback(t *testing.T) { runMyGoVideoLoopback(t, false, false, false, false) }
+
+func TestMyGoDisplaySwitchLoopback(t *testing.T) { runMyGoVideoLoopback(t, true, false, false, true) }
+
+func TestMyGoWatchLoopback(t *testing.T) { runMyGoVideoLoopback(t, true, true, false, true) }
+
+func TestMyGoInputLoopback(t *testing.T) { runMyGoVideoLoopback(t, false, false, true, true) }
+
+func runMyGoVideoLoopback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedia bool) {
+	t.Helper()
+	exe := os.Getenv("OGV_MYGO_TEST_CLIENT")
+	if exe == "" {
+		t.Skip("set OGV_MYGO_TEST_CLIENT to the built OpenGV.exe")
+	}
+	exe, err := filepath.Abs(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(exe); err != nil {
+		t.Fatal(err)
+	}
+	idr := encodeMyGoFixture(t, fixtureWidth, fixtureHeight)
+	var alternateIDR []byte
+	if switchDisplays {
+		alternateIDR = encodeMyGoFixture(t, fixtureNextWidth, fixtureNextHeight)
+	}
+
+	loopback := net.IPv4(127, 0, 0, 1)
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: loopback})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	openUDP := func() *net.UDPConn {
+		t.Helper()
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: loopback})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+	video, audio := openUDP(), openUDP()
+	deadline := time.Now().Add(27 * time.Second)
+	if err := ln.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	const samplePassword = " 测试口令 & "
+	var cmd *exec.Cmd
+	if watchOnly {
+		cmd, err = newWatchCommand(exe, ln.Addr().String(), samplePassword)
+	} else {
+		cmd, err = newSessionProcessCommand(exe, ln.Addr().String(), samplePassword, false)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !watchOnly {
+		cmd.Args = append(cmd.Args, reportSessionStateFlag)
+	}
+	profile := t.TempDir()
+	cmd.Dir = profile
+	cmd.Env = append(cmd.Environ(), "APPDATA="+profile, "LOCALAPPDATA="+profile)
+	var output mygoFixtureLog
+	cmd.Stdout, cmd.Stderr = &output, &output
+	cmd.WaitDelay = 2 * time.Second
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	var exitErr error
+	go func() {
+		exitErr = cmd.Wait()
+		close(done)
+	}()
+	defer func() {
+		select {
+		case <-done:
+		default:
+			_ = cmd.Process.Kill()
+			<-done
+		}
+		if t.Failed() {
+			t.Logf("MyGo child output:\n%s", output.String())
+		}
+	}()
+
+	ctrl, err := ln.AcceptTCP()
+	if err != nil {
+		t.Fatalf("accept session: %v", err)
+	}
+	defer ctrl.Close()
+	if err := ctrl.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	server := proto.ServerInfo{
+		VideoPort: uint32(video.LocalAddr().(*net.UDPAddr).Port),
+		AudioPort: uint32(audio.LocalAddr().(*net.UDPAddr).Port),
+		Width:     fixtureWidth, Height: fixtureHeight, FPS: fixtureFPS, BitrateKbps: 1000,
+	}
+	display := proto.DisplayDesc{Name: fixtureDisplayName, Width: fixtureWidth, Height: fixtureHeight}
+	alternate := proto.DisplayDesc{Name: fixtureNextName, Width: fixtureNextWidth, Height: fixtureNextHeight}
+	var binding proto.MediaBinding
+	if bindMedia {
+		binding, err = proto.NewMediaBinding()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := serveConsentFixture(ctrl, samplePassword, nil, watchOnly, binding, display, server, alternate); err != nil {
+		t.Fatalf("negotiate test session: %v", err)
+	}
+	peer := ident.PeerInfo{
+		DeviceID: "00000000-0000-4000-8000-000000000001", DeviceName: "Loopback Fixture",
+		Version: "0.0.1-test", OS: "Windows fixture", Encoder: "H.264 · Media Foundation",
+		DisplaySwitchV1: switchDisplays,
+	}
+	peerJSON, err := json.Marshal(peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proto.WriteMsg(ctrl, proto.CtrlPeerInfo, proto.Blob(peerJSON)); err != nil {
+		t.Fatal(err)
+	}
+	vaddr, err := readMyGoFixturePunch(video, binding, proto.PunchVideo, deadline)
+	if err != nil {
+		t.Fatalf("video channel: %v", err)
+	}
+	if _, err := readMyGoFixturePunch(audio, binding, proto.PunchAudio, deadline); err != nil {
+		t.Fatalf("audio channel: %v", err)
+	}
+
+	if event, ok := output.sessionEvent("ready"); ok {
+		t.Fatalf("ready before any video: %+v", event)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	feedDone := make(chan struct{})
+	var nextID uint16
+	var feedErr error
+	go func() {
+		nextID, feedErr = streamMyGoFixture(ctx, video, vaddr, idr)
+		close(feedDone)
+	}()
+	defer func() {
+		cancel()
+		<-feedDone
+		if feedErr != nil && !t.Failed() {
+			t.Errorf("send fixture video: %v", feedErr)
+		}
+	}()
+	switches := &mygoFixtureSwitch{
+		video: video, dst: vaddr, initial: idr, alternate: alternateIDR,
+		stopInitial: func() (uint16, error) { cancel(); <-feedDone; return nextID, feedErr },
+	}
+	statsReady, controlDone := make(chan struct{}), make(chan struct{})
+	var inputEvents chan proto.InputEvent
+	if probeInput {
+		inputEvents = make(chan proto.InputEvent, 128)
+	}
+	var controlErr error
+	go func() {
+		controlErr = serveMyGoFixtureControl(ctrl, statsReady, switches, watchOnly, inputEvents)
+		close(controlDone)
+	}()
+	defer func() {
+		_ = ctrl.Close()
+		<-controlDone
+	}()
+	if !watchOnly {
+		select {
+		case <-statsReady:
+		case <-controlDone:
+			t.Fatalf("control channel ended before delivering decode statistics: %v", controlErr)
+		case <-done:
+			t.Fatalf("MyGo exited before delivering decode statistics: %v", exitErr)
+		case <-time.After(time.Until(deadline)):
+			t.Fatal("timed out waiting for measured decode rate")
+		}
+	}
+	if err := waitForMyGoPresentation(&output, done, deadline); err != nil {
+		t.Fatal(err)
+	}
+	var hwnd uintptr
+	if !watchOnly {
+		for {
+			if event, ok := output.sessionEvent("ready"); ok {
+				if event.HWND == 0 || sessionWindowPID(event.HWND) != cmd.Process.Pid {
+					t.Fatalf("bad ready event: %+v", event)
+				}
+				hwnd = event.HWND
+				break
+			}
+			select {
+			case <-done:
+				t.Fatal("child exited without its ready event")
+			case <-time.After(20 * time.Millisecond):
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("no ready event after video")
+			}
+		}
+	}
+	// Keep answering pings during UI Automation. Stopping after the first
+	// sample makes the viewer time out even when video is still flowing.
+	if err := ctrl.SetDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Log("TCP authorization, UDP media handshake, H.264 decode and NV12 presentation observed")
+	if probeInput {
+		checkMyGoWindowInput(t, hwnd, cmd.Process.Pid, inputEvents)
+	}
+	probeOutput, err := runMyGoWindowProbe(cmd.Process.Pid, peer, switchDisplays, watchOnly)
+	if err != nil {
+		t.Fatalf("live MyGo window probe: %v\n%s", err, probeOutput)
+	}
+	t.Logf("Live MyGo window probe:\n%s", probeOutput)
+	cancel()
+	select {
+	case <-done:
+		if exitErr != nil {
+			t.Fatalf("close session window: %v", exitErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("session process did not exit after closing its window")
+	}
+	if _, ok := output.sessionEvent("ended"); ok == watchOnly {
+		t.Fatalf("ended event present = %t in watch mode = %t", ok, watchOnly)
+	}
+	select {
+	case <-controlDone:
+		const wsaConnectionReset = syscall.Errno(10054)
+		if !errors.Is(controlErr, io.EOF) && !errors.Is(controlErr, wsaConnectionReset) {
+			t.Fatalf("unexpected control channel termination: %v", controlErr)
+		}
+		if switchDisplays && (switches.requests != 4 || !switches.retried) {
+			t.Fatalf("switch requests = %d, keyframe retry = %v", switches.requests, switches.retried)
+		}
+		if !switchDisplays && switches.requests != 0 {
+			t.Fatal("viewer sent a new switch message to a legacy peer")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("control connection remained open after closing the session window")
+	}
+}
+
+func encodeMyGoFixture(t *testing.T, width, height int) []byte {
+	t.Helper()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := media.Init(); err != nil {
+		t.Fatal(err)
+	}
+	defer media.Shutdown()
+	enc, err := media.OpenEncoder(width, height, fixtureFPS, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+
+	ySize := width * height
+	nv12 := make([]byte, ySize*3/2)
+	for i := range nv12 {
+		switch {
+		case i >= ySize:
+			nv12[i] = 128
+		case i%width < width/2:
+			nv12[i] = 64
+		default:
+			nv12[i] = 192
+		}
+	}
+	_ = enc.ForceKeyFrame()
+	until := time.Now().Add(4 * time.Second)
+	for time.Now().Before(until) {
+		if au, _ := enc.EncodeNV12(unsafe.Pointer(&nv12[0]), len(nv12)); sessionHasIDR(au) {
+			return au
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("Media Foundation did not encode a synthetic Annex B IDR")
+	return nil
+}
+
+func readMyGoFixturePunch(c *net.UDPConn, binding proto.MediaBinding, marker byte, deadline time.Time) (*net.UDPAddr, error) {
+	if err := c.SetReadDeadline(deadline); err != nil {
+		return nil, err
+	}
+	var b [64]byte
+	for {
+		n, from, err := c.ReadFromUDP(b[:])
+		if err != nil {
+			return nil, err
+		}
+		if !from.IP.IsLoopback() {
+			continue
+		}
+		if !bytes.Equal(b[:n], binding.Punch(marker)) {
+			return nil, fmt.Errorf("unexpected loopback media registration for marker %d (length %d)", marker, n)
+		}
+		return from, nil
+	}
+}
+
+func streamMyGoFixture(ctx context.Context, c *net.UDPConn, dst *net.UDPAddr, au []byte) (uint16, error) {
+	period := time.NewTicker(time.Second / fixtureFPS)
+	defer period.Stop()
+	id := uint16(1)
+	for ctx.Err() == nil {
+		if err := sendMyGoFixtureAU(c, dst, id, au); err != nil {
+			return id, err
+		}
+		id++
+		select {
+		case <-ctx.Done():
+		case <-period.C:
+		}
+	}
+	return id, nil
+}
+
+func sendMyGoFixtureAU(c *net.UDPConn, dst *net.UDPAddr, id uint16, au []byte) error {
+	const payload = 256
+	count := (len(au) + payload - 1) / payload
+	if count == 0 || count > sessionMaxFragments {
+		return fmt.Errorf("invalid fixture access unit: %d bytes", len(au))
+	}
+	if err := c.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		return err
+	}
+	// Send in reverse order to exercise assembly over actual UDP sockets.
+	for i := count - 1; i >= 0; i-- {
+		body := au[i*payload : min((i+1)*payload, len(au))]
+		h := proto.VideoFragHdr{FrameID: id, FragIdx: uint16(i), FragCount: uint16(count), PayloadLen: uint16(len(body))}
+		if _, err := c.WriteToUDP(append(h.Marshal(), body...), dst); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func serveMyGoFixtureControl(c net.Conn, statsReady chan<- struct{}, switches *mygoFixtureSwitch, watchOnly bool, input chan<- proto.InputEvent) error {
+	for {
+		typ, err := proto.ReadType(c)
+		if err != nil {
+			return err
+		}
+		if watchOnly && !proto.WatchClientControl(typ) {
+			return fmt.Errorf("unexpected watch client control message %d", typ)
+		}
+		switch typ {
+		case proto.CtrlPing:
+			if err := proto.WriteMsg(c, proto.CtrlPong, nil); err != nil {
+				return err
+			}
+		case proto.CtrlKeyframe:
+			if err := switches.keyframe(); err != nil {
+				return err
+			}
+		case proto.CtrlDisplaySwitch:
+			b, err := proto.ReadN(c, proto.DisplaySwitchRequestSize)
+			if err != nil {
+				return err
+			}
+			req, err := proto.ParseDisplaySwitchRequest(b)
+			if err != nil {
+				return err
+			}
+			if err := switches.respond(c, req); err != nil {
+				return err
+			}
+		case proto.CtrlInputEvent:
+			if input == nil {
+				return fmt.Errorf("unexpected input in playback fixture")
+			}
+			b, err := proto.ReadN(c, 20)
+			if err != nil {
+				return err
+			}
+			event, err := proto.ParseInputEvent(b)
+			if err != nil {
+				return err
+			}
+			select {
+			case input <- event:
+			default:
+				return fmt.Errorf("loopback input recorder overflow")
+			}
+		case proto.CtrlStats:
+			b, err := proto.ReadN(c, 20)
+			if err != nil {
+				return err
+			}
+			stats, err := proto.ParseStats(b)
+			if err != nil {
+				return err
+			}
+			if statsReady != nil && stats.FPSx10 > 0 && stats.RecvKbps > 0 {
+				close(statsReady)
+				statsReady = nil
+			}
+		default:
+			return fmt.Errorf("unexpected client control message %d", typ)
+		}
+	}
+}
+
+type mygoFixtureLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *mygoFixtureLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *mygoFixtureLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+// Log lines and the opt-in child protocol share this fixture's output buffer.
+func (l *mygoFixtureLog) sessionEvent(kind string) (sessionEvent, bool) {
+	for _, line := range bytes.Split([]byte(l.String()), []byte{'\n'}) {
+		var event sessionEvent
+		if json.Unmarshal(line, &event) == nil && event.Event == kind {
+			return event, true
+		}
+	}
+	return sessionEvent{}, false
+}
+
+func runMyGoWindowProbe(pid int, peer ident.PeerInfo, switchDisplays, watchOnly bool) ([]byte, error) {
+	return runMyGoWindowProbeKind(pid, peer, switchDisplays, watchOnly, "-ExpectedIPVersion", "IPv4")
+}
+
+func runMyGoAccountWindowProbe(pid int, peer ident.PeerInfo, receiverRoute nat.ProbeResult, width, height int, expected ...string) ([]byte, error) {
+	transport := os.Getenv("OGV_DESKTOP_TEST_EXPECT_TRANSPORT")
+	if transport == "" {
+		transport = "ICE 直连"
+	}
+	// The viewer shows the pair in the opposite order to the receiver's observation.
+	args := []string{"-ExpectedEncryption", "DTLS", "-ExpectedTransport", transport,
+		"-ExpectedICEPair", receiverRoute.RemoteCandidate + " / " + receiverRoute.LocalCandidate}
+	switch receiverRoute.AddressFamily {
+	case "IPv4", "IPv6":
+		args = append(args, "-ExpectedIPVersion", receiverRoute.AddressFamily)
+	case "mixed":
+		args = append(args, "-ExpectedIPVersion", "IPv4 / IPv6")
+	}
+	return runMyGoWindowProbeSize(pid, peer, false, false, width, height, append(args, expected...)...)
+}
+
+func runMyGoWindowProbeKind(pid int, peer ident.PeerInfo, switchDisplays, watchOnly bool, expected ...string) ([]byte, error) {
+	return runMyGoWindowProbeSize(pid, peer, switchDisplays, watchOnly, fixtureWidth, fixtureHeight, expected...)
+}
+
+func runMyGoWindowProbeSize(pid int, peer ident.PeerInfo, switchDisplays, watchOnly bool, width, height int, expected ...string) ([]byte, error) {
+	args := []string{"-ExpectedDeviceId", peer.DeviceID, "-ExpectedVersion", peer.Version,
+		"-ExpectedOS", peer.OS, "-ExpectedCodec", peer.Encoder,
+		"-ExpectedResolution", fmt.Sprintf("%d × %d", width, height)}
+	if switchDisplays {
+		args = append(args,
+			"-ExpectedInitialDisplay", "显示屏 1（"+fixtureDisplayName+"）",
+			"-ExpectedNextDisplay", "显示屏 2（"+fixtureNextName+"）",
+			"-ExpectedNextResolution", fmt.Sprintf("%d × %d", fixtureNextWidth, fixtureNextHeight))
+	}
+	if watchOnly {
+		args = append(args, "-ExpectWatch")
+	}
+	return runMyGoScopedWindowProbe(context.Background(), pid, append(args, expected...)...)
+}
+
+func runMyGoScopedWindowProbe(parent context.Context, pid int, args ...string) ([]byte, error) {
+	script, err := filepath.Abs(filepath.Join("..", "..", "tools", "smoke_mygo_window.ps1"))
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(parent, 45*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
+		"-File", script, "-SessionProcessId", strconv.Itoa(pid))
+	cmd.Args = append(cmd.Args, args...)
+	cmd.WaitDelay = 2 * time.Second
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return out, ctx.Err()
+	}
+	return out, err
+}
+
+func waitForMyGoPresentation(l *mygoFixtureLog, done <-chan struct{}, deadline time.Time) error {
+	return waitForMyGoPresentationSize(l, done, deadline, fixtureWidth, fixtureHeight)
+}
+
+func waitForMyGoPresentationSize(l *mygoFixtureLog, done <-chan struct{}, deadline time.Time, width, height int) error {
+	want := []byte(fmt.Sprintf("OpenGV first frame presented: %d × %d", width, height))
+	until := time.NewTimer(time.Until(deadline))
+	defer until.Stop()
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		l.mu.Lock()
+		shown := bytes.Contains(l.buf.Bytes(), want)
+		l.mu.Unlock()
+		if shown {
+			return nil
+		}
+		select {
+		case <-done:
+			return fmt.Errorf("MyGo child exited before presenting a frame")
+		case <-until.C:
+			return fmt.Errorf("MyGo window did not accept the decoded frame")
+		case <-tick.C:
+		}
+	}
+}

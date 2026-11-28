@@ -1,0 +1,388 @@
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"log"
+	"net"
+	"runtime"
+	"time"
+	"unsafe"
+
+	"opengv/internal/codec"
+	"opengv/internal/media"
+	"opengv/internal/mediapref"
+	"opengv/internal/proto"
+)
+
+// sessionPacketReader returns one datagram or typed media message. Its bytes
+// are consumed before the next read and need not have independent storage.
+type sessionPacketReader func(context.Context) ([]byte, error)
+
+func datagramReader(conn *net.UDPConn) sessionPacketReader {
+	// Read a full datagram: Windows can return WSAEMSGSIZE on truncation.
+	buf := make([]byte, 65536)
+	return func(context.Context) ([]byte, error) {
+		n, err := conn.Read(buf)
+		return buf[:n], err
+	}
+}
+
+func (l *liveLink) readVideo(ctx context.Context, read sessionPacketReader, units chan sessionAccessUnit) error {
+	var assembler sessionAssembler
+	for ctx.Err() == nil {
+		packet, err := read(ctx)
+		if err != nil {
+			return fmt.Errorf("读取视频：%w", err)
+		}
+		u, evicted, valid := assembler.push(packet)
+		l.lost.Add(evicted)
+		if !valid {
+			continue
+		}
+		l.bytes.Add(uint64(len(packet)))
+		if u.data == nil {
+			continue
+		}
+		l.completed.Add(1)
+		select {
+		case units <- u:
+			continue
+		default:
+		}
+		// Keep the queue bounded and favor recent frames. The decode worker
+		// detects any resulting sequence gap and resynchronizes at an IDR.
+		select {
+		case <-units:
+		default:
+		}
+		select {
+		case units <- u:
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	return nil
+}
+
+// All native decoder operations, including path/recovery inspection, stay on
+// the one worker that owns the Media Foundation apartment and borrowed frames.
+type liveVideoDecoder interface {
+	Feed([]byte)
+	NextRawSized() (unsafe.Pointer, int, int, int, bool)
+	Pop()
+	Close()
+	Path() string
+	TakeRecoveryRequest() bool
+	RecoveryError() error
+}
+
+type openLiveDecoder func(w, h, fps int, preferD3D11 bool) (liveVideoDecoder, error)
+
+func (l *liveLink) decodeVideo(ctx context.Context, server proto.ServerInfo, units <-chan sessionAccessUnit, first chan<- struct{}) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	// A viewer owns a decoder, not the simultaneous capture/encoder of this process.
+	closeCOM, err := media.OpenCOM()
+	if err != nil {
+		return fmt.Errorf("初始化视频解码：%w", err)
+	}
+	defer closeCOM()
+	if err = media.StartFoundation(); err != nil {
+		return fmt.Errorf("初始化视频解码：%w", err)
+	}
+	defer media.StopFoundation()
+	preferD3D11 := mediapref.PreferHardwareDecode() // Snapshot once, including all display changes.
+	return l.decodeOnWorker(ctx, server, units, first, preferD3D11, func(w, h, fps int, prefer bool) (liveVideoDecoder, error) {
+		return media.OpenDecoderPreferred(w, h, fps, prefer)
+	})
+}
+
+func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, units <-chan sessionAccessUnit, first chan<- struct{}, preferD3D11 bool, open openLiveDecoder) error {
+	dec, err := open(int(server.Width), int(server.Height), int(server.FPS), preferD3D11)
+	if err != nil {
+		return fmt.Errorf("打开视频解码器：%w", err)
+	}
+	defer func() { dec.Close() }()
+
+	var lastPath string
+	reportPath := func(path string) {
+		if path != lastPath {
+			lastPath = path
+			l.presenter.update(func(m *liveSessionModel) { m.conn.DecoderPath = path })
+		}
+	}
+	reportPath("pending") // An open decoder or a GPU renderer is not output evidence.
+	var recoveryTick <-chan time.Time
+	if preferD3D11 {
+		tick := time.NewTicker(liveDisplayIDRInterval)
+		defer tick.Stop()
+		recoveryTick = tick.C // Also recover when only one AU arrived on a static picture.
+	}
+
+	var order sessionVideoOrder
+	var requested time.Time
+	shown := false
+	active := l.initialDisplay
+	var requestID uint32
+	var transition *liveDisplayTransition
+	deadline := time.NewTimer(liveDisplayAckTimeout)
+	deadline.Stop()
+	defer deadline.Stop()
+	retry := time.NewTicker(liveDisplayIDRInterval)
+	retry.Stop()
+	defer retry.Stop()
+	var wait, retryIDR <-chan time.Time
+	settle := func() {
+		transition = nil
+		deadline.Stop()
+		retry.Stop()
+		wait, retryIDR = nil, nil
+	}
+	displayRequests := (<-chan int)(l.presenter.displayRequests)
+	if l.videoOnly {
+		displayRequests = nil // The viewer receives one approved display; no upstream channel.
+	}
+	var recoveryIDRPending bool
+	requestKeyframe := func() error {
+		if l.videoOnly {
+			return nil // Recover at the sender’s next periodic IDR.
+		}
+		if time.Since(requested) < liveDisplayIDRInterval {
+			return nil
+		}
+		requested = time.Now()
+		if err := l.send(proto.CtrlKeyframe, nil); err != nil {
+			return fmt.Errorf("请求视频关键帧：%w", err)
+		}
+		recoveryIDRPending = false
+		return nil
+	}
+	checkRecovery := func() (bool, error) {
+		// This may rebuild the MFT and clear its queue. Never call with a borrowed frame.
+		rebuilt := dec.TakeRecoveryRequest()
+		if err := dec.RecoveryError(); err != nil {
+			return rebuilt, fmt.Errorf("重建视频解码器：%w", err)
+		}
+		if !rebuilt && lastPath != "pending" && dec.Path() == "pending" {
+			// A native stream change invalidates the previous surface evidence.
+			// Keep the last picture, but wait for output on the new type.
+			reportPath("pending")
+		}
+		if rebuilt {
+			order.waitIDR = true // Keep the sequence high-water mark; late IDRs remain stale.
+			reportPath("pending")
+			recoveryIDRPending = !l.videoOnly
+		}
+		if recoveryIDRPending {
+			// A recent loss/switch request may throttle this one. The idle tick
+			// retries it without adding a control channel or requesting input.
+			return rebuilt, requestKeyframe()
+		}
+		return rebuilt, nil
+	}
+	decodeUnit := func(u sessionAccessUnit) error {
+		key := sessionHasIDR(u.data)
+		if transition != nil && !transition.started {
+			// Do not advance sequence on a P-frame before the first IDR;
+			// completed access units may arrive out of order.
+			if !transition.accepts(u.id) || !key {
+				return nil
+			}
+			transition.started = true
+		}
+		decode, needIDR := order.accept(u.id, key)
+		if needIDR {
+			return requestKeyframe()
+		}
+		if !decode {
+			return nil
+		}
+		if key {
+			recoveryIDRPending = false
+		}
+		dec.Feed(u.data)
+		if rebuilt, err := checkRecovery(); rebuilt || err != nil {
+			return err
+		}
+		for ctx.Err() == nil {
+			ptr, w, h, n, ok := dec.NextRawSized()
+			if !ok {
+				break
+			}
+			if want, valid := sessionNV12Size(w, h); ptr == nil || !valid || n != want {
+				dec.Pop()
+				return fmt.Errorf("视频解码器输出了暂未支持的 NV12 布局：%d × %d，%d 字节", w, h, n)
+			}
+			var committed *liveDisplayCommit
+			if transition != nil {
+				r := transition.reply
+				if w != int(r.Width) || h != int(r.Height) {
+					dec.Pop()
+					return fmt.Errorf("切屏后的画面尺寸与被控端回执不一致：%d × %d", w, h)
+				}
+				active = int(r.Index)
+				committed = &liveDisplayCommit{index: active}
+				if r.Status == proto.DisplaySwitchRestored {
+					committed.notice = "切换失败，已恢复原显示屏"
+				}
+				settle()
+			}
+			path := dec.Path() // Native evidence for validated NV12, never the bitmap backend.
+			l.decoded.Add(1)
+			l.presenter.frame(w, h, unsafe.Slice((*byte)(ptr), n), committed)
+			dec.Pop()
+			reportPath(path)
+			if !shown {
+				shown = true
+				close(first)
+				log.Printf("OpenGV first decoded frame: %d × %d", w, h)
+			}
+		}
+		return nil
+	}
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return nil
+		case idx := <-displayRequests:
+			if transition != nil {
+				continue // one request may be in flight
+			}
+			if !shown || idx == active || idx < 0 || idx >= l.displayCount {
+				l.presenter.update(func(m *liveSessionModel) { m.displaySettled("") })
+				continue
+			}
+			requestID++
+			if requestID == 0 {
+				requestID++
+			}
+			// Send releases on the old display before ordering a switch on the same control stream.
+			if l.input != nil {
+				if err := l.input.beforeDisplay(ctx); err != nil {
+					return err
+				}
+			}
+			req := proto.DisplaySwitchRequest{ID: requestID, Index: uint32(idx)}
+			if err := l.send(proto.CtrlDisplaySwitch, req.Marshal()); err != nil {
+				return fmt.Errorf("发送切屏请求：%w", err)
+			}
+			transition = &liveDisplayTransition{request: req}
+			deadline.Reset(liveDisplayAckTimeout)
+			wait = deadline.C
+		case r := <-l.displayResults:
+			if transition == nil {
+				continue
+			}
+			ok, err := transition.acknowledge(r, active, l.displayCount)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue
+			}
+			prior := transition
+			from := order.last + 1
+			if r.Status == proto.DisplaySwitchRejected {
+				settle()
+				l.presenter.update(func(m *liveSessionModel) { m.displaySettled("被控端未切换显示屏，已保留原画面") })
+			} else {
+				// Reopen resets the process-wide MFT and output queue on this worker.
+				next, err := open(int(r.Width), int(r.Height), int(server.FPS), preferD3D11)
+				if err != nil {
+					return fmt.Errorf("打开切屏后的视频解码器：%w", err)
+				}
+				dec = next
+				reportPath("pending")
+				recoveryIDRPending = false
+				from = r.FirstFrame
+				order = sessionVideoOrder{last: from - 1, seen: true, waitIDR: true}
+				deadline.Reset(liveDisplayFrameTimeout)
+				retry.Reset(liveDisplayIDRInterval)
+				retryIDR = retry.C
+			}
+			for _, u := range prior.replay(from) {
+				if err := decodeUnit(u); err != nil {
+					return err
+				}
+			}
+		case <-wait:
+			if transition.reply.ID == 0 {
+				return fmt.Errorf("未收到切屏结果，会话已结束，请重新连接")
+			}
+			return fmt.Errorf("等待切屏后的首帧超时，会话已结束，请重新连接")
+		case <-recoveryTick:
+			if _, err := checkRecovery(); err != nil {
+				return err
+			}
+		case <-retryIDR:
+			if err := requestKeyframe(); err != nil {
+				return err
+			}
+		case u := <-units:
+			if transition != nil && transition.reply.ID == 0 {
+				transition.remember(u)
+				continue
+			}
+			if err := decodeUnit(u); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Audio is optional for the viewer. A missing playback device does not abort
+// the video session. The renderer and its COM apartment share one OS thread.
+func playSessionAudio(ctx context.Context, read sessionPacketReader, p *livePresenter) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	closeCOM, err := media.OpenCOM()
+	if err != nil {
+		log.Printf("audio disabled: %v", err)
+		return
+	}
+	defer closeCOM()
+	renderer, err := media.OpenRenderer()
+	if err != nil {
+		log.Printf("audio disabled: %v", err)
+		return
+	}
+	defer renderer.Close()
+	decoder := codec.NewDecoder()
+	pcm := make([]int16, codec.BlockSamples*2)
+	var last uint16
+	seen := false
+	defer func() {
+		if seen {
+			p.update(func(m *liveSessionModel) { m.audioReady = false })
+		}
+	}()
+	for ctx.Err() == nil {
+		buf, err := read(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("audio ended: %v", err)
+			}
+			return
+		}
+		if len(buf) != 6+codec.PacketSize || binary.LittleEndian.Uint16(buf) != proto.AudioMagic ||
+			binary.LittleEndian.Uint16(buf[4:]) != codec.PacketSize {
+			continue
+		}
+		seq := binary.LittleEndian.Uint16(buf[2:])
+		if seen && int16(seq-last) <= 0 {
+			continue
+		}
+		if frames := decoder.DecodePacket(buf[6:], pcm); frames > 0 {
+			if !seen {
+				p.update(func(m *liveSessionModel) { m.audioReady = true })
+			}
+			last, seen = seq, true
+			if !p.audioMuted.Load() {
+				renderer.Write(pcm[:frames*2], 20)
+			}
+		}
+	}
+}

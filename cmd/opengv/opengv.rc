@@ -1,0 +1,33 @@
+// OpenGV — Windows application resource
+// Compiled with: windres -i opengv.rc -o opengv_windows_amd64.syso -F pe-x86-64
+#include <windows.h>
+
+1 ICON "opengv.ico"
+
+1 VERSIONINFO
+FILEVERSION     0,1,0,0
+PRODUCTVERSION  0,1,0,0
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName",      "OpenGV"
+            VALUE "FileDescription",  "OpenGV Remote Assistance"
+            VALUE "InternalName",     "OpenGV"
+            VALUE "LegalCopyright",   "OpenGV contributors"
+            VALUE "OriginalFilename", "OpenGV.exe"
+            VALUE "ProductName",      "OpenGV"
+            VALUE "ProductVersion",   "0.1.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 0x04b0
+    END
+END

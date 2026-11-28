@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* http://127.0.0.1:*; img-src data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>OpenGV · 单次远程协助</title>
+  <!-- The one trusted parser-blocking asset scrubs the fragment synchronously. -->
+  <script src="./boot.js" referrerpolicy="no-referrer"></script>
+  <link rel="icon" href="data:,">
+</head>
+<body>
+  <header class="site-header" id="site-header">
+    <div class="site-header-inner">
+      <div class="site-brand"><svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="#2C73F3" d="M3.5 5A2 2 0 0 1 5.5 3h13A2 2 0 0 1 20.5 5v10h-2V6a1 1 0 0 0-1-1h-11a1 1 0 0 0-1 1v7.5h-2z"/><path fill="#198DDC" d="M2 15.5h6.5l2 2H18l2.5-2H22v1.25A3.25 3.25 0 0 1 18.75 20h-13.5A3.25 3.25 0 0 1 2 16.75z"/><path fill="#35CEF3" d="M10 7h4l-1.35 3H16l-5.3 5 .95-3.6H9z"/></svg><span class="brand-name">OpenGV</span><span class="brand-context">网页协助</span></div>
+      <button type="button" class="help-trigger" id="header-help" aria-expanded="false" aria-controls="invite-guide"><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M9.75 9.5a2.35 2.35 0 0 1 4.55.85c0 1.35-1.2 1.85-1.95 2.55-.35.33-.5.68-.5 1.45m.05 2.45h.1"/></svg>使用说明</button>
+    </div>
+  </header>
+  <main class="page-flow" id="main-page">
+    <section id="workspace" data-phase="idle" data-view="invite" aria-labelledby="invite-heading">
+      <section class="invite-summary" id="invite-card" aria-labelledby="invite-heading">
+        <div class="summary-copy">
+          <div class="context-line"><span class="invite-context" id="entry-context">网页连接</span><span class="session-context">实时协助</span><span id="phase-label">正在检查</span></div>
+          <div class="invite-motif" aria-hidden="true"><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="2.5" y="3.5" width="16" height="12" rx="2"/><path d="M6.5 19h7M10 15.5V19m5-6 6 4-3 .8-1.25 2.7z"/></svg></div>
+          <h1 id="invite-heading">远程协助</h1>
+          <p id="status" data-state="idle" role="status" aria-live="polite">正在检查连接方式…</p>
+        </div>
+        <form id="device-form" autocomplete="off" hidden>
+          <label for="remote-device-id">远程设备 ID</label>
+          <input id="remote-device-id" type="text" inputmode="numeric" enterkeyhint="go" maxlength="32" autocomplete="off" spellcheck="false" placeholder="123 456 789" aria-describedby="device-hint" disabled>
+          <p id="device-hint">在对方的 OpenGV 桌面端查看 9 位设备 ID。</p>
+        </form>
+        <div id="session-actions" class="actions" role="group" aria-label="本次协助操作">
+          <button type="submit" form="device-form" class="primary" id="join" disabled><span id="join-caption">请求连接</span><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4.5 12h14m-5-5 5 5-5 5"/></svg></button>
+          <button type="button" id="disconnect" disabled aria-haspopup="dialog" aria-controls="end-prompt">取消请求</button>
+        </div>
+        <p class="arrival-note"><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 12s3.4-6 10-6 10 6 10 6-3.4 6-10 6S2 12 2 12Z"/><circle cx="12" cy="12" r="2.5"/></svg><span>加入后先观看；需要操作时，再手动启用键鼠。</span></p>
+        <div id="desktop-entry" class="arrival-note">
+          <div>
+            <button type="button" id="open-desktop" class="disclosure" aria-controls="desktop-launch-help" disabled>打开 OpenGV 桌面端</button>
+            <p id="desktop-launch-help" role="status" hidden>浏览器询问时，选择打开 OpenGV。没有打开？可手动运行 OpenGV.exe；尚未安装时，请先从可信来源获取最新版 Windows 桌面包并完整解压。不安装也可以留在本网页继续。</p>
+          </div>
+        </div>
+      </section>
+      <div id="view-shell">
+        <div id="tools-shell" hidden>
+          <button type="button" class="disclosure" id="session-tools" disabled aria-expanded="false" aria-controls="tools-panel" aria-keyshortcuts="Shift+Escape"><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 7h10m5 0h3M3 17h3m5 0h10"/><circle cx="15.5" cy="7" r="2.5"/><circle cx="8.5" cy="17" r="2.5"/></svg><span id="tools-caption">会话工具</span></button>
+          <section id="tools-panel" hidden aria-label="会话工具">
+            <div id="floating-actions" class="actions" role="group" aria-label="会话操作">
+              <button type="button" class="control-button" id="enable-input" disabled aria-pressed="false" aria-controls="screen">启用键鼠</button>
+              <button type="button" id="touch-mode" disabled aria-pressed="false" aria-controls="screen">相对触控板</button>
+            </div>
+            <div class="view-tools" role="group" aria-label="本地画面工具">
+              <span class="legend">画面工具</span>
+              <button type="button" id="zoom-out" disabled aria-label="缩小画面">−</button><span id="zoom-label" aria-live="polite">1×</span><button type="button" id="zoom-in" disabled aria-label="放大画面">＋</button>
+              <button type="button" id="zoom-fit" disabled>适应窗口</button><button type="button" id="fullscreen" disabled aria-pressed="false" aria-describedby="fullscreen-hint">全屏</button>
+              <button type="button" id="stats-toggle" class="disclosure" disabled aria-expanded="false" aria-controls="network-panel">网络状态</button>
+            </div>
+            <p class="hint">缩放只改变本页的显示；放大后可以滚动查看画面。</p><p id="fullscreen-hint" class="hint" role="status"></p>
+            <section id="network-panel" hidden aria-labelledby="network-title">
+              <h2 id="network-title">本次连接</h2>
+              <dl class="metrics">
+                <div><dt>连接路径</dt><dd id="metric-route" data-route="unknown">—</dd></div><div><dt>接收分辨率</dt><dd id="metric-resolution">—</dd></div>
+                <div><dt>解码帧率</dt><dd id="metric-fps">—</dd></div><div><dt>接收码率</dt><dd id="metric-bitrate"><span id="metric-rate">—</span></dd></div>
+                <div><dt>往返延迟</dt><dd id="metric-rtt">—</dd></div><div><dt>丢包率</dt><dd id="metric-loss">—</dd></div>
+                <div><dt>抖动缓冲</dt><dd id="metric-buffer">—</dd></div><div><dt>单帧解码耗时</dt><dd id="metric-decode">—</dd></div>
+              </dl><p class="hint">“—” 表示浏览器暂未提供这个数值。</p>
+            </section>
+            <div class="watch-footer"><p id="input-help"><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 12s3.4-6 10-6 10 6 10 6-3.4 6-10 6S2 12 2 12Z"/><circle cx="12" cy="12" r="2.5"/></svg><span>观看时，按 <kbd>Tab</kbd> 选中「会话工具」，再按 <kbd>Enter</kbd> 打开。启用键鼠后，按 <kbd>Shift</kbd> + <kbd>Esc</kbd> 可释放并打开工具；若浏览器占用这个快捷键，请点画面上的「释放键鼠」。</span></p></div>
+          </section>
+        </div>
+        <div id="stage" data-zoom="1" tabindex="-1" role="region" aria-label="远端画面，放大后可滚动查看">
+          <div id="screen-surface">
+            <video id="screen" data-ready="false" data-input="false" tabindex="-1" autoplay playsinline muted disablepictureinpicture aria-label="对方同意共享的实时画面" aria-describedby="input-help"></video>
+            <span id="touch-pointer" aria-hidden="true" hidden></span>
+            <div class="stage-empty"><span class="wait-dot" aria-hidden="true"></span><span id="stage-placeholder">等待共享画面</span></div>
+          </div>
+        </div>
+        <div id="virtual-controls" role="group" aria-label="触屏操作">
+          <span class="legend">触屏操作</span>
+          <button type="button" id="virt-left" disabled>左键</button><button type="button" id="virt-right" disabled>右键</button>
+          <button type="button" id="virt-wheel-up" disabled>滚轮上</button><button type="button" id="virt-wheel-down" disabled>滚轮下</button>
+          <button type="button" id="virt-tab" disabled>Tab</button><button type="button" id="virt-enter" disabled>Enter</button>
+          <button type="button" id="virt-backspace" disabled>Backspace</button><button type="button" id="virt-escape" disabled>Esc</button>
+        </div>
+      </div>
+      <div id="end-prompt" role="alertdialog" aria-modal="true" aria-labelledby="end-title" aria-describedby="end-info" hidden>
+        <div class="prompt-card"><h2 id="end-title">结束这次协助？</h2><p id="end-info">键鼠已释放。结束后，如需继续，需要重新发起协助。</p>
+          <div class="actions"><button type="button" id="end-cancel" disabled>返回协助</button><button type="button" class="confirm-button" id="end-confirm" disabled>确定结束</button></div>
+        </div>
+      </div>
+    </section>
+    <section class="help-sheet" id="invite-guide" hidden aria-labelledby="guide-title">
+      <div class="help-head"><h2 id="guide-title" tabindex="-1">使用说明</h2><button type="button" id="guide-close">收起说明</button></div>
+      <dl class="help-list">
+        <div><dt>如何按 ID 连接？</dt><dd>输入对方 OpenGV 桌面端显示的 9 位设备 ID，点「请求连接」。每次都需要对方在设备上亲自确认；设备 ID 不是密码。</dd></div>
+        <div><dt>收到了邀请链接？</dt><dd>直接打开对方发来的完整链接，确认发件人后点「加入本次协助」。链接也是一次性的，不需要再输入设备 ID。</dd></div>
+        <div><dt>什么时候能看到画面？</dt><dd>对方在自己设备上同意后，页面才会接收共享画面。等待期间可以取消请求。</dd></div>
+        <div><dt>怎样停止操作？</dt><dd>观看默认只读。启用键鼠后，点「释放键鼠」或按 Shift + Esc 即可回到观看；要关闭连接，点「结束协助」。</dd></div>
+      </dl>
+    </section>
+    <p class="privacy-note"><svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 2.7c2.8 2.1 5.4 2.8 8 3.3l-.5 6.5c-.25 3.5-3.4 6.5-7.5 8.8-4.1-2.3-7.25-5.3-7.5-8.8L4 6c2.6-.5 5.2-1.2 8-3.3Z"/><path d="m8.5 12 2.35 2.4 4.65-4.7"/></svg><span>本页不采集你的屏幕、摄像头或麦克风。</span></p>
+    <noscript>请使用启用了 JavaScript 和 WebRTC 的浏览器使用网页协助。</noscript>
+  </main>
+</body>
+</html>
