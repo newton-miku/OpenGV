@@ -29,21 +29,20 @@ jobs:
           $env:CGO_LDFLAGS = "-static-libgcc -static-libstdc++"
           $env:OGV_ACCOUNT_URL = "${{ secrets.OGV_ACCOUNT_URL }}"
           $env:OGV_PROTO_RELEASE = "${{ secrets.OGV_DESKTOP_PROTOCOL_RELEASE }}"
+          $env:OGV_VIEWER_BASE = "${{ secrets.OGV_VIEWER_BASE }}"
+          $env:OGV_HOST_SIGNAL = "${{ secrets.OGV_HOST_SIGNAL }}"
           $ldflags = "-s -w -H windowsgui -X main.version=$env:GITHUB_REF_NAME"
-          if ($env:OGV_ACCOUNT_URL) { $ldflags += " -X main.accountServerURL=$env:OGV_ACCOUNT_URL" }
+          if ($env:OGV_ACCOUNT_URL)  { $ldflags += " -X main.accountServerURL=$env:OGV_ACCOUNT_URL" }
           if ($env:OGV_PROTO_RELEASE) { $ldflags += " -X main.desktopProtocolRelease=$env:OGV_PROTO_RELEASE" }
+          if ($env:OGV_VIEWER_BASE)   { $ldflags += " -X `"main.webInviteViewerBase=$env:OGV_VIEWER_BASE`"" }
+          if ($env:OGV_HOST_SIGNAL)   { $ldflags += " -X `"main.webInviteHostSignal=$env:OGV_HOST_SIGNAL`"" }
           go build -trimpath -ldflags $ldflags -o OpenGV.exe ./cmd/opengv/
-        shell: powershell
-      - name: Stage config file
-        run: Copy-Item config\opengv-webinvite.json opengv-webinvite.json
         shell: powershell
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-client
-          path: |
-            OpenGV.exe
-            opengv-webinvite.json
+          path: OpenGV.exe
 
   build-linux-servers:
     name: Build Linux server binaries
@@ -116,7 +115,6 @@ jobs:
             见 [完整提交历史](https://github.com/newton-miku/OpenGV/commits/${{ github.ref_name }})
           files: |
             release/OpenGV-*-windows-amd64.exe
-            release/opengv-webinvite.json
             release/ogv-*-linux-amd64
             release/ogvctl-*-linux-amd64
             release/SHA256SUMS.txt

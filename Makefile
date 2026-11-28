@@ -13,6 +13,12 @@ endif
 ifneq ($(OGV_DESKTOP_PROTOCOL_RELEASE),)
 	OGV_LDFLAGS_EXTRA += -X main.desktopProtocolRelease=$(OGV_DESKTOP_PROTOCOL_RELEASE)
 endif
+ifneq ($(OGV_VIEWER_BASE),)
+	OGV_LDFLAGS_EXTRA += -X "main.webInviteViewerBase=$(OGV_VIEWER_BASE)"
+endif
+ifneq ($(OGV_HOST_SIGNAL),)
+	OGV_LDFLAGS_EXTRA += -X "main.webInviteHostSignal=$(OGV_HOST_SIGNAL)"
+endif
 LDFLAGS := -trimpath -ldflags "-s -w -H windowsgui -X main.version=$(VERSION) $(OGV_LDFLAGS_EXTRA)"
 
 .PHONY: all client server test vet clean

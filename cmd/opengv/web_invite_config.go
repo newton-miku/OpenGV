@@ -20,6 +20,9 @@ const (
 var (
 	errWebInviteNoConfig = errors.New("web invite: configuration not found")
 	errWebInviteConfig   = errors.New("web invite: configuration unavailable or invalid")
+	// Set at build time with -ldflags "-X main.webInviteViewerBase=https://... -X main.webInviteHostSignal=wss://..."
+	webInviteViewerBase string
+	webInviteHostSignal string
 )
 
 // A missing option chooses the executable directory. An explicitly empty
@@ -57,6 +60,14 @@ func loadWebInviteConfig(explicit string) (hostedinvite.Config, error) {
 	}
 	f, err := os.Open(p)
 	if errors.Is(err, os.ErrNotExist) {
+		// No file: try embedded config from build-time ldflags
+		if webInviteViewerBase != "" && webInviteHostSignal != "" {
+			cfg.ViewerBase = webInviteViewerBase
+			cfg.HostSignal = webInviteHostSignal
+			if cfg.Validate() == nil {
+				return cfg, nil
+			}
+		}
 		return cfg, errWebInviteNoConfig
 	}
 	if err != nil {
