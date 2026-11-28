@@ -51,6 +51,13 @@ func desktopStartupArgs(args []string) ([]string, error) {
 	return args, nil
 }
 
+// isProtocolLaunch reports whether args indicate that the process was started by
+// a registered opengv:// handler. The app can use this to open the assistance
+// page immediately instead of the default devices page.
+func isProtocolLaunch(args []string) bool {
+	return len(args) == 2 && args[0] == desktopProtocolFlag && args[1] == desktopProtocolURI
+}
+
 func shouldRegisterDesktopProtocol(args []string, release, preview bool, getenv func(string) string) bool {
 	return release && !preview && len(args) == 0 && getenv("OGV_SMOKE_TRAY") == "" && getenv("OGV_MYGO_TEST_CLIENT") == ""
 }
@@ -214,6 +221,9 @@ func main() {
 					a.ConnectStatus = err.Error()
 				}
 			},
+		}
+		if isProtocolLaunch(os.Args[1:]) {
+			a.Nav = desktopui.NavAssistance
 		}
 		if !preview {
 			attachFirstUse(a) // before this launch can create account/inbox state

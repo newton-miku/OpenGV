@@ -293,8 +293,8 @@ static int profileEvidence(bool nv) {
         unsigned fps=hz[j], kbps=rates[j]; int gopRead=-1;
         if (nv) {
             if (!ogv_nvenc_open(fps,kbps)) { printf("NVENC %u Hz not supported: %s\n",fps,ogv_nvenc_err()); return 77; }
-            assert(gNvenc.ip.frameRateNum==fps && gNvenc.ip.frameRateDen==1 && gNvenc.cfg.gopLength==2*fps &&
-                   gNvenc.cfg.encodeCodecConfig.h264Config.idrPeriod==2*fps && gNvenc.cfg.rcParams.averageBitRate==kbps*1000);
+            assert(gNvenc.ip.frameRateNum==fps && gNvenc.ip.frameRateDen==1 && gNvenc.cfg.gopLength==10*fps &&
+                   gNvenc.cfg.encodeCodecConfig.h264Config.idrPeriod==10*fps && gNvenc.cfg.rcParams.averageBitRate==kbps*1000);
             gopRead=(int)gNvenc.cfg.gopLength;
         } else {
             gEnc.close(); gEnc.w=W; gEnc.h=H; gEnc.fps=fps;

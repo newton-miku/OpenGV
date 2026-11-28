@@ -216,7 +216,9 @@ struct VideoClock {
     }
 };
 
-static UINT videoGOP(UINT fps) { return 2 * fps; }
+// 10-second GOP: rely on requestIDR/forceIDR for new-viewer recovery instead of
+// frequent periodic keyframes. Keeps I-frame overhead at ~1/10 of the 2-second baseline.
+static UINT videoGOP(UINT fps) { return 10 * fps; }
 
 struct NVEnc {
     HMODULE dll = nullptr;

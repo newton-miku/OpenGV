@@ -73,8 +73,9 @@ type Settings struct {
 
 // Exported nav constants for initial navigation from cmd packages.
 const (
-	NavDevices = navDevices
-	NavAccount = navAccount
+	NavDevices    = navDevices
+	NavAccount    = navAccount
+	NavAssistance = navRemote // navigate directly to 开始协助 on protocol launch
 )
 
 const (
@@ -1364,7 +1365,7 @@ func (a *App) settingsPage(c *ui.Context) {
 	ui.Row(c).FillWidth().Height(38).Gap(12).AlignItems(ui.Stretch).Children(func() {
 		for tab, name := range []string{"常规", "安全", "高级设置"} {
 			selected := a.SettingsTab == tab
-			fg, underline := colTxt2, colLine
+			fg, underline := colTxt, colTxt3
 			if selected {
 				fg, underline = colTxt, colBlue
 			}

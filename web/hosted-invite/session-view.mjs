@@ -206,6 +206,16 @@ export function bindSessionView({ win, doc, release, onStats, onEnd }) {
     if (e.isTrusted && !e.defaultPrevented && e.shiftKey && e.key === "Escape" && tools && !tools.disabled) {
       e.preventDefault(); e.stopPropagation(); openTools();
     }
+    // Ctrl+Shift+F toggles fullscreen without opening the tools panel first.
+    if (e.isTrusted && !e.defaultPrevented && e.ctrlKey && e.shiftKey && (e.key === "F" || e.key === "f") && !asking && canFull() && active() && ready && root) {
+      e.preventDefault(); e.stopPropagation();
+      const current = generation; fullNote = ""; fullPending = true; render();
+      Promise.resolve(ownsFull() ? doc.exitFullscreen() : root.requestFullscreen()).catch(() => {
+        if (!dead && current === generation) fullNote = ownsFull() ? "未能退出全屏，请使用浏览器的退出全屏操作。" : "未能进入全屏，仍可在窗口内观看。";
+      }).finally(() => {
+        fullPending = false; if (dead || current !== generation) { leaveFullscreen(); if (!dead) render(); } else render();
+      });
+    }
   }, true);
   click(stats, () => { statsOpen = !statsOpen; render(); release(); });
   const outside = target => !inside(tools, target) && !inside(panel, target);

@@ -221,7 +221,7 @@ func TestWebShareReadsCurrentGuestCodeAtCopyTime(t *testing.T) {
 	a := &desktopui.App{RemoteAssistEnabled: true, RemoteAssistCode: "lan-only"}
 	a.Account.Configured = true
 	g := &a.Account.Desktop.Guest
-	*g = desktopui.GuestDesktopControls{Enabled: true, DeviceID: "123456789", Temporary: "0987654321"}
+	*g = desktopui.GuestDesktopControls{Enabled: true, DeviceID: "123456789", Temporary: "WXYZ5678"}
 	var copied []string
 	c := bindWebInvite(ctx, a, q.post, webInviteDeps{
 		load: fixtureInviteConfig, visible: func() bool { return true },
@@ -236,12 +236,12 @@ func TestWebShareReadsCurrentGuestCodeAtCopyTime(t *testing.T) {
 	a.OnCreateWebInvite()
 	q.until(t, func() bool { return len(copied) == 1 })
 	url := a.WebInvite.URL
-	if !strings.Contains(copied[0], "\n设备ID：123456789\n设备验证码：0987654321\n") || strings.Contains(copied[0], a.RemoteAssistCode) || !strings.HasSuffix(copied[0], "\n点击链接可直接发起远程协助："+url) {
+	if !strings.Contains(copied[0], "\n设备ID：123456789\n设备验证码：WXYZ5678\n") || strings.Contains(copied[0], a.RemoteAssistCode) || !strings.HasSuffix(copied[0], "\n点击链接可直接发起远程协助："+url) {
 		t.Fatal("copy did not pair the receiver ID with its own temporary code and invite")
 	}
-	g.Temporary = "0123456789"
+	g.Temporary = "ABCD1234"
 	a.OnCreateWebInvite()
-	if len(copied) != 2 || !strings.Contains(copied[1], "\n设备验证码：0123456789\n") || strings.Contains(copied[1], "0987654321") || !strings.HasSuffix(copied[1], url) {
+	if len(copied) != 2 || !strings.Contains(copied[1], "\n设备验证码：ABCD1234\n") || strings.Contains(copied[1], "WXYZ5678") || !strings.HasSuffix(copied[1], url) {
 		t.Fatal("re-copy must use the freshly displayed code on the same invite")
 	}
 	g.Enabled = false

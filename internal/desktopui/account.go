@@ -108,7 +108,7 @@ func (p *AccountPage) resetForm(c *ui.Context) {
 		back = func() { p.LeaveReset(); p.Message = "" }
 	}
 	accountButton(c.Key("reset-back"), "返回登录", back, false)
-	ui.Text(c, "验证码会发送到注册邮箱，10 分钟内有效；没收到请检查垃圾邮件，1 分钟后可重新发送。新密码 12–128 位，只能使用英文字母、数字和英文符号，不能包含空格；重置后所有设备都需要重新登录。").FontSize(12).TextColor(colTxt2).FillWidth()
+	ui.Text(c, "验证码会发送到注册邮箱，10 分钟内有效；没收到请检查垃圾邮件，1 分钟后可重新发送。新密码 8–128 位，只能使用英文字母、数字和英文符号（不能含空格），且至少包含两种字符类型；重置后所有设备都需要重新登录。").FontSize(12).TextColor(colTxt2).FillWidth()
 }
 
 func (p *AccountPage) submit() {
@@ -155,7 +155,16 @@ func (a *App) accountPage(c *ui.Context) {
 			case p.Username == "" && p.resetMode:
 				p.resetForm(c.Key("account-reset"))
 			case p.Username == "":
-				ui.Text(c, "登录 OpenGV").FontSize(16).Bold().TextColor(colTxt)
+				ui.Row(c.Key("account-header")).FillWidth().Height(72).Shrink(0).Radius(6).
+					Gradient(colHero1, colHero2, 115).Padding(16, 20).AlignItems(ui.Center).Gap(14).Children(func() {
+					ui.Box(c).Size(40, 40).Radius(20).Background(ui.RGBA(255, 255, 255, 0.18)).Center().Children(func() {
+						chromeIcon(c, iconAccount, 22, colWhite)
+					})
+					ui.Column(c).Gap(2).Children(func() {
+						ui.Text(c, "登录 OpenGV").FontSize(15).Bold().TextColor(colWhite)
+						ui.Text(c, "登录账户以使用设备 ID 远控").FontSize(11).TextColor(ui.RGBA(255, 255, 255, 0.72))
+					})
+				})
 				accountInput(c.Key("account-name"), &p.loginName, "邮箱", false, p.submit)
 				accountInput(c.Key("account-password"), &p.password, "账户密码", true, p.submit)
 				var submit func()
@@ -163,31 +172,42 @@ func (a *App) accountPage(c *ui.Context) {
 					submit = p.submit
 				}
 				accountButton(c.Key("account-login"), "登录", submit, true)
-				if p.OnRegister != nil {
-					var reg func()
-					if !p.Busy && strings.TrimSpace(p.loginName) != "" && p.password != "" {
-						reg = p.submitRegister
-					}
-					accountButton(c.Key("account-register"), "注册新账户", reg, false)
+				if p.OnRegister != nil || p.OnForgot != nil {
+					ui.Row(c.Key("account-secondary")).FillWidth().Gap(8).Children(func() {
+						if p.OnRegister != nil {
+							var reg func()
+							if !p.Busy && strings.TrimSpace(p.loginName) != "" && p.password != "" {
+								reg = p.submitRegister
+							}
+							accountButton(c.Key("account-register"), "注册新账户", reg, false)
+						}
+						if p.OnForgot != nil {
+							var forgot func()
+							if !p.Busy {
+								forgot = p.enterReset
+							}
+							accountButton(c.Key("account-forgot"), "忘记密码", forgot, false)
+						}
+					})
 				}
-				if p.OnForgot != nil {
-					var forgot func()
-					if !p.Busy {
-						forgot = p.enterReset
-					}
-					accountButton(c.Key("account-forgot"), "忘记密码", forgot, false)
-				}
-				ui.Text(c, "注册请使用 QQ、163、Gmail、Outlook 等常见邮箱作为账号，密码 12–128 位，只能使用英文字母、数字和英文符号，不能包含空格。账户由管理员开通或自助创建，仅用于同步设备列表，不会开启桌面共享。").FontSize(12).TextColor(colTxt2).FillWidth()
+				ui.Text(c, "注册请使用 QQ、163、Gmail、Outlook 等常见邮箱作为账号，密码 8–128 位，只能使用英文字母、数字和英文符号（不能含空格），且至少包含两种字符类型。账户由管理员开通或自助创建，仅用于同步设备列表，不会开启桌面共享。").FontSize(12).TextColor(colTxt2).FillWidth()
 				p.profileSharing(c.Key("device-profile"))
 			default:
-				ui.Text(c, "已登录："+p.Username).FontSize(16).Bold().TextColor(colTxt).SingleLine()
-				ui.Row(c).FillWidth().Gap(8).Children(func() {
+				ui.Row(c.Key("account-logged-header")).FillWidth().MinHeight(72).Shrink(0).Radius(6).
+					Gradient(colHero1, colHero2, 115).Padding(14, 20).AlignItems(ui.Center).Gap(14).Children(func() {
+					ui.Box(c).Size(40, 40).Radius(20).Background(ui.RGBA(255, 255, 255, 0.18)).Center().Children(func() {
+						chromeIcon(c, iconAccount, 22, colWhite)
+					})
+					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+						ui.Text(c, p.Username).FontSize(14).Bold().TextColor(colWhite).SingleLine()
+						ui.Text(c, "已登录").FontSize(11).TextColor(ui.RGBA(255, 255, 255, 0.72))
+					})
 					var refresh, logout func()
 					if !p.Busy {
 						refresh, logout = p.OnRefresh, p.OnLogout
 					}
-					accountButton(c.Key("account-refresh"), "刷新设备", refresh, false)
-					accountButton(c.Key("account-logout"), "退出登录", logout, false)
+					accountButton(c.Key("account-refresh"), "刷新", refresh, false)
+					accountButton(c.Key("account-logout"), "退出", logout, false)
 				})
 				p.profileSharing(c.Key("device-profile"))
 				p.desktopSettings(c.Key("account-desktop"))

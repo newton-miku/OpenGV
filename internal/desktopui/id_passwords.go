@@ -37,7 +37,7 @@ func (p *AccountPage) idPasswordSettings(c *ui.Context) {
 			state = "已设置永久设备密码"
 		}
 		ui.Text(c, state).FontSize(12).TextColor(colTxt2)
-		accountInput(c.Key("new-id-password"), &d.idNewPermanent, "设置永久设备密码（至少 12 字节）", true, func() { p.saveIDPassword() })
+		accountInput(c.Key("new-id-password"), &d.idNewPermanent, "设置永久设备密码（至少 8 字节）", true, func() { p.saveIDPassword() })
 		ui.Row(c).FillWidth().Gap(8).Children(func() {
 			var save, clear func()
 			if !d.IDPasswordBusy && d.OnSetIDPassword != nil {

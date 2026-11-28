@@ -23,28 +23,28 @@ func TestLiveAutoQualityRecommendation(t *testing.T) {
 		kbps, fps int32
 		done      bool
 	}{
-		{"both high-refresh LAN", nil, 24000, 144, true},
-		{"viewer 59.94", func(e *initialQualityEvidence) { e.localHz = 59 }, 12000, 60, true},
-		{"peer 119.9", func(e *initialQualityEvidence) { e.peerHz = 119 }, 16000, 90, true},
-		{"peer 143.9", func(e *initialQualityEvidence) { e.peerHz = 143 }, 24000, 144, true},
-		{"known low refresh", func(e *initialQualityEvidence) { e.localHz = 50 }, 8000, 30, true},
+		{"both high-refresh LAN", nil, 15000, 144, true},
+		{"viewer 59.94", func(e *initialQualityEvidence) { e.localHz = 59 }, 7500, 60, true},
+		{"peer 119.9", func(e *initialQualityEvidence) { e.peerHz = 119 }, 10000, 90, true},
+		{"peer 143.9", func(e *initialQualityEvidence) { e.peerHz = 143 }, 15000, 144, true},
+		{"known low refresh", func(e *initialQualityEvidence) { e.localHz = 50 }, 5000, 30, true},
 		{"24 Hz no tier", func(e *initialQualityEvidence) { e.peerHz = 24 }, 0, 0, true},
-		{"unknown peer FPS is not Hz", func(e *initialQualityEvidence) { e.peerHz, e.activeFPS = 0, 144 }, 8000, 30, true},
+		{"unknown peer FPS is not Hz", func(e *initialQualityEvidence) { e.peerHz, e.activeFPS = 0, 144 }, 5000, 30, true},
 		{"implausible window Hz", func(e *initialQualityEvidence) { e.localHz, e.activeKbps = 1001, 3500 }, 3500, 30, true},
 		{"unverified and low encoder target", func(e *initialQualityEvidence) { e.localHz, e.activeFPS = 0, 15 }, 0, 0, true},
-		{"reflexive direct", func(e *initialQualityEvidence) { e.route, e.relayCap = qualityDirect, 2400 }, 16000, 90, true},
+		{"reflexive direct", func(e *initialQualityEvidence) { e.route, e.relayCap = qualityDirect, 2400 }, 10000, 90, true},
 		{"capped TURN", func(e *initialQualityEvidence) { e.route, e.relayCap = qualityRelay, 2700 }, 2700, 30, true},
 		{"TURN no grant", func(e *initialQualityEvidence) { e.route = qualityRelay }, 0, 0, false},
 		{"TURN invalid cap", func(e *initialQualityEvidence) { e.route, e.relayCap = qualityRelay, 999 }, 0, 0, false},
 		{"unknown path", func(e *initialQualityEvidence) { e.route = qualityUnknown }, 0, 0, false},
 		{"generic startup", func(e *initialQualityEvidence) { e.encoder = "H.264 · Media Foundation" }, 0, 0, false},
 		{"no forged hardware substring", func(e *initialQualityEvidence) { e.encoder = "not NVENC" }, 0, 0, false},
-		{"MFT hardware", func(e *initialQualityEvidence) { e.encoder = "H.264 · MF 硬件" }, 16000, 90, true},
+		{"MFT hardware", func(e *initialQualityEvidence) { e.encoder = "H.264 · MF 硬件" }, 10000, 90, true},
 		{"MFT software", func(e *initialQualityEvidence) { e.encoder = "H.264 · MF 软件"; e.activeKbps = 3750 }, 3750, 30, true},
-		{"720p", func(e *initialQualityEvidence) { e.w, e.h, e.localHz = 1280, 720, 60 }, 6000, 60, true},
-		{"portrait QHD", func(e *initialQualityEvidence) { e.w, e.h = 1440, 2560 }, 24000, 90, true},
-		{"4K", func(e *initialQualityEvidence) { e.w, e.h = 3840, 2160 }, 30000, 60, true},
-		{"8K", func(e *initialQualityEvidence) { e.w, e.h = 7680, 4320 }, 26000, 30, true},
+		{"720p", func(e *initialQualityEvidence) { e.w, e.h, e.localHz = 1280, 720, 60 }, 3750, 60, true},
+		{"portrait QHD", func(e *initialQualityEvidence) { e.w, e.h = 1440, 2560 }, 16000, 90, true},
+		{"4K", func(e *initialQualityEvidence) { e.w, e.h = 3840, 2160 }, 18000, 60, true},
+		{"8K", func(e *initialQualityEvidence) { e.w, e.h = 7680, 4320 }, 16000, 30, true},
 		{"invalid buffer shape", func(e *initialQualityEvidence) { e.w = 17 }, 0, 0, false},
 		{"missing target kbps", func(e *initialQualityEvidence) { e.activeKbps = 0 }, 0, 0, false},
 		{"missing target cadence", func(e *initialQualityEvidence) { e.activeFPS = 0 }, 0, 0, false},
@@ -202,7 +202,7 @@ func TestLiveAutoQualityStaticFirstFrameAndMatchedAckOnly(t *testing.T) {
 			p.model.stats.FPS, p.model.stats.Bitrate = "0.0 fps", "0.0 Mbps" // static content, not a slow link
 			p.probeQualityWindow()
 			req := takeAutoSettings(t, p)
-			if req.Kbps != 12000 || req.FPS != 144 || req.ID == 0 {
+			if req.Kbps != 7500 || req.FPS != 144 || req.ID == 0 {
 				t.Fatalf("initial request = %+v", req)
 			}
 			var s desktopui.Session
@@ -326,11 +326,11 @@ func TestLiveAutoQualityNoReopenOrStaleMonitor(t *testing.T) {
 			p, l, info := autoSessionFixture()
 			installAutoChoice(p)
 			if reason == "already matches" {
-				info.ActiveVideoKbps, info.ActiveVideoFPS = 12000, 144
+				info.ActiveVideoKbps, info.ActiveVideoFPS = 7500, 144
 			}
 			if reason == "source changed" {
 				p.model.quality.negWidth = 1920
-				info.ActiveVideoKbps, info.ActiveVideoFPS = 4000, 30
+				info.ActiveVideoKbps, info.ActiveVideoFPS = 2500, 30
 			}
 			l.applyPeerInfo(prefPeerInfo(t, info))
 			initialSyntheticFrame(p)

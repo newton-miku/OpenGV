@@ -33,8 +33,8 @@ func parseAssistanceShare(raw string) (id, code string, ok bool) {
 				return "", "", false
 			}
 			code = strings.TrimPrefix(line, "设备验证码：")
-			// Device-ID temporary passwords are exactly ten decimal digits.
-			if len(code) != 10 || strings.Trim(code, "0123456789") != "" {
+			// Device-ID temporary passwords are 8 alphanumeric characters (case-insensitive).
+			if len(code) != 8 || strings.Trim(strings.ToUpper(code), "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != "" {
 				return "", "", false
 			}
 		case line == "", strings.HasPrefix(line, "点击链接可直接发起远程协助："):

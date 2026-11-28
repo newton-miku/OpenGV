@@ -19,7 +19,7 @@ func TestIDPasswordLifecycle(t *testing.T) {
 		t.Fatal("unexpected default permanent password")
 	}
 	first := p.Temporary()
-	if len(first) != 10 || !p.Verify(first) || p.Verify(first) {
+	if len(first) != 8 || !p.Verify(first) || p.Verify(first) {
 		t.Fatal("temporary password not single-use")
 	}
 	exp := p.Temporary()

@@ -11,7 +11,7 @@ func TestDevicePasswordSettings(t *testing.T) {
 	a.Account.SetDirectory("alice", []AccountDevice{{ID: "123456789", Name: "This PC", Current: true, Online: true}})
 	d := &a.Account.Desktop
 	d.OnMode = func(AccountReceiveMode) {}
-	d.IDTemporary = "0123456789"
+	d.IDTemporary = "ABCD1234"
 	var rotated int
 	var saved []string
 	d.OnRotateIDPassword = func() { rotated++ }
@@ -29,7 +29,7 @@ func TestDevicePasswordSettings(t *testing.T) {
 	if w.HasText(d.IDTemporary) || rotated != 1 {
 		t.Fatal("temporary password controls failed")
 	}
-	accountClick(t, w, "设置永久设备密码（至少 12 字节）")
+	accountClick(t, w, "设置永久设备密码（至少 8 字节）")
 	w.Type("fixture permanent password")
 	accountClick(t, w, "保存设备密码")
 	if len(saved) != 1 || saved[0] != "fixture permanent password" || d.idNewPermanent != "" {

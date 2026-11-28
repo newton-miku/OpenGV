@@ -61,7 +61,7 @@ func TestEasyDefaultQualityWireAndClamp(t *testing.T) {
 		t.Fatal(err)
 	}
 	req, err := proto.ParseQualitySettings(raw)
-	if err != nil || req.ID == 0 || req.FPS != 60 || req.Kbps != 12000 {
+	if err != nil || req.ID == 0 || req.FPS != 60 || req.Kbps != 7500 {
 		t.Fatalf("automatic choice=%+v err=%v", req, err)
 	}
 	ack := proto.QualitySettings{ID: req.ID, Kbps: 7500, FPS: 60, Color: proto.QualityColorStandard}
@@ -73,7 +73,7 @@ func TestEasyDefaultQualityWireAndClamp(t *testing.T) {
 	wg.Wait()
 	var shown desktopui.Session
 	p.model.projectQuality(&shown, false)
-	if !shown.QualityAutomatic || shown.QualityBusy || shown.QualityDesiredKbps != 12000 || shown.QualityAppliedKbps != 7500 || shown.QualityAppliedFPS != 60 || shown.RelayMaxKbps != 0 {
+	if !shown.QualityAutomatic || shown.QualityBusy || shown.QualityDesiredKbps != 7500 || shown.QualityAppliedKbps != 7500 || shown.QualityAppliedFPS != 60 || shown.RelayMaxKbps != 0 {
 		t.Fatalf("auto=%t busy=%t desired=%d applied=%d/%d cap=%d", shown.QualityAutomatic, shown.QualityBusy, shown.QualityDesiredKbps, shown.QualityAppliedKbps, shown.QualityAppliedFPS, shown.RelayMaxKbps)
 	}
 	store, err := mediapref.LocalStreamQualityStore()

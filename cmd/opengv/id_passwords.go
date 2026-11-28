@@ -20,6 +20,7 @@ import (
 const idCodeTTL = 10 * time.Minute
 const idRetryPause = time.Minute
 const idStoreMagic = "OGVP1"
+const idCodeAlpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 // One verifier is shared by all ID requests to this receiving login. Its file is
 // scoped to the broker + registered device by the caller; no code or grant is saved.
@@ -79,14 +80,14 @@ func loadIDPasswords(path string) (*idPasswords, error) {
 	p.rotateLocked()
 	return p, nil
 }
-func (p *idPasswords) rotateLocked() { // 10 decimal digits sampled without modulo bias.
-	var b [10]byte
+func (p *idPasswords) rotateLocked() { // 8 uppercase alphanumeric characters; 36*7=252 avoids modulo bias.
+	var b [8]byte
 	for i := range b {
 		for {
 			var x [1]byte
 			rand.Read(x[:])
-			if x[0] < 250 {
-				b[i] = '0' + x[0]%10
+			if x[0] < 252 { // 252 = 7 * 36, uniform distribution over 36 symbols
+				b[i] = idCodeAlpha[x[0]%36]
 				break
 			}
 		}
@@ -110,7 +111,31 @@ func (p *idPasswords) HasPermanent() bool {
 	return len(p.permanent) == 48
 }
 func validPermanentIDPassword(s string) bool {
-	return len(s) >= 12 && len(s) <= 128 && utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0
+	if len(s) < 8 || len(s) > 128 || !utf8.ValidString(s) || strings.IndexFunc(s, unicode.IsControl) >= 0 {
+		return false
+	}
+	var hasLetter, hasDigit, hasOther bool
+	for _, r := range s {
+		switch {
+		case unicode.IsLetter(r):
+			hasLetter = true
+		case unicode.IsDigit(r):
+			hasDigit = true
+		default:
+			hasOther = true
+		}
+	}
+	types := 0
+	if hasLetter {
+		types++
+	}
+	if hasDigit {
+		types++
+	}
+	if hasOther {
+		types++
+	}
+	return types >= 2
 }
 func deriveIDVerifier(password string, salt []byte) []byte {
 	return argon2.IDKey([]byte(password), salt, 2, 64*1024, 1, 32)
@@ -130,7 +155,7 @@ func (p *idPasswords) SetPermanent(s string) error {
 		return nil
 	}
 	if !validPermanentIDPassword(s) {
-		return fmt.Errorf("永久设备密码须为 12–128 个 UTF-8 字节，且不含控制字符")
+		return fmt.Errorf("永久设备密码须为 8–128 个 UTF-8 字节，包含至少两种字符类型（字母、数字或符号），且不含控制字符")
 	}
 	var salt [16]byte
 	rand.Read(salt[:])
@@ -172,7 +197,7 @@ func (p *idPasswords) Verify(s string) bool {
 	if !now.Before(p.expires) {
 		p.rotateLocked()
 	}
-	if subtle.ConstantTimeCompare([]byte(s), []byte(p.temp)) == 1 {
+	if subtle.ConstantTimeCompare([]byte(strings.ToUpper(s)), []byte(p.temp)) == 1 {
 		p.rotateLocked()
 		p.failures = 0
 		return true

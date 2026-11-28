@@ -118,7 +118,7 @@ func TestGuestDesktopControllerLoopback(t *testing.T) {
 			d.setGuestReceiving(true)
 			until("guest ID", func() bool { return g.Enabled && !g.Busy && g.DeviceID != "" })
 			target, initialCode := g.DeviceID, g.Temporary
-			if !desktopDeviceID(target) || len(initialCode) != 10 || w.HasText(initialCode) {
+			if !desktopDeviceID(target) || len(initialCode) != 8 || w.HasText(initialCode) {
 				t.Fatal("active guest must show an ID and keep its password masked")
 			}
 			snapshot, err := api.Devices(ctx, sender.Token)

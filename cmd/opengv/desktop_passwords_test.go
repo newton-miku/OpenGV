@@ -71,7 +71,7 @@ func TestShareUsesLiveVerifierBetweenReceiverTicks(t *testing.T) {
 	at := store.expires
 	store.now = func() time.Time { return at }
 	gotID, got := a.ShareDeviceCredentials()
-	if gotID != id || len(got) != 10 || got != store.Temporary() || got != g.Temporary {
+	if gotID != id || len(got) != 8 || got != store.Temporary() || got != g.Temporary {
 		t.Fatal("copy must read the currently valid guest verifier")
 	}
 	g.Enabled = false

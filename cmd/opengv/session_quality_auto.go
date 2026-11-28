@@ -135,15 +135,15 @@ func recommendInitialQuality(e initialQualityEvidence) initialQualityChoice {
 	pixels := e.w * e.h
 	switch {
 	case pixels <= 1280*720:
-		kbps = 4000
+		kbps = 2500
 	case pixels <= 1920*1200:
-		kbps = 8000
+		kbps = 5000
 	case pixels <= 2560*1600:
-		kbps, maxFPS = 12000, min(maxFPS, 90)
+		kbps, maxFPS = 8000, min(maxFPS, 90)
 	case pixels <= 3840*2160:
-		kbps, maxFPS = 20000, min(maxFPS, 60)
+		kbps, maxFPS = 12000, min(maxFPS, 60)
 	default:
-		kbps, maxFPS = 26000, min(maxFPS, 30)
+		kbps, maxFPS = 16000, min(maxFPS, 30)
 	}
 	if conservative {
 		if e.activeFPS < maxFPS { // no lower supported tier; leave it alone

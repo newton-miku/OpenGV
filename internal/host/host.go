@@ -926,7 +926,7 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 		requestedIDR = s.requestIDR.Swap(false) || requestedIDR
 		now := time.Now()
 		needKey := requestedIDR || s.needsIDR
-		periodic := now.Sub(lastIDR) >= 2*time.Second // also covers MFTs without a writable GOP
+		periodic := now.Sub(lastIDR) >= 10*time.Second // IDR on demand via requestIDR; periodic is a fallback for MFTs without a writable GOP
 		fresh := fr.P != nil && fr.Len > 0
 		if fresh {
 			captured++

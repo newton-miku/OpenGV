@@ -83,23 +83,43 @@ func normalizeUsername(raw string) (string, bool) {
 	return u, true
 }
 
-func validPassword(p string) bool { return len(p) >= 12 && len(p) <= 128 && utf8.ValidString(p) }
+func validPassword(p string) bool { return len(p) >= 8 && len(p) <= 128 && utf8.ValidString(p) }
 
-// validAccountPassword is the rule for new account passwords: 12–128 printable
-// ASCII characters (letters, digits, symbols; no space or control bytes). Non-ASCII is refused so a
-// password typed through an IME or a different keyboard layout or encoding on
-// another device cannot lock the owner out. Login keeps validPassword so any
-// earlier account still signs in.
+// validAccountPassword is the rule for new account passwords: 8–128 printable
+// ASCII characters (letters, digits, symbols; no space or control bytes), with at least
+// two character types (letters, digits, symbols). Non-ASCII is refused so a password
+// typed through an IME or a different keyboard layout on another device cannot lock
+// the owner out. Login keeps validPassword so any earlier account still signs in.
 func validAccountPassword(p string) bool {
-	if len(p) < 12 || len(p) > 128 {
+	if len(p) < 8 || len(p) > 128 {
 		return false
 	}
+	var hasLetter, hasDigit, hasSymbol bool
 	for i := range len(p) {
-		if p[i] <= 0x20 || p[i] > 0x7e { // space is easy to add or lose unseen
+		c := p[i]
+		if c <= 0x20 || c > 0x7e { // space is easy to add or lose unseen
 			return false
 		}
+		switch {
+		case c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z':
+			hasLetter = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		default:
+			hasSymbol = true
+		}
 	}
-	return true
+	types := 0
+	if hasLetter {
+		types++
+	}
+	if hasDigit {
+		types++
+	}
+	if hasSymbol {
+		types++
+	}
+	return types >= 2
 }
 
 func normalizeDeviceName(s string) (string, bool) {

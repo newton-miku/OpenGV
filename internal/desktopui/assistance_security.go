@@ -151,7 +151,7 @@ func (a *App) settingsGuestAccess(c *ui.Context) {
 			g.guestNewPermanent = ""
 			g.OnSetPassword(s)
 		}
-		accountInput(c.Key("guest-password"), &g.guestNewPermanent, "设置长期密码（至少 12 字节）", true, save)
+		accountInput(c.Key("guest-password"), &g.guestNewPermanent, "设置长期密码（至少 8 字节）", true, save)
 		ui.Row(c).FillWidth().Gap(8).Children(func() {
 			var set, clear func()
 			if !g.PasswordBusy && g.OnSetPassword != nil {
