@@ -32,7 +32,9 @@ jobs:
           $env:OGV_PROTO_RELEASE = "${{ secrets.OGV_DESKTOP_PROTOCOL_RELEASE }}"
           $env:OGV_VIEWER_BASE = "${{ secrets.OGV_VIEWER_BASE }}"
           $env:OGV_HOST_SIGNAL = "${{ secrets.OGV_HOST_SIGNAL }}"
-          $env:CGO_LDFLAGS = "-static-libgcc -static-libstdc++"
+          # Force static linking of GCC runtime DLLs via exact-filename -l: syntax.
+          # CGO_LDFLAGS env var bypasses Go's flag security allowlist (which rejects -l:name.a).
+          $env:CGO_LDFLAGS = "-Wl,-Bstatic -l:libstdc++.a -l:libwinpthread.a -l:libgcc_eh.a -l:libgcc.a -Wl,-Bdynamic"
           $ldflags = "-s -w -H windowsgui -X main.version=$env:GITHUB_REF_NAME"
           if ($env:OGV_ACCOUNT_URL)  { $ldflags += " -X main.accountServerURL=$env:OGV_ACCOUNT_URL" }
           if ($env:OGV_PROTO_RELEASE) { $ldflags += " -X main.desktopProtocolRelease=$env:OGV_PROTO_RELEASE" }

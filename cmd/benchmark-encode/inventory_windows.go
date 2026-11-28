@@ -4,7 +4,7 @@ package main
 
 /*
 #cgo CXXFLAGS: -std=c++17
-#cgo LDFLAGS: -static-libgcc -static-libstdc++ -lstdc++ -ldxgi -ld3d11 -lmfplat -lmfuuid -lole32 -luuid
+#cgo LDFLAGS: -lstdc++ -lwinpthread -ldxgi -ld3d11 -lmfplat -lmfuuid -lole32 -luuid
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 int ogv_probe_inventory(void);
