@@ -4,7 +4,7 @@
 BIN := bin
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS_SERVER := -trimpath -ldflags "-s -w -X main.version=$(VERSION)"
-LDFLAGS := -trimpath -ldflags "-s -w -H windowsgui -X main.version=$(VERSION)"
+LDFLAGS := -trimpath -ldflags "-s -w -H windowsgui -X main.version=$(VERSION) -X main.accountServerURL=https://ogv.hb.ddxnb.cn -X main.desktopProtocolRelease=1"
 
 .PHONY: all client server test vet clean
 
