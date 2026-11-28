@@ -34,11 +34,16 @@ jobs:
           if ($env:OGV_PROTO_RELEASE) { $ldflags += " -X main.desktopProtocolRelease=$env:OGV_PROTO_RELEASE" }
           go build -trimpath -ldflags $ldflags -o OpenGV.exe ./cmd/opengv/
         shell: powershell
+      - name: Stage config file
+        run: Copy-Item bin\opengv-webinvite.json opengv-webinvite.json
+        shell: powershell
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-client
-          path: OpenGV.exe
+          path: |
+            OpenGV.exe
+            opengv-webinvite.json
 
   build-linux-servers:
     name: Build Linux server binaries
@@ -111,6 +116,7 @@ jobs:
             见 [完整提交历史](https://github.com/newton-miku/OpenGV/commits/${{ github.ref_name }})
           files: |
             release/OpenGV-*-windows-amd64.exe
+            release/opengv-webinvite.json
             release/ogv-*-linux-amd64
             release/ogvctl-*-linux-amd64
             release/SHA256SUMS.txt
