@@ -43,7 +43,7 @@ Everything can be self-hosted.
 | **Device ID** | 9-digit device ID assigned by the account server; connect from browser or desktop by ID |
 | **Guest receive** | No account needed on the host; a 10-digit temporary code rotates every 10 minutes |
 | **LAN mode** | Direct LAN assistance with a temporary code — no account or internet |
-| **High-quality video** | H.264 up to 1920×1080 60 fps / 12 Mbps with adaptive quality negotiation |
+| **High-quality video** | Native sessions: H.264 up to 4K 144 fps / 200 Mbps; browser viewer: up to 1920×1080 60 fps (H.264 Level 4.2 browser limit) |
 | **File transfer** | Bidirectional file transfer with a dedicated window |
 | **Clipboard sync** | Text clipboard forwarded both ways during a session |
 | **Floating toolbar** | In-session controls accessible in both windowed and fullscreen mode |
@@ -115,8 +115,7 @@ go test ./...
 
 **Browser viewer (share by link)**
 
-1. Place `opengv-webinvite.json` next to `OpenGV.exe` (see [deploy/opengv-webinvite.example.json](deploy/opengv-webinvite.example.json)).
-2. Click **Copy & Share** in the desktop app.
+1. Click **Copy & Share** in the desktop app.
 3. Send the copied message to the person assisting you. They open the link in a browser.
 4. The viewer requests access; you approve or decline from the desktop.
 
