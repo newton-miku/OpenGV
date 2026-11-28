@@ -1,6 +1,6 @@
 // The default Chromium Main receive configuration is commonly level 3.1.
 // level-asymmetry-allowed alone says nothing about decoding 1080p60.
-const target = Object.freeze({ width: 1920, height: 1080, framerate: 60, bitrate: 12_000_000 });
+const target = Object.freeze({ width: 1920, height: 1080, framerate: 60, bitrate: 5_000_000 });
 const mime = "video/H264;packetization-mode=1;profile-level-id=";
 function params(text) {
   const pairs = new Map();

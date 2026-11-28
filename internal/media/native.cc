@@ -318,7 +318,7 @@ struct NVEnc {
         cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
         cfg.rcParams.averageBitRate = kbps * 1000;
         cfg.rcParams.maxBitRate = kbps * 1000;
-        cfg.rcParams.vbvBufferSize = kbps * 1000;     // 1 秒 VBV
+        cfg.rcParams.vbvBufferSize = kbps * 150;       // 150ms VBV
         cfg.rcParams.vbvInitialDelay = cfg.rcParams.vbvBufferSize;
         cfg.rcParams.zeroReorderDelay = 1;
         cfg.rcParams.enableMinQP = 0;
@@ -331,7 +331,7 @@ struct NVEnc {
         ip = {};
         ip.version = NV_ENC_INITIALIZE_PARAMS_VER;
         ip.encodeGUID = NV_ENC_CODEC_H264_GUID;
-        ip.presetGUID = NV_ENC_PRESET_P1_GUID;
+        ip.presetGUID = NV_ENC_PRESET_P4_GUID;
         ip.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
         ip.encodeWidth = w;
         ip.encodeHeight = h;
@@ -747,7 +747,8 @@ struct Enc {
         (*mt)->SetUINT32(MF_MT_AVG_BITRATE, kbps * 1000);
         (*mt)->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         MFSetAttributeRatio(*mt, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-        (*mt)->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+        (*mt)->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+        (*mt)->SetUINT32(MF_MT_MPEG2_LEVEL, eAVEncH264VLevel4_2);
     }
     void makeInType(IMFMediaType** mt) {
         MFCreateMediaType(mt);
