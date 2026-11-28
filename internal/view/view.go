@@ -3,7 +3,7 @@ package view
 
 /*
 #cgo CXXFLAGS: -std=c++17 -O2
-#cgo LDFLAGS: -lstdc++ -luser32 -lgdi32
+#cgo LDFLAGS: -static-libgcc -static-libstdc++ -lstdc++ -luser32 -lgdi32
 #include <stdlib.h>
 typedef struct { int kind; int a, b, c, d; } OgvEvent;
 void* ogv_view_create(const char* title, int w, int h);

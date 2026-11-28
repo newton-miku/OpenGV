@@ -3,7 +3,7 @@ package winapi
 
 /*
 #cgo CXXFLAGS: -std=c++17 -O2
-#cgo LDFLAGS: -lstdc++ -luser32 -lgdi32 -lole32
+#cgo LDFLAGS: -static-libgcc -static-libstdc++ -lstdc++ -luser32 -lgdi32 -lole32
 #include <stdlib.h>
 #include <stdint.h>
 void ogv_win_init(void);

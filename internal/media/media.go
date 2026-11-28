@@ -4,7 +4,7 @@ package media
 
 /*
 #cgo CXXFLAGS: -std=c++17 -O2
-#cgo LDFLAGS: -lstdc++ -ld3d11 -ldxgi -lmfplat -lmfuuid -lmfreadwrite -lole32 -loleaut32 -luuid -luser32 -lgdi32
+#cgo LDFLAGS: -static-libgcc -static-libstdc++ -lstdc++ -ld3d11 -ldxgi -lmfplat -lmfuuid -lmfreadwrite -lole32 -loleaut32 -luuid -luser32 -lgdi32
 #include <stdlib.h>
 #include <stdint.h>
 #include "media.h"
