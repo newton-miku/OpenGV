@@ -1365,15 +1365,15 @@ func (a *App) settingsPage(c *ui.Context) {
 	ui.Row(c).FillWidth().Height(38).Gap(12).AlignItems(ui.Stretch).Children(func() {
 		for tab, name := range []string{"常规", "安全", "高级设置"} {
 			selected := a.SettingsTab == tab
-			fg, underline := colTxt, colTxt3
+			fg, underline := colTxt2, colTxt3
 			if selected {
-				fg, underline = colTxt, colBlue
+				fg, underline = colBlue, colBlue
 			}
-			ui.ButtonBase(c.Key(name)).Height(38).PaddingX(5).MinWidth(46).Shrink(0).Label(name).Selected(selected).
+			ui.ButtonBase(c.Key(name)).Height(38).PaddingX(8).MinWidth(46).Shrink(0).Label(name).Selected(selected).
 				OnClick(func() { a.selectSettingsTab(tab) }).Children(func() {
-				ui.Column(c).FillWidth().FillHeight().AlignItems(ui.Center).Justify(ui.End).Gap(8).PassThrough().Children(func() {
-					ui.Text(c, name).FontSize(13).TextColor(fg).NoWrap().PassThrough()
-					ui.Box(c).FillWidth().Height(2).Background(underline).PassThrough()
+				ui.Column(c).FillWidth().FillHeight().AlignItems(ui.Center).Justify(ui.End).Gap(6).PassThrough().Children(func() {
+					ui.Text(c, name).FontSize(13).Bold().TextColor(fg).NoWrap().PassThrough()
+					ui.Box(c).FillWidth().Height(3).Background(underline).PassThrough()
 				})
 			})
 		}

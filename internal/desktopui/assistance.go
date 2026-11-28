@@ -48,7 +48,9 @@ func (a *App) assistancePage(c *ui.Context) {
 	a.assistPartnerCard(c.Key("assistance-partner"))
 	if a.assistStatus != "" {
 		space(c, 8)
-		ui.Text(c, a.assistStatus).FontSize(12).TextColor(colTxt2)
+		ui.Row(c.Key("assist-status")).FillWidth().Padding(8, 12).Radius(4).Background(colBluePale).Border(1, ui.RGB(0xC0, 0xD8, 0xFB)).Children(func() {
+			ui.Text(c, a.assistStatus).FontSize(12).TextColor(colTxt).FillWidth()
+		})
 	}
 	space(c, 10)
 	ui.ButtonBase(c.Key("manual-entry")).Height(30).Label("输入地址连接").OnClick(func() { a.setNav(navManual) }).Children(func() {
@@ -77,8 +79,8 @@ func (a *App) assistLocalCard(c *ui.Context) {
 		Background(colWhite).Radius(6).Border(1, colLine).Children(func() {
 		// ── Header row: title + toggle ───────────────────────────────────────
 		ui.Row(c.Key("local-header")).FillWidth().Height(52).Shrink(0).PaddingX(inset).Gap(12).
-			AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "本设备").FontSize(16).Bold().TextColor(colTxt).Grow(1)
+			AlignItems(ui.Center).Background(colBluePale).Children(func() {
+			ui.Text(c, "本设备").FontSize(15).Bold().TextColor(colTxt).Grow(1)
 			on, toggle := a.localAssistSwitch()
 			switchControl(c.Key("assist-toggle"), "允许他人远程协助", on, toggle)
 		})
@@ -177,9 +179,9 @@ func (a *App) submitAssist() {
 
 func (a *App) assistPartnerCard(c *ui.Context) {
 	assistSection(c, func() {
-		ui.Column(c).FillWidth().Height(68).Shrink(0).Padding(13, 15).Gap(4).AlignItems(ui.Start).Children(func() {
+		ui.Column(c).FillWidth().MinHeight(60).Shrink(0).Padding(13, 15).Gap(4).AlignItems(ui.Start).Children(func() {
 			ui.Text(c, "远控伙伴设备").FontSize(16).Bold().TextColor(colTxt)
-			ui.Text(c, "跨账号或访客设备使用设备 ID；同账号设备请从「我的设备」远控").FontSize(12).TextColor(colTxt2).FillWidth().SingleLine()
+			ui.Text(c, "跨账号或访客设备使用设备 ID；同账号设备请从「我的设备」远控").FontSize(11).TextColor(colTxt2).FillWidth()
 		})
 		settingsDivider(c)
 		ui.Column(c).FillWidth().Padding(23, 15, 16, 15).AlignItems(ui.Stretch).Children(func() {
