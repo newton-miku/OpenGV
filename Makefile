@@ -13,7 +13,7 @@ all: client server
 ## Windows desktop client (requires CGO + Windows toolchain)
 client:
 	@mkdir -p $(BIN)
-	CGO_ENABLED=1 GOOS=windows GOARCH=amd64 go build $(LDFLAGS) -o $(BIN)/OpenGV.exe ./cmd/opengv/
+	CGO_ENABLED=1 GOOS=windows GOARCH=amd64 CGO_LDFLAGS="-static-libgcc -static-libstdc++" go build $(LDFLAGS) -o $(BIN)/OpenGV.exe ./cmd/opengv/
 
 ## Linux server binaries (no CGO)
 server:

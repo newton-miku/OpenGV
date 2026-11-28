@@ -26,6 +26,7 @@ jobs:
           $env:CGO_ENABLED = "1"
           $env:GOOS = "windows"
           $env:GOARCH = "amd64"
+          $env:CGO_LDFLAGS = "-static-libgcc -static-libstdc++"
           go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=$env:GITHUB_REF_NAME" -o OpenGV.exe ./cmd/opengv/
         shell: powershell
       - name: Upload artifact
