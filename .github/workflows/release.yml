@@ -18,8 +18,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Add MinGW to PATH (CGO)
-        run: echo "C:\\mingw64\\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Install full MinGW-w64 (with static libstdc++)
+        run: |
+          choco install mingw --no-progress -y
+          echo "C:\ProgramData\mingw64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
         shell: powershell
       - name: Build OpenGV.exe
         run: |
