@@ -30,7 +30,8 @@ jobs:
           $env:OGV_PROTO_RELEASE = "${{ secrets.OGV_DESKTOP_PROTOCOL_RELEASE }}"
           $env:OGV_VIEWER_BASE = "${{ secrets.OGV_VIEWER_BASE }}"
           $env:OGV_HOST_SIGNAL = "${{ secrets.OGV_HOST_SIGNAL }}"
-          $ldflags = "-s -w -H windowsgui -X main.version=$env:GITHUB_REF_NAME -extldflags '-static-libgcc -static-libstdc++'"
+          $env:CGO_LDFLAGS = "-static-libgcc -static-libstdc++"
+          $ldflags = "-s -w -H windowsgui -X main.version=$env:GITHUB_REF_NAME"
           if ($env:OGV_ACCOUNT_URL)  { $ldflags += " -X main.accountServerURL=$env:OGV_ACCOUNT_URL" }
           if ($env:OGV_PROTO_RELEASE) { $ldflags += " -X main.desktopProtocolRelease=$env:OGV_PROTO_RELEASE" }
           if ($env:OGV_VIEWER_BASE)   { $ldflags += " -X `"main.webInviteViewerBase=$env:OGV_VIEWER_BASE`"" }
