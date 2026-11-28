@@ -18,8 +18,8 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Install TDM-GCC (CGO for media/view packages)
-        run: choco install tdm-gcc -y --no-progress
+      - name: Add MinGW to PATH (CGO)
+        run: echo "C:\\mingw64\\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
         shell: powershell
       - name: Build OpenGV.exe
         run: |
