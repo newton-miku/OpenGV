@@ -26,7 +26,7 @@ jobs:
           $env:CGO_ENABLED = "1"
           $env:GOOS = "windows"
           $env:GOARCH = "amd64"
-          go build -trimpath -ldflags "-s -w -X main.version=$env:GITHUB_REF_NAME" -o OpenGV.exe ./cmd/opengv/
+          go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=$env:GITHUB_REF_NAME" -o OpenGV.exe ./cmd/opengv/
         shell: powershell
       - name: Upload artifact
         uses: actions/upload-artifact@v4
