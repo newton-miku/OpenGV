@@ -27,7 +27,12 @@ jobs:
           $env:GOOS = "windows"
           $env:GOARCH = "amd64"
           $env:CGO_LDFLAGS = "-static-libgcc -static-libstdc++"
-          go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=$env:GITHUB_REF_NAME -X main.accountServerURL=https://ogv.hb.ddxnb.cn -X main.desktopProtocolRelease=1" -o OpenGV.exe ./cmd/opengv/
+          $env:OGV_ACCOUNT_URL = "${{ secrets.OGV_ACCOUNT_URL }}"
+          $env:OGV_PROTO_RELEASE = "${{ secrets.OGV_DESKTOP_PROTOCOL_RELEASE }}"
+          $ldflags = "-s -w -H windowsgui -X main.version=$env:GITHUB_REF_NAME"
+          if ($env:OGV_ACCOUNT_URL) { $ldflags += " -X main.accountServerURL=$env:OGV_ACCOUNT_URL" }
+          if ($env:OGV_PROTO_RELEASE) { $ldflags += " -X main.desktopProtocolRelease=$env:OGV_PROTO_RELEASE" }
+          go build -trimpath -ldflags $ldflags -o OpenGV.exe ./cmd/opengv/
         shell: powershell
       - name: Upload artifact
         uses: actions/upload-artifact@v4

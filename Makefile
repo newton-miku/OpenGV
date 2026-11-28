@@ -4,7 +4,16 @@
 BIN := bin
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS_SERVER := -trimpath -ldflags "-s -w -X main.version=$(VERSION)"
-LDFLAGS := -trimpath -ldflags "-s -w -H windowsgui -X main.version=$(VERSION) -X main.accountServerURL=https://ogv.hb.ddxnb.cn -X main.desktopProtocolRelease=1"
+# Set OGV_ACCOUNT_URL and OGV_DESKTOP_PROTOCOL_RELEASE to embed production values.
+# Example: OGV_ACCOUNT_URL=https://ogv.hb.ddxnb.cn OGV_DESKTOP_PROTOCOL_RELEASE=1 make client
+OGV_LDFLAGS_EXTRA :=
+ifneq ($(OGV_ACCOUNT_URL),)
+	OGV_LDFLAGS_EXTRA += -X main.accountServerURL=$(OGV_ACCOUNT_URL)
+endif
+ifneq ($(OGV_DESKTOP_PROTOCOL_RELEASE),)
+	OGV_LDFLAGS_EXTRA += -X main.desktopProtocolRelease=$(OGV_DESKTOP_PROTOCOL_RELEASE)
+endif
+LDFLAGS := -trimpath -ldflags "-s -w -H windowsgui -X main.version=$(VERSION) $(OGV_LDFLAGS_EXTRA)"
 
 .PHONY: all client server test vet clean
 
