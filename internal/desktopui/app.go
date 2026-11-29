@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"opengv/internal/shortcut"
 )
 
 var (
@@ -58,6 +59,8 @@ type Settings struct {
 	Quality              int
 	QualityKbps          int32 // Nonzero only for an explicitly saved stream preference.
 	Fps                  int
+	Shortcuts            shortcut.Bindings
+	KeyEcho              bool
 	StillPacing          bool
 	PreferHardwareDecode bool
 	Privacy              bool
@@ -76,6 +79,10 @@ const (
 	NavDevices    = navDevices
 	NavAccount    = navAccount
 	NavAssistance = navRemote // navigate directly to 开始协助 on protocol launch
+)
+
+const (
+	settingsKeyboardTab = 3
 )
 
 const (
@@ -174,6 +181,10 @@ type App struct {
 	StreamQualityUnavailable bool // A read failure is not an empty (automatic) preference.
 	streamDraft              streamQualityDraft
 	streamLegacy             *streamQualityBaseline
+
+	OnKeyboardPreferences   func(shortcuts shortcut.Bindings, keyEcho bool) error
+	KeyboardPreferenceError string // Host read failure: do not overwrite unreadable preferences.
+	keyboardSaveError       string
 
 	// The host resolves effective local media preferences from defaults, overrides or storage
 	// and locks only the preference it overrides. Callbacks run on explicit input.
@@ -1363,7 +1374,7 @@ func (a *App) settingsPage(c *ui.Context) {
 	ui.Text(c, "设置").FontSize(24).Bold().TextColor(colTxt)
 	space(c, 16)
 	ui.Row(c).FillWidth().Height(38).Gap(12).AlignItems(ui.Stretch).Children(func() {
-		for tab, name := range []string{"常规", "安全", "高级设置"} {
+		for tab, name := range []string{"常规", "安全", "高级设置", "键盘"} {
 			selected := a.SettingsTab == tab
 			fg, underline := colTxt2, colTxt3
 			if selected {
@@ -1384,6 +1395,8 @@ func (a *App) settingsPage(c *ui.Context) {
 		switch a.SettingsTab {
 		case settingsSecurityTab:
 			a.settingsSecurity(c)
+		case settingsKeyboardTab:
+			a.settingsKeyboard(c)
 		case settingsAdvancedTab:
 			a.settingsAdvanced(c)
 		default:

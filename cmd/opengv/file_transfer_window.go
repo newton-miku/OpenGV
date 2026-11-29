@@ -353,7 +353,7 @@ func (c *fileTransferController) transfer(send bool) {
 	var lastErr error
 	settle := func(i int, err error) {
 		if err != nil {
-			c.view.Tasks[start+i].Status = "失败"
+			c.view.Tasks[start+i].Status = "失败：" + err.Error()
 		} else {
 			c.view.Tasks[start+i].Status = "已完成"
 		}

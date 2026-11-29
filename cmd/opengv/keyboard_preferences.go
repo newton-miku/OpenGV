@@ -1,0 +1,45 @@
+package main
+
+import (
+	"errors"
+	"opengv/internal/desktopui"
+	"opengv/internal/mediapref"
+	"opengv/internal/shortcut"
+)
+
+func bindKeyboardPreferences(a *desktopui.App, store mediapref.KeyboardStore, err error) {
+	var v mediapref.KeyboardPreferences
+	if err == nil {
+		v, err = store.Read()
+	}
+	// Initialize with defaults on first run or if Shortcuts is zero-valued
+	if v.Shortcuts == (shortcut.Bindings{}) {
+		v.Shortcuts = shortcut.Defaults()
+	}
+	a.Settings.Shortcuts, a.Settings.KeyEcho = v.Shortcuts, v.KeyEcho
+	a.KeyboardPreferenceError = ""
+	if err != nil {
+		a.KeyboardPreferenceError = "本机键盘设置读取失败；已保留原文件，两项设置均关闭。"
+		a.OnKeyboardPreferences = nil
+		return
+	}
+	a.OnKeyboardPreferences = func(shortcuts shortcut.Bindings, echo bool) error {
+		if err := store.Save(mediapref.KeyboardPreferences{Shortcuts: shortcuts, KeyEcho: echo}); err != nil {
+			return errors.New("请检查本机键盘设置文件、写入权限或可用空间。")
+		}
+		return nil
+	}
+}
+
+func loadSessionKeyboardPreferences(s *desktopui.Session, store mediapref.KeyboardStore, err error) error {
+	var v mediapref.KeyboardPreferences
+	if err == nil {
+		v, err = store.Read()
+	}
+	// Initialize with defaults if Shortcuts is zero-valued
+	if v.Shortcuts == (shortcut.Bindings{}) {
+		v.Shortcuts = shortcut.Defaults()
+	}
+	s.Shortcuts, s.KeyEcho = v.Shortcuts, v.KeyEcho
+	return err
+}

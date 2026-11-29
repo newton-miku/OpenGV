@@ -103,5 +103,7 @@ func attachLocalMedia(ctx context.Context, w *mygo.Window, a *desktopui.App) {
 	bindLocalMediaChoices(a, recommendedMediaStore{store}, os.LookupEnv)
 	qualityStore, _ := mediapref.LocalStreamQualityStore()
 	bindStreamQualityChoices(a, qualityStore)
+	keyboardStore, keyboardErr := mediapref.LocalKeyboardStore()
+	bindKeyboardPreferences(a, keyboardStore, keyboardErr)
 	bindDisplayCheck(a, ctx, w.Update, localDisplaySummary, openLocalDisplaySettings)
 }

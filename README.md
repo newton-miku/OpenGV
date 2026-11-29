@@ -44,6 +44,7 @@ Everything can be self-hosted.
 | **Guest receive** | No account needed on the host; a 10-digit temporary code rotates every 10 minutes |
 | **LAN mode** | Direct LAN assistance with a temporary code — no account or internet |
 | **High-quality video** | Native sessions: H.264 up to 4K 144 fps / 200 Mbps; browser viewer: up to 1920×1080 60 fps (H.264 Level 4.2 browser limit) |
+| **Desktop keyboard settings** | Under Settings → Keyboard, choose the disconnect shortcut and whether new sessions show local key presses. The page also lists the fullscreen, display-switch and control-bar shortcuts. |
 | **File transfer** | Bidirectional file transfer with a dedicated window |
 | **Clipboard sync** | Text clipboard forwarded both ways during a session |
 | **Floating toolbar** | In-session controls accessible in both windowed and fullscreen mode |

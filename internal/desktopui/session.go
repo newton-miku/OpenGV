@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+
+	"opengv/internal/shortcut"
 )
 
 // SessionTitleBarHeight is the height, in DIPs, of the session window's title bar.
@@ -118,8 +120,9 @@ type Session struct {
 	// KeyEcho shows the combination the local keyboard sends, over the bottom of
 	// the video, for demos and screen recordings. It stays on this client and is
 	// never negotiated with the peer.
-	KeyEcho   bool
-	OnKeyEcho func(bool)
+	KeyEcho        bool
+	OnKeyEcho      func(bool)
+	Shortcuts      shortcut.Bindings // User-customizable session hotkeys.
 	// OnOpenTerminal and OnOpenPortMap open the被控端 tool windows. They stay nil
 	// until the session has an application control channel, and the menu then
 	// shows the entries disabled instead of pretending they work.

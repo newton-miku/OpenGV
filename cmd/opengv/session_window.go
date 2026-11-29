@@ -45,6 +45,10 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 	var worker sync.WaitGroup
 	mygo.App.WhenReady(func() {
 		s := &desktopui.Session{PeerName: label, Status: "正在连接…", ShowStats: true, ViewOnly: viewOnly}
+		keyboardStore, keyboardErr := mediapref.LocalKeyboardStore()
+		if err := loadSessionKeyboardPreferences(s, keyboardStore, keyboardErr); err != nil {
+			log.Printf("本机键盘设置读取失败，已使用关闭状态：%v", err)
+		}
 		var input *liveInputQueue
 		if !viewOnly {
 			input = newLiveInputQueue(liveWheelDIPs())

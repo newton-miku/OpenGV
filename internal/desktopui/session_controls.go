@@ -6,6 +6,7 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"opengv/internal/shortcut"
 )
 
 const (
@@ -210,9 +211,13 @@ func (s *Session) controlShortcuts(c *ui.Context) {
 		s.ResetInput()
 		s.ToggleControlBar()
 	}
-	if s.OnDisconnect != nil && c.Shortcut(ui.Ctrl, ui.KeyQ) && !c.ShortcutRepeated() {
-		s.menuOpen, s.open = false, false
-		s.ResetInput()
-		s.OnDisconnect()
+	// Dispatch disconnect based on Shortcuts configuration
+	if s.OnDisconnect != nil && !c.ShortcutRepeated() {
+		mods, key, err := shortcut.ParseToMyGo(s.Shortcuts.Disconnect)
+		if err == nil && c.Shortcut(mods, key) {
+			s.menuOpen, s.open = false, false
+			s.ResetInput()
+			s.OnDisconnect()
+		}
 	}
 }
