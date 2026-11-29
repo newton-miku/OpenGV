@@ -100,6 +100,91 @@ func (b Bindings) Validate() error {
 	return nil
 }
 
+// supportedKeys is the cross-platform set of keys allowed in shortcuts.
+// Keys are MyGo constants that work consistently across Windows, macOS, and Linux.
+var supportedKeys = map[string]ui.Key{
+	// Function keys (F1–F12 work on all platforms)
+	"F":          ui.KeyF,
+	"F1":         ui.KeyF1,
+	"F2":         ui.KeyF2,
+	"F3":         ui.KeyF3,
+	"F4":         ui.KeyF4,
+	"F5":         ui.KeyF5,
+	"F6":         ui.KeyF6,
+	"F7":         ui.KeyF7,
+	"F8":         ui.KeyF8,
+	"F9":         ui.KeyF9,
+	"F10":        ui.KeyF10,
+	"F11":        ui.KeyF11,
+	"F12":        ui.KeyF12,
+	// Letters (A–Z)
+	"A":  ui.KeyA,
+	"B":  ui.KeyB,
+	"C":  ui.KeyC,
+	"D":  ui.KeyD,
+	"E":  ui.KeyE,
+	"G":  ui.KeyG,
+	"H":  ui.KeyH,
+	"I":  ui.KeyI,
+	"J":  ui.KeyJ,
+	"K":  ui.KeyK,
+	"L":  ui.KeyL,
+	"M":  ui.KeyM,
+	"N":  ui.KeyN,
+	"O":  ui.KeyO,
+	"P":  ui.KeyP,
+	"Q":  ui.KeyQ,
+	"R":  ui.KeyR,
+	"S":  ui.KeyS,
+	"T":  ui.KeyT,
+	"U":  ui.KeyU,
+	"V":  ui.KeyV,
+	"W":  ui.KeyW,
+	"X":  ui.KeyX,
+	"Y":  ui.KeyY,
+	"Z":  ui.KeyZ,
+	// Numbers (0–9)
+	"0":  ui.Key0,
+	"1":  ui.Key1,
+	"2":  ui.Key2,
+	"3":  ui.Key3,
+	"4":  ui.Key4,
+	"5":  ui.Key5,
+	"6":  ui.Key6,
+	"7":  ui.Key7,
+	"8":  ui.Key8,
+	"9":  ui.Key9,
+	// Navigation keys
+	"Left":       ui.KeyLeft,
+	"Right":      ui.KeyRight,
+	"Up":         ui.KeyUp,
+	"Down":       ui.KeyDown,
+	"Home":       ui.KeyHome,
+	"End":        ui.KeyEnd,
+	"PageUp":     ui.KeyPageUp,
+	"PageDown":   ui.KeyPageDown,
+	// Control keys
+	"Enter":      ui.KeyEnter,
+	"Escape":     ui.KeyEscape,
+	"Tab":        ui.KeyTab,
+	"Space":      ui.KeySpace,
+	"Delete":     ui.KeyDelete,
+	"Backspace":  ui.KeyBackspace,
+	"Insert":     ui.KeyInsert,
+	// Symbols
+	"Minus":      ui.KeyMinus,
+	"Equal":      ui.KeyEqual,
+	"Comma":      ui.KeyComma,
+	"Period":     ui.KeyPeriod,
+	"Slash":      ui.KeySlash,
+	"Semicolon":  ui.KeySemicolon,
+	"Quote":      ui.KeyQuote,
+	"BracketLeft":  ui.KeyBracketLeft,
+	"BracketRight": ui.KeyBracketRight,
+	"Backslash":  ui.KeyBackslash,
+	"Backquote":  ui.KeyBackquote,
+}
+
 func Canonical(raw string) (string, error) {
 	parts := strings.Split(strings.TrimSpace(raw), "+")
 	if len(parts) == 0 {
@@ -130,6 +215,11 @@ func Canonical(raw string) (string, error) {
 		return "", fmt.Errorf("快捷键必须包含键")
 	}
 	
+	// Validate that the key is supported
+	if _, ok := supportedKeys[key]; !ok {
+		return "", fmt.Errorf("不支持的按键: %s (支持: F/F1-F12/A-Z/0-9/Left/Right/Up/Down/Home/End/PageUp/PageDown/Enter/Escape/Tab/Space/Delete/Backspace/Insert/Minus/Equal/Comma/Period/Slash/Semicolon/Quote)", key)
+	}
+	
 	result := strings.Join(mods, "+")
 	if result != "" {
 		result += "+"
@@ -138,6 +228,8 @@ func Canonical(raw string) (string, error) {
 	return result, nil
 }
 
+// ParseToMyGo converts a canonical shortcut string to MyGo ui.Modifiers and ui.Key.
+// This is the cross-platform bridge between user-facing shortcut strings and MyGo's keyboard API.
 func ParseToMyGo(canonical string) (ui.Modifiers, ui.Key, error) {
 	parts := strings.Split(canonical, "+")
 	var mods ui.Modifiers
@@ -158,17 +250,8 @@ func ParseToMyGo(canonical string) (ui.Modifiers, ui.Key, error) {
 	}
 	
 	keyStr := parts[len(parts)-1]
-	var key ui.Key
-	switch keyStr {
-	case "F":
-		key = ui.KeyF
-	case "Right":
-		key = ui.KeyRight
-	case "M":
-		key = ui.KeyM
-	case "Q":
-		key = ui.KeyQ
-	default:
+	key, ok := supportedKeys[keyStr]
+	if !ok {
 		return 0, 0, fmt.Errorf("不支持的按键: %s", keyStr)
 	}
 	
