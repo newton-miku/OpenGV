@@ -90,6 +90,8 @@ type Session struct {
 	QualitySettings   bool
 	QualityFPS        int32
 	QualityColor      uint32
+	QualityTier       string // "Low" | "Medium" | "High" | ""
+	AdaptationPolicy  string // "FrameRate" | "Quality" | "Balanced" | ""
 	OnQualitySettings func(kbps, fps int32, color uint32)
 	OnFullscreen      func()
 	IsFullscreen      func() bool

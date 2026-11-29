@@ -20,6 +20,38 @@ var sessionQualityPresets = []sessionQualityPreset{
 	{label: "流畅", detail: "4M", kbps: 4000},
 }
 
+var sessionQualityTiers = []struct {
+	label, detail string
+	tier         string
+}{
+	{label: "低画质", detail: "流畅优先", tier: "Low"},
+	{label: "中等画质", detail: "均衡", tier: "Medium"},
+	{label: "高画质", detail: "清晰优先", tier: "High"},
+}
+
+var sessionAdaptationPolicies = []struct {
+	label, detail string
+	policy       string
+}{
+	{label: "帧率优先", detail: "保持流畅", policy: "FrameRate"},
+	{label: "均衡", detail: "自动调整", policy: "Balanced"},
+	{label: "画质优先", detail: "保持清晰", policy: "Quality"},
+}
+
+// qualityTierKbps maps a tier to base bitrate (without FPS scaling)
+func qualityTierKbps(tier string) int32 {
+	switch tier {
+	case "Low":
+		return 2500
+	case "Medium":
+		return 8000
+	case "High":
+		return 12000
+	default:
+		return 0
+	}
+}
+
 const relayCapLabel = "中转受限 · 服务器上限"
 
 func sessionQualityBitrate(kbps int32) string {
@@ -102,6 +134,42 @@ func (s *Session) qualityMenu(sub *ui.Menu) {
 	mode, current, _ := s.qualitySummary()
 	sub.Item("画质模式").Trailing(mode).Disabled(true)
 	sub.Item("当前画质").Trailing(current).Disabled(true)
+	sub.Separator()
+	enabled := s.canEditQuality()
+	kbps, fps := s.qualityRequestBase()
+	// Tier selector
+	if s.QualityControl && s.QualitySettings && enabled {
+		sub.Submenu("画质等级", func(tier *ui.Menu) {
+			for _, t := range sessionQualityTiers {
+				if tier.Item(t.label).Trailing(t.detail).Radio(s.QualityTier == t.tier).Chosen() && s.QualityTier != t.tier {
+					tk := qualityTierKbps(t.tier)
+					s.QualityTier = t.tier
+					s.requestPicture(tk, fps, s.QualityColor)
+				}
+			}
+		})
+	}
+	// FPS selector
+	if s.QualityControl && s.QualitySettings && enabled {
+		sub.Submenu("帧率", func(f *ui.Menu) {
+			for _, rate := range sessionFrameRates {
+				if f.Item(rate.label).Radio(fps == rate.fps).Chosen() && fps != rate.fps {
+					s.requestPicture(kbps, rate.fps, s.QualityColor)
+				}
+			}
+		})
+	}
+	// Adaptation policy
+	if s.QualityControl && s.QualitySettings && enabled {
+		sub.Submenu("适应策略", func(pol *ui.Menu) {
+			for _, p := range sessionAdaptationPolicies {
+				if pol.Item(p.label).Trailing(p.detail).Radio(s.AdaptationPolicy == p.policy).Chosen() && s.AdaptationPolicy != p.policy {
+					s.AdaptationPolicy = p.policy
+				}
+			}
+		})
+	}
+	sub.Separator()
 	if sub.Item("远控选项…").Chosen() {
 		s.openOptionsPanel()
 	}
