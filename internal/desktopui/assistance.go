@@ -65,9 +65,14 @@ func assistSection(c *ui.Context, children func()) {
 // assistLocalCard shows the UU-style 本设备 card: a header row with the
 // 允许他人远程协助 toggle, and a detail row with device ID, masked code and share.
 func (a *App) assistLocalCard(c *ui.Context) {
+	current := a.CurrentDeviceID()
 	id, idColor := "暂未分配", colTxt2
-	if current := a.CurrentDeviceID(); current != "" {
+	if current != "" {
 		id, idColor = formatAssistID(current), colTxt
+	}
+	on, _ := a.localAssistSwitch()
+	if !on {
+		idColor = colTxt3
 	}
 	width, _ := c.Size()
 	var inset float32 = 16
@@ -97,15 +102,18 @@ func (a *App) assistLocalCard(c *ui.Context) {
 			})
 			ui.Spacer(c)
 			// Code + eye block: the secret that goes with the ID above.
-			if secret, rotate := a.localAssistCode(); secret != "" {
+			secret, rotate := a.localAssistCode()
+	if true {
 				code, eyeLabel, eyeIcon := "●●●●●●●●", "显示验证码", assistEyeClosed
-				if a.assistCodeVisible {
+			codeColor := colTxt
+			if !on { codeColor = colTxt3 }
+			if a.assistCodeVisible && secret != "" {
 					code, eyeLabel, eyeIcon = secret, "隐藏验证码", iconEye
-				}
+			}
 				ui.Column(c.Key("code-block")).AlignItems(ui.Start).Gap(2).Children(func() {
 					ui.Text(c, "临时验证码").FontSize(12).TextColor(colTxt2)
 					ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
-						ui.Text(c, code).FontSize(15).Bold().TextColor(colTxt).SingleLine()
+						ui.Text(c, code).FontSize(15).Bold().TextColor(codeColor).SingleLine()
 						iconButton(c.Key("reveal-code"), eyeLabel, eyeIcon, 24, 28, 18, false, func() {
 							a.assistCodeVisible = !a.assistCodeVisible
 						})
@@ -172,9 +180,8 @@ func (a *App) submitAssist() {
 	if a.Account.Busy || a.Account.Desktop.OnCancel != nil {
 		return
 	}
-	password := a.partnerPassword
-	a.partnerPassword, a.assistStatus = "", ""
-	a.Account.Desktop.OnConnectID(id, password)
+	// Show partner mode dialog to choose between asking for consent or entering code
+	a.showPartnerModeDialog()
 }
 
 func (a *App) assistPartnerCard(c *ui.Context) {
@@ -198,54 +205,3 @@ func (a *App) assistPartnerCard(c *ui.Context) {
 			})
 			space(c, 10)
 			ui.Row(c).FillWidth().Height(32).Shrink(0).Gap(12).AlignItems(ui.Center).Children(func() {
-				ui.TextInputBase(c.Key("partner-id"), &a.RemotePartnerID).Width(170).MinWidth(50).Shrink(1).Height(32).PaddingX(10).Radius(4).
-					Background(colWhite).Border(1, colLine).Label("伙伴的设备ID").Placeholder("请输入设备ID").FontSize(13).TextColor(colTxt).
-					OnChange(func() { a.assistStatus, a.partnerPassword = "", "" }).OnSubmit(a.submitAssist)
-				valid := !a.outboundBlocked() && assistID(a.RemotePartnerID) != ""
-				bg := ui.RGB(191, 191, 191)
-				if valid {
-					bg = colBlueD
-				}
-				ui.ButtonBase(c.Key("connect")).Width(124).MinWidth(64).Shrink(1).Height(32).Radius(4).Background(bg).Center().Label("连接").Disabled(!valid).OnClick(a.submitAssist).Children(func() {
-					ui.Text(c, "连接").FontSize(13).TextColor(colWhite).PassThrough()
-				})
-			})
-			space(c, 10)
-			ui.TextInputBase(c.Key("partner-device-password"), &a.partnerPassword).FillWidth().Height(32).PaddingX(10).Radius(4).Background(colWhite).Border(1, colLine).Label("对方设备密码").Placeholder("留空请求对方同意，或输入临时／永久设备密码").FontSize(12).TextColor(colTxt).Password().OnSubmit(a.submitAssist)
-			if d := &a.Account.Desktop; d.Outgoing != "" {
-				ui.Text(c, d.Outgoing).FontSize(12).TextColor(colTxt2).FillWidth()
-				if d.OnCancel != nil {
-					accountButton(c.Key("cancel-id-session"), "取消或关闭连接", d.OnCancel, false)
-				}
-			}
-			space(c, 16)
-			settingsDivider(c)
-			space(c, 12)
-			ui.Row(c).Height(26).FillWidth().Shrink(0).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "最近连接").FontSize(13).TextColor(colTxt)
-				ui.Spacer(c)
-				ui.ButtonBase(c.Key("clear-recent")).Size(80, 26).Center().Label("清除记录").Disabled(len(a.AssistRecent) == 0).OnClick(func() { a.AssistRecent = nil }).Children(func() {
-					ui.Row(c).Gap(4).AlignItems(ui.Center).PassThrough().Children(func() {
-						chromeIcon(c, assistTrash, 15, colTxt)
-						ui.Text(c, "清除记录").FontSize(12).TextColor(colTxt).PassThrough()
-					})
-				})
-			})
-			space(c, 6)
-			if len(a.AssistRecent) == 0 {
-				ui.Text(c, "暂无记录").FontSize(12).TextColor(colTxt3)
-			}
-			for i, recent := range a.AssistRecent {
-				ui.Row(c.Key(i)).Width(132).Height(28).Radius(4).Border(1, colLine).AlignItems(ui.Center).Children(func() {
-					ui.ButtonBase(c.Key("choose")).Grow(1).Height(27).PaddingX(8).Label("使用设备ID " + recent).OnClick(func() { a.RemotePartnerID = recent; a.assistStatus, a.partnerPassword = "", "" }).Children(func() {
-						ui.Row(c).AlignItems(ui.Center).Gap(6).PassThrough().Children(func() {
-							chromeIcon(c, assistStar, 15, colTxt3)
-							ui.Text(c, recent).FontSize(12).TextColor(colTxt).PassThrough()
-						})
-					})
-					iconButton(c.Key("forget"), "删除记录 "+recent, iconClose, 28, 27, 12, false, func() { a.AssistRecent = append(a.AssistRecent[:i], a.AssistRecent[i+1:]...) })
-				})
-			}
-		})
-	})
-}
