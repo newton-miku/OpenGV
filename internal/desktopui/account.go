@@ -155,13 +155,13 @@ func (a *App) accountPage(c *ui.Context) {
 			case p.Username == "" && p.resetMode:
 				p.resetForm(c.Key("account-reset"))
 			case p.Username == "":
-				ui.Row(c.Key("account-header")).FillWidth().Height(72).Shrink(0).Radius(6).
-					Gradient(colHero1, colHero2, 115).Padding(16, 20).AlignItems(ui.Center).Gap(14).Children(func() {
-					ui.Box(c).Size(40, 40).Radius(20).Background(ui.RGBA(255, 255, 255, 0.18)).Center().Children(func() {
-						chromeIcon(c, iconAccount, 22, colWhite)
+				ui.Row(c.Key("account-header")).FillWidth().Height(80).Shrink(0).Radius(6).
+					Gradient(colHero1, colHero2, 115).Padding(20, 24).AlignItems(ui.Center).Gap(16).Children(func() {
+					ui.Box(c).Size(48, 48).Radius(24).Background(ui.RGBA(255, 255, 255, 0.18)).Center().Children(func() {
+						chromeIcon(c, iconAccount, 26, colWhite)
 					})
-					ui.Column(c).Gap(2).Children(func() {
-						ui.Text(c, "登录 OpenGV").FontSize(15).Bold().TextColor(colWhite)
+					ui.Column(c).Gap(4).Children(func() {
+						ui.Text(c, "登录 OpenGV").FontSize(16).Bold().TextColor(colWhite)
 						ui.Text(c, "登录账户以使用设备 ID 远控").FontSize(11).TextColor(ui.RGBA(255, 255, 255, 0.72))
 					})
 				})
@@ -193,13 +193,13 @@ func (a *App) accountPage(c *ui.Context) {
 				ui.Text(c, "注册请使用 QQ、163、Gmail、Outlook 等常见邮箱作为账号，密码 8–128 位，只能使用英文字母、数字和英文符号（不能含空格），且至少包含两种字符类型。账户由管理员开通或自助创建，仅用于同步设备列表，不会开启桌面共享。").FontSize(12).TextColor(colTxt2).FillWidth()
 				p.profileSharing(c.Key("device-profile"))
 			default:
-				ui.Row(c.Key("account-logged-header")).FillWidth().MinHeight(72).Shrink(0).Radius(6).
-					Gradient(colHero1, colHero2, 115).Padding(14, 20).AlignItems(ui.Center).Gap(14).Children(func() {
-					ui.Box(c).Size(40, 40).Radius(20).Background(ui.RGBA(255, 255, 255, 0.18)).Center().Children(func() {
-						chromeIcon(c, iconAccount, 22, colWhite)
+				ui.Row(c.Key("account-logged-header")).FillWidth().MinHeight(80).Shrink(0).Radius(6).
+					Gradient(colHero1, colHero2, 115).Padding(16, 24).AlignItems(ui.Center).Gap(16).Children(func() {
+					ui.Box(c).Size(48, 48).Radius(24).Background(ui.RGBA(255, 255, 255, 0.18)).Center().Children(func() {
+						chromeIcon(c, iconAccount, 26, colWhite)
 					})
-					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-						ui.Text(c, p.Username).FontSize(14).Bold().TextColor(colWhite).SingleLine()
+					ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+						ui.Text(c, p.Username).FontSize(15).Bold().TextColor(colWhite).SingleLine()
 						ui.Text(c, "已登录").FontSize(11).TextColor(ui.RGBA(255, 255, 255, 0.72))
 					})
 					var refresh, logout func()
@@ -211,7 +211,7 @@ func (a *App) accountPage(c *ui.Context) {
 				})
 				p.profileSharing(c.Key("device-profile"))
 				p.desktopSettings(c.Key("account-desktop"))
-				ui.Text(c, "此账户的设备").FontSize(14).Bold().TextColor(colTxt)
+				ui.Text(c, "此账户的设备").FontSize(15).Bold().TextColor(colTxt)
 				for _, d := range p.Devices {
 					p.deviceRow(c.Key(d.ID), d, a.outboundBlocked())
 				}
@@ -269,7 +269,7 @@ func (p *AccountPage) deviceRow(c *ui.Context, d AccountDevice, outboundBlocked 
 }
 
 func accountInput(c *ui.Context, value *string, label string, password bool, submit func()) {
-	field := ui.TextInputBase(c, value).FillWidth().Height(34).PaddingX(10).Radius(4).Background(colField).
+	field := ui.TextInputBase(c, value).FillWidth().Height(38).PaddingX(10).Radius(4).Background(colField).
 		Border(1, colLine).Label(label).Placeholder(label).TextColor(colTxt).FontSize(13).OnSubmit(submit)
 	if password {
 		field.Password()
@@ -284,6 +284,6 @@ func accountButton(c *ui.Context, label string, run func(), primary bool) {
 		button, bg, text = ui.PrimaryButton, colBlueD, colWhite
 	}
 	// Keep the existing account palette and compact box; MyGo supplies the label and interaction.
-	button(c, label).Height(32).MinWidth(60).Padding(0, 12).Radius(4).BorderWidth(0).
+	button(c, label).Height(36).MinWidth(60).Padding(0, 12).Radius(4).BorderWidth(0).
 		Background(bg).TextColor(text).FontSize(12).Label(label).Disabled(run == nil).OnClick(run)
 }
