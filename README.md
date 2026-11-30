@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="internal/desktopui/icons.go" width="0" alt="" />
+  <img src="cmd/opengv/opengv-preview.png" width="96" height="96" alt="OpenGV logo" />
   <h1>OpenGV</h1>
   <p>A remote assistance tool for Windows desktops with a browser viewer — no install required on the viewer side.</p>
   <p>

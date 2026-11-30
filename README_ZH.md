@@ -1,4 +1,5 @@
 <div align="center">
+  <img src="cmd/opengv/opengv-preview.png" width="96" height="96" alt="OpenGV 标志" />
   <h1>OpenGV</h1>
   <p>一款面向 Windows 桌面的远程协助工具，协助者只需浏览器——无需安装任何客户端。</p>
   <p>
