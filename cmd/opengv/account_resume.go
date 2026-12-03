@@ -58,6 +58,7 @@ func (c *accountController) stopRestore() {
 }
 
 func (c *accountController) useAccount(token string, expires time.Time, snapshot account.Snapshot, restored bool) {
+	c.guestDisplay.stop()
 	c.token, c.deviceID, c.expiresAt = token, snapshot.DeviceID, expires
 	c.profile.setTarget(&profileTarget{ctx: c.ctx, token: token, expires: expires})
 	c.showSnapshot(snapshot)
@@ -76,7 +77,7 @@ func (c *accountController) restoreAccount() {
 		return
 	}
 	if c.vault == nil {
-		c.resumeGuest()
+		c.showGuestIdentity()
 		return
 	}
 	ctx, cancel := context.WithCancel(c.ctx)
@@ -99,7 +100,7 @@ func (c *accountController) restoreAccount() {
 				} else if !errors.Is(err, os.ErrNotExist) {
 					c.page.Message = "读取已保存的登录失败，请重新登录。"
 				}
-				c.resumeGuest()
+				c.showGuestIdentity()
 			})
 			return
 		}
@@ -118,7 +119,7 @@ func (c *accountController) restoreAccount() {
 						snapshot.Username != record.Username || snapshot.DeviceID != record.DeviceID {
 						_ = c.forgetAccount()
 						c.page.Message = account.ErrSession.Error()
-						c.resumeGuest()
+						c.showGuestIdentity()
 						return
 					}
 					c.page.Message = ""

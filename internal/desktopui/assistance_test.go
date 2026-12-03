@@ -138,26 +138,32 @@ func TestSubmitAssistRoutesOnlyIndependentDeviceID(t *testing.T) {
 	var target, password string
 	var calls int
 	a.Account.Desktop.OnConnectID = func(id, pw string) { target, password = id, pw; calls++ }
-	a.RemotePartnerID, a.partnerPassword = "204 958 173", "same-account password must not be used"
+	var host partnerTestHost
+	a.OpenAssistancePartner = host.open
+	a.pasteAssistance(partnerShare("204 958 173", "ABCD1234"))
 	a.submitAssist()
-	if calls != 0 || !strings.Contains(a.assistStatus, "我的设备") || a.partnerPassword != "" {
-		t.Fatalf("same-account ID used assistance: calls=%d status=%q", calls, a.assistStatus)
+	if calls != 0 || host.opens != 0 || !strings.Contains(a.assistStatus, "我的设备") || a.partnerPaste.code != "" {
+		t.Fatalf("same-account ID used assistance: calls=%d opens=%d status=%q", calls, host.opens, a.assistStatus)
 	}
-	a.RemotePartnerID, a.partnerPassword = "999999999", "temporary fixture password"
+	a.pasteAssistance(partnerShare("999 999 999", "ABCD1234"))
 	a.submitAssist()
-	if target != "999999999" || password != "temporary fixture password" || calls != 1 || a.partnerPassword != "" {
-		t.Fatal("independent ID did not forward its password once and clear the input")
+	if calls != 0 || host.opens != 1 || host.form.password != "ABCD1234" || a.partnerPaste.code != "" {
+		t.Fatal("opening the independent device form must move, not submit, its pasted code")
 	}
-	a.RemotePartnerID, a.partnerPassword = "116307182", "must clear"
+	clickQuality(t, host.view, "使用密码连接")
+	if target != "999999999" || password != "ABCD1234" || calls != 1 || a.partnerForm != nil || host.form.password != "" {
+		t.Fatal("explicit independent ID submission did not forward its password once and clear it")
+	}
+	a.pasteAssistance(partnerShare("116307182", "EFGH5678"))
 	a.submitAssist()
-	if calls != 1 || a.assistStatus == "" || a.partnerPassword != "" {
-		t.Fatal("self ID was dialed or left a credential in the input")
+	if calls != 1 || host.opens != 1 || !strings.Contains(a.assistStatus, "本机") || a.partnerPaste.code != "" {
+		t.Fatal("self ID was opened, dialed or left a credential in the input")
 	}
 	a.Account.SetDirectory("", nil)
-	a.RemotePartnerID, a.partnerPassword = "204958173", "must clear"
+	a.pasteAssistance(partnerShare("204958173", "EFGH5678"))
 	a.submitAssist()
-	if calls != 1 || !strings.Contains(a.assistStatus, "请先登录") || a.partnerPassword != "" {
-		t.Fatal("logged-out ID dial did not explain the login requirement and clear the password")
+	if calls != 1 || host.opens != 1 || !strings.Contains(a.assistStatus, "请先登录") || a.partnerPaste.code != "" {
+		t.Fatal("logged-out dial did not explain the login requirement and discard the password")
 	}
 }
 
@@ -170,7 +176,7 @@ func TestAssistancePanelShowsOneRoutableDeviceID(t *testing.T) {
 		t.Helper()
 		w := ui.NewTester(a.View, 920, 780)
 		if !w.HasText(want) || w.HasText("本机局域网地址："+addr) || w.HasText(addr) || w.HasText(code) || w.HasText("987 654 321") || w.HasText(absent) {
-			t.Fatal("home did not show exclusively the current routable ID or its unassigned state")
+			t.Fatal("home did not show only the expected ID or the correct no-record message")
 		}
 	}
 	check("暂未分配", formatAssistID(guestID))
@@ -181,7 +187,7 @@ func TestAssistancePanelShowsOneRoutableDeviceID(t *testing.T) {
 	check(formatAssistID(devID), formatAssistID(guestID))
 	a.Account.Desktop.Guest = GuestDesktopControls{OnSet: func(bool) {}}
 	a.Account.SetDirectory("", nil)
-	check("暂未分配", formatAssistID(devID))
+	check("本机暂无号码记录", formatAssistID(devID))
 }
 
 func TestLocalAssistanceConsentAndStop(t *testing.T) {

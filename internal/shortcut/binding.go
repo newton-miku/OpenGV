@@ -32,18 +32,18 @@ func (a Action) Label() string {
 }
 
 type Bindings struct {
-	Fullscreen   string `json:"fullscreen"`
-	NextDisplay  string `json:"next_display"`
-	ControlBar   string `json:"control_bar"`
-	Disconnect   string `json:"disconnect"`
+	Fullscreen  string `json:"fullscreen"`
+	NextDisplay string `json:"next_display"`
+	ControlBar  string `json:"control_bar"`
+	Disconnect  string `json:"disconnect"`
 }
 
 func Defaults() Bindings {
 	return Bindings{
-		Fullscreen:   "Ctrl+Alt+F",
-		NextDisplay:  "Ctrl+Alt+Right",
-		ControlBar:   "Ctrl+Shift+M",
-		Disconnect:   "Ctrl+Q",
+		Fullscreen:  "Ctrl+Alt+F",
+		NextDisplay: "Ctrl+Alt+Right",
+		ControlBar:  "Ctrl+Shift+M",
+		Disconnect:  "Ctrl+Q",
 	}
 }
 
@@ -104,156 +104,142 @@ func (b Bindings) Validate() error {
 // Keys are MyGo constants that work consistently across Windows, macOS, and Linux.
 var supportedKeys = map[string]ui.Key{
 	// Function keys (F1–F12 work on all platforms)
-	"F":          ui.KeyF,
-	"F1":         ui.KeyF1,
-	"F2":         ui.KeyF2,
-	"F3":         ui.KeyF3,
-	"F4":         ui.KeyF4,
-	"F5":         ui.KeyF5,
-	"F6":         ui.KeyF6,
-	"F7":         ui.KeyF7,
-	"F8":         ui.KeyF8,
-	"F9":         ui.KeyF9,
-	"F10":        ui.KeyF10,
-	"F11":        ui.KeyF11,
-	"F12":        ui.KeyF12,
+	"F":   ui.KeyF,
+	"F1":  ui.KeyF1,
+	"F2":  ui.KeyF2,
+	"F3":  ui.KeyF3,
+	"F4":  ui.KeyF4,
+	"F5":  ui.KeyF5,
+	"F6":  ui.KeyF6,
+	"F7":  ui.KeyF7,
+	"F8":  ui.KeyF8,
+	"F9":  ui.KeyF9,
+	"F10": ui.KeyF10,
+	"F11": ui.KeyF11,
+	"F12": ui.KeyF12,
 	// Letters (A–Z)
-	"A":  ui.KeyA,
-	"B":  ui.KeyB,
-	"C":  ui.KeyC,
-	"D":  ui.KeyD,
-	"E":  ui.KeyE,
-	"G":  ui.KeyG,
-	"H":  ui.KeyH,
-	"I":  ui.KeyI,
-	"J":  ui.KeyJ,
-	"K":  ui.KeyK,
-	"L":  ui.KeyL,
-	"M":  ui.KeyM,
-	"N":  ui.KeyN,
-	"O":  ui.KeyO,
-	"P":  ui.KeyP,
-	"Q":  ui.KeyQ,
-	"R":  ui.KeyR,
-	"S":  ui.KeyS,
-	"T":  ui.KeyT,
-	"U":  ui.KeyU,
-	"V":  ui.KeyV,
-	"W":  ui.KeyW,
-	"X":  ui.KeyX,
-	"Y":  ui.KeyY,
-	"Z":  ui.KeyZ,
+	"A": ui.KeyA,
+	"B": ui.KeyB,
+	"C": ui.KeyC,
+	"D": ui.KeyD,
+	"E": ui.KeyE,
+	"G": ui.KeyG,
+	"H": ui.KeyH,
+	"I": ui.KeyI,
+	"J": ui.KeyJ,
+	"K": ui.KeyK,
+	"L": ui.KeyL,
+	"M": ui.KeyM,
+	"N": ui.KeyN,
+	"O": ui.KeyO,
+	"P": ui.KeyP,
+	"Q": ui.KeyQ,
+	"R": ui.KeyR,
+	"S": ui.KeyS,
+	"T": ui.KeyT,
+	"U": ui.KeyU,
+	"V": ui.KeyV,
+	"W": ui.KeyW,
+	"X": ui.KeyX,
+	"Y": ui.KeyY,
+	"Z": ui.KeyZ,
 	// Numbers (0–9)
-	"0":  ui.Key0,
-	"1":  ui.Key1,
-	"2":  ui.Key2,
-	"3":  ui.Key3,
-	"4":  ui.Key4,
-	"5":  ui.Key5,
-	"6":  ui.Key6,
-	"7":  ui.Key7,
-	"8":  ui.Key8,
-	"9":  ui.Key9,
+	"0": ui.Key0,
+	"1": ui.Key1,
+	"2": ui.Key2,
+	"3": ui.Key3,
+	"4": ui.Key4,
+	"5": ui.Key5,
+	"6": ui.Key6,
+	"7": ui.Key7,
+	"8": ui.Key8,
+	"9": ui.Key9,
 	// Navigation keys
-	"Left":       ui.KeyLeft,
-	"Right":      ui.KeyRight,
-	"Up":         ui.KeyUp,
-	"Down":       ui.KeyDown,
-	"Home":       ui.KeyHome,
-	"End":        ui.KeyEnd,
-	"PageUp":     ui.KeyPageUp,
-	"PageDown":   ui.KeyPageDown,
+	"Left":     ui.KeyLeft,
+	"Right":    ui.KeyRight,
+	"Up":       ui.KeyUp,
+	"Down":     ui.KeyDown,
+	"Home":     ui.KeyHome,
+	"End":      ui.KeyEnd,
+	"PageUp":   ui.KeyPageUp,
+	"PageDown": ui.KeyPageDown,
 	// Control keys
-	"Enter":      ui.KeyEnter,
-	"Escape":     ui.KeyEscape,
-	"Tab":        ui.KeyTab,
-	"Space":      ui.KeySpace,
-	"Delete":     ui.KeyDelete,
-	"Backspace":  ui.KeyBackspace,
-	"Insert":     ui.KeyInsert,
+	"Enter":     ui.KeyEnter,
+	"Escape":    ui.KeyEscape,
+	"Tab":       ui.KeyTab,
+	"Space":     ui.KeySpace,
+	"Delete":    ui.KeyDelete,
+	"Backspace": ui.KeyBackspace,
+	"Insert":    ui.KeyInsert,
 	// Symbols
-	"Minus":      ui.KeyMinus,
-	"Equal":      ui.KeyEqual,
-	"Comma":      ui.KeyComma,
-	"Period":     ui.KeyPeriod,
-	"Slash":      ui.KeySlash,
-	"Semicolon":  ui.KeySemicolon,
-	"Quote":      ui.KeyQuote,
+	"Minus":        ui.KeyMinus,
+	"Equal":        ui.KeyEqual,
+	"Comma":        ui.KeyComma,
+	"Period":       ui.KeyPeriod,
+	"Slash":        ui.KeySlash,
+	"Semicolon":    ui.KeySemicolon,
+	"Quote":        ui.KeyQuote,
 	"BracketLeft":  ui.KeyBracketLeft,
 	"BracketRight": ui.KeyBracketRight,
-	"Backslash":  ui.KeyBackslash,
-	"Backquote":  ui.KeyBackquote,
+	"Backslash":    ui.KeyBackslash,
+	"Backquote":    ui.KeyBackquote,
+}
+
+// parse accepts the same text in settings, stored preferences and event dispatch.
+// Return the modifier mask, not a token list: their spelling order is immaterial.
+func parse(raw string) (ui.Modifiers, string, error) {
+	var mods ui.Modifiers
+	for {
+		part, rest, more := strings.Cut(raw, "+")
+		part = strings.TrimSpace(part)
+		if !more {
+			if _, ok := supportedKeys[part]; !ok {
+				return 0, "", fmt.Errorf("不支持的按键：%q", part)
+			}
+			return mods, part, nil
+		}
+		var bit ui.Modifiers
+		switch part {
+		case "Ctrl":
+			bit = ui.Ctrl
+		case "Alt":
+			bit = ui.Alt
+		case "Shift":
+			bit = ui.Shift
+		default:
+			return 0, "", fmt.Errorf("无效的修饰键：%q", part)
+		}
+		if mods&bit != 0 {
+			return 0, "", fmt.Errorf("修饰键 %s 重复", part)
+		}
+		mods |= bit
+		raw = rest
+	}
 }
 
 func Canonical(raw string) (string, error) {
-	parts := strings.Split(strings.TrimSpace(raw), "+")
-	if len(parts) == 0 {
-		return "", fmt.Errorf("快捷键格式错误")
+	mods, key, err := parse(raw)
+	if err != nil {
+		return "", err
 	}
-	
-	var mods []string
-	var key string
-	
-	for i, p := range parts {
-		p = strings.TrimSpace(p)
-		switch p {
-		case "Ctrl":
-			mods = append(mods, "Ctrl")
-		case "Alt":
-			mods = append(mods, "Alt")
-		case "Shift":
-			mods = append(mods, "Shift")
-		default:
-			if i != len(parts)-1 {
-				return "", fmt.Errorf("无效的快捷键组件: %s", p)
-			}
-			key = p
-		}
+	prefix := ""
+	if mods&ui.Ctrl != 0 {
+		prefix += "Ctrl+"
 	}
-	
-	if key == "" {
-		return "", fmt.Errorf("快捷键必须包含键")
+	if mods&ui.Alt != 0 {
+		prefix += "Alt+"
 	}
-	
-	// Validate that the key is supported
-	if _, ok := supportedKeys[key]; !ok {
-		return "", fmt.Errorf("不支持的按键: %s (支持: F/F1-F12/A-Z/0-9/Left/Right/Up/Down/Home/End/PageUp/PageDown/Enter/Escape/Tab/Space/Delete/Backspace/Insert/Minus/Equal/Comma/Period/Slash/Semicolon/Quote)", key)
+	if mods&ui.Shift != 0 {
+		prefix += "Shift+"
 	}
-	
-	result := strings.Join(mods, "+")
-	if result != "" {
-		result += "+"
-	}
-	result += key
-	return result, nil
+	return prefix + key, nil
 }
 
-// ParseToMyGo converts a canonical shortcut string to MyGo ui.Modifiers and ui.Key.
-// This is the cross-platform bridge between user-facing shortcut strings and MyGo's keyboard API.
-func ParseToMyGo(canonical string) (ui.Modifiers, ui.Key, error) {
-	parts := strings.Split(canonical, "+")
-	var mods ui.Modifiers
-	
-	for i := 0; i < len(parts)-1; i++ {
-		switch parts[i] {
-		case "Ctrl":
-			mods |= ui.Ctrl
-		case "Alt":
-			mods |= ui.Alt
-		case "Shift":
-			mods |= ui.Shift
-		}
+// ParseToMyGo translates a configured chord into MyGo’s exact shortcut match.
+func ParseToMyGo(raw string) (ui.Modifiers, ui.Key, error) {
+	mods, name, err := parse(raw)
+	if err != nil {
+		return 0, 0, err
 	}
-	
-	if len(parts) == 0 {
-		return 0, 0, fmt.Errorf("快捷键为空")
-	}
-	
-	keyStr := parts[len(parts)-1]
-	key, ok := supportedKeys[keyStr]
-	if !ok {
-		return 0, 0, fmt.Errorf("不支持的按键: %s", keyStr)
-	}
-	
-	return mods, key, nil
+	return mods, supportedKeys[name], nil
 }

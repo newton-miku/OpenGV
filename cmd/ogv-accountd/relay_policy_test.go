@@ -62,8 +62,8 @@ func TestRelayBandwidthServiceTemplateParity(t *testing.T) {
 		return strings.ReplaceAll(string(b), "\r\n", "\n")
 	}
 	const envLine = "EnvironmentFile=-/etc/opengv/turn-bandwidth.env\n"
-	turn := readTemplate("ogv-turn.service")
-	broker := readTemplate("opengv-accountd.service")
+	turn := readTemplate("ogv-turn.service.example")
+	broker := readTemplate("opengv-accountd.service.example")
 	if !strings.Contains(turn, envLine) || !strings.Contains(broker, envLine) || !strings.Contains(turn, "ExecStart=/usr/bin/turnserver -c /etc/ogv-turn/turnserver.conf $"+turnBandwidthEnv+"\n") {
 		t.Fatal("service templates no longer use one optional limit or standalone argument expansion")
 	}

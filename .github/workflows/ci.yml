@@ -29,6 +29,15 @@ jobs:
           $env:CXX = "g++"
           go build ./cmd/opengv/ ./cmd/benchmark-encode/
         shell: powershell
+      - name: go test (desktop UI and keyboard preferences)
+        run: |
+          $env:CGO_ENABLED = "1"
+          $env:CC = "gcc"
+          $env:CXX = "g++"
+          go test ./internal/desktopui/ ./internal/shortcut/ ./internal/mediapref/
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test ./cmd/opengv/ -run "^(TestGuestDisplayBrokerLifecycle|TestGuestDisplayRecovery|TestCanceledGuestDisplayLookupRejectsQueuedResults|TestReuseGuestDeviceKeyRetriesStorageFailure|TestKeyboardPreferencesMainAndSession|TestPartnerWindowNativeFactory.*)$"
+        shell: powershell
       - name: go test (non-CGO packages)
         run: |
           $env:CGO_ENABLED = "0"

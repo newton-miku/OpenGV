@@ -147,8 +147,11 @@ func TestDeviceProfileLifecycleLoopback(t *testing.T) {
 			if err := db.AddUser(user, pw); err != nil {
 				t.Fatal(err)
 			}
-			var reports, challenges atomic.Int32
+			var reports, challenges, leases atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == "/v1/desktop/guest-receiver" {
+					leases.Add(1)
+				}
 				switch r.URL.Path {
 				case "/v1/device/profile":
 					reports.Add(1)
@@ -188,7 +191,17 @@ func TestDeviceProfileLifecycleLoopback(t *testing.T) {
 			d := &accountDesktopController{ctx: ctx, app: app, api: api, update: post, ice: desktopICE{LoopbackOnly: true}, profile: s}
 			install := account.NewSecret()
 			c := &accountController{ctx: ctx, api: api, page: p, update: post, installation: func() (string, error) { return install, nil }, deviceName: "Synthetic inventory PC", desktop: d, profile: s}
-			defer func() { stop(); c.pausePoll(); d.workers.Wait(); s.workers.Wait() }()
+			key := reuseGuestDeviceKey(account.NewViewKey)
+			c.guestDisplay = newGuestDisplayIdentity(ctx, p, c.publish, key, srv.URL, api.ReserveGuestDeviceID)
+			d.guestKey, d.guestDisplay = key, c.guestDisplay
+			defer func() {
+				stop()
+				c.pausePoll()
+				c.authWorkers.Wait()
+				d.workers.Wait()
+				c.guestDisplay.workers.Wait()
+				s.workers.Wait()
+			}()
 			c.bind()
 			d.bind()
 			w := ui.NewTester(app.View, 920, 680)
@@ -216,6 +229,7 @@ func TestDeviceProfileLifecycleLoopback(t *testing.T) {
 			if !w.HasText(button) || samples.Load() != 0 || reports.Load() != 0 || challenges.Load() != 0 {
 				t.Fatal("registration queried inventory")
 			}
+			firstGuestID := g.DeviceID
 			oldGuest := p.Profile.OnShare
 			click(button)
 			until("guest share status", func() bool { return !p.Profile.Busy })
@@ -256,7 +270,19 @@ func TestDeviceProfileLifecycleLoopback(t *testing.T) {
 				t.Fatal("account refresh disturbed after report")
 			}
 			c.logout()
-			until("re-enter guest", func() bool { return p.Username == "" && !p.Busy && g.Enabled && !g.Busy && g.DeviceID != "" })
+			until("signed out with receiving off", func() bool {
+				return p.Username == "" && !p.Busy && !p.Desktop.Applying && d.receiver == nil && c.guestDisplay.cancel == nil
+			})
+			if g.Enabled || g.Busy || leases.Load() != 1 || app.CurrentDeviceID() != "" || app.DisplayDeviceID() != firstGuestID || s.target != nil || w.HasText(button) {
+				t.Fatal("logout must retain only the public label, not a receiver lease or an inventory target")
+			}
+			activeAccount()
+			d.setGuestReceiving(true) // only an explicit opt-in rebinds profile sharing
+			until("guest reopened by user", func() bool { return g.Enabled && !g.Busy && g.DeviceID != "" })
+			if g.DeviceID != firstGuestID || leases.Load() != 2 || !w.HasText(button) {
+				t.Fatal("explicit guest reopening did not rebind the same local identity")
+			}
+			oldGuest()
 			activeAccount()
 			s.workers.Wait()
 			d.setGuestReceiving(false)

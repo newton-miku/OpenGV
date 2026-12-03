@@ -93,10 +93,21 @@ func bindingKey(installID string) string {
 // GetOrAllocateDeviceID returns the persisted number for this installation or
 // allocates and persists a new unused one.
 func (gdb *GuestDeviceBinding) GetOrAllocateDeviceID(installID string) (string, error) {
+	return gdb.getOrAllocateDeviceID(installID, rand.Reader, nil)
+}
+
+var errDeviceIDCollision = errors.New("device number already bound to an account")
+
+// reserved checks the other directory under the caller's server lock. An
+// ambiguous old binding is reported, never silently replaced or rewritten.
+func (gdb *GuestDeviceBinding) getOrAllocateDeviceID(installID string, random io.Reader, reserved func(string) bool) (string, error) {
 	key := bindingKey(installID)
 	gdb.mu.Lock()
 	defer gdb.mu.Unlock()
 	if id, ok := gdb.byInstall[key]; ok {
+		if reserved != nil && reserved(id) {
+			return "", errDeviceIDCollision
+		}
 		return id, nil
 	}
 	// Never publish a binding file that the startup reader would reject.
@@ -104,7 +115,9 @@ func (gdb *GuestDeviceBinding) GetOrAllocateDeviceID(installID string) (string, 
 	if len(gdb.byInstall) >= maxDeviceBindings {
 		return "", errors.New("device binding capacity reached")
 	}
-	id, err := gdb.nextIDLocked()
+	id, err := unusedDeviceID(random, func(id string) bool {
+		return gdb.hasDeviceIDLocked(id) || (reserved != nil && reserved(id))
+	})
 	if err != nil {
 		return "", err
 	}
@@ -116,19 +129,30 @@ func (gdb *GuestDeviceBinding) GetOrAllocateDeviceID(installID string) (string, 
 	return id, nil
 }
 
-func (gdb *GuestDeviceBinding) nextIDLocked() (string, error) {
-	used := make(map[string]bool, len(gdb.byInstall))
-	for _, id := range gdb.byInstall {
-		used[id] = true
+func (gdb *GuestDeviceBinding) hasDeviceID(id string) bool {
+	gdb.mu.RLock()
+	defer gdb.mu.RUnlock()
+	return gdb.hasDeviceIDLocked(id)
+}
+
+func (gdb *GuestDeviceBinding) hasDeviceIDLocked(id string) bool {
+	for _, bound := range gdb.byInstall {
+		if bound == id {
+			return true
+		}
 	}
+	return false
+}
+
+func unusedDeviceID(random io.Reader, inUse func(string) bool) (string, error) {
 	for range 256 {
 		var raw [4]byte
-		if _, err := rand.Read(raw[:]); err != nil {
+		if _, err := io.ReadFull(random, raw[:]); err != nil {
 			return "", err
 		}
 		n := uint64(binary.BigEndian.Uint32(raw[:])) % 900000000
 		id := strconv.FormatUint(n+100000000, 10)
-		if !used[id] {
+		if !inUse(id) {
 			return id, nil
 		}
 	}

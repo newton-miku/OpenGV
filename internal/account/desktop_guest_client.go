@@ -2,8 +2,27 @@ package account
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 )
+
+// ReserveGuestDeviceID obtains the public address of this installation without
+// opening or changing a receiving lease. It never sends an account token.
+func (c *Client) ReserveGuestDeviceID(ctx context.Context, key *ViewKey) (string, error) {
+	public := key.Public()
+	if !validViewPublicKey(public) {
+		return "", ErrDesktopConflict
+	}
+	var body json.RawMessage
+	if err := c.call(ctx, http.MethodPost, guestIdentityPath, "", guestReceiverRequest{IDKey: public}, &body); err != nil {
+		return "", err
+	}
+	var id string
+	if !decodeRiskFields(body, map[string]any{"deviceId": &id}) || !validDeviceID(id) {
+		return "", ErrService
+	}
+	return id, nil
+}
 
 // OpenGuestDesktopReceiver allocates a temporary receive-only address on a
 // broker that enables guest desktop. It carries no account credentials: the

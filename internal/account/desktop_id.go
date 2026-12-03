@@ -56,28 +56,7 @@ func (s *Server) createIDInvite(w http.ResponseWriter, r *http.Request) {
 		}
 		u := s.data.Users[a.device.username]
 		self := u.Devices[a.device.installation]
-		var targetKey tokenHash
-		var idKey string
-		for name, user := range s.data.Users {
-			for install, d := range user.Devices {
-				if d.ID != p.DeviceID {
-					continue
-				}
-				if b, ok := s.byDevice[enrollment{name, install}]; ok {
-					if peer, live := s.sessions[b]; live && now.Before(peer.expires) &&
-						peer.desktopMode.receiving() && peer.desktopIDKey != "" && now.Before(peer.desktopUntil) {
-						targetKey, idKey = b, peer.desktopIDKey
-					}
-				}
-			}
-		}
-		if targetKey == (tokenHash{}) && s.lock != nil && s.guests != nil {
-			if b, ok := s.guests.byID[p.DeviceID]; ok {
-				if g := s.guests.byToken[b]; g != nil && g.active(now) {
-					targetKey, idKey = b, g.idKey
-				}
-			}
-		}
+		targetKey, idKey := s.deviceIDReceiverLocked(p.DeviceID, now)
 		if targetKey == (tokenHash{}) {
 			return viewStatus(http.StatusNotFound)
 		}

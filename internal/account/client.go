@@ -163,7 +163,7 @@ func (c *Client) callBounded(ctx context.Context, method, path, token string, in
 		}
 		body = bytes.NewReader(b)
 	}
-	publicGuestRegistration := method == http.MethodPost && path == guestReceiverPath && token == ""
+	publicGuestRegistration := method == http.MethodPost && (path == guestReceiverPath || path == guestIdentityPath) && token == ""
 	if !publicPath(path) && !publicGuestRegistration && !ValidSecret(token) {
 		return ErrSession
 	}

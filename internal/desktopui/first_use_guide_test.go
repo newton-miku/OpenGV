@@ -103,6 +103,8 @@ func TestFirstUseGuideResumeSkipReplayAndConnect(t *testing.T) {
 		t.Fatalf("partner field lost input: %+v", field)
 	}
 	a.Account.Configured, a.Account.Username = true, "fixture"
+	var host partnerTestHost
+	a.OpenAssistancePartner = host.open
 	connects := 0
 	a.Account.Desktop.OnConnectID = func(id, pw string) {
 		if id != a.RemotePartnerID || pw != "" {
@@ -112,8 +114,12 @@ func TestFirstUseGuideResumeSkipReplayAndConnect(t *testing.T) {
 	}
 	w.Frame()
 	clickQuality(t, w, "连接")
+	if connects != 0 || host.opens != 1 || len(*writes) != 0 {
+		t.Fatal("home connect did not open only the confirmation window before touching the guide")
+	}
+	clickQuality(t, host.view, "等待对方同意")
 	if connects != 1 || len(*writes) != 0 {
-		t.Fatal("explicit connect did not work before touching the guide")
+		t.Fatal("explicit child-window submit did not work before touching the guide")
 	}
 	clickQuality(t, w, "跳过教学")
 	if w.HasText("跳过教学") || !w.HasText("远控伙伴设备") || !slices.Equal(*writes, []firstUseProgress{{1, true, true}}) {

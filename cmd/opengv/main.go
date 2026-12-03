@@ -77,6 +77,7 @@ func main() {
 	assistDevLoopback := flag.Bool("assist-dev-loopback", false, "将主动开启的协助接收端限制在本机回环测试")
 	webInviteConfig := registerWebInviteConfig(flag.CommandLine)
 	accountDevHTTP := flag.Bool("account-dev-http", false, "仅允许编译时配置的本机回环账户服务器使用 HTTP")
+	lookupGuestID := registerGuestIDLookup(flag.CommandLine)
 	liveAddr := flag.String("connect-session", "", "打开独立 OpenGV 会话（密码通过标准输入传入）")
 	accountChild := flag.Bool(desktopChildFlag, false, "内部：从父进程的私有管道打开账户会话")
 	punch := flag.Bool("desktop-punch", false, "尝试用 P2P 打洞替换公网桌面传输（默认关闭，失败留在 ICE）")
@@ -246,6 +247,7 @@ func main() {
 			return
 		}
 		a.Window = desktopui.WindowControls{Minimize: w.Minimize, Close: w.Close}
+		attachPartnerWindow(w, a)
 		if demoMode {
 			invalidateDemo = w.Invalidate
 		}
@@ -272,7 +274,7 @@ func main() {
 			var label atomic.Value
 			label.Store("")
 			finished := attachAssistance(ctx, w, a, *assistDevLoopback, func() string { return label.Load().(string) })
-			accountDone := attachAccount(ctx, w, a, *accountDevHTTP, ice, iceErr, func() { label.Store(a.CurrentDeviceID()) })
+			accountDone := attachAccount(ctx, w, a, *accountDevHTTP, *lookupGuestID, ice, iceErr, func() { label.Store(a.CurrentDeviceID()) })
 			announcementsDone := attachAnnouncements(ctx, w, &a.Inbox, *accountDevHTTP)
 			joinInvite := func() {}
 			if !preview {

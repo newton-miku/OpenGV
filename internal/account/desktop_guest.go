@@ -103,21 +103,9 @@ func (s *Server) registerGuestReceiver(now time.Time, peer, idKey string, subjec
 			s.dropGuestReceiver(key)
 		}
 	}
-	for key, bucket := range g.peers {
-		if now.Sub(bucket.seen) > 2*time.Minute {
-			delete(g.peers, key)
-		}
-	}
-	if len(g.byToken) >= maxGuestReceivers ||
-		!allowLoginBucket(g.peers, peer, now, rate.Every(10*time.Second), 4) || !g.global.AllowN(now, 1) {
-		return viewStatus(http.StatusTooManyRequests)
-	}
-	id, err := s.guestDeviceBindings.GetOrAllocateDeviceID(idKey)
-	if err != nil {
-		return viewStatus(http.StatusInternalServerError)
-	}
-	if s.risk.denied(now, riskSubject{device: id, peer: subjectPeer}, requirePeer) {
-		return viewStatus(http.StatusForbidden)
+	id, status := s.bindGuestDeviceID(now, peer, idKey, subjectPeer, requirePeer, len(g.byToken))
+	if status != http.StatusOK {
+		return viewStatus(status)
 	}
 	var token string
 	var key tokenHash

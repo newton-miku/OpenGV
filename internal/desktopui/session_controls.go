@@ -9,10 +9,7 @@ import (
 	"opengv/internal/shortcut"
 )
 
-const (
-	sessionControlWidth = 280
-	sessionControlMods  = ui.Ctrl | ui.Alt
-)
+const sessionControlWidth = 280
 
 var sessionControlTheme = func() *ui.Theme {
 	t := ui.LightTheme()
@@ -81,6 +78,7 @@ func (s *Session) controlCenterButton(c *ui.Context) {
 }
 
 func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
+	bindings := s.Shortcuts.OrDefaults()
 	m.MaxWidth(sessionControlWidth)
 	m.Submenu(s.screenLabel(), func(sub *ui.Menu) {
 		if len(s.Displays) < 2 || s.OnSelectDisplay == nil || s.Ended {
@@ -95,7 +93,7 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
 		}
 	}).ID("current-display").Icon(menuDisplay)
 
-	next := m.Item("切换下一个屏幕").Icon(menuSwitch).Trailing("Ctrl+Alt+→").
+	next := m.Item("切换下一个屏幕").Icon(menuSwitch).Trailing(bindings.NextDisplay).
 		Disabled(s.OnSwitchDisplay == nil || s.Ended || s.DisplayBusy)
 	if s.DisplayBusy {
 		next.Tooltip("正在等待新显示屏的首帧")
@@ -176,7 +174,7 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
 	if s.IsFullscreen != nil && s.IsFullscreen() {
 		full = "退出全屏"
 	}
-	if m.Item(full).ID("fullscreen").Icon(menuFull).Shortcut(sessionControlMods, ui.KeyF).
+	if m.Item(full).ID("fullscreen").Icon(menuFull).Trailing(bindings.Fullscreen).
 		Disabled(s.OnFullscreen == nil).Chosen() && s.OnFullscreen != nil {
 		s.OnFullscreen()
 	}
@@ -184,7 +182,7 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
 	if s.ViewOnly {
 		exit = "退出观看"
 	}
-	if m.Item(exit).ID("exit-session").Icon(menuExit).Danger().Disabled(s.OnDisconnect == nil).Chosen() && s.OnDisconnect != nil {
+	if m.Item(exit).ID("exit-session").Icon(menuExit).Trailing(bindings.Disconnect).Danger().Disabled(s.OnDisconnect == nil).Chosen() && s.OnDisconnect != nil {
 		s.OnDisconnect()
 	}
 }
@@ -193,31 +191,37 @@ func (s *Session) openConnectionInfo() {
 	s.menuOpen, s.open = false, true
 }
 
-func (s *Session) controlShortcuts(c *ui.Context) {
-	if s.OnFullscreen != nil && c.Shortcut(sessionControlMods, ui.KeyF) && !c.ShortcutRepeated() {
-		s.menuOpen, s.open = false, false
-		s.ResetInput()
-		s.OnFullscreen()
-	}
-	if s.OnSwitchDisplay != nil && !s.Ended && !s.DisplayBusy && c.Shortcut(sessionControlMods, ui.KeyRight) && !c.ShortcutRepeated() {
-		s.menuOpen, s.open = false, false
-		s.ResetInput()
-		s.OnSwitchDisplay()
-	}
-	// Ctrl+Shift+M toggles the control bar itself, so it stays the recovery
-	// path while the bar — and with it the control center — is hidden.
-	if c.Shortcut(ui.Ctrl|ui.Shift, ui.KeyM) && !c.ShortcutRepeated() {
-		s.menuOpen, s.open = false, false
-		s.ResetInput()
-		s.ToggleControlBar()
-	}
-	// Dispatch disconnect based on Shortcuts configuration
-	if s.OnDisconnect != nil && !c.ShortcutRepeated() {
-		mods, key, err := shortcut.ParseToMyGo(s.Shortcuts.Disconnect)
-		if err == nil && c.Shortcut(mods, key) {
-			s.menuOpen, s.open = false, false
-			s.ResetInput()
-			s.OnDisconnect()
+type sessionChord struct {
+	mods ui.Modifiers
+	key  ui.Key
+}
+
+// Return exactly the shortcuts registered this frame. The input capture must
+// pair releases only with presses this window claimed, not disabled actions.
+func (s *Session) controlShortcuts(c *ui.Context) (active [shortcut.ActionCount]sessionChord) {
+	bindings := s.Shortcuts.OrDefaults()
+	dispatch := func(action shortcut.Action, run func()) {
+		if run == nil {
+			return
 		}
+		mods, key, err := shortcut.ParseToMyGo(bindings.Get(action))
+		if err != nil {
+			return
+		}
+		active[action] = sessionChord{mods, key}
+		if !c.Shortcut(mods, key) || c.ShortcutRepeated() {
+			return
+		}
+		s.menuOpen, s.open = false, false
+		s.ResetInput()
+		run()
 	}
+	dispatch(shortcut.Fullscreen, s.OnFullscreen)
+	if !s.Ended && !s.DisplayBusy {
+		dispatch(shortcut.NextDisplay, s.OnSwitchDisplay)
+	}
+	// Also register the recovery shortcut when its control bar is hidden.
+	dispatch(shortcut.ControlBar, s.ToggleControlBar)
+	dispatch(shortcut.Disconnect, s.OnDisconnect)
+	return active
 }

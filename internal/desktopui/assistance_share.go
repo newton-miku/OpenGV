@@ -47,11 +47,15 @@ func parseAssistanceShare(raw string) (id, code string, ok bool) {
 }
 
 func (a *App) pasteAssistance(text string) {
+	a.DismissAssistancePartner() // Never reuse a secret from an earlier clipboard or window.
 	id, code, ok := parseAssistanceShare(text)
 	if !ok {
 		a.assistStatus = "未识别到设备 ID。请粘贴完整的 OpenGV 协助信息，或手动输入 9 位设备 ID。"
 		return
 	}
-	a.RemotePartnerID, a.partnerPassword = id, code
+	a.RemotePartnerID = id
+	if code != "" {
+		a.partnerPaste = pastedPartnerCode{partnerBinding: a.partnerBinding(), code: code}
+	}
 	a.assistStatus = "已填写伙伴设备，请核对后点击「连接」。"
 }

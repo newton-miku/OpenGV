@@ -37,6 +37,7 @@ type accountDesktopController struct {
 	identityChanged func() // UI-thread guest ID transitions
 	profile         *deviceProfileShare
 	guestKey        func() (*account.ViewKey, error)
+	guestDisplay    *guestDisplayIdentity
 	ice             desktopICE
 	options         nat.ProbeOptions
 	devHTTP         bool
@@ -98,6 +99,7 @@ func (d *accountDesktopController) post(f func()) {
 }
 
 func (d *accountDesktopController) signIn(token, id string) {
+	d.guestDisplay.stop()
 	d.setGuestReceiving(false)
 	d.login = desktopLogin{token: token, deviceID: id}
 	v := &d.app.Account.Desktop
@@ -162,6 +164,7 @@ func (d *accountDesktopController) setGuestReceiving(enable bool) {
 	}
 	mode := account.DesktopOff
 	if enable {
+		d.guestDisplay.stop()
 		mode = account.DesktopAsk
 	}
 	d.replaceReceiver(desktopui.AccountReceiveOff, mode, enable)
@@ -212,6 +215,9 @@ func (d *accountDesktopController) replaceReceiver(want desktopui.AccountReceive
 			v.Mode, v.Applying, v.Status = desktopui.AccountReceiveOff, false, d.readyNotice()
 			*g = desktopui.GuestDesktopControls{OnSet: g.OnSet, OnRotateTemporary: g.OnRotateTemporary, OnSetPassword: g.OnSetPassword}
 			d.guestStore = nil
+			if guestChange {
+				d.guestDisplay.retryIfUnknown()
+			}
 			if d.identityChanged != nil {
 				d.identityChanged()
 			}
@@ -286,12 +292,19 @@ func (d *accountDesktopController) replaceReceiver(want desktopui.AccountReceive
 		if !guest && login.token != "" {
 			r.view = d.view
 		}
+		var rememberedID string
 		err := r.run(ctx, func(state desktopReceiverState, ready chan struct{}) {
 			d.post(func() {
 				if d.receiver != op || ctx.Err() != nil {
 					return
 				}
 				if guest {
+					if r.idKey != nil && state.guestID != rememberedID && desktopDeviceID(state.guestID) {
+						// An explicitly opened lease also supplies a label on legacy brokers.
+						rememberedID = state.guestID
+						v.GuestDisplayID = state.guestID
+						d.guestDisplay.persist(r.idKey.Public(), state.guestID)
+					}
 					d.profile.setTarget(state.guestProfile)
 					g.Busy, g.DeviceID, g.Temporary, g.Status = false, state.guestID, state.temporary, state.notice
 					d.refreshGuestPasswords()
