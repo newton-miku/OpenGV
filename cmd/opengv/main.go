@@ -17,6 +17,7 @@ import (
 
 	"opengv/internal/desktopui"
 	"opengv/internal/proto"
+	"opengv/internal/wake"
 )
 
 //go:embed desktop_preview_clean.png
@@ -253,6 +254,9 @@ func main() {
 			a.Nav = desktopui.NavAssistance
 		}
 		if !preview {
+			a.OnWakeDevice = func(ip, mac string) error {
+				return withOutboundRole(func() error { return wake.Send(ip, mac) })
+			}
 			attachFirstUse(a) // before this launch can create account/inbox state
 		}
 	}

@@ -128,6 +128,12 @@ func (a *App) deviceToolsBlockReason() string {
 // Account devices must never fall through to address-based LAN actions.
 func (a *App) availableDeviceTool(id deviceToolID) (deviceTool, string) {
 	it := a.deviceTool(id)
+	if id == toolWake {
+		// An offline device cannot accept a session, but its NIC may still wake it.
+		run, why := a.wakeAction()
+		it.run = run
+		return it, why
+	}
 	reason := a.deviceToolsBlockReason()
 	if target := a.selectedAccountID; target != "" && id == toolWatch && a.Account.Desktop.OnWatch != nil {
 		label, action, why := a.accountWatchAction(target)

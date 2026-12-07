@@ -167,6 +167,8 @@ type App struct {
 	OnFilesWithPassword func(addr, password string)
 	OnTool              func(addr, tool string) error
 	OnAccountTool       func(id, tool string) error
+	OnWakeDevice        func(ip, mac string) error
+	wakeRequest         *wakeRequest
 
 	OnFilesUpLocal   func()
 	OnFilesUpRemote  func()
@@ -222,6 +224,7 @@ func (a *App) setNav(n int) {
 	a.deviceMenuOpen = false
 	a.deviceInfoOpen = false
 	a.openStatus = detailSessionKey{}
+	a.wakeRequest = nil
 	a.closeMoreTools()
 	a.mainMenuOpen = false
 	if a.OnNav != nil {
@@ -364,6 +367,7 @@ func (a *App) View(c *ui.Context) {
 	a.sessionSwitcher(c.Key("session-switcher"))
 	a.deviceInformationDialog(c.Key("device-information-dialog"))
 	a.moreToolsDialog(c.Key("device-tools-dialog"))
+	a.deviceWakeDialog(c.Key("device-wake-dialog"))
 	a.assistanceConsent(c.Key("assistance-consent"))
 }
 
@@ -783,7 +787,11 @@ func (a *App) deviceDetailPage(c *ui.Context) {
 	}
 	if reason := a.deviceToolsBlockReason(); reason != "" {
 		space(c, 8)
-		ui.Text(c.Key("device-tools-reason"), "工具不可用："+reason).FillWidth().MinWidth(0).FontSize(12).TextColor(colTxt2)
+		note := "工具不可用：" + reason
+		if run, _ := a.wakeAction(); run != nil && accountSelected && !account.Online {
+			note = "设备离线：远控工具不可用，可在「更多功能」尝试局域网唤醒。"
+		}
+		ui.Text(c.Key("device-tools-reason"), note).FillWidth().MinWidth(0).FontSize(12).TextColor(colTxt2)
 	} else if accountSelected {
 		space(c, 8)
 		_, _, why := a.accountWatchAction(account.ID)
