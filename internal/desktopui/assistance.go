@@ -180,8 +180,9 @@ func (a *App) submitAssist() {
 	if a.Account.Busy || a.Account.Desktop.OnCancel != nil {
 		return
 	}
-	// Show partner mode dialog to choose between asking for consent or entering code
-	a.showPartnerModeDialog()
+	password := a.partnerPassword
+	a.partnerPassword, a.assistStatus = "", ""
+	a.Account.Desktop.OnConnectID(id, password)
 }
 
 func (a *App) assistPartnerCard(c *ui.Context) {
@@ -205,3 +206,54 @@ func (a *App) assistPartnerCard(c *ui.Context) {
 			})
 			space(c, 10)
 			ui.Row(c).FillWidth().Height(32).Shrink(0).Gap(12).AlignItems(ui.Center).Children(func() {
+				ui.TextInputBase(c.Key("partner-id"), &a.RemotePartnerID).Width(170).MinWidth(50).Shrink(1).Height(32).PaddingX(10).Radius(4).
+					Background(colWhite).Border(1, colLine).Label("伙伴的设备ID").Placeholder("请输入设备ID").FontSize(13).TextColor(colTxt).
+					OnChange(func() { a.assistStatus, a.partnerPassword = "", "" }).OnSubmit(a.submitAssist)
+				valid := !a.outboundBlocked() && assistID(a.RemotePartnerID) != ""
+				bg := ui.RGB(191, 191, 191)
+				if valid {
+					bg = colBlueD
+				}
+				ui.ButtonBase(c.Key("connect")).Width(124).MinWidth(64).Shrink(1).Height(32).Radius(4).Background(bg).Center().Label("连接").Disabled(!valid).OnClick(a.submitAssist).Children(func() {
+					ui.Text(c, "连接").FontSize(13).TextColor(colWhite).PassThrough()
+				})
+			})
+			space(c, 10)
+			ui.TextInputBase(c.Key("partner-device-password"), &a.partnerPassword).FillWidth().Height(32).PaddingX(10).Radius(4).Background(colWhite).Border(1, colLine).Label("对方设备密码").Placeholder("留空请求对方同意，或输入临时／永久设备密码").FontSize(12).TextColor(colTxt).Password().OnSubmit(a.submitAssist)
+			if d := &a.Account.Desktop; d.Outgoing != "" {
+				ui.Text(c, d.Outgoing).FontSize(12).TextColor(colTxt2).FillWidth()
+				if d.OnCancel != nil {
+					accountButton(c.Key("cancel-id-session"), "取消或关闭连接", d.OnCancel, false)
+				}
+			}
+			space(c, 16)
+			settingsDivider(c)
+			space(c, 12)
+			ui.Row(c).Height(26).FillWidth().Shrink(0).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "最近连接").FontSize(13).TextColor(colTxt)
+				ui.Spacer(c)
+				ui.ButtonBase(c.Key("clear-recent")).Size(80, 26).Center().Label("清除记录").Disabled(len(a.AssistRecent) == 0).OnClick(func() { a.AssistRecent = nil }).Children(func() {
+					ui.Row(c).Gap(4).AlignItems(ui.Center).PassThrough().Children(func() {
+						chromeIcon(c, assistTrash, 15, colTxt)
+						ui.Text(c, "清除记录").FontSize(12).TextColor(colTxt).PassThrough()
+					})
+				})
+			})
+			space(c, 6)
+			if len(a.AssistRecent) == 0 {
+				ui.Text(c, "暂无记录").FontSize(12).TextColor(colTxt3)
+			}
+			for i, recent := range a.AssistRecent {
+				ui.Row(c.Key(i)).Width(132).Height(28).Radius(4).Border(1, colLine).AlignItems(ui.Center).Children(func() {
+					ui.ButtonBase(c.Key("choose")).Grow(1).Height(27).PaddingX(8).Label("使用设备ID " + recent).OnClick(func() { a.RemotePartnerID = recent; a.assistStatus, a.partnerPassword = "", "" }).Children(func() {
+						ui.Row(c).AlignItems(ui.Center).Gap(6).PassThrough().Children(func() {
+							chromeIcon(c, assistStar, 15, colTxt3)
+							ui.Text(c, recent).FontSize(12).TextColor(colTxt).PassThrough()
+						})
+					})
+					iconButton(c.Key("forget"), "删除记录 "+recent, iconClose, 28, 27, 12, false, func() { a.AssistRecent = append(a.AssistRecent[:i], a.AssistRecent[i+1:]...) })
+				})
+			}
+		})
+	})
+}
