@@ -54,9 +54,14 @@ type livePresenter struct {
 	// toolControl is sendTool: tool payloads travel with the blob prefix on both
 	// transports, unlike the interaction switches above.
 	toolControl func(typ uint32, data []byte) error
-	// term and ports belong to the optional tool windows; nil until one opens.
+	// term, ports and files belong to the optional tool windows; nil until one
+	// opens.
 	term  *terminalState
 	ports *portMapHub
+	files *fileWindow
+	// autoTool is the tool requested by --tool. setToolControl consumes it once
+	// the control channel exists, so a reconnect never reopens a closed window.
+	autoTool string
 	// clipOff mirrors the panel switch; the clipboard poller owns the wire side.
 	clipOff              atomic.Bool
 	submitted, coalesced uint64

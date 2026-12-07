@@ -41,6 +41,13 @@ func TestValidDesktopMessageAcceptsRemoteControls(t *testing.T) {
 	if !validDesktopMessage(false, proto.CtrlSASResult, make([]byte, 4)) {
 		t.Fatal("host secure attention result rejected")
 	}
+	// The file service rides the desktop control channel in both directions.
+	if !validDesktopMessage(true, proto.CtrlSvcData, desktopTextBlob("bytes")) {
+		t.Fatal("controller file service fragment rejected")
+	}
+	if !validDesktopMessage(false, proto.CtrlSvcData, desktopTextBlob("bytes")) {
+		t.Fatal("host file service fragment rejected")
+	}
 }
 
 func TestValidDesktopMessageRejectsMalformedRemoteControls(t *testing.T) {
@@ -57,6 +64,8 @@ func TestValidDesktopMessageRejectsMalformedRemoteControls(t *testing.T) {
 		{"secure attention result with a long payload", false, proto.CtrlSASResult, make([]byte, 8)},
 		{"unknown input type", true, proto.CtrlInputEvent, desktopInputFrame(77)},
 		{"unknown control", true, 250, nil},
+		{"file service fragment with a lying length", false, proto.CtrlSvcData, []byte{9, 0, 0, 0, 'x'}},
+		{"file service fragment past the chunk limit", true, proto.CtrlSvcData, make([]byte, 4+desktopToolChunk+1)},
 	} {
 		if validDesktopMessage(tt.fromController, tt.typ, tt.body) {
 			t.Fatalf("%s was accepted", tt.name)

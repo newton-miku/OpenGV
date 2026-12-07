@@ -311,7 +311,7 @@ func (l *liveLink) readControl() error {
 		case proto.CtrlClipImage:
 			_, err = proto.ReadBlob(l.ctrl, 8<<20)
 		case proto.CtrlTerminalData, proto.CtrlTerminalClose, proto.CtrlPortMapData,
-			proto.CtrlPortMapClose, proto.CtrlPortMapResult:
+			proto.CtrlPortMapClose, proto.CtrlPortMapResult, proto.CtrlSvcData:
 			var b []byte
 			b, err = proto.ReadBlob(l.ctrl, toolChunkBytes)
 			if err == nil {

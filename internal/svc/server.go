@@ -50,9 +50,15 @@ type Server struct {
 	Log      *logx.Logger
 	// Allow optionally checks whether new auxiliary sessions are enabled.
 	Allow func() bool
+	// Trusted 表示调用方已完成鉴权（例如寄生在已认证的桌面会话控制通道上）：
+	// 服务端跳过准入握手，不校验密码，首帧即请求。
+	Trusted bool
 }
 
 func (s *Server) admissionOpen() bool {
+	if s.Trusted {
+		return true
+	}
 	return s.Password != "" && (s.Allow == nil || s.Allow())
 }
 
@@ -83,9 +89,6 @@ func (s *Server) handle(c net.Conn) { s.serve(c, false) }
 
 func (s *Server) serve(c net.Conn, magicConsumed bool) {
 	defer c.Close()
-	if !s.admissionOpen() || c.SetDeadline(time.Now().Add(10*time.Second)) != nil {
-		return
-	}
 	var wmu sync.Mutex
 	send := func(typ, chanID uint32, p []byte) error {
 		wmu.Lock()
@@ -99,6 +102,14 @@ func (s *Server) serve(c net.Conn, magicConsumed bool) {
 	readFirst := ReadFrame
 	if magicConsumed {
 		readFirst = ReadFrameAfterMagic
+	}
+	if s.Trusted {
+		// 上层控制通道已完成鉴权：没有准入握手，首帧就是请求。
+		s.requests(c, send, fail, readFirst)
+		return
+	}
+	if !s.admissionOpen() || c.SetDeadline(time.Now().Add(10*time.Second)) != nil {
+		return
 	}
 	h, p, err := readFirst(c)
 	if err != nil || h.Type != TypeAuth {
@@ -114,15 +125,27 @@ func (s *Server) serve(c net.Conn, magicConsumed bool) {
 		return
 	}
 	s.Log.Printf("Svc client authenticated: %s", c.RemoteAddr())
+	s.requests(c, send, fail, ReadFrame)
+}
 
+// requests 处理已鉴权连接上的服务请求。first 用于读首帧：控制端口复用场景下
+// 首个 4 字节 magic 已被上层读取。
+func (s *Server) requests(c net.Conn, send func(uint32, uint32, []byte) error, fail func(int32, string), first func(io.Reader) (Hdr, []byte, error)) {
+	read := first
 	for {
-		h, p, err := ReadFrame(c)
+		h, p, err := read(c)
 		if err != nil {
 			return
 		}
+		read = ReadFrame
 		switch h.Type {
 		case TypeListReq:
-			entries, err := listDir(string(p))
+			dir, err := ResolvePath(string(p))
+			if err != nil {
+				fail(ErrBadReq, err.Error())
+				continue
+			}
+			entries, err := listDir(dir)
 			if err != nil {
 				fail(ErrNotFound, err.Error())
 				continue
@@ -133,12 +156,22 @@ func (s *Server) serve(c net.Conn, magicConsumed bool) {
 			s.Log.Printf("Svc list %s -> %d entries", string(p), len(entries))
 
 		case TypeGetReq:
-			if err := s.get(c, send, h.Chan, string(p), 0); err != nil {
+			name, err := ResolvePath(string(p))
+			if err != nil {
+				fail(ErrBadReq, err.Error())
+				continue
+			}
+			if err := s.get(c, send, h.Chan, name, 0); err != nil {
 				fail(ErrIO, err.Error())
 			}
 
 		case TypePutReq:
-			n, err := s.put(c, send, h.Chan, string(p), 0)
+			name, err := ResolvePath(string(p))
+			if err != nil {
+				fail(ErrBadReq, err.Error())
+				continue
+			}
+			n, err := s.put(c, send, h.Chan, name, 0)
 			if err != nil {
 				fail(ErrIO, err.Error())
 				continue
@@ -146,9 +179,14 @@ func (s *Server) serve(c net.Conn, magicConsumed bool) {
 			s.Log.Printf("Svc put %s <- %d bytes", string(p), n)
 
 		case TypeGetReq2:
-			name, off, ok := splitReq2(p)
+			raw, off, ok := splitReq2(p)
 			if !ok {
 				fail(ErrBadReq, "bad get2 payload")
+				continue
+			}
+			name, err := ResolvePath(raw)
+			if err != nil {
+				fail(ErrBadReq, err.Error())
 				continue
 			}
 			if err := s.get(c, send, h.Chan, name, off); err != nil {
@@ -156,9 +194,14 @@ func (s *Server) serve(c net.Conn, magicConsumed bool) {
 			}
 
 		case TypePutReq2:
-			name, off, ok := splitReq2(p)
+			raw, off, ok := splitReq2(p)
 			if !ok {
 				fail(ErrBadReq, "bad put2 payload")
+				continue
+			}
+			name, err := ResolvePath(raw)
+			if err != nil {
+				fail(ErrBadReq, err.Error())
 				continue
 			}
 			n, err := s.put(c, send, h.Chan, name, off)
@@ -169,9 +212,13 @@ func (s *Server) serve(c net.Conn, magicConsumed bool) {
 			s.Log.Printf("Svc put %s <- %d bytes (resume at %d)", name, n, off)
 
 		case TypeMkdirReq:
-			name := string(p)
-			if strings.TrimSpace(name) == "" {
+			if strings.TrimSpace(string(p)) == "" {
 				fail(ErrBadReq, "empty path")
+				continue
+			}
+			name, err := ResolvePath(string(p))
+			if err != nil {
+				fail(ErrBadReq, err.Error())
 				continue
 			}
 			if err := os.MkdirAll(name, 0o755); err != nil {
@@ -182,8 +229,16 @@ func (s *Server) serve(c net.Conn, magicConsumed bool) {
 			s.simpleResp(send, h.Chan, true, "mkdir "+name)
 
 		case TypeDelReq:
-			name := string(p)
-			if strings.TrimSpace(name) == "" || len(filepath.VolumeName(name)) >= len(name) {
+			if strings.TrimSpace(string(p)) == "" {
+				fail(ErrBadReq, "bad path")
+				continue
+			}
+			name, err := ResolvePath(string(p))
+			if err != nil {
+				fail(ErrBadReq, err.Error())
+				continue
+			}
+			if len(filepath.VolumeName(name)) >= len(name) {
 				fail(ErrBadReq, "bad path")
 				continue
 			}
@@ -195,9 +250,19 @@ func (s *Server) serve(c net.Conn, magicConsumed bool) {
 			s.simpleResp(send, h.Chan, true, "deleted "+name)
 
 		case TypeRenameReq:
-			from, to, ok := splitPair(p)
+			rawFrom, rawTo, ok := splitPair(p)
 			if !ok {
 				fail(ErrBadReq, "bad rename payload")
+				continue
+			}
+			from, err := ResolvePath(rawFrom)
+			if err != nil {
+				fail(ErrBadReq, err.Error())
+				continue
+			}
+			to, err := ResolvePath(rawTo)
+			if err != nil {
+				fail(ErrBadReq, err.Error())
 				continue
 			}
 			if err := os.Rename(from, to); err != nil {
@@ -209,7 +274,12 @@ func (s *Server) serve(c net.Conn, magicConsumed bool) {
 
 		case TypeStatReq:
 			resp := make([]byte, 17)
-			if st, err := os.Stat(string(p)); err == nil {
+			name, rerr := ResolvePath(string(p))
+			if rerr != nil {
+				fail(ErrBadReq, rerr.Error())
+				continue
+			}
+			if st, err := os.Stat(name); err == nil {
 				resp[0] = 1
 				binary.LittleEndian.PutUint64(resp[1:], uint64(st.Size()))
 				binary.LittleEndian.PutUint64(resp[9:], uint64(st.ModTime().Unix()))

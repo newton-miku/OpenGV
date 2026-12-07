@@ -160,7 +160,7 @@ func TestMediaSettingsLocalDisplayActions(t *testing.T) {
 	if !w.HasText(displayIdleHint) || a.DisplayCheck != "" {
 		t.Fatal("mounting the page invented a display result")
 	}
-	a.OnTool = func(string) { t.Fatal("a local diagnostic dispatched a device tool") }
+	a.OnTool = func(string, string) error { t.Fatal("a local diagnostic dispatched a device tool"); return nil }
 	a.OnMediaPreferences = func(bool, bool) error { t.Fatal("a local diagnostic saved preferences"); return nil }
 	a.OnCheckDisplays = func() { check++; a.DisplayCheck = result }
 	w.Frame()

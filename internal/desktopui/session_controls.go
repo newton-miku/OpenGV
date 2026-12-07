@@ -161,6 +161,9 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
 		if sub.Item("端口映射").Disabled(s.OnOpenPortMap == nil).Chosen() && s.OnOpenPortMap != nil {
 			s.OnOpenPortMap()
 		}
+		if sub.Item("文件传输").Disabled(s.OnOpenFiles == nil).Chosen() && s.OnOpenFiles != nil {
+			s.OnOpenFiles()
+		}
 	}).Icon(menuTools)
 	m.Submenu("更多", func(sub *ui.Menu) {
 		if sub.Item("复制连接信息").Disabled(s.Conn.Transport == "").Chosen() && s.Conn.Transport != "" {

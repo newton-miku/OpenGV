@@ -1,6 +1,7 @@
 package desktopui
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -164,7 +165,8 @@ type App struct {
 	OnNav               func(nav int)
 	OnFiles             func(addr string)
 	OnFilesWithPassword func(addr, password string)
-	OnTool              func(name string)
+	OnTool              func(addr, tool string) error
+	OnAccountTool       func(id, tool string) error
 
 	OnFilesUpLocal   func()
 	OnFilesUpRemote  func()
@@ -785,7 +787,7 @@ func (a *App) deviceDetailPage(c *ui.Context) {
 	} else if accountSelected {
 		space(c, 8)
 		_, _, why := a.accountWatchAction(account.ID)
-		note := "文件传输、终端和端口映射尚未接入公网设备。"
+		note := "文件传输、终端和端口映射会直接打开对应工具窗口。"
 		if why != "" {
 			note = "观看模式：" + why + "。" + note
 		}
@@ -1061,15 +1063,73 @@ func (a *App) watchDevice() {
 	a.ConnectStatus = "已在独立窗口发起观看：" + addr
 }
 
-func (a *App) openTool(name string) {
+// openTool enters the selected device's desktop and asks it to open tool. The
+// target resolution mirrors watchDevice: a LAN device uses its discovered
+// address, an account device starts its own child with the tool attached.
+func (a *App) openTool(tool string) {
 	if a.blockOutboundAction() {
 		return
 	}
-	if a.OnTool != nil {
-		a.OnTool(name)
+	label := deviceToolLabel(tool)
+	if a.Nav == navDevice {
+		if id := a.selectedAccountID; id != "" {
+			a.openAccountTool(id, tool, label)
+			return
+		}
+		if _, ok := a.deviceAt(a.selected.Addr); !ok {
+			a.ConnectStatus = "局域网暂未发现此设备，可在下方手动连接"
+			return
+		}
+		a.setConnectAddress(a.selected.Addr)
+	}
+	addr := strings.TrimSpace(a.Addr)
+	if addr == "" {
+		a.ConnectStatus = "请先输入对方地址"
 		return
 	}
-	a.ConnectStatus = name + "尚未接入 OpenGV"
+	if a.hasControlSession(addr) {
+		// The tool lives in the open window's control bar; a second child would
+		// only duplicate the session.
+		a.showSession(addr)
+		if a.ConnectStatus == "" {
+			a.ConnectStatus = SessionToolHint
+		}
+		return
+	}
+	if a.OnTool == nil {
+		a.ConnectStatus = label + "尚未接入 OpenGV"
+		return
+	}
+	err := a.OnTool(addr, tool)
+	if errors.Is(err, ErrSessionActive) {
+		a.ConnectStatus = SessionToolHint
+		return
+	}
+	if err != nil {
+		a.ConnectStatus = "打开" + label + "失败：" + err.Error()
+		return
+	}
+	a.ConnectStatus = "已进入桌面并打开" + label
+}
+
+// openAccountTool starts an account device's desktop with tool attached. That
+// child process belongs to the account controller, not the LAN registry.
+func (a *App) openAccountTool(id, tool, label string) {
+	if a.OnAccountTool == nil {
+		a.ConnectStatus = label + "尚未接入 OpenGV"
+		return
+	}
+	err := a.OnAccountTool(id, tool)
+	if errors.Is(err, ErrSessionActive) {
+		// The account session window already exists and owns the tool windows.
+		a.ConnectStatus = SessionToolHint
+		return
+	}
+	if err != nil {
+		a.ConnectStatus = "打开" + label + "失败：" + err.Error()
+		return
+	}
+	a.ConnectStatus = "已进入桌面并打开" + label
 }
 
 func (a *App) connect() {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"opengv/internal/proto"
+	"opengv/internal/svc"
 )
 
 const (
@@ -80,6 +81,11 @@ func (s *session) toolControl(typ uint32, body []byte) (handled bool, err error)
 		}
 		s.closePortMap(binary.LittleEndian.Uint32(body))
 		return true, nil
+	case proto.CtrlSvcData:
+		if len(body) == 0 || len(body) > toolChunk {
+			return true, errors.New("文件传输分片长度无效")
+		}
+		return true, s.writeSvcData(body)
 	}
 	return false, nil
 }
@@ -275,7 +281,11 @@ func (s *session) closePortMap(ch uint32) {
 
 // closeTools releases every tool worker when the session ends.
 func (s *session) closeTools() {
+	s.toolMu.Lock()
+	s.toolsClosed = true
+	s.toolMu.Unlock()
 	s.closeTerminal()
+	s.closeSvcBridge()
 	s.toolMu.Lock()
 	ports := make([]*portSession, 0, len(s.ports))
 	for ch, p := range s.ports {
@@ -287,6 +297,230 @@ func (s *session) closeTools() {
 		_ = p.conn.Close()
 	}
 }
+
+// svcBridge 把服务通道（文件传输）寄宿在已认证的控制通道上：控制器发来的
+// CtrlSvcData 分片先入队，再由专用 goroutine 按序写进管道；svc.Server 从管道读
+// 请求，应答由适配器写回控制通道。
+//
+// 入队而不是直接写管道：控制通道的读循环一旦阻塞在管道上，一个大目录响应就能
+// 让键鼠和剪贴板一起停摆。队列满时宁可让这次传输失败，也不拖住会话。
+type svcBridge struct {
+	pr   *io.PipeReader
+	pw   *io.PipeWriter
+	conn *svcBridgeConn
+
+	frames   chan []byte
+	done     chan struct{}
+	finished chan struct{}
+
+	mu     sync.Mutex
+	queued int
+	closed bool
+	once   sync.Once
+	wg     sync.WaitGroup
+}
+
+const (
+	// svcBridgeQueueFrames / svcBridgeQueueBytes 给文件传输分片队列封顶。
+	svcBridgeQueueFrames = 64
+	svcBridgeQueueBytes  = 512 << 10
+)
+
+var (
+	// errSvcClosed 说明文件传输通道已随会话结束关闭。
+	errSvcClosed = errors.New("文件传输通道已关闭")
+	// errSvcQueueFull 说明文件传输分片积压超限，该通道已被丢弃。
+	errSvcQueueFull = errors.New("文件传输积压超限")
+)
+
+func (b *svcBridge) close() {
+	b.once.Do(func() {
+		b.mu.Lock()
+		b.closed = true
+		b.mu.Unlock()
+		close(b.done)
+		_ = b.pw.CloseWithError(errSvcClosed)
+		_ = b.pr.CloseWithError(errSvcClosed)
+	})
+}
+
+func (b *svcBridge) rollback(n int) {
+	b.mu.Lock()
+	b.queued -= n
+	b.mu.Unlock()
+}
+
+// push 把一帧分片放进队列，永不阻塞：队列满或通道已关都立即返回错误。
+func (b *svcBridge) push(f []byte) error {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return errSvcClosed
+	}
+	if b.queued+len(f) > svcBridgeQueueBytes {
+		b.mu.Unlock()
+		return errSvcQueueFull
+	}
+	b.queued += len(f)
+	b.mu.Unlock()
+	// 调用方的缓冲区在返回后会被复用，入队必须留副本。
+	cp := make([]byte, len(f))
+	copy(cp, f)
+	select {
+	case b.frames <- cp:
+		return nil
+	case <-b.done:
+		b.rollback(len(f))
+		return errSvcClosed
+	default:
+		b.rollback(len(f))
+		return errSvcQueueFull
+	}
+}
+
+// pump 按序把队列里的分片写进管道；写失败说明服务端已退出，直接收摊。
+func (b *svcBridge) pump() {
+	for {
+		select {
+		case <-b.done:
+			return
+		case f := <-b.frames:
+			if _, err := b.pw.Write(f); err != nil {
+				b.close()
+				return
+			}
+			b.rollback(len(f))
+		}
+	}
+}
+
+// writeSvcData 把一帧文件传输分片入队；首次调用时惰性建立通道。
+func (s *session) writeSvcData(b []byte) error {
+	s.toolMu.Lock()
+	if s.toolsClosed {
+		s.toolMu.Unlock()
+		return errSvcClosed
+	}
+	bridge := s.svc
+	if bridge == nil {
+		bridge = s.openSvcBridgeLocked()
+	}
+	s.toolMu.Unlock()
+	if err := bridge.push(b); err != nil {
+		// 队列溢出或通道已关闭：丢弃这次文件传输，桌面会话照常继续。
+		s.toolMu.Lock()
+		if s.svc == bridge {
+			s.svc = nil
+		}
+		s.toolMu.Unlock()
+		bridge.close()
+		log.Printf("文件传输通道已丢弃：%v", err)
+		return err
+	}
+	return nil
+}
+
+// openSvcBridgeLocked 建立惰性通道；调用方需持有 toolMu。
+func (s *session) openSvcBridgeLocked() *svcBridge {
+	pr, pw := io.Pipe()
+	b := &svcBridge{
+		pr:       pr,
+		pw:       pw,
+		conn:     &svcBridgeConn{s: s, r: pr},
+		frames:   make(chan []byte, svcBridgeQueueFrames),
+		done:     make(chan struct{}),
+		finished: make(chan struct{}),
+	}
+	s.svc = b
+	var allow func() bool
+	if s.h != nil {
+		allow = s.h.auxiliaryAllowed
+	}
+	// Trusted：控制通道已完成鉴权，svc 侧不再握手，首帧即请求。
+	srv := &svc.Server{Trusted: true, Log: log, Allow: allow}
+	b.wg.Add(2)
+	go func() {
+		defer b.wg.Done()
+		b.pump()
+	}()
+	go func() {
+		defer b.wg.Done()
+		srv.ServeConn(b.conn)
+		s.toolMu.Lock()
+		if s.svc == b {
+			s.svc = nil
+		}
+		s.toolMu.Unlock()
+		b.close()
+	}()
+	go func() {
+		b.wg.Wait()
+		close(b.finished)
+	}()
+	return b
+}
+
+// closeSvcBridge 关闭文件传输通道并让服务端 goroutine 退出。
+func (s *session) closeSvcBridge() {
+	s.toolMu.Lock()
+	b := s.svc
+	s.svc = nil
+	s.toolMu.Unlock()
+	if b != nil {
+		b.close()
+	}
+}
+
+// svcBridgeFinished 返回当前文件传输通道的退出信号（没有通道时返回 nil）。
+func (s *session) svcBridgeFinished() <-chan struct{} {
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+	if s.svc == nil {
+		return nil
+	}
+	return s.svc.finished
+}
+
+// svcBridgeConn 把 svc 服务端的字节流适配成控制通道消息（net.Conn 最小实现）。
+type svcBridgeConn struct {
+	s *session
+	r *io.PipeReader
+}
+
+func (c *svcBridgeConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+func (c *svcBridgeConn) Write(p []byte) (int, error) {
+	written := 0
+	for written < len(p) {
+		n := len(p) - written
+		if n > toolChunk {
+			n = toolChunk
+		}
+		if err := c.s.send(proto.CtrlSvcData, proto.Blob(p[written:written+n])); err != nil {
+			return written, err
+		}
+		written += n
+	}
+	return written, nil
+}
+
+func (c *svcBridgeConn) Close() error {
+	_ = c.r.CloseWithError(errSvcClosed)
+	return nil
+}
+
+// svcBridgeAddr 是文件传输通道的占位地址：它不是真实网络端点。
+type svcBridgeAddr struct{}
+
+func (svcBridgeAddr) Network() string { return "ogvsvc" }
+
+func (svcBridgeAddr) String() string { return "desktop-session" }
+
+func (c *svcBridgeConn) LocalAddr() net.Addr              { return svcBridgeAddr{} }
+func (c *svcBridgeConn) RemoteAddr() net.Addr             { return svcBridgeAddr{} }
+func (c *svcBridgeConn) SetDeadline(time.Time) error      { return nil }
+func (c *svcBridgeConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *svcBridgeConn) SetWriteDeadline(time.Time) error { return nil }
 
 func portMapStatus(ch, status uint32) []byte {
 	b := make([]byte, 8)

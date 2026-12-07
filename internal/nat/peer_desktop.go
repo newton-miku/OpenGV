@@ -648,6 +648,8 @@ func validDesktopMessage(fromController bool, typ uint32, b []byte) bool {
 			return desktopBlob(b, 256)
 		case proto.CtrlPortMapData:
 			return desktopBlob(b, 4+desktopToolChunk)
+		case proto.CtrlSvcData:
+			return desktopBlob(b, desktopToolChunk)
 		}
 		return false
 	}
@@ -690,6 +692,8 @@ func validDesktopMessage(fromController bool, typ uint32, b []byte) bool {
 		return desktopBlob(b, 4+desktopToolChunk)
 	case proto.CtrlPortMapClose, proto.CtrlPortMapResult:
 		return desktopBlobExact(b, 8)
+	case proto.CtrlSvcData:
+		return desktopBlob(b, desktopToolChunk)
 	}
 	return false
 }

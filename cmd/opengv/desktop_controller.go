@@ -59,6 +59,8 @@ type accountDesktopController struct {
 }
 
 func (d *accountDesktopController) bind() {
+	// The device detail page asks for a tool before any session exists.
+	d.app.OnAccountTool = d.connectTool
 	v := &d.app.Account.Desktop
 	v.OnMode, v.OnConnect, v.OnWatch = d.setMode, d.connect, d.watch
 	v.OnConnectID = d.connectID
@@ -436,13 +438,26 @@ func (d *accountDesktopController) resolveGuestICE(ctx context.Context) (desktop
 	return ice, nil
 }
 
-func (d *accountDesktopController) connect(id string) { d.openDirectoryWindow(id, false) }
-func (d *accountDesktopController) watch(id string)   { d.openDirectoryWindow(id, true) }
+func (d *accountDesktopController) connect(id string) { d.openDirectoryWindow(id, false, "") }
+func (d *accountDesktopController) watch(id string)   { d.openDirectoryWindow(id, true, "") }
 
-func (d *accountDesktopController) openDirectoryWindow(id string, watch bool) {
+// connectTool opens an account desktop and asks the child to open tool as soon
+// as its control channel is ready. An open window is reused, never duplicated.
+func (d *accountDesktopController) connectTool(id, tool string) error {
+	return d.openDirectoryWindow(id, false, tool)
+}
+
+func (d *accountDesktopController) openDirectoryWindow(id string, watch bool, tool string) error {
 	p := &d.app.Account
-	if d.ctx.Err() != nil || d.login.token == "" || d.window != nil || p.Busy || id == d.login.deviceID || d.app.HasInboundSession() {
-		return
+	if d.window != nil {
+		if tool != "" {
+			// The session already exists; its control bar owns the tool windows.
+			return desktopui.ErrSessionActive
+		}
+		return nil
+	}
+	if d.ctx.Err() != nil || d.login.token == "" || p.Busy || id == d.login.deviceID || d.app.HasInboundSession() {
+		return nil
 	}
 	var target desktopui.AccountDevice
 	for _, row := range p.Devices {
@@ -452,9 +467,10 @@ func (d *accountDesktopController) openDirectoryWindow(id string, watch bool) {
 		}
 	}
 	if target.ID == "" {
-		return
+		return nil
 	}
-	d.openDesktopWindow(desktopChildRequest{Token: d.login.token, Self: d.login.deviceID, Target: target.ID, Label: target.Name, ICE: d.ice, Access: account.DesktopDirectory, ViewOnly: watch})
+	d.openDesktopWindow(desktopChildRequest{Token: d.login.token, Self: d.login.deviceID, Target: target.ID, Label: target.Name, ICE: d.ice, Access: account.DesktopDirectory, ViewOnly: watch, Tool: tool})
+	return nil
 }
 
 func (d *accountDesktopController) connectID(id, password string) {

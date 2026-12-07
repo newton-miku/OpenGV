@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"opengv/internal/account"
+	"opengv/internal/desktopui"
 	"opengv/internal/nat"
 )
 
@@ -33,6 +34,7 @@ type desktopChildRequest struct {
 	ViewOnly                   bool `json:",omitempty"` // same-account video invitation; no control fallback
 	BrokerICE                  bool `json:",omitempty"` // control child resolves after acceptance
 	Password                   string
+	Tool                       string `json:",omitempty"` // tool window the child opens after connecting
 }
 
 func desktopDeviceID(s string) bool {
@@ -52,8 +54,11 @@ func (r desktopChildRequest) validate() error {
 		len(r.Label) == 0 || len(r.Label) > 160 || !utf8.ValidString(r.Label) || strings.IndexFunc(r.Label, unicode.IsControl) >= 0 {
 		return errors.New("公网会话启动信息无效")
 	}
-	if r.ViewOnly && (r.Access != account.DesktopDirectory || r.Password != "") {
+	if r.ViewOnly && (r.Access != account.DesktopDirectory || r.Password != "" || r.Tool != "") {
 		return errors.New("仅观看只接受同账号设备邀请")
+	}
+	if r.Tool != "" && !desktopui.ValidDeviceTool(r.Tool) {
+		return errors.New("公网会话工具参数无效")
 	}
 	switch r.Access {
 	case account.DesktopDirectory, account.DesktopIDAsk:
@@ -288,7 +293,7 @@ func runAccountDesktopChild(in *os.File, devHTTP, report bool) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() { _, _ = reader.ReadByte(); cancel() }()
-	return runLiveWindow(ctx, req.Label, req.ViewOnly, report, req.Access == account.DesktopDirectory, func(ctx context.Context, p *livePresenter, input *liveInputQueue) error {
+	return runLiveWindow(ctx, req.Label, req.ViewOnly, report, req.Access == account.DesktopDirectory, req.Tool, func(ctx context.Context, p *livePresenter, input *liveInputQueue) error {
 		if req.ViewOnly {
 			options, err := req.ICE.options()
 			if err != nil {

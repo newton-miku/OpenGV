@@ -213,7 +213,7 @@ func (l *liveLink) readDesktopControl(ctx context.Context) error {
 				l.punch.answer(ctx, string(m.Payload[4:]))
 			}
 		case proto.CtrlTerminalData, proto.CtrlTerminalClose, proto.CtrlPortMapData,
-			proto.CtrlPortMapClose, proto.CtrlPortMapResult:
+			proto.CtrlPortMapClose, proto.CtrlPortMapResult, proto.CtrlSvcData:
 			if len(m.Payload) < 4 {
 				return fmt.Errorf("公网会话收到截断的工具消息 %d", m.Type)
 			}

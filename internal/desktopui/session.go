@@ -120,14 +120,15 @@ type Session struct {
 	// KeyEcho shows the combination the local keyboard sends, over the bottom of
 	// the video, for demos and screen recordings. It stays on this client and is
 	// never negotiated with the peer.
-	KeyEcho        bool
-	OnKeyEcho      func(bool)
-	Shortcuts      shortcut.Bindings // User-customizable session hotkeys.
-	// OnOpenTerminal and OnOpenPortMap open the被控端 tool windows. They stay nil
-	// until the session has an application control channel, and the menu then
-	// shows the entries disabled instead of pretending they work.
+	KeyEcho   bool
+	OnKeyEcho func(bool)
+	Shortcuts shortcut.Bindings // User-customizable session hotkeys.
+	// OnOpenTerminal, OnOpenPortMap and OnOpenFiles open the被控端 tool windows.
+	// They stay nil until the session has an application control channel, and the
+	// menu then shows the entries disabled instead of pretending they work.
 	OnOpenTerminal func()
 	OnOpenPortMap  func()
+	OnOpenFiles    func()
 
 	// These are UI-thread state, retained across view rebuilds.
 	open, menuOpen, dismissed, fillVideo bool

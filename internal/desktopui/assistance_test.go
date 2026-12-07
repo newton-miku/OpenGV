@@ -309,7 +309,7 @@ func TestAssistanceBlocksOutgoingActionsUntilDisconnect(t *testing.T) {
 	a.OnWatch = func(_, _ string) error { calls++; return nil }
 	a.OnFilesWithPassword = func(_, _ string) { calls++ }
 	a.OnShowSession = func(_ string) error { calls++; return nil }
-	a.OnTool = func(_ string) { calls++ }
+	a.OnTool = func(_, _ string) error { calls++; return nil }
 	a.SelectDevice(d.Addr)
 	a.AccessPassword = "outgoing credential"
 	a.SetAssistanceStatus(AssistanceStatus{Enabled: true, Session: &AssistanceSession{Peer: "incoming fixture"}})

@@ -13,8 +13,17 @@ import (
 
 // Client 是服务通道的客户端（对齐 ogvx 的命令行能力）。
 type Client struct {
-	conn net.Conn
+	conn io.ReadWriteCloser
 	mu   sync.Mutex
+}
+
+// NewClient 把一条已经授权的字节流包装成客户端：不发送密码握手帧，
+// 直接把 rw 当作 svc 连接使用（例如寄生在已认证的桌面会话控制通道上）。
+func NewClient(rw io.ReadWriteCloser) (*Client, error) {
+	if rw == nil {
+		return nil, fmt.Errorf("svc: nil connection")
+	}
+	return &Client{conn: rw}, nil
 }
 
 // Dial 建立连接并完成鉴权。
@@ -23,7 +32,11 @@ func Dial(addr, password string) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	cl := &Client{conn: c}
+	cl, err := NewClient(c)
+	if err != nil {
+		_ = c.Close()
+		return nil, err
+	}
 	if err := WriteFrame(c, TypeAuth, 0, []byte(password)); err != nil {
 		c.Close()
 		return nil, err

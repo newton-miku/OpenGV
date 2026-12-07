@@ -251,13 +251,19 @@ func (s *session) desktopControlLoop(ctx context.Context) error {
 				return err
 			}
 		case proto.CtrlTerminalOpen, proto.CtrlTerminalInput, proto.CtrlTerminalResize,
-			proto.CtrlTerminalClose, proto.CtrlPortMapOpen, proto.CtrlPortMapData, proto.CtrlPortMapClose:
+			proto.CtrlTerminalClose, proto.CtrlPortMapOpen, proto.CtrlPortMapData, proto.CtrlPortMapClose,
+			proto.CtrlSvcData:
 			// The typed transport validates the blob prefix; toolControl takes the
 			// inner body so both transports share one parser.
 			if len(m.Payload) < 4 {
 				return errors.New("公网会话收到截断的工具消息")
 			}
 			if _, err := s.toolControl(m.Type, m.Payload[4:]); err != nil {
+				if m.Type == proto.CtrlSvcData {
+					// 文件传输失败只影响传输本身，公网会话继续。
+					log.Printf("文件传输分片被丢弃：%v", err)
+					continue
+				}
 				return err
 			}
 		default:

@@ -78,7 +78,7 @@ func TestMoreToolsPanelAndOrdering(t *testing.T) {
 	}
 }
 
-func TestAccountDetailToolsDoNotUseLANActions(t *testing.T) {
+func TestAccountDetailToolsUseTheAccountSession(t *testing.T) {
 	const id = "204958173"
 	a := &App{}
 	a.Account.Configured = true
@@ -88,34 +88,48 @@ func TestAccountDetailToolsDoNotUseLANActions(t *testing.T) {
 	}
 	// A leftover address or password must not route an account tool to LAN.
 	a.Addr, a.AccessPassword = "127.0.0.1:47005", "leftover"
-	calls := 0
-	a.OnFilesWithPassword = func(string, string) { calls++ }
-	a.OnWatch = func(string, string) error { calls++; return nil }
-	a.OnTool = func(string) { calls++ }
+	lanCalls := 0
+	a.OnFilesWithPassword = func(string, string) { lanCalls++ }
+	a.OnWatch = func(string, string) error { lanCalls++; return nil }
+	a.OnTool = func(string, string) error { lanCalls++; return nil }
+	var opened []string
+	a.OnAccountTool = func(target, tool string) error {
+		if target != id {
+			t.Fatalf("account tool for %q, want %q", target, id)
+		}
+		opened = append(opened, tool)
+		return nil
+	}
 	w := ui.NewTester(a.View, 920, 680)
-	if !w.HasText("工具不可用：此功能尚未接入公网设备") {
+	if !w.HasText("文件传输、终端和端口映射会直接打开对应工具窗口。") {
 		t.Fatal("missing the visible toolbar notice")
 	}
-	for _, label := range []string{"文件传输", "观看模式", "终端", "端口映射"} {
-		b, ok := w.Find(label)
+	for _, tc := range []struct{ label, tool string }{
+		{"文件传输", DeviceToolFiles},
+		{"终端", DeviceToolTerminal},
+		{"端口映射", DeviceToolPortMap},
+	} {
+		b, ok := w.Find(tc.label)
 		if !ok || b.W <= 0 || b.H <= 0 {
-			t.Fatalf("missing toolbar action %q", label)
+			t.Fatalf("missing toolbar action %q", tc.label)
 		}
 		w.ClickAt(b.X+b.W/2, b.Y+b.H/2)
+		if len(opened) == 0 || opened[len(opened)-1] != tc.tool {
+			t.Fatalf("clicking %q opened %v, want %q", tc.label, opened, tc.tool)
+		}
 	}
+	// The More Tools dialog routes the same three tools through the controller.
 	accountClick(t, w, "更多功能")
 	panel, ok := w.Find("更多工具")
 	if !ok {
 		t.Fatal("missing More Tools dialog")
 	}
-	if b, ok := w.Find("此功能尚未接入公网设备"); !ok || b.W <= 0 || b.H <= 0 || b.Y < panel.Y || b.Y+b.H > panel.Y+panel.H {
-		t.Fatalf("missing the visible reason inside More Tools: %+v", b)
+	w.ClickAt(panel.X+80, panel.Y+71+16+28)
+	if len(opened) != 4 || opened[3] != DeviceToolFiles || a.moreToolsOpen {
+		t.Fatalf("more-tools file action = %v open=%v", opened, a.moreToolsOpen)
 	}
-	for i := range defaultDeviceTools {
-		w.ClickAt(panel.X+80, panel.Y+71+16+float32(i)*60+28)
-		if !a.moreToolsOpen || calls != 0 || a.Nav != navDevice || a.Addr != "127.0.0.1:47005" {
-			t.Fatalf("account action %d escaped to LAN: calls=%d open=%v nav=%d addr=%q", i, calls, a.moreToolsOpen, a.Nav, a.Addr)
-		}
+	if lanCalls != 0 || a.Nav != navDevice || a.Addr != "127.0.0.1:47005" {
+		t.Fatalf("account actions escaped to LAN: lanCalls=%d nav=%d addr=%q", lanCalls, a.Nav, a.Addr)
 	}
 }
 
@@ -126,7 +140,6 @@ func TestAccountDeviceToolUnavailableReasons(t *testing.T) {
 		list []AccountDevice
 		want string
 	}{
-		{"online", []AccountDevice{{ID: id, Online: true}}, "此功能尚未接入公网设备"},
 		{"offline", []AccountDevice{{ID: id}}, "设备离线"},
 		{"current", []AccountDevice{{ID: id, Online: true, Current: true}}, "当前选择的是本机"},
 		{"removed", nil, "设备已不在我的设备中"},
@@ -142,8 +155,29 @@ func TestAccountDeviceToolUnavailableReasons(t *testing.T) {
 			}
 			w := ui.NewTester(a.View, 920, 680)
 			if !w.HasText("工具不可用：" + tc.want) {
-				t.Errorf("detail does not show %q", tc.want)
+				t.Errorf("detail does not show %q", "工具不可用："+tc.want)
 			}
 		})
+	}
+}
+
+// An online account device offers the three session tools directly; only watch
+// still reports that the peer has not enabled viewing.
+func TestOnlineAccountDeviceToolReasons(t *testing.T) {
+	const id = "204958173"
+	a := &App{selectedAccountID: id, Nav: navDevice}
+	a.Account.SetDirectory("alice", []AccountDevice{{ID: id, Online: true}})
+	for _, tool := range []deviceToolID{toolFiles, toolTerminal, toolPorts} {
+		it, reason := a.availableDeviceTool(tool)
+		if it.run == nil || reason != "" {
+			t.Errorf("%s disabled=%v reason=%q", it.label, it.run == nil, reason)
+		}
+	}
+	if it, reason := a.availableDeviceTool(toolWatch); it.run != nil || reason != "尚未接入" {
+		t.Errorf("watch disabled=%v reason=%q", it.run == nil, reason)
+	}
+	w := ui.NewTester(a.View, 920, 680)
+	if !w.HasText("文件传输、终端和端口映射会直接打开对应工具窗口。") {
+		t.Error("detail does not explain the direct account tools")
 	}
 }
