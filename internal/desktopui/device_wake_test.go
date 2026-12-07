@@ -107,6 +107,37 @@ func TestWakeCancelAndStaleTargetsNeverSend(t *testing.T) {
 	}
 }
 
+func TestWakeRejectsUnboundLANEndpoint(t *testing.T) {
+	for _, endpoint := range []string{"169.254.2.9:47000", "203.0.113.7:47000", "host.local:47000", "[::1]:47000"} {
+		t.Run(endpoint, func(t *testing.T) {
+			d := Device{Name: "Lab", Addr: endpoint}
+			a := &App{Devs: []Device{d}, OnWakeDevice: func(string, string) error { t.Fatal("unexpected send"); return nil }}
+			a.SelectDevice(endpoint)
+			it, why := a.availableDeviceTool(toolWake)
+			if it.run != nil || why == "" {
+				t.Fatal("non-private LAN row offered manual retargeting")
+			}
+		})
+	}
+}
+
+func TestWakeLANAlwaysUsesCapturedDeviceAddress(t *testing.T) {
+	d := Device{Name: "Lab", Addr: "192.168.7.44:47000"}
+	var sent string
+	a := &App{Devs: []Device{d}, OnWakeDevice: func(ip, mac string) error { sent = ip; return nil }}
+	a.SelectDevice(d.Addr)
+	it, why := a.availableDeviceTool(toolWake)
+	if it.run == nil {
+		t.Fatal(why)
+	}
+	it.run()
+	a.wakeRequest.ip, a.wakeRequest.mac = "192.168.5.250", wakeFixtureMAC
+	a.submitWake(a.wakeRequest)
+	if sent != "192.168.7.44" {
+		t.Fatalf("address silently retargeted: %q", sent)
+	}
+}
+
 func TestWakeLANPrefillFailureAndUnavailableReasons(t *testing.T) {
 	d := Device{Name: "Lab", Addr: "192.168.1.70:47000", ID: "fixture"}
 	a := &App{Devs: []Device{d}}
@@ -121,7 +152,7 @@ func TestWakeLANPrefillFailureAndUnavailableReasons(t *testing.T) {
 	}
 	it.run()
 	r := a.wakeRequest
-	if !r.fixedIP || r.ip != "192.168.1.70" {
+	if r.target.lanIP != "192.168.1.70" || r.ip != "192.168.1.70" {
 		t.Fatalf("incorrect LAN prefill: %+v", r)
 	}
 	r.mac = wakeFixtureMAC

@@ -11,11 +11,11 @@ import (
 
 // The origin is captured when the dialog is opened. Account IDs and LAN
 // endpoints are separate namespaces; never reuse connection form credentials.
-type wakeTarget struct{ user, id, endpoint, name string }
+type wakeTarget struct{ user, id, endpoint, name, lanIP string }
 type wakeRequest struct {
-	target              wakeTarget
-	ip, mac, status     string
-	fixedIP, sent, open bool
+	target          wakeTarget
+	ip, mac, status string
+	sent, open      bool
 }
 
 func (a *App) selectedWakeTarget() (wakeTarget, string) {
@@ -49,7 +49,15 @@ func (a *App) selectedWakeTarget() (wakeTarget, string) {
 	if current, ok := a.deviceAt(d.Addr); ok && (current.ID != d.ID || current.Name != d.Name || a.isLocalLANDevice(current)) {
 		return wakeTarget{}, "所选设备已变化，请重新选择"
 	}
-	return wakeTarget{id: d.ID, endpoint: d.Addr, name: d.Name}, ""
+	host := d.Addr
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || !ip.Is4() || !ip.IsPrivate() {
+		return wakeTarget{}, "该局域网设备未提供可绑定的私有 IPv4 地址"
+	}
+	return wakeTarget{id: d.ID, endpoint: d.Addr, name: d.Name, lanIP: ip.String()}, ""
 }
 
 func (a *App) wakeAction() (func(), string) {
@@ -64,15 +72,7 @@ func (a *App) wakeAction() (func(), string) {
 		if now, why := a.selectedWakeTarget(); why != "" || now != target || a.OnWakeDevice == nil {
 			return
 		}
-		host := target.endpoint
-		if h, _, err := net.SplitHostPort(host); err == nil {
-			host = h
-		}
-		req := &wakeRequest{target: target, open: true}
-		if ip, err := netip.ParseAddr(host); err == nil && ip.Is4() && ip.IsPrivate() {
-			req.ip, req.fixedIP = ip.String(), true
-		}
-		a.wakeRequest = req
+		a.wakeRequest = &wakeRequest{target: target, open: true, ip: target.lanIP}
 	}, ""
 }
 
@@ -85,6 +85,9 @@ func (a *App) submitWake(r *wakeRequest) {
 		return
 	}
 	ip, mac := strings.TrimSpace(r.ip), strings.TrimSpace(r.mac)
+	if r.target.lanIP != "" {
+		ip = r.target.lanIP // A discovery row cannot be redirected by form state.
+	}
 	if err := wake.Validate(ip, mac); err != nil {
 		r.status = err.Error()
 		return
@@ -116,7 +119,7 @@ func (a *App) deviceWakeDialog(c *ui.Context) {
 				ui.Column(c).FillWidth().Gap(8).AlignItems(ui.Stretch).Children(func() {
 					ui.Text(c, "请核对所选设备的有线网卡信息。两台电脑须在同一局域网，目标设备须启用网络唤醒。不会经账号服务转发。").FontSize(12).TextColor(colTxt2).FillWidth()
 					ui.Text(c, "设备的局域网 IPv4").FontSize(12).TextColor(colTxt2)
-					if r.fixedIP || r.sent {
+					if r.target.lanIP != "" || r.sent {
 						ui.Text(c, r.ip).FontSize(14).TextColor(colTxt)
 					} else {
 						accountInput(c.Key("wake-ip"), &r.ip, "目标 IPv4 地址", false, nil)
