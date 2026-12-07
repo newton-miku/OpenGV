@@ -216,7 +216,7 @@ func (s *Session) controlShortcuts(c *ui.Context) {
 	}
 	// Dispatch disconnect based on Shortcuts configuration
 	if s.OnDisconnect != nil && !c.ShortcutRepeated() {
-		mods, key, err := shortcut.ParseToMyGo(s.Shortcuts.Disconnect)
+		mods, key, err := shortcut.ParseToMyGo(s.Shortcuts.OrDefaults().Disconnect)
 		if err == nil && c.Shortcut(mods, key) {
 			s.menuOpen, s.open = false, false
 			s.ResetInput()

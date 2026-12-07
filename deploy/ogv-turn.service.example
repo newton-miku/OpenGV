@@ -1,0 +1,23 @@
+# Example: install as ogv-turn.service after provisioning the turnserver user
+# and an authenticated, foreground coturn configuration (log to stdout).
+[Unit]
+Description=OpenGV TURN relay
+After=network-online.target
+Wants=network-online.target
+AssertPathExists=/etc/ogv-turn/turnserver.conf
+
+[Service]
+User=turnserver
+Group=turnserver
+RuntimeDirectory=ogv-turn
+EnvironmentFile=-/etc/opengv/turn-bandwidth.env
+ExecStart=/usr/bin/turnserver -c /etc/ogv-turn/turnserver.conf $OGV_TURN_BANDWIDTH_ARG
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

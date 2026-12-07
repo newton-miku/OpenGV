@@ -103,17 +103,15 @@ func (a *App) assistLocalCard(c *ui.Context) {
 			ui.Spacer(c)
 			// Code + eye block: the secret that goes with the ID above.
 			secret, rotate := a.localAssistCode()
-	if true {
+			if on && secret != "" {
 				code, eyeLabel, eyeIcon := "●●●●●●●●", "显示验证码", assistEyeClosed
-			codeColor := colTxt
-			if !on { codeColor = colTxt3 }
-			if a.assistCodeVisible && secret != "" {
+				if a.assistCodeVisible {
 					code, eyeLabel, eyeIcon = secret, "隐藏验证码", iconEye
-			}
+				}
 				ui.Column(c.Key("code-block")).AlignItems(ui.Start).Gap(2).Children(func() {
 					ui.Text(c, "临时验证码").FontSize(12).TextColor(colTxt2)
 					ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
-						ui.Text(c, code).FontSize(15).Bold().TextColor(codeColor).SingleLine()
+						ui.Text(c, code).FontSize(15).Bold().TextColor(colTxt).SingleLine()
 						iconButton(c.Key("reveal-code"), eyeLabel, eyeIcon, 24, 28, 18, false, func() {
 							a.assistCodeVisible = !a.assistCodeVisible
 						})
