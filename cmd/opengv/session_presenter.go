@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"opengv/internal/desktopui"
+	"opengv/internal/keymap"
 	"opengv/internal/power"
 	"opengv/internal/proto"
 )
@@ -60,6 +61,10 @@ type livePresenter struct {
 	term  *terminalState
 	ports *portMapHub
 	files *fileWindow
+	// input is the sender queue, nil in a watching session. Key mapping lives
+	// there because the rewrite must happen after a key is encoded and before it
+	// is queued, in the same order the user pressed it.
+	input *liveInputQueue
 	// autoTool is the tool requested by --tool. setToolControl consumes it once
 	// the control channel exists, so a reconnect never reopens a closed window.
 	autoTool string
@@ -89,6 +94,14 @@ func (p *livePresenter) sendControl(typ uint32, data []byte) bool {
 		return false
 	}
 	return fn(typ, data) == nil
+}
+
+// setKeymap replaces the mapping the sender applies. The queue holds it under
+// its own lock, so this is safe from the UI thread at any time.
+func (p *livePresenter) setKeymap(t keymap.Table) {
+	if p.input != nil {
+		p.input.setKeymap(t)
+	}
 }
 
 // requestPower asks the host to restart or shut down. The action is recorded

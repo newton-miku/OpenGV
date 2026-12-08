@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"opengv/internal/desktopui"
+	"opengv/internal/keymap"
 	"opengv/internal/proto"
 )
 
@@ -28,10 +29,43 @@ type liveInputQueue struct {
 	resetAck         chan struct{}
 	wake, done       chan struct{}
 	wheelDIPs        float64
+	// km is the live key mapping. The panel rewrites it on the UI thread and the
+	// sender reads it there too, but the mutex keeps the reader honest.
+	kmMu sync.Mutex
+	km   keymap.Table
 }
 
 func newLiveInputQueue(wheelDIPs float64) *liveInputQueue {
 	return &liveInputQueue{wake: make(chan struct{}, 1), done: make(chan struct{}), wheelDIPs: wheelDIPs}
+}
+
+// setKeymap installs the mapping the sender applies from now on. An empty
+// table restores pass-through without any other change.
+func (q *liveInputQueue) setKeymap(t keymap.Table) {
+	q.kmMu.Lock()
+	q.km = t
+	q.kmMu.Unlock()
+}
+
+// mapKey rewrites a key event through the mapping. Only key edges are touched:
+// motion, buttons and wheel have no mapping and stay byte-identical. The press
+// flag survives, so a remapped key releases the same key it pressed.
+func (q *liveInputQueue) mapKey(e proto.InputEvent) proto.InputEvent {
+	if e.Type != proto.InKey {
+		return e
+	}
+	q.kmMu.Lock()
+	table := q.km
+	q.kmMu.Unlock()
+	if table.Len() == 0 {
+		return e
+	}
+	mapped, ok := table.Map(keymap.Key{VK: e.P1, Scan: e.P2, Ext: e.P4})
+	if !ok {
+		return e
+	}
+	e.P1, e.P2, e.P4 = mapped.VK, mapped.Scan, mapped.Ext
+	return e
 }
 
 func (q *liveInputQueue) notify() {
@@ -49,6 +83,7 @@ func (q *liveInputQueue) handle(in desktopui.SessionInput) bool {
 	if !ok {
 		return false
 	}
+	item.event = q.mapKey(item.event)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed || q.overflow {

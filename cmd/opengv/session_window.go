@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"opengv/internal/desktopui"
+	"opengv/internal/keymap"
 	"opengv/internal/mediapref"
 	"opengv/internal/power"
 	"opengv/internal/proto"
@@ -59,6 +60,14 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		if !viewOnly {
 			input = newLiveInputQueue(liveWheelDIPs())
 			s.OnInput, s.OnInputReset = input.handle, input.reset
+			// The mapping is local and survives restarts. A file that no longer
+			// parses must not block a session, so it degrades to pass-through.
+			if table, err := LoadKeymap(); err != nil {
+				log.Printf("按键映射读取失败，本次全部按原样发送：%v", err)
+			} else {
+				input.setKeymap(table)
+				s.KeymapRules = table.Lines()
+			}
 		}
 		var w *mygo.Window
 		var displayed []byte // UI-thread NV12 planes borrowed by Bitmap until the next update.
@@ -109,6 +118,7 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 			}
 		}
 		p = &livePresenter{
+			input:            input,
 			qualityRequests:  make(chan proto.QualityChange, 1),
 			settingsRequests: make(chan proto.QualitySettings, 1),
 			model:            liveSessionModel{peerName: s.PeerName, status: s.Status},
@@ -191,6 +201,19 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 			s.OnOpenTerminal = p.openTerminal
 			s.OnOpenPortMap = p.openPortMap
 			s.OnOpenFiles = p.openFileTransfer
+			// Key mapping is applied on this side, so it needs no host support and
+			// no protocol: saving it is all it takes for the next session to match.
+			s.OnKeymap = func(rules []string) error {
+				table, err := keymap.Parse(rules)
+				if err != nil {
+					return err
+				}
+				if err := SaveKeymapRules(table.Lines()); err != nil {
+					return err
+				}
+				p.setKeymap(table)
+				return nil
+			}
 		}
 		s.OnRecenterCursor = func() { winapi.CenterCursor(w.NativeHandle()) }
 		if input != nil {

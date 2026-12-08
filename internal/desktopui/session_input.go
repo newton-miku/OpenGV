@@ -39,7 +39,7 @@ func (s *Session) inputAvailable() bool {
 }
 
 func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element) ui.Element {
-	if !s.inputAvailable() || s.open || s.menuOpen || s.qualityOpen || s.powerOpen {
+	if !s.inputAvailable() || s.open || s.menuOpen || s.qualityOpen || s.powerOpen || s.keymapOpen {
 		s.ResetInput()
 		return canvas
 	}
@@ -53,7 +53,7 @@ func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element) ui.Element {
 			return true
 		}
 		// Focus can change between two input events without a view rebuild.
-		if !s.inputAvailable() || s.open || s.menuOpen || s.qualityOpen || s.powerOpen || !s.inputSurface.Focused(c) {
+		if !s.inputAvailable() || s.open || s.menuOpen || s.qualityOpen || s.powerOpen || s.keymapOpen || !s.inputSurface.Focused(c) {
 			s.ResetInput()
 			return false
 		}

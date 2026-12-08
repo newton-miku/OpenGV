@@ -153,6 +153,14 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
 			sub.Item(label).Trailing(status).Disabled(true)
 		}
 		sub.Item("手柄").Disabled(true).Tooltip("当前会话未接入手柄")
+		// Key mapping edits what this side sends, so it needs a control channel
+		// but nothing from the host; a watching session stays disabled with why.
+		keymap := sub.Item("按键映射…")
+		if tip := s.keymapMenuTip(); tip != "" {
+			keymap.Disabled(true).Tooltip(tip)
+		} else if keymap.Chosen() {
+			s.askKeymap()
+		}
 	}).Icon(menuDevice)
 	m.Submenu("电源", func(sub *ui.Menu) {
 		powerItem(sub, s, "重启被控端", power.Restart, s.OnRestartDevice)
