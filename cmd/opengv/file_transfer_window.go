@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -42,8 +43,17 @@ type fileTransferController struct {
 	local, remote fileTransferPane
 	ctx           context.Context
 	copyFile      func(fileTransferJob) error
-	status        string
-	demo, busy    bool
+	// withService runs one service exchange; a client carried by the session
+	// plugs in here instead of dialing the LAN port.
+	withService  func(context.Context, func(*svc.Client) error) error
+	closeService func()
+	title        string
+	// sessionLink marks a window that rides the session control channel: remote
+	// paths are relative to the peer's home directory, and one connection carries
+	// every exchange.
+	sessionLink bool
+	status      string
+	demo, busy  bool
 }
 
 func openDemoFileTransferWindow() {
@@ -105,36 +115,31 @@ func openFileTransferWindow(addr, password string) {
 	if err != nil {
 		localDir = "."
 	}
-	const remoteDir = "." // The service resolves relative paths on the remote host.
+	// The service resolves relative paths against the peer's home directory, so
+	// the empty path is the top of what the window can browse.
+	const remoteDir = ""
 	c := &fileTransferController{
 		view: desktopui.FileTransfer{
 			LocalName: "本机", RemoteName: addr,
 			LocalPath: localDir, RemotePath: remoteDir,
 			LocalPathOptions:  []desktopui.TransferPathOption{{Label: "本机起始目录", Path: localDir}},
-			RemotePathOptions: []desktopui.TransferPathOption{{Label: "远程起始目录", Path: remoteDir}},
+			RemotePathOptions: []desktopui.TransferPathOption{{Label: "远程主目录", Path: remoteDir}},
 			Status:            "正在加载目录…",
 		},
 		local:  fileTransferPane{label: "本地", dir: localDir, parent: filepath.Dir, list: listLocalTransferFiles},
-		remote: fileTransferPane{label: "远程", dir: remoteDir, parent: func(p string) string { return path.Join(p, "..") }},
+		remote: fileTransferPane{label: "远程", dir: remoteDir, parent: remoteTransferParent},
 	}
-	c.remote.list = func(dir string) (entries []desktopui.TransferEntry, err error) {
+	c.withService = func(ctx context.Context, use func(*svc.Client) error) error {
+		return withFileTransferService(ctx, endpoint, password, use)
+	}
+	c.remote.list = func(dir string) ([]desktopui.TransferEntry, error) {
 		if endpointErr != nil {
 			return nil, endpointErr
 		}
-		err = withFileTransferService(c.ctx, endpoint, password, func(client *svc.Client) error {
-			rows, err := client.List(dir)
-			for _, row := range rows {
-				// Service timestamps use Windows FILETIME ticks since 1601.
-				const ticksPerSecond = 10_000_000
-				t := time.Unix(int64(row.Mtime/ticksPerSecond)-11_644_473_600, int64(row.Mtime%ticksPerSecond)*100)
-				entries = append(entries, makeTransferEntry(row.Name, row.IsDir, row.Size, t))
-			}
-			return err
-		})
-		return entries, err
+		return listRemoteTransferFiles(c.ctx, c.withService, dir)
 	}
 	c.copyFile = func(job fileTransferJob) error {
-		return withFileTransferService(c.ctx, endpoint, password, job.copyWith)
+		return c.withService(c.ctx, job.copyWith)
 	}
 	c.open()
 }
@@ -142,8 +147,12 @@ func openFileTransferWindow(addr, password string) {
 func (c *fileTransferController) open() {
 	ctx, cancel := context.WithCancel(context.Background())
 	c.ctx = ctx
+	title := c.title
+	if title == "" {
+		title = "OpenGV · 文件传输"
+	}
 	w := mygo.NewWindow(mygo.WindowOptions{
-		Title: "OpenGV · 文件传输", Width: 960, Height: 616, UseContentSize: true,
+		Title: title, Width: 960, Height: 616, UseContentSize: true,
 		MinWidth: desktopui.FileTransferMinWidth, MinHeight: desktopui.FileTransferMinHeight,
 		TitleBarStyle: mygo.TitleBarHidden, HideWindowButtons: true,
 		TitleBarHeight: desktopui.FileTransferTitleBarHeight,
@@ -153,7 +162,12 @@ func (c *fileTransferController) open() {
 		}),
 	})
 	c.window = w
-	w.OnClosed(cancel)
+	w.OnClosed(func() {
+		cancel()
+		if c.closeService != nil {
+			c.closeService()
+		}
+	})
 	w.OnMaximize(func() { c.update(nil) })
 	w.OnUnmaximize(func() { c.update(nil) })
 	c.update(func() {
@@ -194,6 +208,19 @@ func (c *fileTransferController) publish() {
 	v.LocalSelected, v.RemoteSelected = c.local.selected, c.remote.selected
 	v.OnLocalBack, v.OnRemoteBack = c.back(&c.local), c.back(&c.remote)
 	v.OnLocalUp, v.OnRemoteUp = c.up(&c.local), c.up(&c.remote)
+	if c.sessionLink {
+		// The service resolves relative paths against the peer's home directory, so
+		// label the empty path as the home directory and keep the real path behind
+		// the label.
+		v.RemotePathOptions = []desktopui.TransferPathOption{{Label: remoteTransferBreadcrumb(c.remote.dir), Path: c.remote.dir}}
+		if c.busy {
+			// One request/response connection: a listing started during a copy waits
+			// behind it, so take remote navigation out of reach while a transfer runs.
+			v.OnRemotePath, v.OnRemoteRefresh, v.OnRemoteUp, v.OnRemoteBack = nil, nil, nil, nil
+		} else {
+			v.OnRemotePath = c.navigate(&c.remote)
+		}
+	}
 	v.OnSend, v.OnReceive, v.OnClearCompleted = nil, nil, nil
 	if !c.busy && c.local.ready && c.remote.ready && !c.local.loading && !c.remote.loading {
 		v.OnSend = func() { c.update(func() { c.transfer(true) }) }
@@ -213,6 +240,9 @@ func (c *fileTransferController) publish() {
 		if message != "" {
 			messages = append(messages, message)
 		}
+	}
+	if c.sessionLink && c.busy {
+		messages = append(messages, "传输中，远程目录暂不可切换")
 	}
 	v.Status = strings.Join(messages, " · ")
 }
@@ -484,6 +514,32 @@ func transferRemoteChild(dir, name string) string {
 	return path.Join(dir, name)
 }
 
+// remoteTransferParent walks the service's relative paths: the empty path is the
+// peer's home directory and is its own parent, so navigation stops there instead
+// of climbing above it.
+func remoteTransferParent(dir string) string {
+	trimmed := strings.TrimRight(dir, "/\\")
+	i := strings.LastIndexAny(trimmed, "/\\")
+	if i < 0 {
+		return ""
+	}
+	parent := strings.TrimRight(trimmed[:i], "/\\")
+	if parent == "" || parent == "." || parent == ".." {
+		return ""
+	}
+	return parent
+}
+
+// remoteTransferBreadcrumb labels a remote directory for the path selector: the
+// root is the peer's home directory and children hang below it.
+func remoteTransferBreadcrumb(dir string) string {
+	parts := strings.FieldsFunc(dir, func(r rune) bool { return r == '/' || r == '\\' })
+	if len(parts) == 0 {
+		return "远程主目录"
+	}
+	return "主目录 / " + strings.Join(parts, " / ")
+}
+
 func (files demoTransferFiles) list(dir string) ([]desktopui.TransferEntry, error) {
 	entries, ok := files[dir]
 	if !ok {
@@ -500,4 +556,85 @@ func (files demoTransferFiles) add(dir string, entry desktopui.TransferEntry) er
 	}
 	files[dir] = append(files[dir], entry)
 	return nil
+}
+
+// fileTransferClient serialises the request/response exchanges one service
+// channel can carry: the directory listing and the copy workers share a single
+// client, and interleaving two requests would corrupt the stream.
+type fileTransferClient struct {
+	mu     sync.Mutex
+	client *svc.Client
+}
+
+func (c *fileTransferClient) with(ctx context.Context, use func(*svc.Client) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return use(c.client)
+}
+
+// listRemoteTransferFiles lists one remote directory through a service channel.
+// The service reports timestamps as Windows FILETIME ticks since 1601.
+func listRemoteTransferFiles(ctx context.Context, withService func(context.Context, func(*svc.Client) error) error, dir string) ([]desktopui.TransferEntry, error) {
+	var entries []desktopui.TransferEntry
+	err := withService(ctx, func(client *svc.Client) error {
+		rows, err := client.List(dir)
+		for _, row := range rows {
+			const ticksPerSecond = 10_000_000
+			t := time.Unix(int64(row.Mtime/ticksPerSecond)-11_644_473_600, int64(row.Mtime%ticksPerSecond)*100)
+			entries = append(entries, makeTransferEntry(row.Name, row.IsDir, row.Size, t))
+		}
+		return err
+	})
+	return entries, err
+}
+
+// openFileTransferClient opens the two-pane window on a service channel the
+// session already admitted: the window never dials the LAN port or asks for a
+// password again. Closing the window closes the client, which ends the link
+// adapter behind it, and leaves the desktop session itself running. onClose
+// lets the owner forget the window; it runs after the client is closed.
+func openFileTransferClient(client *svc.Client, deviceName string, onClose func()) *mygo.Window {
+	localDir, err := os.UserHomeDir()
+	if err != nil {
+		localDir = "."
+	}
+	// The service resolves relative paths against the peer's home directory, so
+	// the empty path is the top of what the window can browse.
+	const remoteDir = ""
+	title := "文件传输 - " + deviceName
+	c := &fileTransferController{
+		title:       title,
+		sessionLink: true,
+		view: desktopui.FileTransfer{
+			LocalName: "本机", RemoteName: deviceName,
+			LocalPath: localDir, RemotePath: remoteDir,
+			LocalPathOptions:  []desktopui.TransferPathOption{{Label: "本机起始目录", Path: localDir}},
+			RemotePathOptions: []desktopui.TransferPathOption{{Label: "远程主目录", Path: remoteDir}},
+			Status:            "正在加载目录…",
+		},
+		local:  fileTransferPane{label: "本地", dir: localDir, parent: filepath.Dir, list: listLocalTransferFiles},
+		remote: fileTransferPane{label: "远程", dir: remoteDir, parent: remoteTransferParent},
+	}
+	service := &fileTransferClient{client: client}
+	c.withService = service.with
+	c.remote.list = func(dir string) ([]desktopui.TransferEntry, error) {
+		return listRemoteTransferFiles(c.ctx, c.withService, dir)
+	}
+	c.copyFile = func(job fileTransferJob) error {
+		return c.withService(c.ctx, job.copyWith)
+	}
+	c.closeService = func() {
+		_ = client.Close()
+		if onClose != nil {
+			onClose()
+		}
+	}
+	c.open()
+	return c.window
 }

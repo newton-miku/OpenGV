@@ -8,6 +8,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"opengv/internal/power"
 	"opengv/internal/shortcut"
 )
 
@@ -123,11 +124,22 @@ type Session struct {
 	KeyEcho   bool
 	OnKeyEcho func(bool)
 	Shortcuts shortcut.Bindings // User-customizable session hotkeys.
-	// OnOpenTerminal and OnOpenPortMap open the被控端 tool windows. They stay nil
-	// until the session has an application control channel, and the menu then
-	// shows the entries disabled instead of pretending they work.
+	// OnOpenTerminal, OnOpenPortMap and OnOpenFiles open the被控端 tool windows.
+	// They stay nil until the session has an application control channel, and the
+	// menu then shows the entries disabled instead of pretending they work.
 	OnOpenTerminal func()
 	OnOpenPortMap  func()
+	OnOpenFiles    func()
+	// OnRestartDevice and OnShutdownDevice exist only inside a live session: the
+	// request needs the authenticated control channel, so a device page tells the
+	// user to start one instead of offering a button that cannot work.
+	OnRestartDevice  func()
+	OnShutdownDevice func()
+	// OnKeymap replaces the key mapping this side applies before sending, and
+	// reports a rejected table to the panel. KeymapRules mirrors what is live so
+	// the panel opens with the current mapping, not an empty one.
+	OnKeymap    func(rules []string) error
+	KeymapRules []string
 
 	// These are UI-thread state, retained across view rebuilds.
 	open, menuOpen, dismissed, fillVideo bool
@@ -139,11 +151,20 @@ type Session struct {
 	inputArmed                           bool
 	localShortcutKeys                    map[shortcutKeyID]bool
 	qualityOpen                          bool
-	qualityMbps                          string
-	qualityDraftFPS                      int32
-	qualityDraftColor                    uint32
-	echoText                             string
-	echoAt                               time.Time
+	// powerOpen gates the confirm dialog; powerAction is the pending request so
+	// the dialog can name it after a rebuild.
+	powerOpen   bool
+	powerAction power.Action
+	// keymapOpen gates the mapping panel; keymapDraft is the pending edit and
+	// keymapError is what the last apply said, kept until the user changes it.
+	keymapOpen        bool
+	keymapDraft       []string
+	keymapError       string
+	qualityMbps       string
+	qualityDraftFPS   int32
+	qualityDraftColor uint32
+	echoText          string
+	echoAt            time.Time
 }
 
 var (
@@ -328,6 +349,8 @@ func (s *Session) stage(c *ui.Context) {
 		s.keyEchoLayer(c)
 		s.floatingBar(c)
 		s.optionsPanel(c)
+		s.powerDialog(c)
+		s.keymapDialog(c)
 	})
 }
 

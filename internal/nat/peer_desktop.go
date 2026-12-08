@@ -634,7 +634,7 @@ func validDesktopMessage(fromController bool, typ uint32, b []byte) bool {
 			}
 		case proto.CtrlClipText:
 			return desktopBlob(b, 1<<20)
-		case proto.CtrlSetMouseMode, proto.CtrlPrivacy, proto.CtrlSAS:
+		case proto.CtrlSetMouseMode, proto.CtrlPrivacy, proto.CtrlSAS, proto.CtrlPowerAction:
 			return len(b) == 4
 		case proto.CtrlTerminalOpen, proto.CtrlTerminalResize, proto.CtrlPortMapClose:
 			return desktopBlobExact(b, 8)
@@ -648,6 +648,8 @@ func validDesktopMessage(fromController bool, typ uint32, b []byte) bool {
 			return desktopBlob(b, 256)
 		case proto.CtrlPortMapData:
 			return desktopBlob(b, 4+desktopToolChunk)
+		case proto.CtrlSvcData:
+			return desktopBlob(b, desktopToolChunk)
 		}
 		return false
 	}
@@ -678,7 +680,7 @@ func validDesktopMessage(fromController bool, typ uint32, b []byte) bool {
 		return desktopBlob(b, 1<<20)
 	case proto.CtrlPrivacyOK:
 		return len(b) == 8
-	case proto.CtrlSASResult:
+	case proto.CtrlSASResult, proto.CtrlPowerResult:
 		return len(b) == 4
 	case proto.CtrlPunchAnswer:
 		return desktopBlob(b, 512)
@@ -690,6 +692,8 @@ func validDesktopMessage(fromController bool, typ uint32, b []byte) bool {
 		return desktopBlob(b, 4+desktopToolChunk)
 	case proto.CtrlPortMapClose, proto.CtrlPortMapResult:
 		return desktopBlobExact(b, 8)
+	case proto.CtrlSvcData:
+		return desktopBlob(b, desktopToolChunk)
 	}
 	return false
 }

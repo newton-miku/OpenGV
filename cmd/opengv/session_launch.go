@@ -13,6 +13,7 @@ import (
 	"strings"
 	"unicode"
 
+	"opengv/internal/desktopui"
 	"opengv/internal/proto"
 )
 
@@ -77,17 +78,63 @@ func newSessionProcessCommand(clientPath, rawAddr, password string, legacy bool)
 
 const reportSessionStateFlag = "--report-session-state"
 
+// sessionToolFlag asks a fresh control child to open one tool window as soon as
+// its control channel is ready.
+const sessionToolFlag = "--tool"
+
+// sessionToolName validates a --tool value. Empty means "no tool".
+func sessionToolName(raw string) (string, error) {
+	tool := strings.TrimSpace(raw)
+	if tool == "" {
+		return "", nil
+	}
+	if !desktopui.ValidDeviceTool(tool) {
+		return "", fmt.Errorf("未知的会话工具：%s", raw)
+	}
+	return tool, nil
+}
+
+// withSessionTool attaches tool to a control session command.
+func withSessionTool(cmd *exec.Cmd, tool string) error {
+	if cmd == nil {
+		return fmt.Errorf("会话命令无效")
+	}
+	if !desktopui.ValidDeviceTool(tool) {
+		return fmt.Errorf("未知的会话工具：%s", tool)
+	}
+	cmd.Args = append(cmd.Args, sessionToolFlag, tool)
+	return nil
+}
+
 // prepareReportedSessionCommand keeps the registry on the normal OpenGV control
 // path. Neither a legacy client nor a view-only child uses the status stream.
 func prepareReportedSessionCommand(endpoint string, cmd *exec.Cmd) error {
-	if cmd == nil || len(cmd.Args) != 3 || cmd.Args[1] != "--connect-session" {
+	if cmd == nil || len(cmd.Args) < 3 || cmd.Args[1] != "--connect-session" {
 		return fmt.Errorf("会话状态跟踪仅用于 OpenGV 控制模式")
 	}
 	childEndpoint, err := sessionEndpointKey(cmd.Args[2])
 	if err != nil || childEndpoint != endpoint {
 		return fmt.Errorf("会话命令的设备地址不匹配")
 	}
+	if err := checkControlOnlyArgs(cmd.Args[3:]); err != nil {
+		return err
+	}
 	cmd.Args = append(cmd.Args, reportSessionStateFlag)
+	return nil
+}
+
+// checkControlOnlyArgs accepts only the control child's own extra flags. A
+// watching (--view-only) or legacy (--host) child keeps its own lifecycle.
+func checkControlOnlyArgs(args []string) error {
+	for i := 0; i < len(args); i++ {
+		if args[i] != sessionToolFlag {
+			return fmt.Errorf("会话状态跟踪仅用于 OpenGV 控制模式")
+		}
+		if i+1 >= len(args) || !desktopui.ValidDeviceTool(args[i+1]) {
+			return fmt.Errorf("会话工具参数无效")
+		}
+		i++
+	}
 	return nil
 }
 

@@ -1,28 +1,24 @@
-# Install as opengv-accountd.service after creating the ogv-account system user/group
-# and installing the root-owned ogv-accountd binary. Supply the TLS certificate and
-# private key below; the key must be root-owned and readable only by root and ogv-account.
-# Keep the backend on loopback. A local reverse proxy must verify its TLS certificate.
-# For TURN credential issuance add --admin-user, --admin-password-file and --turn-secret-file
-# together. Provision the same TURN secret as coturn; keep both secret files out of the unit.
+# Example: install as opengv-accountd.service after provisioning the opengv
+# user, binary and TLS files. Keep credentials outside the repository.
 [Unit]
 Description=OpenGV account service
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
-User=ogv-account
-Group=ogv-account
-StateDirectory=opengv/account
+User=opengv
+Group=opengv
+StateDirectory=opengv-accountd
 StateDirectoryMode=0700
 UMask=0077
 EnvironmentFile=-/etc/opengv/turn-bandwidth.env
-ExecStart=/opt/opengv/ogv-accountd serve --data-dir /var/lib/opengv/account --listen 127.0.0.1:18443 --tls-cert /etc/opengv/tls/account.crt --tls-key /etc/opengv/tls/account.key
+ExecStart=/opt/opengv/ogv-accountd serve --data-dir /var/lib/opengv-accountd --listen 127.0.0.1:8443 --tls-cert /etc/opengv/accountd/tls.crt --tls-key /etc/opengv/accountd/tls.key
 Restart=on-failure
 RestartSec=5s
 NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=yes
 PrivateTmp=yes
-CapabilityBoundingSet=
+ProtectHome=yes
+ProtectSystem=strict
 
 [Install]
 WantedBy=multi-user.target

@@ -94,7 +94,7 @@ func (s *Session) takeShortcutTail(ev ui.InputEvent) bool {
 }
 
 func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element) ui.Element {
-	if !s.inputAvailable() || s.open || s.menuOpen || s.qualityOpen {
+	if !s.inputAvailable() || s.open || s.menuOpen || s.qualityOpen || s.powerOpen || s.keymapOpen {
 		s.ResetInput()
 		return canvas
 	}
@@ -111,7 +111,7 @@ func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element) ui.Element {
 			return true
 		}
 		// Focus can change between two input events without a view rebuild.
-		if !s.inputAvailable() || s.open || s.menuOpen || s.qualityOpen || !s.inputSurface.Focused(c) {
+		if !s.inputAvailable() || s.open || s.menuOpen || s.qualityOpen || s.powerOpen || s.keymapOpen || !s.inputSurface.Focused(c) {
 			s.ResetInput()
 			return false
 		}

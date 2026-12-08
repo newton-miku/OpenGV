@@ -12,6 +12,7 @@ import (
 	"opengv/internal/ident"
 	"opengv/internal/media"
 	"opengv/internal/nat"
+	"opengv/internal/power"
 	"opengv/internal/proto"
 	"opengv/internal/winapi"
 )
@@ -243,6 +244,24 @@ func (s *session) desktopControlLoop(ctx context.Context) error {
 			if err := s.send(proto.CtrlSASResult, pl); err != nil {
 				return err
 			}
+		case proto.CtrlPowerAction:
+			if len(m.Payload) != 4 {
+				return errors.New("公网会话收到无效电源请求")
+			}
+			pl := make([]byte, 4)
+			// A viewer may watch this machine but never power it down; the check is
+			// explicit here because this loop is shared by both scopes.
+			if action, ok := power.Parse(binary.LittleEndian.Uint32(m.Payload)); ok && !s.watchOnly {
+				if err := power.Request(action); err != nil {
+					log.Printf("电源请求执行失败：%v", err)
+				} else {
+					binary.LittleEndian.PutUint32(pl, 1)
+					log.Printf("电源请求已受理：%s（%s）", action.Label(), power.AbortHint)
+				}
+			}
+			if err := s.send(proto.CtrlPowerResult, pl); err != nil {
+				return err
+			}
 		case proto.CtrlPunchOffer:
 			if len(m.Payload) < 4 {
 				return errors.New("公网会话收到截断的打洞报价")
@@ -251,13 +270,19 @@ func (s *session) desktopControlLoop(ctx context.Context) error {
 				return err
 			}
 		case proto.CtrlTerminalOpen, proto.CtrlTerminalInput, proto.CtrlTerminalResize,
-			proto.CtrlTerminalClose, proto.CtrlPortMapOpen, proto.CtrlPortMapData, proto.CtrlPortMapClose:
+			proto.CtrlTerminalClose, proto.CtrlPortMapOpen, proto.CtrlPortMapData, proto.CtrlPortMapClose,
+			proto.CtrlSvcData:
 			// The typed transport validates the blob prefix; toolControl takes the
 			// inner body so both transports share one parser.
 			if len(m.Payload) < 4 {
 				return errors.New("公网会话收到截断的工具消息")
 			}
 			if _, err := s.toolControl(m.Type, m.Payload[4:]); err != nil {
+				if m.Type == proto.CtrlSvcData {
+					// 文件传输失败只影响传输本身，公网会话继续。
+					log.Printf("文件传输分片被丢弃：%v", err)
+					continue
+				}
 				return err
 			}
 		default:

@@ -1,6 +1,7 @@
 package desktopui
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -123,21 +124,19 @@ type App struct {
 	Account           AccountPage
 	Inbox             AnnouncementInbox
 
-	RemoteAssistEnabled   bool
-	RemoteAssistCode      string
-	RemotePartnerID       string
-	partnerPaste          pastedPartnerCode
-	partnerForm           *AssistancePartner
-	OpenAssistancePartner func(*AssistancePartner) PartnerWindow
-	RemoteVerification    string
-	AssistRecent          []string
-	AssistDemo            bool
-	assistCodeVisible     bool
-	assistStatus          string
-	assistReceiver        AssistanceStatus
-	accountAssistance     AssistanceStatus
-	webAssistance         AssistanceStatus
-	WebInvite             WebInviteStatus
+	RemoteAssistEnabled bool
+	RemoteAssistCode    string
+	RemotePartnerID     string
+	partnerPassword     string
+	RemoteVerification  string
+	AssistRecent        []string
+	AssistDemo          bool
+	assistCodeVisible   bool
+	assistStatus        string
+	assistReceiver      AssistanceStatus
+	accountAssistance   AssistanceStatus
+	webAssistance       AssistanceStatus
+	WebInvite           WebInviteStatus
 	// OnCreateWebInvite is the manual share action: create and copy, or copy the unclaimed link again.
 	OnCreateWebInvite func()
 	assistBusy        bool
@@ -166,7 +165,10 @@ type App struct {
 	OnNav               func(nav int)
 	OnFiles             func(addr string)
 	OnFilesWithPassword func(addr, password string)
-	OnTool              func(name string)
+	OnTool              func(addr, tool string) error
+	OnAccountTool       func(id, tool string) error
+	OnWakeDevice        func(ip, mac string) error
+	wakeRequest         *wakeRequest
 
 	OnFilesUpLocal   func()
 	OnFilesUpRemote  func()
@@ -200,6 +202,10 @@ type App struct {
 	DisplayCheck          string
 	OnCheckDisplays       func()
 	OnOpenDisplaySettings func()
+
+	// Partner password mode selection dialog
+	partnerPasswordMode   string // "", "code", or "ask"
+	showPartnerModeDialog bool
 }
 
 func (a *App) HasInboundSession() bool { return a.outboundBlocked() }
@@ -209,7 +215,7 @@ func (a *App) ShowSettings() { a.setNav(navSettings) }
 
 func (a *App) setNav(n int) {
 	a.firstUseNavChanged(n)
-	a.DismissAssistancePartner()
+	a.partnerPassword = ""
 	a.Account.Desktop.idShowTemporary = false
 	a.Account.Desktop.idNewPermanent = ""
 	a.Nav = n
@@ -220,6 +226,7 @@ func (a *App) setNav(n int) {
 	a.deviceMenuOpen = false
 	a.deviceInfoOpen = false
 	a.openStatus = detailSessionKey{}
+	a.wakeRequest = nil
 	a.closeMoreTools()
 	a.mainMenuOpen = false
 	if a.OnNav != nil {
@@ -346,7 +353,6 @@ func (a *App) enterDesktop() {
 }
 
 func (a *App) View(c *ui.Context) {
-	a.refreshAssistancePartner()
 	a.mainMenuDismissed = false
 	a.deviceMenuDismissed = false
 	if a.assistExpanded && a.outboundBlocked() {
@@ -363,6 +369,7 @@ func (a *App) View(c *ui.Context) {
 	a.sessionSwitcher(c.Key("session-switcher"))
 	a.deviceInformationDialog(c.Key("device-information-dialog"))
 	a.moreToolsDialog(c.Key("device-tools-dialog"))
+	a.deviceWakeDialog(c.Key("device-wake-dialog"))
 	a.assistanceConsent(c.Key("assistance-consent"))
 }
 
@@ -782,11 +789,15 @@ func (a *App) deviceDetailPage(c *ui.Context) {
 	}
 	if reason := a.deviceToolsBlockReason(); reason != "" {
 		space(c, 8)
-		ui.Text(c.Key("device-tools-reason"), "工具不可用："+reason).FillWidth().MinWidth(0).FontSize(12).TextColor(colTxt2)
+		note := "工具不可用：" + reason
+		if run, _ := a.wakeAction(); run != nil && accountSelected && !account.Online {
+			note = "设备离线：远控工具不可用，可在「更多功能」尝试局域网唤醒。"
+		}
+		ui.Text(c.Key("device-tools-reason"), note).FillWidth().MinWidth(0).FontSize(12).TextColor(colTxt2)
 	} else if accountSelected {
 		space(c, 8)
 		_, _, why := a.accountWatchAction(account.ID)
-		note := "文件传输、终端和端口映射尚未接入公网设备。"
+		note := "文件传输、终端和端口映射会直接打开对应工具窗口。"
 		if why != "" {
 			note = "观看模式：" + why + "。" + note
 		}
@@ -1062,15 +1073,73 @@ func (a *App) watchDevice() {
 	a.ConnectStatus = "已在独立窗口发起观看：" + addr
 }
 
-func (a *App) openTool(name string) {
+// openTool enters the selected device's desktop and asks it to open tool. The
+// target resolution mirrors watchDevice: a LAN device uses its discovered
+// address, an account device starts its own child with the tool attached.
+func (a *App) openTool(tool string) {
 	if a.blockOutboundAction() {
 		return
 	}
-	if a.OnTool != nil {
-		a.OnTool(name)
+	label := deviceToolLabel(tool)
+	if a.Nav == navDevice {
+		if id := a.selectedAccountID; id != "" {
+			a.openAccountTool(id, tool, label)
+			return
+		}
+		if _, ok := a.deviceAt(a.selected.Addr); !ok {
+			a.ConnectStatus = "局域网暂未发现此设备，可在下方手动连接"
+			return
+		}
+		a.setConnectAddress(a.selected.Addr)
+	}
+	addr := strings.TrimSpace(a.Addr)
+	if addr == "" {
+		a.ConnectStatus = "请先输入对方地址"
 		return
 	}
-	a.ConnectStatus = name + "尚未接入 OpenGV"
+	if a.hasControlSession(addr) {
+		// The tool lives in the open window's control bar; a second child would
+		// only duplicate the session.
+		a.showSession(addr)
+		if a.ConnectStatus == "" {
+			a.ConnectStatus = SessionToolHint
+		}
+		return
+	}
+	if a.OnTool == nil {
+		a.ConnectStatus = label + "尚未接入 OpenGV"
+		return
+	}
+	err := a.OnTool(addr, tool)
+	if errors.Is(err, ErrSessionActive) {
+		a.ConnectStatus = SessionToolHint
+		return
+	}
+	if err != nil {
+		a.ConnectStatus = "打开" + label + "失败：" + err.Error()
+		return
+	}
+	a.ConnectStatus = "已进入桌面并打开" + label
+}
+
+// openAccountTool starts an account device's desktop with tool attached. That
+// child process belongs to the account controller, not the LAN registry.
+func (a *App) openAccountTool(id, tool, label string) {
+	if a.OnAccountTool == nil {
+		a.ConnectStatus = label + "尚未接入 OpenGV"
+		return
+	}
+	err := a.OnAccountTool(id, tool)
+	if errors.Is(err, ErrSessionActive) {
+		// The account session window already exists and owns the tool windows.
+		a.ConnectStatus = SessionToolHint
+		return
+	}
+	if err != nil {
+		a.ConnectStatus = "打开" + label + "失败：" + err.Error()
+		return
+	}
+	a.ConnectStatus = "已进入桌面并打开" + label
 }
 
 func (a *App) connect() {

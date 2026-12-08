@@ -10,8 +10,6 @@ import (
 func TestPasteAssistanceIsExplicitAndOnlyFillsFields(t *testing.T) {
 	a := &App{Nav: navRemote}
 	a.Account.Configured, a.Account.Username = true, "fixture"
-	var host partnerTestHost
-	a.OpenAssistancePartner = host.open
 	var calls int
 	a.Account.Desktop.OnConnectID = func(id, password string) {
 		calls++
@@ -22,12 +20,12 @@ func TestPasteAssistanceIsExplicitAndOnlyFillsFields(t *testing.T) {
 	w := ui.NewTester(a.View, 920, 680)
 	w.SetClipboard("【OpenGV】请填写伙伴设备\r\n设备ID：296 942 792\r\n设备验证码：ABCD1234\r\n点击链接可直接发起远程协助：https://fixture.invalid/#private")
 	w.Frame()
-	if a.RemotePartnerID != "" || a.partnerPaste.code != "" || host.opens != 0 || calls != 0 {
+	if a.RemotePartnerID != "" || a.partnerPassword != "" || calls != 0 {
 		t.Fatal("mount must not consume the clipboard or connect")
 	}
 	clickQuality(t, w, "粘贴协助信息")
-	if a.RemotePartnerID != "296942792" || a.partnerPaste.code != "ABCD1234" || a.partnerPaste.id != a.RemotePartnerID || host.opens != 0 || calls != 0 || len(w.OpenedURLs()) != 0 {
-		t.Fatal("explicit paste must only fill the ID and stage the matching code")
+	if a.RemotePartnerID != "296942792" || a.partnerPassword != "ABCD1234" || calls != 0 || len(w.OpenedURLs()) != 0 {
+		t.Fatal("explicit paste must only fill the two fields")
 	}
 	for _, text := range w.Texts() {
 		if strings.Contains(text, "ABCD1234") || strings.Contains(text, "#private") {
@@ -35,19 +33,12 @@ func TestPasteAssistanceIsExplicitAndOnlyFillsFields(t *testing.T) {
 		}
 	}
 	clickQuality(t, w, "连接")
-	if calls != 0 || host.opens != 1 || host.form.password != "ABCD1234" || a.partnerPaste.code != "" {
-		t.Fatal("the home action must open a separate form without connecting")
-	}
-	if host.view.HasText("ABCD1234") || qualityNode(t, host.view, ui.RoleTextField, "临时验证码或永久密码").Value == "ABCD1234" {
-		t.Fatal("pasted code was exposed by the child window")
-	}
-	clickQuality(t, host.view, "使用密码连接")
-	if calls != 1 || host.form.password != "" || a.partnerForm != nil {
-		t.Fatal("only an explicit child-window submission may consume the code")
+	if calls != 1 || a.partnerPassword != "" {
+		t.Fatal("only a separate connect action may consume the password")
 	}
 	w.SetClipboard("123 456 780")
 	clickQuality(t, w, "粘贴协助信息")
-	if a.RemotePartnerID != "123456780" || a.partnerPaste.code != "" || calls != 1 || host.opens != 1 {
+	if a.RemotePartnerID != "123456780" || a.partnerPassword != "" || calls != 1 {
 		t.Fatal("pasting just an ID must leave the password blank")
 	}
 }

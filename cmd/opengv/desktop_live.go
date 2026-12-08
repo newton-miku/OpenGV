@@ -205,6 +205,11 @@ func (l *liveLink) readDesktopControl(ctx context.Context) error {
 				return fmt.Errorf("公网会话收到无效安全按键结果")
 			}
 			l.sasNotice(binary.LittleEndian.Uint32(m.Payload) != 0)
+		case proto.CtrlPowerResult:
+			if len(m.Payload) != 4 {
+				return fmt.Errorf("公网会话收到无效电源结果")
+			}
+			l.powerNotice(binary.LittleEndian.Uint32(m.Payload) != 0)
 		case proto.CtrlPunchAnswer:
 			if len(m.Payload) < 4 {
 				return fmt.Errorf("公网会话收到截断的打洞应答")
@@ -213,7 +218,7 @@ func (l *liveLink) readDesktopControl(ctx context.Context) error {
 				l.punch.answer(ctx, string(m.Payload[4:]))
 			}
 		case proto.CtrlTerminalData, proto.CtrlTerminalClose, proto.CtrlPortMapData,
-			proto.CtrlPortMapClose, proto.CtrlPortMapResult:
+			proto.CtrlPortMapClose, proto.CtrlPortMapResult, proto.CtrlSvcData:
 			if len(m.Payload) < 4 {
 				return fmt.Errorf("公网会话收到截断的工具消息 %d", m.Type)
 			}

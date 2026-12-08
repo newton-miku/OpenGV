@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"opengv/internal/desktopui"
+	"opengv/internal/keymap"
+	"opengv/internal/power"
 	"opengv/internal/proto"
 )
 
@@ -54,11 +56,23 @@ type livePresenter struct {
 	// toolControl is sendTool: tool payloads travel with the blob prefix on both
 	// transports, unlike the interaction switches above.
 	toolControl func(typ uint32, data []byte) error
-	// term and ports belong to the optional tool windows; nil until one opens.
+	// term, ports and files belong to the optional tool windows; nil until one
+	// opens.
 	term  *terminalState
 	ports *portMapHub
+	files *fileWindow
+	// input is the sender queue, nil in a watching session. Key mapping lives
+	// there because the rewrite must happen after a key is encoded and before it
+	// is queued, in the same order the user pressed it.
+	input *liveInputQueue
+	// autoTool is the tool requested by --tool. setToolControl consumes it once
+	// the control channel exists, so a reconnect never reopens a closed window.
+	autoTool string
 	// clipOff mirrors the panel switch; the clipboard poller owns the wire side.
-	clipOff              atomic.Bool
+	clipOff atomic.Bool
+	// pendingPower is the action asked for and not yet answered. A result only
+	// reports acceptance, so the notice must name what was actually requested.
+	pendingPower         atomic.Uint32
 	submitted, coalesced uint64
 }
 
@@ -80,6 +94,30 @@ func (p *livePresenter) sendControl(typ uint32, data []byte) bool {
 		return false
 	}
 	return fn(typ, data) == nil
+}
+
+// setKeymap replaces the mapping the sender applies. The queue holds it under
+// its own lock, so this is safe from the UI thread at any time.
+func (p *livePresenter) setKeymap(t keymap.Table) {
+	if p.input != nil {
+		p.input.setKeymap(t)
+	}
+}
+
+// requestPower asks the host to restart or shut down. The action is recorded
+// before it goes on the wire so the result can name it; if the switch never left
+// this process the host cannot answer, so the action is cleared and the failure
+// is reported instead of leaving the panel waiting.
+func (p *livePresenter) requestPower(a power.Action) bool {
+	p.pendingPower.Store(uint32(a))
+	if p.sendControl(proto.CtrlPowerAction, proto.U32(uint32(a))) {
+		return true
+	}
+	p.pendingPower.Store(0)
+	p.update(func(m *liveSessionModel) {
+		m.status = a.Label() + "请求没有发出：控制通道尚未就绪"
+	})
+	return false
 }
 
 func (p *livePresenter) update(fn func(*liveSessionModel)) {

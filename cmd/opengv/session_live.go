@@ -16,6 +16,7 @@ import (
 	"opengv/internal/desktopui"
 	"opengv/internal/ident"
 	"opengv/internal/nat"
+	"opengv/internal/power"
 	"opengv/internal/proto"
 )
 
@@ -302,6 +303,12 @@ func (l *liveLink) readControl() error {
 			if err == nil {
 				l.sasNotice(binary.LittleEndian.Uint32(b) != 0)
 			}
+		case proto.CtrlPowerResult:
+			var pb []byte
+			pb, err = proto.ReadN(l.ctrl, 4)
+			if err == nil {
+				l.powerNotice(binary.LittleEndian.Uint32(pb) != 0)
+			}
 		case proto.CtrlClipText:
 			b, readErr := proto.ReadBlob(l.ctrl, maxClipboardBytes)
 			err = readErr
@@ -311,7 +318,7 @@ func (l *liveLink) readControl() error {
 		case proto.CtrlClipImage:
 			_, err = proto.ReadBlob(l.ctrl, 8<<20)
 		case proto.CtrlTerminalData, proto.CtrlTerminalClose, proto.CtrlPortMapData,
-			proto.CtrlPortMapClose, proto.CtrlPortMapResult:
+			proto.CtrlPortMapClose, proto.CtrlPortMapResult, proto.CtrlSvcData:
 			var b []byte
 			b, err = proto.ReadBlob(l.ctrl, toolChunkBytes)
 			if err == nil {
@@ -384,6 +391,23 @@ func (l *liveLink) sasNotice(ok bool) {
 			return
 		}
 		m.status = "Ctrl+Alt+Del 未执行：被控端缺少系统权限"
+	})
+}
+
+// powerNotice reports only what the host accepted. Nothing stronger can ever
+// arrive: once the command runs the machine goes down and stops answering.
+func (l *liveLink) powerNotice(ok bool) {
+	action, known := power.Parse(l.presenter.pendingPower.Swap(0))
+	label := action.Label()
+	if !known {
+		label = "电源"
+	}
+	l.presenter.update(func(m *liveSessionModel) {
+		if ok {
+			m.status = fmt.Sprintf("已请求被控端%s：%s后执行（本机可用 shutdown /a 取消）", label, power.DelayText())
+			return
+		}
+		m.status = label + "请求被拒绝：需要已认证的控制会话，且不是观看模式"
 	})
 }
 

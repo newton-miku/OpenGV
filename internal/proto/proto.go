@@ -70,6 +70,16 @@ const (
 	CtrlPunchOffer     = 53 // client -> host: 打洞报价（v1 token stun端点 候选端点），仅显式开启时使用
 	CtrlPunchAnswer    = 54 // host -> client: 打洞应答（v1 候选端点 或 v1 -），仅显式开启时使用
 	CtrlClipFiles      = 55 // client -> host: 剪贴板文件列表，blob JSON ["path1","path2"]（仅公网桌面会话）
+	CtrlSvcData        = 56 // 双向: 服务通道（文件传输）字节流分片，blob = svc 帧字节（单帧不超过 8KB）
+	CtrlPowerAction    = 57 // client -> host: u32 动作（1=重启，2=关机），仅已认证的控制会话
+	CtrlPowerResult    = 58 // host -> client: u32 状态（1=已受理，0=被拒绝或执行失败）
+)
+
+// 电源动作码。被控端在本机执行，控制端只会拿到「已受理」或「被拒绝」：
+// 被控端一旦关机就再也回不了任何消息。
+const (
+	PowerRestart  = 1
+	PowerShutdown = 2
 )
 
 // ToolClientControl reports the client->host tool messages. They are only valid
@@ -78,7 +88,7 @@ const (
 func ToolClientControl(typ uint32) bool {
 	switch typ {
 	case CtrlTerminalOpen, CtrlTerminalInput, CtrlTerminalResize, CtrlTerminalClose,
-		CtrlPortMapOpen, CtrlPortMapData, CtrlPortMapClose:
+		CtrlPortMapOpen, CtrlPortMapData, CtrlPortMapClose, CtrlSvcData:
 		return true
 	default:
 		return false
@@ -88,7 +98,7 @@ func ToolClientControl(typ uint32) bool {
 // ToolHostControl reports the host->client tool messages.
 func ToolHostControl(typ uint32) bool {
 	switch typ {
-	case CtrlTerminalData, CtrlTerminalClose, CtrlPortMapData, CtrlPortMapClose, CtrlPortMapResult:
+	case CtrlTerminalData, CtrlTerminalClose, CtrlPortMapData, CtrlPortMapClose, CtrlPortMapResult, CtrlSvcData:
 		return true
 	default:
 		return false

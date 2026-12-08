@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/binary"
 	"fmt"
+	"io"
+	"log"
 	"net"
 	"strconv"
 	"strings"
@@ -13,6 +15,7 @@ import (
 
 	"opengv/internal/desktopui"
 	"opengv/internal/proto"
+	"opengv/internal/svc"
 )
 
 const (
@@ -55,6 +58,8 @@ func (l *liveLink) handleTool(typ uint32, body []byte) error {
 			return fmt.Errorf("会话收到无效的端口映射关闭消息")
 		}
 		l.presenter.portClosed(binary.LittleEndian.Uint32(body), binary.LittleEndian.Uint32(body[4:]))
+	case proto.CtrlSvcData:
+		l.presenter.svcData(body)
 	default:
 		return fmt.Errorf("会话收到未知工具消息：%d", typ)
 	}
@@ -137,7 +142,44 @@ func (p *livePresenter) ensureTerminal() *terminalState {
 func (p *livePresenter) setToolControl(fn func(uint32, []byte) error) {
 	p.mu.Lock()
 	p.toolControl = fn
+	tool := p.autoTool
+	p.autoTool = ""
 	p.mu.Unlock()
+	if tool != "" {
+		p.scheduleTool(tool)
+	}
+}
+
+// scheduleTool opens the tool requested by --tool on the UI thread. A tool that
+// cannot open reports in its own window; it never ends the session.
+func (p *livePresenter) scheduleTool(tool string) {
+	open := p.toolOpener(tool)
+	if open == nil || p.schedule == nil {
+		return
+	}
+	p.schedule(func() {
+		p.mu.Lock()
+		closed := p.closed
+		p.mu.Unlock()
+		if closed {
+			return
+		}
+		open()
+	})
+}
+
+// toolOpener resolves a --tool value to the window it opens. A nil result means
+// the value names no tool, so the session starts without an extra window.
+func (p *livePresenter) toolOpener(tool string) func() {
+	switch tool {
+	case desktopui.DeviceToolTerminal:
+		return p.openTerminal
+	case desktopui.DeviceToolPortMap:
+		return p.openPortMap
+	case desktopui.DeviceToolFiles:
+		return p.openFileTransfer
+	}
+	return nil
 }
 
 func (p *livePresenter) toolSend(typ uint32, body []byte) error {
@@ -540,4 +582,187 @@ func portMapStatusBody(ch, status uint32) []byte {
 	binary.LittleEndian.PutUint32(b, ch)
 	binary.LittleEndian.PutUint32(b[4:], status)
 	return b
+}
+
+// svcLinkAdapter carries the file service byte stream over the session control
+// channel. Write splits it into CtrlSvcData fragments and Read hands back the
+// fragments the host sent, in arrival order. Closing it ends only this window's
+// stream, never the desktop session that carries it.
+type svcLinkAdapter struct {
+	send func(uint32, []byte) error
+
+	mu      sync.Mutex
+	chunks  [][]byte
+	partial []byte
+	queued  int
+	closed  bool
+	wake    chan struct{} // buffered(1): a fragment or the closure is waiting.
+}
+
+// svcLinkQueueBytes bounds how far the window may fall behind before its stream
+// is dropped. Losing bytes silently would corrupt the service framing, so an
+// overflow closes the link and lets the client report the failure.
+const svcLinkQueueBytes = 1 << 20
+
+func newSvcLink(send func(uint32, []byte) error) *svcLinkAdapter {
+	return &svcLinkAdapter{send: send, wake: make(chan struct{}, 1)}
+}
+
+// Read fills p from the queued fragments without waiting for more once it has
+// something to return, the way a byte stream is expected to behave.
+func (a *svcLinkAdapter) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for {
+		a.mu.Lock()
+		n := 0
+		for n < len(p) {
+			if len(a.partial) == 0 {
+				if len(a.chunks) == 0 {
+					break
+				}
+				a.partial, a.chunks = a.chunks[0], a.chunks[1:]
+				a.queued -= len(a.partial)
+			}
+			c := copy(p[n:], a.partial)
+			n += c
+			a.partial = a.partial[c:]
+			if len(a.partial) == 0 {
+				a.partial = nil
+			}
+		}
+		if n > 0 {
+			a.mu.Unlock()
+			return n, nil
+		}
+		closed := a.closed
+		a.mu.Unlock()
+		if closed {
+			return 0, io.EOF
+		}
+		<-a.wake
+	}
+}
+
+func (a *svcLinkAdapter) Write(p []byte) (int, error) {
+	written := 0
+	for len(p) > 0 {
+		n := len(p)
+		if n > toolChunkBytes {
+			n = toolChunkBytes
+		}
+		a.mu.Lock()
+		closed := a.closed
+		a.mu.Unlock()
+		if closed {
+			return written, io.ErrClosedPipe
+		}
+		if err := a.send(proto.CtrlSvcData, p[:n]); err != nil {
+			return written, err
+		}
+		written += n
+		p = p[n:]
+	}
+	return written, nil
+}
+
+func (a *svcLinkAdapter) Close() error {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil
+	}
+	a.closed = true
+	a.chunks, a.partial, a.queued = nil, nil, 0
+	a.mu.Unlock()
+	a.signal()
+	return nil
+}
+
+// deliver queues one inbound fragment. With no window reading, the presenter
+// drops it instead of buffering it here.
+func (a *svcLinkAdapter) deliver(body []byte) {
+	if len(body) == 0 {
+		return
+	}
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return
+	}
+	if a.queued+len(body) > svcLinkQueueBytes {
+		a.mu.Unlock()
+		_ = a.Close()
+		return
+	}
+	a.chunks = append(a.chunks, append([]byte(nil), body...))
+	a.queued += len(body)
+	a.mu.Unlock()
+	a.signal()
+}
+
+func (a *svcLinkAdapter) signal() {
+	select {
+	case a.wake <- struct{}{}:
+	default:
+	}
+}
+
+// fileWindow is the two-pane transfer window a session opened over its own
+// control channel, plus the byte stream that carries it.
+type fileWindow struct {
+	window *mygo.Window
+	link   *svcLinkAdapter
+}
+
+// svcData hands one inbound fragment to the open window; with no window the
+// fragment is dropped.
+func (p *livePresenter) svcData(body []byte) {
+	p.mu.Lock()
+	f := p.files
+	p.mu.Unlock()
+	if f != nil {
+		f.link.deliver(body)
+	}
+}
+
+// openFileTransfer opens the two-pane window on this session's own control
+// channel: the service client speaks over CtrlSvcData fragments instead of
+// dialing the LAN port, so an admitted desktop session needs no extra password.
+// It runs on the UI thread; the wire side stays on the workers.
+func (p *livePresenter) openFileTransfer() {
+	p.mu.Lock()
+	if f := p.files; f != nil && f.window != nil {
+		w := f.window
+		p.mu.Unlock()
+		w.Focus()
+		return
+	}
+	name := p.model.peerName
+	p.mu.Unlock()
+	f := &fileWindow{link: newSvcLink(p.toolSend)}
+	client, err := svc.NewClient(f.link)
+	if err != nil {
+		_ = f.link.Close()
+		log.Printf("打开文件传输：%v", err)
+		return
+	}
+	// Register the stream before the window issues its first request: the reply
+	// arrives as fragments, and dropping the first one would stall the client on
+	// a frame it never finishes reading.
+	p.mu.Lock()
+	p.files = f
+	p.mu.Unlock()
+	w := openFileTransferClient(client, name, func() {
+		p.mu.Lock()
+		if p.files == f {
+			p.files = nil
+		}
+		p.mu.Unlock()
+		_ = f.link.Close()
+	})
+	p.mu.Lock()
+	f.window = w
+	p.mu.Unlock()
 }

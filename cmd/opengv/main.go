@@ -17,6 +17,7 @@ import (
 
 	"opengv/internal/desktopui"
 	"opengv/internal/proto"
+	"opengv/internal/wake"
 )
 
 //go:embed desktop_preview_clean.png
@@ -79,11 +80,16 @@ func main() {
 	accountDevHTTP := flag.Bool("account-dev-http", false, "仅允许编译时配置的本机回环账户服务器使用 HTTP")
 	lookupGuestID := registerGuestIDLookup(flag.CommandLine)
 	liveAddr := flag.String("connect-session", "", "打开独立 OpenGV 会话（密码通过标准输入传入）")
+	sessionTool := flag.String("tool", "", "进入会话后自动打开的工具（terminal 或 portmap）")
 	accountChild := flag.Bool(desktopChildFlag, false, "内部：从父进程的私有管道打开账户会话")
 	punch := flag.Bool("desktop-punch", false, "尝试用 P2P 打洞替换公网桌面传输（默认关闭，失败留在 ICE）")
 	iceFlags := registerDesktopICEFlags(flag.CommandLine)
 	if err := flag.CommandLine.Parse(args); err != nil {
 		log.Fatal(err)
+	}
+	tool, toolErr := sessionToolName(*sessionTool)
+	if toolErr != nil {
+		log.Fatal(toolErr)
 	}
 	preview := moderationPreview == "1"
 	if preview {
@@ -101,7 +107,7 @@ func main() {
 	}
 	setDesktopPunch(*punch)
 	if *accountChild {
-		if *liveAddr != "" || *demo || *demoConnected || *demoSession || *demoFiles || *viewOnly || flag.NArg() != 0 {
+		if *liveAddr != "" || *demo || *demoConnected || *demoSession || *demoFiles || *viewOnly || *sessionTool != "" || flag.NArg() != 0 {
 			log.Fatal("独立公网会话窗口启动参数冲突")
 		}
 		if err := runAccountDesktopChild(os.Stdin, *accountDevHTTP, *reportState); err != nil {
@@ -118,7 +124,7 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		if err := runReportedSessionWindow(addr, password, *viewOnly, *reportState); err != nil {
+		if err := runReportedSessionWindow(addr, password, *viewOnly, *reportState, tool); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -222,11 +228,36 @@ func main() {
 					a.ConnectStatus = err.Error()
 				}
 			},
+			// A tool click starts the same control child as 连接 and asks it to
+			// open one tool window; an open session is only brought forward.
+			OnTool: func(addr, tool string) error {
+				if preview {
+					return fmt.Errorf("本机预览未开启局域网远控。")
+				}
+				if sessions.active(addr) {
+					// The UI already reuses open sessions; this catches the race
+					// between the check and a session that just became active.
+					return desktopui.ErrSessionActive
+				}
+				if *client != "" {
+					return fmt.Errorf("旧版会话客户端不支持直接打开工具，请进入桌面后从控制栏打开")
+				}
+				return withOutboundRole(func() error {
+					cmd, err := newSessionProcessCommand(sessionClient, addr, a.AccessPassword, false)
+					if err == nil {
+						err = withSessionTool(cmd, tool)
+					}
+					return sessions.start(addr, cmd, err)
+				})
+			},
 		}
 		if isProtocolLaunch(os.Args[1:]) {
 			a.Nav = desktopui.NavAssistance
 		}
 		if !preview {
+			a.OnWakeDevice = func(ip, mac string) error {
+				return withOutboundRole(func() error { return wake.Send(ip, mac) })
+			}
 			attachFirstUse(a) // before this launch can create account/inbox state
 		}
 	}
@@ -247,7 +278,7 @@ func main() {
 			return
 		}
 		a.Window = desktopui.WindowControls{Minimize: w.Minimize, Close: w.Close}
-		attachPartnerWindow(w, a)
+
 		if demoMode {
 			invalidateDemo = w.Invalidate
 		}
@@ -363,7 +394,7 @@ func demoApp(connected bool, invalidate func()) *desktopui.App {
 		OnWatch:             func(_, _ string) error { openDemoSession(preview, true); return nil },
 		OnFiles:             func(addr string) { fmt.Println("files:", addr) },
 		OnFilesWithPassword: func(addr, password string) { openDemoFileTransferWindow() },
-		OnTool:              func(name string) { fmt.Println("tool:", name) },
+		OnTool:              func(addr, tool string) error { fmt.Println("tool:", tool, addr); return nil },
 		OnNav:               func(n int) { fmt.Println("nav:", n) },
 		OnFilesUpLocal:      func() { fmt.Println("files up local") },
 		OnFilesUpRemote:     func() { fmt.Println("files up remote") },

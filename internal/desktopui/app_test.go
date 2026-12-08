@@ -50,7 +50,7 @@ func TestAboutUsesOpenGVAndCreditsUILibrary(t *testing.T) {
 }
 
 func TestUnavailableToolUsesProductName(t *testing.T) {
-	a := &App{}
+	a := &App{Addr: "192.0.2.9:47000"}
 	a.openTool("远程终端")
 	if a.ConnectStatus != "远程终端尚未接入 OpenGV" {
 		t.Fatalf("unexpected tool status: %q", a.ConnectStatus)

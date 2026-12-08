@@ -138,32 +138,26 @@ func TestSubmitAssistRoutesOnlyIndependentDeviceID(t *testing.T) {
 	var target, password string
 	var calls int
 	a.Account.Desktop.OnConnectID = func(id, pw string) { target, password = id, pw; calls++ }
-	var host partnerTestHost
-	a.OpenAssistancePartner = host.open
-	a.pasteAssistance(partnerShare("204 958 173", "ABCD1234"))
+	a.RemotePartnerID, a.partnerPassword = "204 958 173", "same-account password must not be used"
 	a.submitAssist()
-	if calls != 0 || host.opens != 0 || !strings.Contains(a.assistStatus, "我的设备") || a.partnerPaste.code != "" {
-		t.Fatalf("same-account ID used assistance: calls=%d opens=%d status=%q", calls, host.opens, a.assistStatus)
+	if calls != 0 || !strings.Contains(a.assistStatus, "我的设备") || a.partnerPassword != "" {
+		t.Fatalf("same-account ID used assistance: calls=%d status=%q", calls, a.assistStatus)
 	}
-	a.pasteAssistance(partnerShare("999 999 999", "ABCD1234"))
+	a.RemotePartnerID, a.partnerPassword = "999999999", "temporary fixture password"
 	a.submitAssist()
-	if calls != 0 || host.opens != 1 || host.form.password != "ABCD1234" || a.partnerPaste.code != "" {
-		t.Fatal("opening the independent device form must move, not submit, its pasted code")
+	if target != "999999999" || password != "temporary fixture password" || calls != 1 || a.partnerPassword != "" {
+		t.Fatal("independent ID did not forward its password once and clear the input")
 	}
-	clickQuality(t, host.view, "使用密码连接")
-	if target != "999999999" || password != "ABCD1234" || calls != 1 || a.partnerForm != nil || host.form.password != "" {
-		t.Fatal("explicit independent ID submission did not forward its password once and clear it")
-	}
-	a.pasteAssistance(partnerShare("116307182", "EFGH5678"))
+	a.RemotePartnerID, a.partnerPassword = "116307182", "must clear"
 	a.submitAssist()
-	if calls != 1 || host.opens != 1 || !strings.Contains(a.assistStatus, "本机") || a.partnerPaste.code != "" {
-		t.Fatal("self ID was opened, dialed or left a credential in the input")
+	if calls != 1 || a.assistStatus == "" || a.partnerPassword != "" {
+		t.Fatal("self ID was dialed or left a credential in the input")
 	}
 	a.Account.SetDirectory("", nil)
-	a.pasteAssistance(partnerShare("204958173", "EFGH5678"))
+	a.RemotePartnerID, a.partnerPassword = "204958173", "must clear"
 	a.submitAssist()
-	if calls != 1 || host.opens != 1 || !strings.Contains(a.assistStatus, "请先登录") || a.partnerPaste.code != "" {
-		t.Fatal("logged-out dial did not explain the login requirement and discard the password")
+	if calls != 1 || !strings.Contains(a.assistStatus, "请先登录") || a.partnerPassword != "" {
+		t.Fatal("logged-out ID dial did not explain the login requirement and clear the password")
 	}
 }
 
@@ -176,7 +170,7 @@ func TestAssistancePanelShowsOneRoutableDeviceID(t *testing.T) {
 		t.Helper()
 		w := ui.NewTester(a.View, 920, 780)
 		if !w.HasText(want) || w.HasText("本机局域网地址："+addr) || w.HasText(addr) || w.HasText(code) || w.HasText("987 654 321") || w.HasText(absent) {
-			t.Fatal("home did not show only the expected ID or the correct no-record message")
+			t.Fatal("home did not show exclusively the current routable ID or its unassigned state")
 		}
 	}
 	check("暂未分配", formatAssistID(guestID))
@@ -187,7 +181,7 @@ func TestAssistancePanelShowsOneRoutableDeviceID(t *testing.T) {
 	check(formatAssistID(devID), formatAssistID(guestID))
 	a.Account.Desktop.Guest = GuestDesktopControls{OnSet: func(bool) {}}
 	a.Account.SetDirectory("", nil)
-	check("本机暂无号码记录", formatAssistID(devID))
+	check("暂未分配", formatAssistID(devID))
 }
 
 func TestLocalAssistanceConsentAndStop(t *testing.T) {
@@ -315,7 +309,7 @@ func TestAssistanceBlocksOutgoingActionsUntilDisconnect(t *testing.T) {
 	a.OnWatch = func(_, _ string) error { calls++; return nil }
 	a.OnFilesWithPassword = func(_, _ string) { calls++ }
 	a.OnShowSession = func(_ string) error { calls++; return nil }
-	a.OnTool = func(_ string) { calls++ }
+	a.OnTool = func(_, _ string) error { calls++; return nil }
 	a.SelectDevice(d.Addr)
 	a.AccessPassword = "outgoing credential"
 	a.SetAssistanceStatus(AssistanceStatus{Enabled: true, Session: &AssistanceSession{Peer: "incoming fixture"}})

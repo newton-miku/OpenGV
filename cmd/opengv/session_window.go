@@ -11,23 +11,27 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"opengv/internal/desktopui"
+	"opengv/internal/keymap"
 	"opengv/internal/mediapref"
+	"opengv/internal/power"
 	"opengv/internal/proto"
 	"opengv/internal/winapi"
 )
 
 // runSessionWindow owns the UI lifetime for exactly one live peer.
 func runSessionWindow(addr, password string, viewOnly bool) error {
-	return runReportedSessionWindow(addr, password, viewOnly, false)
+	return runReportedSessionWindow(addr, password, viewOnly, false, "")
 }
 
-func runReportedSessionWindow(addr, password string, viewOnly, report bool) error {
-	return runLiveWindow(context.Background(), addr, viewOnly, report && !viewOnly, false, func(ctx context.Context, p *livePresenter, input *liveInputQueue) error {
+// runReportedSessionWindow opens one control window. tool names the tool that
+// window opens once its control channel is ready; "" opens none.
+func runReportedSessionWindow(addr, password string, viewOnly, report bool, tool string) error {
+	return runLiveWindow(context.Background(), addr, viewOnly, report && !viewOnly, false, tool, func(ctx context.Context, p *livePresenter, input *liveInputQueue) error {
 		return runLiveSession(ctx, addr, password, viewOnly, p, input)
 	})
 }
 
-func runLiveWindow(parent context.Context, label string, viewOnly, report, directoryPreview bool, run func(context.Context, *livePresenter, *liveInputQueue) error) error {
+func runLiveWindow(parent context.Context, label string, viewOnly, report, directoryPreview bool, tool string, run func(context.Context, *livePresenter, *liveInputQueue) error) error {
 	if err := parent.Err(); err != nil {
 		return err
 	}
@@ -42,6 +46,9 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		defer reporter.end()
 	}
 	ctx, cancel := context.WithCancel(parent)
+	if viewOnly {
+		tool = "" // A watching session has no control channel, so no tool window.
+	}
 	var worker sync.WaitGroup
 	mygo.App.WhenReady(func() {
 		s := &desktopui.Session{PeerName: label, Status: "正在连接…", ShowStats: true, ViewOnly: viewOnly}
@@ -53,6 +60,14 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		if !viewOnly {
 			input = newLiveInputQueue(liveWheelDIPs())
 			s.OnInput, s.OnInputReset = input.handle, input.reset
+			// The mapping is local and survives restarts. A file that no longer
+			// parses must not block a session, so it degrades to pass-through.
+			if table, err := LoadKeymap(); err != nil {
+				log.Printf("按键映射读取失败，本次全部按原样发送：%v", err)
+			} else {
+				input.setKeymap(table)
+				s.KeymapRules = table.Lines()
+			}
 		}
 		var w *mygo.Window
 		var displayed []byte // UI-thread NV12 planes borrowed by Bitmap until the next update.
@@ -103,11 +118,13 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 			}
 		}
 		p = &livePresenter{
+			input:            input,
 			qualityRequests:  make(chan proto.QualityChange, 1),
 			settingsRequests: make(chan proto.QualitySettings, 1),
 			model:            liveSessionModel{peerName: s.PeerName, status: s.Status},
 			displayRequests:  make(chan int, 1),
 			schedule:         w.Update,
+			autoTool:         tool,
 			apply: func(m liveSessionModel, next liveFrame) []byte {
 				s.PeerName, s.DisplayName, s.Status = m.peerName, m.displayName, m.status
 				s.Conn, s.Stats, s.Ended, s.AudioReady = m.conn, m.stats, m.ended, m.audioReady
@@ -175,10 +192,28 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		}
 		s.OnSendCtrlAltDel = func() { p.sendControl(proto.CtrlSAS, proto.U32(0)) }
 		if !viewOnly {
+			// Power requests ride the same control channel, and the host drops
+			// them from a watching session, so they live under this guard too.
+			s.OnRestartDevice = func() { p.requestPower(power.Restart) }
+			s.OnShutdownDevice = func() { p.requestPower(power.Shutdown) }
 			// Tool windows need the application control channel; a watching
 			// session never gets one, so the menu stays disabled there.
 			s.OnOpenTerminal = p.openTerminal
 			s.OnOpenPortMap = p.openPortMap
+			s.OnOpenFiles = p.openFileTransfer
+			// Key mapping is applied on this side, so it needs no host support and
+			// no protocol: saving it is all it takes for the next session to match.
+			s.OnKeymap = func(rules []string) error {
+				table, err := keymap.Parse(rules)
+				if err != nil {
+					return err
+				}
+				if err := SaveKeymapRules(table.Lines()); err != nil {
+					return err
+				}
+				p.setKeymap(table)
+				return nil
+			}
 		}
 		s.OnRecenterCursor = func() { winapi.CenterCursor(w.NativeHandle()) }
 		if input != nil {

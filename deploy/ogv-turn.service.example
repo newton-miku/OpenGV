@@ -1,35 +1,23 @@
-# Install as ogv-turn.service with the coturn package and its turnserver system user/group.
-# Supply /etc/ogv-turn/turnserver.conf (root:turnserver, 0640). Configure a realm,
-# use-auth-secret and a locally generated static-auth-secret matching accountd. Do not run anonymously.
-# Bind explicit listening-ip and relay-ip (loopback for local tests). For a public listener,
-# require TURN over TLS with cert/pkey, disable plaintext listeners and use ports above 1023.
-# Run in the foreground: set pidfile=/run/ogv-turn/turnserver.pid, log-file=stdout and,
-# if using SQLite, userdb=/var/lib/ogv-turn/turndb. Do not set max-bps a second time here;
-# use the optional root-owned /etc/opengv/turn-bandwidth.env for both services.
+# Example: install as ogv-turn.service after provisioning the turnserver user
+# and an authenticated, foreground coturn configuration (log to stdout).
 [Unit]
-Description=OpenGV authenticated TURN relay
+Description=OpenGV TURN relay
 After=network-online.target
 Wants=network-online.target
-ConditionFileNotEmpty=/etc/ogv-turn/turnserver.conf
+AssertPathExists=/etc/ogv-turn/turnserver.conf
 
 [Service]
 User=turnserver
 Group=turnserver
 RuntimeDirectory=ogv-turn
-RuntimeDirectoryMode=0700
-StateDirectory=ogv-turn
-StateDirectoryMode=0700
-UMask=0077
 EnvironmentFile=-/etc/opengv/turn-bandwidth.env
-ExecStartPre=/usr/bin/test -r /etc/ogv-turn/turnserver.conf
 ExecStart=/usr/bin/turnserver -c /etc/ogv-turn/turnserver.conf $OGV_TURN_BANDWIDTH_ARG
 Restart=on-failure
 RestartSec=5s
 NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=yes
 PrivateTmp=yes
-CapabilityBoundingSet=
+ProtectHome=yes
+ProtectSystem=strict
 
 [Install]
 WantedBy=multi-user.target

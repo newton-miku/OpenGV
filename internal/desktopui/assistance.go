@@ -208,6 +208,44 @@ func (a *App) homeAssistReceiver(on bool) (homeAssistReceiver, func()) {
 	return r, rotate
 }
 
+func (a *App) submitAssist() {
+	if a.outboundBlocked() {
+		a.assistStatus = outboundLockMessage
+		return
+	}
+	if a.AssistDemo {
+		a.assistStatus = "设备 ID 寻址尚未接入，可使用下方的「输入地址连接」。"
+		return
+	}
+	id := assistID(a.RemotePartnerID)
+	if id == "" {
+		return
+	}
+	if id == a.CurrentDeviceID() {
+		a.partnerPassword = ""
+		a.assistStatus = "输入的是本机设备 ID。"
+		return
+	}
+	for _, d := range a.Account.Devices {
+		if assistID(d.ID) == id {
+			a.partnerPassword = ""
+			a.assistStatus = "同账号设备请从「我的设备」进入详情页后发起远控，无需协助密码。"
+			return
+		}
+	}
+	if !a.Account.Configured || a.Account.Username == "" || a.Account.Desktop.OnConnectID == nil {
+		a.partnerPassword = ""
+		a.assistStatus = "主控端请先登录；接收方无需登录，可直接通过设备 ID 接收。"
+		return
+	}
+	if a.Account.Busy || a.Account.Desktop.OnCancel != nil {
+		return
+	}
+	password := a.partnerPassword
+	a.partnerPassword, a.assistStatus = "", ""
+	a.Account.Desktop.OnConnectID(id, password)
+}
+
 func (a *App) assistPartnerCard(c *ui.Context) {
 	assistSection(c, func() {
 		ui.Column(c).FillWidth().MinHeight(60).Shrink(0).Padding(13, 15).Gap(4).AlignItems(ui.Start).Children(func() {
@@ -231,7 +269,7 @@ func (a *App) assistPartnerCard(c *ui.Context) {
 			ui.Row(c).FillWidth().Height(32).Shrink(0).Gap(12).AlignItems(ui.Center).Children(func() {
 				ui.TextInputBase(c.Key("partner-id"), &a.RemotePartnerID).Width(170).MinWidth(50).Shrink(1).Height(32).PaddingX(10).Radius(4).
 					Background(colWhite).Border(1, colLine).Label("伙伴的设备ID").Placeholder("请输入设备ID").FontSize(13).TextColor(colTxt).
-					OnChange(a.partnerTargetEdited).OnSubmit(a.submitAssist)
+					OnChange(func() { a.assistStatus, a.partnerPassword = "", "" }).OnSubmit(a.submitAssist)
 				valid := !a.outboundBlocked() && assistID(a.RemotePartnerID) != ""
 				bg := ui.RGB(191, 191, 191)
 				if valid {
@@ -242,7 +280,7 @@ func (a *App) assistPartnerCard(c *ui.Context) {
 				})
 			})
 			space(c, 10)
-			// The optional password belongs to the separate confirmation window.
+			ui.TextInputBase(c.Key("partner-device-password"), &a.partnerPassword).FillWidth().Height(32).PaddingX(10).Radius(4).Background(colWhite).Border(1, colLine).Label("对方设备密码").Placeholder("留空请求对方同意，或输入临时／永久设备密码").FontSize(12).TextColor(colTxt).Password().OnSubmit(a.submitAssist)
 			if d := &a.Account.Desktop; d.Outgoing != "" {
 				ui.Text(c, d.Outgoing).FontSize(12).TextColor(colTxt2).FillWidth()
 				if d.OnCancel != nil {
@@ -268,7 +306,7 @@ func (a *App) assistPartnerCard(c *ui.Context) {
 			}
 			for i, recent := range a.AssistRecent {
 				ui.Row(c.Key(i)).Width(132).Height(28).Radius(4).Border(1, colLine).AlignItems(ui.Center).Children(func() {
-					ui.ButtonBase(c.Key("choose")).Grow(1).Height(27).PaddingX(8).Label("使用设备ID " + recent).OnClick(func() { a.RemotePartnerID = recent; a.partnerTargetEdited() }).Children(func() {
+					ui.ButtonBase(c.Key("choose")).Grow(1).Height(27).PaddingX(8).Label("使用设备ID " + recent).OnClick(func() { a.RemotePartnerID = recent; a.assistStatus, a.partnerPassword = "", "" }).Children(func() {
 						ui.Row(c).AlignItems(ui.Center).Gap(6).PassThrough().Children(func() {
 							chromeIcon(c, assistStar, 15, colTxt3)
 							ui.Text(c, recent).FontSize(12).TextColor(colTxt).PassThrough()

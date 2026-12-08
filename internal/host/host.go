@@ -28,6 +28,7 @@ import (
 	"opengv/internal/logx"
 	"opengv/internal/media"
 	"opengv/internal/mediapref"
+	"opengv/internal/power"
 	"opengv/internal/proto"
 	"opengv/internal/svc"
 	"opengv/internal/view"
@@ -147,10 +148,13 @@ type session struct {
 	clipLast       string
 	clipImgHash    atomic.Uint32
 
-	// 终端与端口映射：控制器可同时开一个 shell 和多个 TCP 转发通道。
-	toolMu sync.Mutex
-	term   *termSession
-	ports  map[uint32]*portSession
+	// 终端、端口映射与文件传输：控制器可同时开一个 shell、多个 TCP 转发通道，
+	// 以及一条寄生在控制通道上的文件传输（svc）通道。
+	toolMu      sync.Mutex
+	term        *termSession
+	ports       map[uint32]*portSession
+	svc         *svcBridge
+	toolsClosed bool
 
 	heldMu  sync.Mutex
 	heldKey map[heldKeyID]heldKey
@@ -1381,14 +1385,35 @@ func (s *session) controlLoop() {
 			}
 			_ = s.send(proto.CtrlSASResult, pl)
 
+		case proto.CtrlPowerAction:
+			b, err := proto.ReadN(s.c, 4)
+			if err != nil {
+				return
+			}
+			pl := make([]byte, 4)
+			if action, ok := power.Parse(binary.LittleEndian.Uint32(b)); ok {
+				if err := power.Request(action); err != nil {
+					log.Printf("电源请求执行失败：%v", err)
+				} else {
+					binary.LittleEndian.PutUint32(pl, 1)
+					log.Printf("电源请求已受理：%s（%s）", action.Label(), power.AbortHint)
+				}
+			}
+			_ = s.send(proto.CtrlPowerResult, pl)
+
 		case proto.CtrlTerminalOpen, proto.CtrlTerminalInput, proto.CtrlTerminalResize,
-			proto.CtrlTerminalClose, proto.CtrlPortMapOpen, proto.CtrlPortMapData, proto.CtrlPortMapClose:
+			proto.CtrlTerminalClose, proto.CtrlPortMapOpen, proto.CtrlPortMapData, proto.CtrlPortMapClose,
+			proto.CtrlSvcData:
 			b, err := proto.ReadBlob(s.c, 4+toolChunk)
 			if err != nil {
 				return
 			}
 			if _, err := s.toolControl(typ, b); err != nil {
 				log.Printf("工具通道消息被拒绝：%v", err)
+				if typ == proto.CtrlSvcData {
+					// 文件传输失败不该拖垮整个桌面会话。
+					continue
+				}
 				return
 			}
 

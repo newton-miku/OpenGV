@@ -1,6 +1,7 @@
 package desktopui
 
 import (
+	"errors"
 	"slices"
 
 	"github.com/egoist/mygo/ui"
@@ -21,6 +22,57 @@ const (
 var defaultDeviceTools = [...]deviceToolID{toolFiles, toolWatch, toolTerminal, toolPorts}
 var devicePowerTools = [...]deviceToolID{toolWake, toolRestart, toolShutdown}
 
+// Device tool identifiers cross the process boundary in the session child's
+// --tool flag, so they stay stable when the visible labels change.
+const (
+	DeviceToolTerminal = "terminal"
+	DeviceToolPortMap  = "portmap"
+	DeviceToolFiles    = "files"
+)
+
+// ValidDeviceTool reports whether tool names a tool a session window can open.
+func ValidDeviceTool(tool string) bool {
+	switch tool {
+	case DeviceToolTerminal, DeviceToolPortMap, DeviceToolFiles:
+		return true
+	}
+	return false
+}
+
+// SessionToolHint replaces the launch notice when the device already has a
+// control session: the requested tool lives in that window's control bar.
+const SessionToolHint = "已在会话中，可从控制栏打开"
+
+// ErrSessionActive reports that a session window already exists, so the launcher
+// reused it instead of starting another child.
+var ErrSessionActive = errors.New(SessionToolHint)
+
+// deviceToolLabel is the human-readable name used in status messages.
+func deviceToolLabel(tool string) string {
+	switch tool {
+	case DeviceToolTerminal:
+		return "终端"
+	case DeviceToolPortMap:
+		return "端口映射"
+	case DeviceToolFiles:
+		return "文件传输"
+	}
+	return tool
+}
+
+// deviceToolName maps a toolbar entry to the stable name a session child opens.
+func deviceToolName(id deviceToolID) string {
+	switch id {
+	case toolFiles:
+		return DeviceToolFiles
+	case toolTerminal:
+		return DeviceToolTerminal
+	case toolPorts:
+		return DeviceToolPortMap
+	}
+	return ""
+}
+
 var deviceToolChevron = lineIcon(`<path d="m9 5 7 7-7 7"/>`)
 var deviceWakeGlyph = lineIcon(`<path d="M14 19H4a1.5 1.5 0 0 1-1.5-1.5v-12A1.5 1.5 0 0 1 4 4h16A1.5 1.5 0 0 1 21.5 5.5V12M12 7v4m-3-2a4 4 0 1 0 6 0m1 13a6 6 0 0 1 6-6m-3 6a3 3 0 0 1 3-3"/>`)
 
@@ -37,9 +89,9 @@ func (a *App) deviceTool(id deviceToolID) deviceTool {
 	case toolWatch:
 		return deviceTool{"观看模式", iconWatch, a.watchDevice}
 	case toolTerminal:
-		return deviceTool{"终端", iconTerminal, func() { a.openTool("终端") }}
+		return deviceTool{"终端", iconTerminal, func() { a.openTool(DeviceToolTerminal) }}
 	case toolPorts:
-		return deviceTool{"端口映射", iconPorts, func() { a.openTool("端口映射") }}
+		return deviceTool{"端口映射", iconPorts, func() { a.openTool(DeviceToolPortMap) }}
 	case toolWake:
 		return deviceTool{"远程开机", deviceWakeGlyph, nil}
 	case toolRestart:
@@ -65,9 +117,9 @@ func (a *App) deviceToolsBlockReason() string {
 		return "当前选择的是本机"
 	case !d.Online:
 		return "设备离线"
-	case a.Account.Desktop.OnWatch == nil:
-		return "此功能尚未接入公网设备"
 	default:
+		// Account devices run every desktop tool inside the remote session, so no
+		// reason is common to all tools here; each tool reports its own below.
 		return ""
 	}
 }
@@ -76,6 +128,12 @@ func (a *App) deviceToolsBlockReason() string {
 // Account devices must never fall through to address-based LAN actions.
 func (a *App) availableDeviceTool(id deviceToolID) (deviceTool, string) {
 	it := a.deviceTool(id)
+	if id == toolWake {
+		// An offline device cannot accept a session, but its NIC may still wake it.
+		run, why := a.wakeAction()
+		it.run = run
+		return it, why
+	}
 	reason := a.deviceToolsBlockReason()
 	if target := a.selectedAccountID; target != "" && id == toolWatch && a.Account.Desktop.OnWatch != nil {
 		label, action, why := a.accountWatchAction(target)
@@ -91,7 +149,19 @@ func (a *App) availableDeviceTool(id deviceToolID) (deviceTool, string) {
 		return it, why
 	}
 	if reason == "" && a.selectedAccountID != "" {
-		reason = "此功能尚未接入公网设备"
+		// Account devices open these tools inside the remote session, so the
+		// click starts (or reuses) that session instead of a LAN connection.
+		switch id {
+		case toolFiles, toolTerminal, toolPorts:
+			target, label := a.selectedAccountID, it.label
+			it.run = func() { a.openAccountTool(target, deviceToolName(id), label) }
+		case toolRestart, toolShutdown:
+			// Restart and shutdown only run inside an authenticated session, behind a
+			// confirmation box; this page can only say where that control lives.
+			reason = "需进入远程会话，在「控制中心 → 电源」中操作"
+		default:
+			reason = "尚未接入"
+		}
 	}
 	if reason == "" && it.run == nil {
 		reason = "尚未接入"
