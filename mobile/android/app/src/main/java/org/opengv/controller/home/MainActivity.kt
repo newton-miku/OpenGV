@@ -5,6 +5,8 @@ import android.app.AlertDialog
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import mobileapi.Client
+import org.opengv.controller.session.ReconnectRequest
 import org.opengv.controller.session.SessionScreen
 
 /** One foreground viewer. No intent, saved-instance value, refresh or lifecycle callback can start a desktop attempt. */
@@ -132,19 +134,51 @@ class MainActivity : Activity() {
             notice = AccountPolicy.message(e.message, "未能发起桌面连接，请检查目标设备并重试。"); refresh(); return
         }
         if (attempt <= 0L) { notice = "未能发起桌面连接。"; refresh(); return }
+        openSession(client, attempt)
+    }
+
+    /** One live attempt: the exit callback leaves, and the reconnect callback only forwards a user-requested retry. */
+    private fun openSession(client: Client, attempt: Long) {
         val born = ticket
         lateinit var screen: SessionScreen
         try {
-            screen = SessionScreen(this, client, attempt) { reason ->
+            screen = SessionScreen(this, client, attempt, { reason ->
                 if (foreground && ticket == born && session === screen) {
                     session = null; notice = AccountPolicy.exit(reason); refresh()
                 }
-            }
+            }, { request ->
+                // 只有原因卡片上的按钮会走到这里；页面刷新、生命周期和重试计时器都不会。
+                if (foreground && ticket == born && session === screen) reconnect(request)
+            })
             session = screen; place = Place.SESSION; screen.start()
         } catch (_: Exception) {
             stopDesktop(); lane.disconnect(client, attempt)
             notice = "桌面画面不可用"; if (foreground && ready != null) refresh()
         }
+    }
+
+    /** 用户点按后的又一次尝试：重新走一遍授权与握手，只沿用目标设备与授权方式。 */
+    private fun reconnect(request: ReconnectRequest) {
+        if (!foreground || isFinishing || isDestroyed) return
+        stopDesktop() // 旧会话已经拆完，这里只清引用：新尝试必须从「没有会话」开始。
+        val user = ready?.directory ?: run { load(); return }
+        val method = Method.entries.firstOrNull { it.wire == request.method }
+        if (method == null) { notice = "无法重新连接：授权方式未知。"; refresh(); return }
+        val target = request.target
+        if (target.length != 9 || target[0] == '0' || target.any { !it.isDigit() } || target == user.deviceId) {
+            notice = "无法重新连接：目标设备无效。"; refresh(); return
+        }
+        if (method == Method.DIRECTORY && user.devices.none { it.id == target && it.online }) {
+            notice = "设备当前不可用，请刷新设备列表后重试。"; refresh(); return
+        }
+        val client = lane.client(ticket) ?: run { load(); return }
+        place = Place.WAIT
+        pages.wait("正在重新连接", "目标设备：$target。本次会重新发起授权。")
+        val attempt = try { client.connect(target, method.wire, request.credential) } catch (e: Exception) {
+            notice = AccountPolicy.message(e.message, "未能发起桌面连接，请检查目标设备并重试。"); refresh(); return
+        }
+        if (attempt <= 0L) { notice = "未能发起桌面连接。"; refresh(); return }
+        openSession(client, attempt)
     }
     private fun confirmLogout(origin: String?) {
         if (!foreground || place !in setOf(Place.HUB, Place.LOCKED) || confirm != null) return

@@ -7,6 +7,8 @@ internal data class SessionStatus(
     val state: String, val hint: String, val epoch: Long, val presented: Boolean, val input: Boolean,
     val canSwitch: Boolean, val active: Long, val displays: List<DisplayChoice>,
     val quality: QualityView = QualityView(),
+    // 失败现场（可选）：阶段、原因、目标与授权方式只用于本机文案，不参与任何协议判断。
+    val phase: String = "", val reason: String = "", val target: String = "", val method: String = "",
 ) {
     companion object {
         fun parse(raw: String): SessionStatus {
@@ -39,12 +41,24 @@ internal data class SessionStatus(
                 width = clamped(json, "width", 8192),
                 height = clamped(json, "height", 8192),
             )
+            // Additive local metadata: an older binding omits all four and must still parse.
+            val phase = token(json.optString("phase"))
+            val reason = token(json.optString("reason"))
+            val target = json.optString("target").takeIf { it.length == 9 && it[0] in '1'..'9' && it.all { c -> c in '0'..'9' } }.orEmpty()
+            val method = json.optString("method").takeIf { it in setOf("directory", "consent", "password") }.orEmpty()
             return SessionStatus(state, hint, epoch, json.getBoolean("presented"), json.getBoolean("inputEnabled"),
-                json.getBoolean("switchSupported"), json.getLong("activeDisplay"), displays, quality)
+                json.getBoolean("switchSupported"), json.getLong("activeDisplay"), displays, quality,
+                phase, reason, target, method)
         }
 
         private fun clamped(json: JSONObject, key: String, high: Int): Int =
             json.optInt(key, 0).coerceIn(0, high)
+
+        /** 只接受纯小写短标记：出现任何别的字符就当没有，卡片退回通用文案。 */
+        private fun token(raw: String): String {
+            val s = raw.trim().lowercase()
+            return if (s.length in 1..16 && s.all { it in 'a'..'z' }) s else ""
+        }
     }
 }
 
