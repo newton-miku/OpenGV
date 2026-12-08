@@ -47,6 +47,28 @@ func (s *testStream) SwitchDisplay(epoch int64, index int) bool {
 func (s *testStream) RequestQuality(epoch int64, kbps, fps, color uint32) bool {
 	return s.admissible(epoch) && kbps == 8000 && fps == 60 && color == 0
 }
+func (s *testStream) audioState() audioView {
+	return audioView{Enabled: true, Ready: true, Rate: 48000, Channels: 2, Blocks: 5, Dropped: 2, Queued: 1}
+}
+func (s *testStream) clipState() clipView {
+	return clipView{Enabled: true, Pending: 1, Sent: 2, Received: 3, Rejected: 1, Limit: 1 << 20}
+}
+func (s *testStream) setAudio(epoch int64, on bool) bool     { return s.admissible(epoch) && on }
+func (s *testStream) muteAudio(epoch int64, muted bool) bool { return s.admissible(epoch) && muted }
+func (s *testStream) nextAudio() []byte {
+	if s.closed.Load() {
+		return nil
+	}
+	return []byte{1, 0, 2, 0}
+}
+func (s *testStream) setClipboard(epoch int64, on bool) bool { return s.admissible(epoch) && on }
+func (s *testStream) nextClipboard() string {
+	if s.closed.Load() {
+		return ""
+	}
+	return "对端复制的文本"
+}
+func (s *testStream) sendClipboard(epoch int64, text string) bool { return s.admissible(epoch) && text != "" }
 
 type dialRequest struct {
 	ctx    context.Context
@@ -165,6 +187,81 @@ func TestAttemptIsolationBeforeGrantAndAcrossReuse(t *testing.T) {
 	}
 }
 
+// Audio and clipboard are local surfaces: nothing may reach them without a
+// presented grant for this attempt, and both must fall silent afterwards.
+func TestAudioAndClipboardSurfaceNeedsTheCurrentGrant(t *testing.T) {
+	var idle audioView
+	var idleClip clipView
+	live := &testStream{started: make(chan struct{})}
+	c := logInFixture(t, func(ctx context.Context, _ *account.Client, _, _, _, _, _ string, _ func(string), ready func(context.Context, liveStream) error) error {
+		return ready(ctx, live)
+	})
+	// Nothing is playable before a grant, even for an unknown attempt id.
+	if err := json.Unmarshal([]byte(c.AudioStatus(0)), &idle); err != nil {
+		t.Fatal(err)
+	}
+	if idle.Enabled || idle.Ready || idle.Muted || idle.Rate != 48000 || idle.Channels != 2 {
+		t.Fatalf("idle audio claimed a track: %+v", idle)
+	}
+	if err := json.Unmarshal([]byte(c.ClipboardStatus(0)), &idleClip); err != nil {
+		t.Fatal(err)
+	}
+	if idleClip.Enabled || idleClip.Limit != 1<<20 {
+		t.Fatalf("idle clipboard claimed consent: %+v", idleClip)
+	}
+	if c.NextAudioPCM(0) != nil || c.NextClipboard(0) != "" || c.SetAudio(0, 0, true) || c.SetAudioMuted(0, 0, true) ||
+		c.SetClipboardSync(0, 0, true) || c.SendClipboard(0, 0, "x") {
+		t.Fatal("unknown attempt reached a local surface")
+	}
+	target := "987654321"
+	if target == c.user.self {
+		target = "987654322"
+	}
+	id, err := c.Connect(target, "consent", "")
+	if err != nil || id <= 0 {
+		t.Fatalf("grant failed: %v", err)
+	}
+	deadline(t, live.started)
+	if c.SetAudio(id, 6, true) || c.SetAudioMuted(id, 6, true) || c.SetClipboardSync(id, 6, true) || c.SendClipboard(id, 6, "x") {
+		t.Fatal("stale epoch reached a local surface")
+	}
+	if c.SetAudio(id+1, 7, true) || c.SendClipboard(id+1, 7, "x") {
+		t.Fatal("foreign attempt reached a local surface")
+	}
+	if !c.SetAudio(id, 7, true) || !c.SetAudioMuted(id, 7, true) {
+		t.Fatal("current grant refused audio control")
+	}
+	if pcm := c.NextAudioPCM(id); len(pcm) != 4 {
+		t.Fatalf("pcm block was %d bytes", len(pcm))
+	}
+	var a audioView
+	if err := json.Unmarshal([]byte(c.AudioStatus(id)), &a); err != nil {
+		t.Fatal(err)
+	}
+	if !a.Enabled || !a.Ready || a.Blocks != 5 || a.Dropped != 2 || a.Rate != 48000 || a.Channels != 2 {
+		t.Fatalf("audio snapshot %+v", a)
+	}
+	if !c.SetClipboardSync(id, 7, true) {
+		t.Fatal("clipboard consent was refused")
+	}
+	if got := c.NextClipboard(id); got != "对端复制的文本" {
+		t.Fatalf("clipboard text %q", got)
+	}
+	if !c.SendClipboard(id, 7, "本机复制") || c.SendClipboard(id, 7, "") {
+		t.Fatal("clipboard send gate was wrong")
+	}
+	var cl clipView
+	if err := json.Unmarshal([]byte(c.ClipboardStatus(id)), &cl); err != nil {
+		t.Fatal(err)
+	}
+	if !cl.Enabled || cl.Pending != 1 || cl.Received != 3 || cl.Limit != 1<<20 {
+		t.Fatalf("clipboard snapshot %+v", cl)
+	}
+	c.Disconnect(id)
+	if c.NextAudioPCM(id) != nil || c.NextClipboard(id) != "" || c.SetAudio(id, 7, true) || c.SetClipboardSync(id, 7, true) {
+		t.Fatal("ended attempt kept a local surface alive")
+	}
+}
 func TestConnectDevicePasswordBounds(t *testing.T) {
 	// Exercise the synchronous JNI-facing admission check, not ICE or the receiver.
 	seen := make(chan string, 16)

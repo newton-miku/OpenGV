@@ -33,6 +33,52 @@ func (s sessionAdapter) nextFrame() *Frame {
 	return &Frame{epoch: f.Epoch, pts: f.TimeUs, width: int64(f.Width), height: int64(f.Height), key: f.Key, data: f.Data, sps: f.SPS, pps: f.PPS}
 }
 
+// Audio and clipboard access is scoped to the presented epoch, exactly like
+// input: a stale grant cannot turn on a microphone-path surface.
+func (s sessionAdapter) audioState() audioView {
+	v := s.Audio()
+	return audioView{Enabled: v.Enabled, Ready: v.Ready, Muted: v.Muted, Rate: v.Rate,
+		Channels: v.Channels, Blocks: v.Blocks, Dropped: v.Dropped, Queued: v.Queued}
+}
+
+func (s sessionAdapter) clipState() clipView {
+	v := s.ClipboardSync()
+	return clipView{Enabled: v.Enabled, Pending: v.Pending, Sent: v.Sent,
+		Received: v.Received, Rejected: v.Rejected, Limit: v.Limit}
+}
+
+func (s sessionAdapter) setAudio(epoch int64, on bool) bool {
+	if s.State().Epoch != epoch || !s.State().Presented {
+		return false
+	}
+	return s.SetAudioEnabled(on)
+}
+
+func (s sessionAdapter) muteAudio(epoch int64, muted bool) bool {
+	if s.State().Epoch != epoch || !s.State().Presented {
+		return false
+	}
+	return s.SetAudioMuted(muted)
+}
+
+func (s sessionAdapter) nextAudio() []byte { return s.NextAudio() }
+
+func (s sessionAdapter) setClipboard(epoch int64, on bool) bool {
+	if s.State().Epoch != epoch || !s.State().Presented {
+		return false
+	}
+	return s.SetClipboardSync(on)
+}
+
+func (s sessionAdapter) nextClipboard() string { return s.NextClipboard() }
+
+func (s sessionAdapter) sendClipboard(epoch int64, text string) bool {
+	if s.State().Epoch != epoch || !s.State().Presented {
+		return false
+	}
+	return s.SendClipboard(text)
+}
+
 func productDial(ctx context.Context, api *account.Client, token, self, target, method, credential string, phase func(string), ready func(context.Context, liveStream) error) error {
 	return mobiledial.Run(ctx, api, token, self, target, method, credential, phase, func(admitted context.Context, link *nat.DesktopPeer) error {
 		s, err := mobilelive.Open(admitted, link)

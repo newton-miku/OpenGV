@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"opengv/internal/account"
+	"opengv/internal/mobilelive"
 	"opengv/internal/mobiledial"
 	"opengv/internal/proto"
 )
@@ -25,6 +26,31 @@ type liveState struct {
 	width, height                               int
 }
 
+// audioView is the playback snapshot the UI shows. Ready only means decoded
+// blocks exist: a host without a capture device never sends any, and AudioTrack
+// playback is never inferred from negotiation.
+type audioView struct {
+	Enabled  bool  `json:"enabled"`
+	Ready    bool  `json:"ready"`
+	Muted    bool  `json:"muted"`
+	Rate     int   `json:"rate"`
+	Channels int   `json:"channels"`
+	Blocks   int64 `json:"blocks"`
+	Dropped  int64 `json:"dropped"`
+	Queued   int   `json:"queued"`
+}
+
+// clipView is the clipboard row's evidence: opt-in state, queue depth and
+// counters. Pending is what Android has not yet written to its clipboard.
+type clipView struct {
+	Enabled  bool  `json:"enabled"`
+	Pending  int   `json:"pending"`
+	Sent     int64 `json:"sent"`
+	Received int64 `json:"received"`
+	Rejected int64 `json:"rejected"`
+	Limit    int   `json:"limit"`
+}
+
 // No renderer or caller can obtain a liveStream before the grant + desktop handshake.
 type liveStream interface {
 	Run(context.Context) error
@@ -37,6 +63,16 @@ type liveStream interface {
 	Input(int64, string, int64, int64) bool
 	SwitchDisplay(int64, int) bool
 	RequestQuality(int64, uint32, uint32, uint32) bool
+	// Audio and clipboard are local surfaces: the host only sends, and neither
+	// is on until the user turns it on for this exact grant.
+	audioState() audioView
+	clipState() clipView
+	setAudio(int64, bool) bool
+	muteAudio(int64, bool) bool
+	nextAudio() []byte
+	setClipboard(int64, bool) bool
+	nextClipboard() string
+	sendClipboard(int64, string) bool
 }
 
 type connector func(context.Context, *account.Client, string, string, string, string, string, func(string), func(context.Context, liveStream) error) error
@@ -312,4 +348,69 @@ func (c *Client) RequestQuality(id, epoch, kbps, fps, color int64) bool {
 	}
 	l := c.stream(id)
 	return l != nil && l.RequestQuality(epoch, uint32(kbps), uint32(fps), uint32(color))
+}
+
+// AudioStatus is metadata only. Ready comes from decoded packets, so a silent
+// host is reported as having no audio track instead of as a working one.
+func (c *Client) AudioStatus(id int64) string {
+	v := audioView{Rate: int(proto.AudioRate), Channels: int(proto.AudioChannels)}
+	if l := c.stream(id); l != nil {
+		v = l.audioState()
+	}
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+// SetAudio turns local playback on or off for the current grant. Off is the
+// default; decoding keeps running so the row can still show 无音频轨.
+func (c *Client) SetAudio(id, epoch int64, on bool) bool {
+	l := c.stream(id)
+	return l != nil && l.setAudio(epoch, on)
+}
+
+// SetAudioMuted silences playback without discarding the decoded block count.
+func (c *Client) SetAudioMuted(id, epoch int64, muted bool) bool {
+	l := c.stream(id)
+	return l != nil && l.muteAudio(epoch, muted)
+}
+
+// NextAudioPCM returns one 10 ms block of interleaved 16-bit little-endian
+// stereo samples at 48 kHz, or nil when playback is off or nothing arrived.
+func (c *Client) NextAudioPCM(id int64) []byte {
+	if l := c.stream(id); l != nil {
+		return l.nextAudio()
+	}
+	return nil
+}
+
+// ClipboardStatus mirrors the opt-in switch, queue and counters.
+func (c *Client) ClipboardStatus(id int64) string {
+	v := clipView{Limit: mobilelive.MaxClipboardBytes}
+	if l := c.stream(id); l != nil {
+		v = l.clipState()
+	}
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+// SetClipboardSync is the user's consent to sync clipboard text. Off clears
+// anything already queued, so revoking it cannot surface earlier text.
+func (c *Client) SetClipboardSync(id, epoch int64, on bool) bool {
+	l := c.stream(id)
+	return l != nil && l.setClipboard(epoch, on)
+}
+
+// NextClipboard pops the oldest remote text, or "" when nothing is waiting.
+func (c *Client) NextClipboard(id int64) string {
+	if l := c.stream(id); l != nil {
+		return l.nextClipboard()
+	}
+	return ""
+}
+
+// SendClipboard publishes local text after the same consent gate. It reports
+// only that the text was written; the peer's clipboard is never asserted.
+func (c *Client) SendClipboard(id, epoch int64, text string) bool {
+	l := c.stream(id)
+	return l != nil && l.sendClipboard(epoch, text)
 }

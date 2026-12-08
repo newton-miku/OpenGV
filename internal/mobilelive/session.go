@@ -4,6 +4,7 @@ package mobilelive
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"opengv/internal/codec"
 	"opengv/internal/desktopcore"
 	"opengv/internal/nat"
 	"opengv/internal/proto"
@@ -65,6 +67,47 @@ type Frame struct {
 	Data, SPS, PPS []byte
 }
 
+// AudioStatus is a snapshot of the local playback path. Ready is derived from
+// decoded packets alone: a host without a capture device sends nothing, and the
+// UI must show that instead of claiming sound is on.
+type AudioStatus struct {
+	Enabled  bool
+	Ready    bool
+	Muted    bool
+	Rate     int
+	Channels int
+	// Blocks counts decoded 10 ms blocks; Dropped counts blocks never played,
+	// either because playback was muted or because the latency budget was full.
+	Blocks  int64
+	Dropped int64
+	Queued  int
+}
+
+const (
+	// The desktop protocol always sends 48 kHz interleaved stereo IMA ADPCM, so
+	// Android playback needs no negotiation: the same decoder the Windows client
+	// runs produces the same PCM.
+	AudioSampleRate = int(proto.AudioRate)
+	AudioChannels   = int(proto.AudioChannels)
+	// audioQueueBlocks bounds jitter buffering to 80 ms. Past that a sample is
+	// useless for remote control, so whole blocks are dropped rather than queued.
+	audioQueueBlocks = 8
+	audioScratchSize = codec.BlockSamples * AudioChannels
+)
+
+// audioState is read and written only while Session.mu is held.
+type audioState struct {
+	decoder *codec.Decoder
+	scratch []int16
+	seq     uint16
+	seen    bool
+	enabled bool // local playback opt-in; decoding and counting continue while off
+	blocks  int64
+	dropped int64
+	queue   [][]byte
+	muted   bool
+}
+
 // wire serializes input/release, epoch changes, and ordered control writes.
 // mu is never held across I/O. Decoder access and snapshots use only mu.
 type Session struct {
@@ -89,6 +132,9 @@ type Session struct {
 	deadline       time.Time // receipt or first real presentation; zero only when settled
 	lastKey        time.Time
 	closePong      chan struct{} // only used by graceful release; no other outstanding pings
+	// audio is the local playback sink; clip is the opt-in clipboard bridge.
+	audio audioState
+	clip  clipboardState
 }
 
 // Translate the transport message envelope; handshake ordering and validation
@@ -172,8 +218,9 @@ func (s *Session) State() State {
 	return v
 }
 
-// Run drains all three mandatory desktop channels until disconnect. Android
-// M1 has no audio sink: draining audio is not evidence of sound playback.
+// Run owns all three mandatory desktop channels until disconnect. Audio is
+// decoded into a bounded playback queue; nothing is claimed as audible until a
+// real block arrives.
 func (s *Session) Run(ctx context.Context) error {
 	s.mu.Lock()
 	if s.running || !s.aliveLocked() {
@@ -184,7 +231,7 @@ func (s *Session) Run(ctx context.Context) error {
 	s.mu.Unlock()
 	stop := context.AfterFunc(ctx, func() { s.cancel(context.Cause(ctx)) })
 	defer stop()
-	workers := [...]func() error{s.readVideo, s.readControl, s.drainAudio, s.watch}
+	workers := [...]func() error{s.readVideo, s.readControl, s.readAudio, s.watch}
 	results := make(chan error, len(workers))
 	var wg sync.WaitGroup
 	for _, worker := range workers {
@@ -206,12 +253,128 @@ func (s *Session) Run(ctx context.Context) error {
 	return err
 }
 
-func (s *Session) drainAudio() error {
+// readAudio is the mandatory audio channel's only reader. Every packet reaches
+// the decoder before any filtering, so muting never desyncs the block sequence
+// from what the host actually sent.
+func (s *Session) readAudio() error {
 	for {
-		if _, err := s.link.ReadAudioPacket(s.ctx); err != nil {
+		pkt, err := s.link.ReadAudioPacket(s.ctx)
+		if err != nil {
 			return err
 		}
+		s.acceptAudio(pkt)
 	}
+}
+
+// acceptAudio decodes one wire packet into the playback queue. The transport
+// already filters direction and size; the header check here keeps a hand-made
+// packet from reaching the decoder under a false block length.
+func (s *Session) acceptAudio(pkt []byte) {
+	if len(pkt) != 6+codec.PacketSize || binary.LittleEndian.Uint16(pkt) != proto.AudioMagic ||
+		int(binary.LittleEndian.Uint16(pkt[4:])) != codec.PacketSize {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.aliveLocked() {
+		return
+	}
+	a := &s.audio
+	seq := binary.LittleEndian.Uint16(pkt[2:])
+	if a.seen && int16(seq-a.seq) <= 0 {
+		return // duplicate or late block: audio playback never rewinds
+	}
+	if a.decoder == nil {
+		a.decoder = codec.NewDecoder()
+	}
+	if a.scratch == nil {
+		a.scratch = make([]int16, audioScratchSize)
+	}
+	n := a.decoder.DecodePacket(pkt[6:], a.scratch)
+	if n <= 0 {
+		return
+	}
+	a.seq, a.seen = seq, true
+	a.blocks++
+	if !a.enabled || a.muted {
+		a.dropped++
+		return
+	}
+	if len(a.queue) == audioQueueBlocks {
+		// Drop the oldest block: a backlog older than the 80 ms budget is already
+		// stale for remote control, and keeping the newest keeps playback aligned
+		// with the picture the user is watching.
+		a.queue[0] = nil
+		a.queue = a.queue[1:]
+		a.dropped++
+	}
+	block := make([]byte, n*2) // 16-bit little-endian samples, as AudioTrack expects
+	for i := range n {
+		binary.LittleEndian.PutUint16(block[i*2:], uint16(a.scratch[i]))
+	}
+	a.queue = append(a.queue, block)
+}
+
+// Audio reports what the playback path really has, never what was negotiated.
+func (s *Session) Audio() AudioStatus {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.aliveLocked() {
+		return AudioStatus{Rate: AudioSampleRate, Channels: AudioChannels}
+	}
+	return AudioStatus{
+		Enabled: s.audio.enabled, Ready: s.audio.blocks > 0, Muted: s.audio.muted, Rate: AudioSampleRate,
+		Channels: AudioChannels, Blocks: s.audio.blocks, Dropped: s.audio.dropped, Queued: len(s.audio.queue),
+	}
+}
+
+// SetAudioEnabled is the local playback opt-in. Off is the default: the Android
+// sink is only created after the user turns sound on, while decoding and block
+// counting continue so "no audio track" stays distinguishable from "muted".
+// Turning it off discards queued samples.
+func (s *Session) SetAudioEnabled(on bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.aliveLocked() {
+		return false
+	}
+	s.audio.enabled = on
+	if !on {
+		s.audio.queue = nil
+	}
+	return true
+}
+
+// SetAudioMuted silences local playback. Decoding continues so block counts and
+// sequencing keep matching the wire; only the samples are dropped.
+func (s *Session) SetAudioMuted(muted bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.aliveLocked() {
+		return false
+	}
+	s.audio.muted = muted
+	if muted {
+		s.audio.queue = nil // never replay a pre-mute backlog after unmuting
+	}
+	return true
+}
+
+// NextAudio hands one decoded 10 ms block to the AudioTrack writer as 960
+// interleaved 16-bit little-endian stereo samples (48 kHz). The caller owns the
+// returned copy; nil means playback is off or no block arrived, and polling is
+// the caller's cadence, not an error.
+func (s *Session) NextAudio() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.aliveLocked() || !s.audio.enabled || len(s.audio.queue) == 0 {
+		s.audio.queue = nil
+		return nil
+	}
+	block := s.audio.queue[0]
+	s.audio.queue[0] = nil
+	s.audio.queue = s.audio.queue[1:]
+	return block
 }
 
 func (s *Session) closeLink() { s.endLink.Do(s.link.Close) }
@@ -236,6 +399,8 @@ func (s *Session) shutdown(cause error) {
 		s.video.discard()
 		s.pending = nil
 		s.pendingQuality = nil
+		s.audio.queue = nil
+		s.clip.pending, s.clip.last = nil, ""
 		s.mu.Unlock()
 		if alive {
 			if err := s.releaseHeld(); err != nil || pong == nil || s.write(proto.CtrlPing, nil) != nil {

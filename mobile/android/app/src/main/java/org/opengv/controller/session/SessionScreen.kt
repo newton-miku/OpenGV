@@ -2,6 +2,7 @@ package org.opengv.controller.session
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipboardManager
 import android.graphics.SurfaceTexture
 import android.os.Handler
 import android.os.HandlerThread
@@ -15,6 +16,7 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
     private val ui = Handler(Looper.getMainLooper())
     private val mediaThread = HandlerThread("OpenGV-media-$attempt").apply { start() }
     private val ioThread = HandlerThread("OpenGV-control-$attempt").apply { start() }
+    private val io = Handler(ioThread.looper)
     @Volatile private var closing = false
     @Volatile private var mediaRevoked = false
     private fun canAct() = !closing && !mediaRevoked
@@ -24,6 +26,15 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
     private var dialog: AlertDialog? = null; private var keyPad: KeyPadPolicy? = null
     private var surface: OutputSurface? = null; private var texture: SurfaceTexture? = null
     private var current: SessionViewState? = null; private var pendingConsent = false; private var notice: String? = null
+    // 声音与剪贴板同步都是本地开关：默认关闭，打开后才占资源、才算同意。
+    @Volatile private var audioOn = false; private var clipOn = false
+    private var audioView: AudioView? = null; private var clipView: ClipView? = null
+    private var audioEpoch = 0L; private var clipEpoch = 0L; private var clipWriteBlocked = false
+    @Volatile private var audioSink: AudioSink? = null; private var audioThread: HandlerThread? = null
+    private var audioLane: Handler? = null; private var audioTicks = 0; private var clipTicks = 0
+    private var lastClipText = ""
+    private val clipboard by lazy { ClipboardBridge(activity) }
+    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener { if (clipOn && canAct()) publishLocalClipboard() }
 
     /** 置顶是本地偏好：默认把「远程控制」和输入模式放在【操作】旁，其余由用户在控制中心长按加星。 */
     private val pinned = linkedSetOf("control.toggle", "input.mode")
@@ -93,6 +104,7 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
         }
         gate.observe(e, view.visible, view.remote.input)
         if (!gate.inputAllowed) gestures.abandon()
+        rearmAux(view.remote.epoch)
         current = view; chrome.viewport.setVideoSize(view.w, view.h); render()
     }
 
@@ -142,9 +154,8 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
             enabled = q.supported && !q.pending) { chooseCustom() })
         out.add(ControlSection("帧率与画面", graphic))
 
-        out.add(ControlSection("声音", listOf(ControlRow(
-            id = "audio.sink", title = "声音回传", value = "未接入",
-            note = "当前版本只传输画面，被控端声音在下一阶段接入。", enabled = false))))
+        out.add(soundControlSection(audioView, audioOn, clipView, clipOn, clipWriteBlocked,
+            gate.eligible && !pendingConsent, ::toggleAudio, ::toggleClipboard))
 
         if (remote.canSwitch && remote.displays.size > 1) {
             out.add(ControlSection("多显示屏管理", remote.displays.map { d ->
@@ -330,6 +341,7 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
                 emptyList(), pinned))
             chrome.restoreSystemBars()
         }
+        stopAux()
         media.close { mediaThread.quitSafely(); ui.post { retired() } }
         wire.close { ioThread.quitSafely(); ui.post { retired() } }
     }
@@ -339,6 +351,142 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
         if (!silent && reason != null && !activity.isFinishing && !activity.isDestroyed) onExit(reason)
     }
 
+    /** JNI 调用只关心成败：绑定缺失或会话已关都按失败处理，绝不当成功。 */
+    private inline fun jni(block: () -> Boolean): Boolean = try { block() } catch (_: Exception) { false } catch (_: LinkageError) { false }
+    private inline fun jniText(read: () -> String?): String? = try { read() } catch (_: Exception) { null } catch (_: LinkageError) { null }
+    private inline fun jniBytes(read: () -> ByteArray?): ByteArray? = try { read() } catch (_: Exception) { null } catch (_: LinkageError) { null }
+
+    /** 声音/剪贴板的开关随 epoch 轮换；旧授权上的开关不会带进新授权。 */
+    private fun rearmAux(epoch: Long) {
+        if (epoch <= 0) return
+        if (audioOn && audioEpoch != epoch) {
+            audioEpoch = epoch; val e = epoch
+            io.post { if (!jni { client.setAudio(attempt, e, true) }) ui.post { if (audioOn && !closing) { stopAudio("声音需要重新开启"); render() } } }
+        }
+        if (clipOn && clipEpoch != epoch) {
+            clipEpoch = epoch; val e = epoch
+            io.post { if (!jni { client.setClipboardSync(attempt, e, true) }) ui.post { if (clipOn && !closing) { stopClipboard("剪贴板同步需要重新开启"); render() } } }
+        }
+    }
+
+    private fun toggleAudio() {
+        if (closing || !gate.eligible) { notice = "等待画面后再开启声音"; render(); return }
+        val e = current?.remote?.epoch ?: 0L
+        if (e <= 0) { notice = "等待画面后再开启声音"; render(); return }
+        if (audioOn) { stopAudio(null); io.post { jni { client.setAudio(attempt, e, false) } }; render(); return }
+        audioOn = true; audioEpoch = e; audioView = null; render()
+        io.post {
+            if (!jni { client.setAudio(attempt, e, true) }) {
+                ui.post { if (audioOn && !closing) { stopAudio("声音开关未被接受，请重新授权"); render() } }
+                return@post
+            }
+            val view = jniText { client.audioStatus(attempt) }?.let(AudioView::parse)
+            ui.post { if (audioOn && !closing) { audioView = view; startAudio(view?.rate ?: 48000, view?.channels ?: 2); render() } }
+        }
+    }
+
+    /** 只有这里创建 AudioTrack；创建失败就把开关退回关闭，不显示「已开启」。 */
+    private fun startAudio(rate: Int, channels: Int) {
+        val sink = AudioSink(rate, channels)
+        if (!sink.start()) { audioOn = false; audioEpoch = 0; notice = "本机无法创建音频输出"; render(); return }
+        audioSink = sink
+        val thread = HandlerThread("OpenGV-sound-$attempt").apply { start() }
+        audioThread = thread
+        val lane = Handler(thread.looper)
+        audioLane = lane
+        lane.post(soundPump)
+    }
+
+    private val soundPump = object : Runnable {
+        override fun run() {
+            if (!audioOn || closing) return
+            val sink = audioSink ?: return
+            var wrote = false
+            for (i in 0 until 8) {
+                val pcm = jniBytes { client.nextAudioPCM(attempt) } ?: break
+                if (pcm.isEmpty() || !sink.write(pcm)) break
+                wrote = true
+            }
+            if (++audioTicks % 40 == 0) refreshAudio()
+            if (audioOn && !closing) audioLane?.postDelayed(this, if (wrote) 4L else 12L)
+        }
+    }
+
+    private fun refreshAudio() {
+        val view = jniText { client.audioStatus(attempt) }?.let(AudioView::parse) ?: return
+        audioView = view
+        ui.post { if (!closing) render() }
+    }
+
+    private fun stopAudio(why: String?) {
+        audioOn = false; audioEpoch = 0
+        audioSink?.release(); audioSink = null
+        audioThread?.quitSafely(); audioThread = null; audioLane = null
+        audioView = null
+        if (why != null) notice = why
+    }
+
+    private fun toggleClipboard() {
+        if (closing || !gate.eligible) { notice = "等待画面后再开启剪贴板同步"; render(); return }
+        val e = current?.remote?.epoch ?: 0L
+        if (e <= 0) { notice = "等待画面后再开启剪贴板同步"; render(); return }
+        if (clipOn) { stopClipboard(null); io.post { jni { client.setClipboardSync(attempt, e, false) } }; render(); return }
+        clipOn = true; clipEpoch = e; clipView = null; clipWriteBlocked = false; render()
+        io.post {
+            if (!jni { client.setClipboardSync(attempt, e, true) }) {
+                ui.post { if (clipOn && !closing) { stopClipboard("剪贴板开关未被接受，请重新授权"); render() } }
+                return@post
+            }
+            val view = jniText { client.clipboardStatus(attempt) }?.let(ClipView::parse)
+            ui.post {
+                if (clipOn && !closing) {
+                    clipView = view
+                    clipboard.listen(clipListener)
+                    ui.removeCallbacks(clipPoll); ui.postDelayed(clipPoll, 400)
+                    render()
+                }
+            }
+        }
+    }
+
+    /** 本地复制事件：只有用户明确打开同步后才注册监听，读不到（前台限制）就什么都不发。 */
+    private fun publishLocalClipboard() {
+        val text = clipboard.read() ?: return
+        if (text.isEmpty() || text == lastClipText) return
+        val e = clipEpoch
+        if (e <= 0) return
+        io.post { jni { client.sendClipboard(attempt, e, text) } }
+    }
+
+    private val clipPoll = object : Runnable {
+        override fun run() {
+            if (!clipOn || closing) return
+            val text = jniText { client.nextClipboard(attempt) } ?: ""
+            if (text.isNotEmpty()) {
+                // Android 10+ 只允许获得焦点的应用写剪贴板；写失败就如实标「写入受限」。
+                if (clipboard.write(text)) { lastClipText = text; clipWriteBlocked = false }
+                else clipWriteBlocked = true
+                refreshClipboard()
+            } else if (++clipTicks % 3 == 0) refreshClipboard()
+            if (clipOn && !closing) ui.postDelayed(this, 600)
+        }
+    }
+
+    private fun refreshClipboard() {
+        val view = jniText { client.clipboardStatus(attempt) }?.let(ClipView::parse) ?: return
+        clipView = view
+        render()
+    }
+
+    private fun stopClipboard(why: String?) {
+        clipOn = false; clipEpoch = 0
+        ui.removeCallbacks(clipPoll)
+        clipboard.unlisten(clipListener)
+        clipView = null; clipWriteBlocked = false
+        if (why != null) notice = why
+    }
+
+    private fun stopAux() { stopAudio(null); stopClipboard(null) }
     private companion object {
         /** SendInput VK_LWIN; RemoteKeys deliberately has no Windows key, these two shortcuts need it. */
         const val LWIN = 0x5BL
