@@ -25,8 +25,8 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
     private var surface: OutputSurface? = null; private var texture: SurfaceTexture? = null
     private var current: SessionViewState? = null; private var pendingConsent = false; private var notice: String? = null
 
-    /** 置顶是本地偏好：默认只把「远程控制」放在【操作】旁，其余由用户在控制中心长按加星。 */
-    private val pinned = linkedSetOf("control.toggle")
+    /** 置顶是本地偏好：默认把「远程控制」和输入模式放在【操作】旁，其余由用户在控制中心长按加星。 */
+    private val pinned = linkedSetOf("control.toggle", "input.mode")
 
     private val actions = object : SessionActions {
         override fun leave() { finish(SessionMedia.ENDED) }
@@ -100,13 +100,14 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
         if (!started || closing) return
         if (keyPad?.active == false) dismissDialog()
         val v = current ?: return
+        val m = inputMode()
         val (label, cover) = when {
             v.remote.state == "connecting" -> v.remote.hint to v.remote.hint
             gate.switching -> "正在切换显示屏" to "等待所选屏幕的新画面"
             !v.visible -> "已获授权 · 等待实际画面" to "正在等待当前屏幕的可解码画面"
             pendingConsent -> "正在更新控制权限" to null
-            gate.inputAllowed -> "控制已启用 · 轻点左击，拖动，长按右击，双指滚动" to null
-            else -> (notice ?: "只读模式 · 画面已呈现") to null
+            gate.inputAllowed -> "控制已启用 · ${m.label} · ${m.hint}" to null
+            else -> (notice ?: "只读模式 · ${m.label} · 画面已呈现") to null
         }
         val mode = when {
             !v.visible -> MenuMode.CONTROL_CENTER   // 画面未到时只留「操作」，与 §3.1 mode5 极简一致
@@ -154,7 +155,11 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
             }))
         }
 
-        val pointer = ArrayList<ControlRow>(6)
+        val pointer = ArrayList<ControlRow>(7)
+        val input = inputMode()
+        pointer.add(ControlRow(
+            id = "input.mode", title = "输入 ${input.label}", value = "点按切换",
+            note = input.hint, enabled = ::gestures.isInitialized, pinnable = true) { cycleInputMode() })
         pointer.add(ControlRow("pointer.keyboard", "远程键盘", if (gate.inputAllowed) "打开" else "需启用控制",
             enabled = gate.inputAllowed) { chooseKey() })
         pointer.add(ControlRow("pointer.left", "左键单击", "发送一次左击", enabled = gate.inputAllowed) { click("button", 1L) })
@@ -186,6 +191,16 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
     }
 
     private fun send(edge: ControlEdge): Boolean = canAct() && gate.inputAllowed && wire.send(gate.epoch, edge)
+
+    private fun inputMode(): InputMode = if (::gestures.isInitialized) gestures.mode else InputPreference.mode
+
+    /** Mode switching is local and idempotent: the same mode is a no-op, a switch releases held keys/buttons. */
+    private fun cycleInputMode() {
+        if (!::gestures.isInitialized || !canAct()) return
+        val next = gestures.setMode(inputMode().next())
+        chrome.announce("输入模式已切到${next.label}：${next.hint}")
+        render()
+    }
 
     private fun click(kind: String, code: Long) {
         if (send(ControlEdge(kind, code, 1))) send(ControlEdge(kind, code, 0))
