@@ -129,3 +129,41 @@ internal class ControlCenter(private val activity: Activity, private val skin: S
         return wrap
     }
 }
+/**
+ * 「声音」与「剪贴板同步」两行。两个开关默认关闭；行尾只写真实状态：没有解码块就是「无音频轨」，
+ * 剪贴板写入被前台限制挡住就写「写入受限」，都不预告功能。
+ */
+internal fun soundControlSection(
+    audio: AudioView?, audioOn: Boolean, clip: ClipView?, clipOn: Boolean,
+    clipWriteBlocked: Boolean, allowed: Boolean, onAudio: () -> Unit, onClip: () -> Unit,
+): ControlSection {
+    val audioValue = when {
+        !audioOn -> "已关闭"
+        audio == null -> "正在开启"
+        audio.muted -> "已静音"
+        !audio.ready -> "无音频轨"
+        else -> "已开启"
+    }
+    val audioNote = when {
+        audio == null -> "默认关闭；开启后播放被控端声音"
+        audio.blocks == 0L -> "被控端尚未发送声音块"
+        else -> "已解码 ${audio.blocks} 块" + if (audio.dropped > 0) " · 丢弃 ${audio.dropped} 块" else ""
+    }
+    val clipValue = when {
+        !clipOn -> "已关闭"
+        clip == null -> "正在开启"
+        clipWriteBlocked -> "写入受限"
+        clip.received > 0 -> "已收 ${clip.received} 条"
+        else -> "等待对端"
+    }
+    val clipNote = when {
+        !clipOn -> "默认关闭；开启即代表你同意同步剪贴板文本"
+        clipWriteBlocked -> "本应用不在前台，无法写入本机剪贴板"
+        clip == null -> "仅同步文本"
+        else -> "已发送 ${clip.sent} 条" + if (clip.rejected > 0) " · 拒收 ${clip.rejected} 条" else " · 仅同步文本"
+    }
+    return ControlSection("声音", listOf(
+        ControlRow("audio.sink", "声音", audioValue, audioNote, enabled = allowed, pinnable = true) { onAudio() },
+        ControlRow("clipboard.sync", "剪贴板同步", clipValue, clipNote, enabled = allowed) { onClip() },
+    ))
+}
