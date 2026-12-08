@@ -7,6 +7,19 @@ bin/*.json
 
 # Build outputs
 dist/
+internal/mobiledial/dist/
+mobile/dist/
+
+# Android controller and gomobile build outputs (generated, never committed)
+# The AAR is produced by mobile/tools/bind/bind.sh; the Gradle app fails closed
+# when app/libs/mobileapi.aar is absent, so it must not live in the repository.
+mobile/android/.gradle/
+mobile/android/.kotlin/
+mobile/android/app/build/
+mobile/android/app/libs/*.aar
+mobile/android/local.properties
+mobile/android/app/src/main/jniLibs/**/*.so
+mobile/**/*.apk
 
 # IDE and system files
 .DS_Store
