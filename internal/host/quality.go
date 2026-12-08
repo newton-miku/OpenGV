@@ -90,7 +90,7 @@ func (s *session) applyPendingQuality(set, restart func(videoProfile) bool) bool
 	s.requestedRate.Store(0) // discard adaptation for the previous profile
 	p := s.activeProfile()
 	if q.FPS != 0 {
-		p.fps = int32(q.FPS)
+		p.fps = s.clampFPS(int32(q.FPS))
 	}
 	wantRate := int32(q.Kbps)
 	if s.h.webInvite {
@@ -117,4 +117,26 @@ func (s *session) applyPendingQuality(set, restart func(videoProfile) bool) bool
 		return false // legacy has no rejection value; close instead of echoing a stale rate
 	}
 	return s.replyQuality(q, usable && applied) == nil && usable
+}
+
+// qualityHzSlack tolerates display modes that report 59/89/143 for
+// 59.94/89.9/143.9 Hz, so a 60 FPS request is not clamped to 59 on such a panel.
+const qualityHzSlack = 2
+
+// clampFPS bounds a requested cadence by what this host can really run: the
+// protocol ceiling and the selected display mode when it is known. The reply
+// carries the applied cadence, so a controller is never told it got 240 FPS on
+// a 60 Hz panel. The capture size is not a request axis: this host always
+// captures native and reports the real dimensions in ServerInfo/results.
+func (s *session) clampFPS(fps int32) int32 {
+	if fps <= 0 {
+		return fps
+	}
+	if fps > proto.MaxQualityFPS {
+		fps = proto.MaxQualityFPS
+	}
+	if hz := int32(s.displayRefreshHz); hz >= proto.MinQualityFPS && fps > hz+qualityHzSlack {
+		fps = hz
+	}
+	return fps
 }

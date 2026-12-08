@@ -45,6 +45,11 @@ type PeerInfo struct {
 	ActiveVideoKbps  uint32 `json:"activeVideoKbps,omitempty"`  // confirmed encoder target, not measured traffic
 	ActiveVideoFPS   uint32 `json:"activeVideoFps,omitempty"`   // configured cadence, not rendered frames/s
 	DisplayRefreshHz uint32 `json:"displayRefreshHz,omitempty"` // current selected output mode, not measured FPS
+
+	// MaxQualityFPS is the highest cadence this host accepts. A host built
+	// before 4K240 leaves it absent and still enforces the original 144 FPS
+	// ceiling, so a controller must not send more than that without it.
+	MaxQualityFPS uint32 `json:"maxQualityFps,omitempty"`
 }
 
 var (

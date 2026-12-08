@@ -264,6 +264,9 @@ func (s *session) reportEncoder(name string) {
 	p := s.activeProfile()
 	pi.ActiveVideoFPS, pi.ActiveVideoKbps = uint32(p.fps), uint32(p.kbps)
 	pi.DisplayRefreshHz = s.displayRefreshHz
+	// Advertise the cadence ceiling this build accepts. Each request is still
+	// clamped to the selected display mode and to the encoder that opened.
+	pi.MaxQualityFPS = proto.MaxQualityFPS
 	if s.desktop != nil {
 		pi.RelayMaxKbps = s.desktop.relayMaxKbps
 	}

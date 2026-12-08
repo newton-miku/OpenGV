@@ -9,6 +9,11 @@ const (
 	QualityMessageSize = 8
 	MinQualityKbps     = 1000
 	MaxQualityKbps     = 200000
+	// MinQualityFPS and MaxQualityFPS bound a requested cadence. 4K240 needs
+	// the top of that range; a host that cannot run a cadence clamps it and
+	// reports the value it applied instead of reporting the request.
+	MinQualityFPS = 15
+	MaxQualityFPS = 240
 )
 
 // QualityChange carries a bitrate-only request or its matching result.
@@ -38,7 +43,9 @@ const (
 	QualityColorHDR                    // 10-bit HDR
 )
 
-func ValidQualityFPS(fps uint32) bool { return fps == 0 || (fps >= 15 && fps <= 144) }
+func ValidQualityFPS(fps uint32) bool {
+	return fps == 0 || (fps >= MinQualityFPS && fps <= MaxQualityFPS)
+}
 
 func ValidQualityColor(color uint32) bool { return color <= QualityColorHDR }
 
