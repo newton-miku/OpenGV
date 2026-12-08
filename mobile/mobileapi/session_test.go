@@ -68,7 +68,9 @@ func (s *testStream) nextClipboard() string {
 	}
 	return "对端复制的文本"
 }
-func (s *testStream) sendClipboard(epoch int64, text string) bool { return s.admissible(epoch) && text != "" }
+func (s *testStream) sendClipboard(epoch int64, text string) bool {
+	return s.admissible(epoch) && text != ""
+}
 
 type dialRequest struct {
 	ctx    context.Context
@@ -297,5 +299,72 @@ func TestUIFailureMessagesNeverEchoSecrets(t *testing.T) {
 	zero := new(Frame)
 	if zero.Key() || zero.Epoch() != 0 || zero.TimeUs() != 0 || zero.Width() != 0 || zero.Height() != 0 || zero.Data() != nil || zero.SPS() != nil || zero.PPS() != nil {
 		t.Fatal("empty bound frame was not safe")
+	}
+}
+
+// A failed attempt must explain itself: the stage it died at, a stable reason code and
+// the device it was for. The UI decides between "retry now" and "authorize again" from
+// the code, so a revoked grant is never retried silently and a transport blip is not
+// presented as final.
+func TestFailedAttemptCarriesItsReasonAndStage(t *testing.T) {
+	for _, tc := range []struct {
+		name, phase, reason string
+		fail                error
+	}{
+		{"revoked", "waiting", "revoked", mobiledial.ErrRevoked},
+		{"transient", "connecting", "network", mobiledial.ErrICE},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := logInFixture(t, func(ctx context.Context, _ *account.Client, _, _, target, method, _ string, phase func(string), _ func(context.Context, liveStream) error) error {
+				if target != "987654321" || method != "consent" {
+					t.Errorf("connector saw %q/%q", target, method)
+				}
+				phase(tc.phase)
+				return tc.fail
+			})
+			id, err := c.Connect("987654321", "consent", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var s snapshot
+			for i := 0; i < 400; i++ {
+				if s = sessionJSON(t, c, id); s.State == "failed" {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if s.State != "failed" || s.Reason != tc.reason || s.Phase != tc.phase {
+				t.Fatalf("failure status lost its reason: %+v", s)
+			}
+			if s.Target != "987654321" || s.Method != "consent" || s.Message == "" {
+				t.Fatalf("failure status lost its target or copy: %+v", s)
+			}
+			if strings.Contains(s.Message, "consent") {
+				t.Fatalf("failure copy echoed the method: %q", s.Message)
+			}
+		})
+	}
+}
+
+// Progress is observable to the end: once the grant attaches the stage is the media
+// stream itself, so a UI can say "handshaking" and then stop saying anything else.
+func TestPhaseReachesMediaWhenGrantAttaches(t *testing.T) {
+	live := &testStream{started: make(chan struct{})}
+	c := logInFixture(t, func(ctx context.Context, _ *account.Client, _, _, _, _, _ string, phase func(string), ready func(context.Context, liveStream) error) error {
+		phase("waiting")
+		phase("connecting")
+		return ready(ctx, live)
+	})
+	id, err := c.Connect("987654321", "consent", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline(t, live.started)
+	if s := sessionJSON(t, c, id); s.State != "streaming" || s.Phase != "media" || s.Reason != "" {
+		t.Fatalf("admitted attempt reported %q/%q", s.State, s.Phase)
+	}
+	c.Disconnect(id)
+	if s := sessionJSON(t, c, id); s.State != "closed" {
+		t.Fatalf("closed attempt reported %q", s.State)
 	}
 }
