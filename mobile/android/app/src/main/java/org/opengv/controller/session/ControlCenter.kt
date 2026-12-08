@@ -36,6 +36,7 @@ internal class ControlCenter(private val activity: Activity, private val skin: S
     val view = FrameLayout(activity)
     private val scrim = View(activity)
     private val sheet = LinearLayout(activity)
+    private val header = skin.row()
     private val content = LinearLayout(activity)
     private val scroll = ScrollView(activity)
     private var signature = ""
@@ -51,7 +52,6 @@ internal class ControlCenter(private val activity: Activity, private val skin: S
         sheet.orientation = LinearLayout.VERTICAL
         sheet.background = skin.fill(skin.paper, 18)
         sheet.elevation = skin.dp(14).toFloat()
-        val header = skin.row()
         skin.pad(header, 16, 10, 8, 6)
         header.addView(skin.label(18f, skin.ink, bold = true).apply {
             text = "控制中心"
@@ -71,8 +71,13 @@ internal class ControlCenter(private val activity: Activity, private val skin: S
         view.visibility = View.GONE
     }
 
-    /** Keep the last row clear of the gesture/navigation bar once the window is edge to edge. */
-    fun setBottomInset(bottom: Int) { sheet.setPadding(0, 0, 0, bottom) }
+    /**
+     * Edge to edge 时让开刘海与系统栏：表头与内容左右内缩，最后一行不会被导航条或输入法压住。
+     */
+    fun setInsets(left: Int, top: Int, right: Int, bottom: Int) {
+        skin.pad(header, 16 + left, 10, 8 + right, 6)
+        content.setPadding(skin.dp(10) + left, 0, skin.dp(10) + right, skin.dp(18) + bottom)
+    }
 
     fun render(sections: List<ControlSection>, pinned: Set<String>) {
         val key = pinned.joinToString(",") + "#" + sections.joinToString(";") { it.signature() }

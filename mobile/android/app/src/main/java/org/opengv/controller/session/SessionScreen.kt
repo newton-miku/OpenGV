@@ -73,8 +73,10 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
         check(Looper.myLooper() === ui.looper)
         if (started || closing) return
         started = true
-        chrome = SessionChrome(activity, actions)
-        gestures = DesktopInput(chrome.viewport, { canAct() && gate.inputAllowed }, ::send)
+        chrome = SessionChrome(activity, actions) { dialog != null }
+        gestures = DesktopInput(chrome.viewport, { canAct() && gate.inputAllowed }, ::send) { edge ->
+            chrome.touchPicture(edge)
+        }
         chrome.viewport.texture.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(t: SurfaceTexture, w: Int, h: Int) {
                 if (closing) return
@@ -325,6 +327,7 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
         d.setOnDismissListener {
             pad?.close()
             if (dialog === d) { dialog = null; keyPad = null }
+            if (::chrome.isInitialized) chrome.wake() // 面板收起后重新起算自动隐藏，别让菜单停在收起状态。
         }
         d.show()
     }
@@ -332,6 +335,9 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
         keyPad?.close(); keyPad = null
         val old = dialog; dialog = null; old?.dismiss()
     }
+
+    /** 返回键先收会话内的浮层；true 表示这次返回被会话吃掉，不结束连接。 */
+    fun back(): Boolean = !closing && ::chrome.isInitialized && chrome.back()
 
     /** Stop is idempotent, and suppresses a pending exit callback, including when onPause races with END. */
     fun stop() {

@@ -16,12 +16,16 @@ import kotlin.math.roundToLong
 internal class DesktopInput(
     private val viewport: DesktopViewport, private val enabled: () -> Boolean,
     private val send: (ControlEdge) -> Boolean,
+    /** 画面上的按下先问一句悬浮菜单：返回 true 表示这次按下只用于唤出，不转发给被控端。 */
+    private val presence: (edge: Boolean) -> Boolean = { false },
 ) {
     /** Process-wide, so a rotation or a new attempt keeps the semantics the user chose. */
     var mode: InputMode = InputPreference.mode
         private set
 
     private var pointer = -1; private var button = 0L
+    // 唤出悬浮菜单的那次按下连带整组手指事件一起吞掉，免得后面的 MOVE 变成一次意外拖动。
+    private var swallowed = false
     private val heldKeys = LinkedHashSet<Int>()
 
     // Pointer mode: the virtual cursor in the wire's 0..65535 space, plus drag bookkeeping.
@@ -69,6 +73,7 @@ internal class DesktopInput(
         pointer = -1; button = 0; heldKeys.clear()
         travel = 0f; twoFinger = false; wheelAccum = 0f; wheelMoved = false
         sentX = Float.NaN; sentY = Float.NaN
+        swallowed = false
     }
 
     fun releaseHeld() {
@@ -99,12 +104,27 @@ internal class DesktopInput(
     private fun fineStep() = 0.6f * density()
 
     private fun touch(e: MotionEvent): Boolean {
+        if (swallowed) {
+            if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) swallowed = false
+            return true
+        }
+        if (e.actionMasked == MotionEvent.ACTION_DOWN && presence(edgeStart(e))) {
+            abandon() // 这次按下只用来唤出菜单：按住的东西先清干净，别留下半截状态。
+            swallowed = true
+            return true
+        }
         if (!enabled()) { abandon(); return false }
         return when (mode) {
             InputMode.POINTER -> pointerTouch(e)
             InputMode.DIRECT -> if (e.pointerCount >= 2) pinch(e) else absoluteTouch(e, false)
             InputMode.TABLET -> absoluteTouch(e, true)
         }
+    }
+
+    /** 左侧与底部各 24dp 是唤出悬浮菜单的边带：贴边的按下不该同时点到被控端。 */
+    private fun edgeStart(e: MotionEvent): Boolean {
+        val band = 24f * density()
+        return e.x <= band || e.y >= viewport.height - band
     }
 
     /** 指针模式: the screen is a trackpad. Nothing here addresses a remote point directly. */

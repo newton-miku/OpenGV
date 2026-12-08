@@ -197,7 +197,8 @@ class MainActivity : Activity() {
     private fun back() {
         if (!foreground) return
         when (place) {
-            Place.SESSION -> { stopDesktop(); notice = "连接已结束"; refresh() }
+            // 会话里的浮层先收（悬浮菜单样式），收完才轮到结束连接。
+            Place.SESSION -> if (session?.back() != true) { stopDesktop(); notice = "连接已结束"; refresh() }
             Place.DIRECTORY, Place.PARTNER -> hub()
             Place.HUB -> if (tab == Tab.PARTNER) { tab = Tab.DEVICES; hub() } else finish()
             else -> finish()
