@@ -1,6 +1,8 @@
 package desktopui
 
 import (
+	"fmt"
+
 	"github.com/egoist/mygo/ui"
 )
 
@@ -41,10 +43,12 @@ func (s *Session) videoFit() ui.Fit {
 // sessionQualityMode is a one-click picture preset covering bitrate, frame
 // rate and color depth together, as the uu remote-control options dialog.
 type sessionQualityMode struct {
-	label string
-	kbps  int32
-	fps   int32
-	color uint32
+	label     string
+	kbps      int32
+	fps       int32
+	color     uint32
+	minWidth  int
+	minHeight int
 }
 
 var sessionQualityModes = []sessionQualityMode{
@@ -52,6 +56,15 @@ var sessionQualityModes = []sessionQualityMode{
 	{label: "均衡", kbps: 8000, fps: 60, color: 0},
 	{label: "高清", kbps: 14000, fps: 60, color: 0},
 	{label: "超清", kbps: 30000, fps: 60, color: 0},
+	{label: "4K60", kbps: 40000, fps: 60, minWidth: fourKWidth, minHeight: fourKHeight},
+	{label: "4K120", kbps: 60000, fps: 120, minWidth: fourKWidth, minHeight: fourKHeight},
+	{label: "4K240", kbps: 80000, fps: 240, minWidth: fourKWidth, minHeight: fourKHeight},
+}
+
+// chipDetail states a tier's budget and cadence below its name, so a 4K240
+// preset never looks like a bare label with hidden settings.
+func (mode sessionQualityMode) chipDetail() string {
+	return fmt.Sprintf("%s Mbps · %d fps", sessionMbpsText(mode.kbps), mode.fps)
 }
 
 // qualityDraftMode matches the panel drafts against a preset, or returns
@@ -216,9 +229,9 @@ func (s *Session) optionsQualitySection(c *ui.Context) {
 		if s.QualitySettings {
 			ui.Text(c, "画质模式").FontSize(11).TextColor(colTxt2)
 			sel := s.qualityDraftMode()
-			ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
+			ui.Grid(c).Columns(4).Gap(5).Children(func() {
 				for i, mode := range sessionQualityModes {
-					qualityChip(c, mode.label, sel == i, enabled && extended, func() {
+					qualityTierChip(c, mode.label, mode.chipDetail(), sel == i, enabled && extended && s.modeSupported(mode), func() {
 						s.qualityMbps, s.qualityDraftFPS, s.qualityDraftColor = sessionMbpsText(mode.kbps), mode.fps, mode.color
 					})
 				}
@@ -226,6 +239,9 @@ func (s *Session) optionsQualitySection(c *ui.Context) {
 					ui.Text(c, "自定义组合").AlignSelf(ui.Center).FontSize(10).TextColor(colTxt2)
 				}
 			})
+			if note := s.qualityCeilingNote(); note != "" {
+				sessOptionsNote(c, note)
+			}
 		}
 		ui.Text(c, "码率").FontSize(11).TextColor(colTxt2)
 		draftKbps, valid := sessionQualityKbps(s.qualityMbps)
@@ -245,9 +261,9 @@ func (s *Session) optionsQualitySection(c *ui.Context) {
 			sessOptionsNote(c, qualityInputHint)
 		}
 		ui.Text(c, "帧率").FontSize(11).TextColor(colTxt2)
-		ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
+		ui.Grid(c).Columns(4).Gap(5).Children(func() {
 			for _, rate := range sessionFrameRates {
-				qualityChip(c, rate.label, s.qualityDraftFPS == rate.fps, enabled && extended, func() { s.qualityDraftFPS = rate.fps })
+				qualityChip(c, rate.label, s.qualityDraftFPS == rate.fps, enabled && extended && s.fpsSupported(rate.fps), func() { s.qualityDraftFPS = rate.fps })
 			}
 		})
 		if s.QualitySettings {

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"time"
 
 	"opengv/internal/desktopui"
@@ -25,7 +26,8 @@ type liveQualityState struct {
 	automatic, autoDone      bool  // connection-local; never written to preferences
 	probeStarted, probeReady bool
 	localHz, peerHz          uint32
-	negWidth, negHeight      int // selected source at the admitted handshake
+	peerMaxFPS               int32 // declared cadence ceiling; zero keeps the legacy 144 limit
+	negWidth, negHeight      int   // selected source at the admitted handshake
 	autoReason               string
 	initialInFlight          bool // initial request in flight may yield to a manual click
 	deferredManual           *liveQualityIntent
@@ -35,10 +37,56 @@ type liveQualityState struct {
 	pendingSettings          proto.QualitySettings
 	deadline                 time.Time
 	notice                   string
+	ceilingNote              string // explains a request reduced to the peer's own ceiling
 }
 
 // busy reports a request of either shape awaiting its matching reply.
 func (q *liveQualityState) busy() bool { return q.pending.ID != 0 || q.pendingSettings.ID != 0 }
+
+// legacyQualityFPS is the cadence ceiling a peer that never advertised
+// MaxQualityFPS still enforces; sending more would close the session.
+const legacyQualityFPS = 144
+
+// qualityHzSlack absorbs drivers that report 59.94/89.9/143.9 Hz as 59/89/143,
+// so a 60 FPS request on a 59 Hz mode is not reported as a downgrade.
+const qualityHzSlack = 2
+
+// fpsLimit is the highest cadence this peer can deliver: its declared ceiling
+// reduced by its selected display mode.
+func (q *liveQualityState) fpsLimit() int32 {
+	limit := q.peerMaxFPS
+	if limit <= 0 {
+		limit = legacyQualityFPS
+	}
+	if limit > proto.MaxQualityFPS {
+		limit = proto.MaxQualityFPS
+	}
+	if hz := int32(q.peerHz); hz > 0 && hz < limit {
+		return hz
+	}
+	return limit
+}
+
+// clampFPS keeps the wire request inside what the peer accepts. The user's ask
+// stays in desiredFPS, so the panel can show intent next to what really runs.
+func (q *liveQualityState) clampFPS(fps int32) int32 {
+	if fps <= 0 {
+		return fps
+	}
+	if limit := q.fpsLimit(); fps > limit+qualityHzSlack {
+		return limit
+	}
+	return fps
+}
+
+// qualityCeilingNotice explains a locally reduced cadence instead of letting the
+// confirmation imply the peer delivered the requested rate.
+func qualityCeilingNotice(fps int32, peerHz uint32) string {
+	if peerHz > 0 && fps <= int32(peerHz) {
+		return fmt.Sprintf("被控端显示器最高 %d Hz，已按 %d fps 请求", peerHz, fps)
+	}
+	return fmt.Sprintf("被控端最高支持 %d fps，已按该值请求", fps)
+}
 
 // Read the controller’s preference before dialing; viewing sessions never read it.
 // A corrupt/future preference has neither mode and stays untouched.
@@ -201,6 +249,14 @@ func (p *livePresenter) queueQualityLocked(kbps, fps int32, color uint32, combin
 		!proto.ValidQualityKbps(uint32(kbps)) || !proto.ValidQualityFPS(uint32(fps)) || !proto.ValidQualityColor(color) {
 		return false
 	}
+	// A valid but undeliverable cadence is reduced here, never sent as-is: the
+	// peer clamps too, and the confirmation still carries what really applied.
+	requestedFPS := fps
+	if fps = q.clampFPS(fps); fps < requestedFPS {
+		q.ceilingNote = qualityCeilingNotice(fps, q.peerHz)
+	} else {
+		q.ceilingNote = ""
+	}
 	id := q.nextID + 1
 	if id == 0 {
 		id = 1
@@ -230,7 +286,7 @@ func (p *livePresenter) queueQualityLocked(kbps, fps int32, color uint32, combin
 
 func (q *liveQualityState) settle(notice string) {
 	q.pending, q.pendingSettings, q.deadline, q.notice = proto.QualityChange{}, proto.QualitySettings{}, time.Time{}, notice
-	q.legacyCombo, q.initialInFlight = false, false
+	q.legacyCombo, q.initialInFlight, q.ceilingNote = false, false, ""
 }
 
 // A valid encoder result may lower the requested target. It does not explain
@@ -271,6 +327,8 @@ func (q *liveQualityState) acceptSettings(result proto.QualitySettings) {
 		q.fps = int32(result.FPS)
 		if result.FPS != want.FPS {
 			notice = appendQualityNotice(notice, "帧率已按被控端支持的值应用")
+		} else if q.ceilingNote != "" {
+			notice = appendQualityNotice(notice, q.ceilingNote)
 		}
 	}
 	q.color, q.appliedCol = result.Color, result.Color
@@ -395,6 +453,8 @@ func (m *liveSessionModel) projectQuality(s *desktopui.Session, viewOnly bool) {
 	s.QualityKbps, s.QualityFPS, s.QualityColor = q.selected, q.fps, q.color
 	s.QualityDesiredKbps, s.QualityDesiredFPS = q.desiredKbps, q.desiredFPS
 	s.QualityAppliedKbps, s.QualityAppliedFPS = q.applied, q.appliedFPS
+	s.HostMaxFPS, s.HostDisplayHz = q.peerMaxFPS, q.peerHz
+	s.HostWidth, s.HostHeight = int32(q.negWidth), int32(q.negHeight)
 	s.RelayMaxKbps = 0
 	// setAccountDesktopRoute sets this transport only for a confirmed,
 	// consistent nominated pair with at least one TURN candidate.

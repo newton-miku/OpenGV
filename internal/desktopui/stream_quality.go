@@ -30,7 +30,11 @@ type streamQualityDraft struct {
 }
 
 func streamPreferenceFPS(fps int32) bool {
-	return fps == 30 || fps == 60 || fps == 90 || fps == 144
+	switch fps {
+	case 30, 60, 90, 120, 144, 240:
+		return true
+	}
+	return false
 }
 
 // SetStreamQuality hydrates an explicitly saved pair, without writing it or
@@ -112,6 +116,30 @@ func qualityChip(c *ui.Context, label string, active, enabled bool, onClick func
 		btn = btn.OnClick(onClick)
 	}
 	btn.Children(func() { ui.Text(c, label).FontSize(11).TextColor(fg).NoWrap().PassThrough() })
+}
+
+// qualityTierChip shows a preset's bitrate and cadence under its name, so
+// every tier states what it sends without a per-row caption.
+func qualityTierChip(c *ui.Context, label, detail string, active, enabled bool, onClick func()) {
+	bg, fg, border := colField, colTxt2, colLine
+	if active {
+		bg, fg, border = colBluePale, ui.RGB(0x1D, 0x52, 0xA6), colBlueD
+	}
+	detailColor := colTxt3
+	if !enabled {
+		fg, detailColor = colTxt3, colTxt3
+	}
+	btn := ui.ButtonBase(c.Key(label)).Height(40).PaddingX(6).Radius(6).Center().
+		Selected(active).Background(bg).Border(1, border).Label(label + " " + detail).Disabled(!enabled)
+	if enabled {
+		btn = btn.OnClick(onClick)
+	}
+	btn.Children(func() {
+		ui.Column(c).Gap(1).Center().Children(func() {
+			ui.Text(c, label).FontSize(11).TextColor(fg).NoWrap().PassThrough()
+			ui.Text(c, detail).FontSize(9).TextColor(detailColor).NoWrap().PassThrough()
+		})
+	})
 }
 
 func qualityMbpsInput(c *ui.Context, value *string, enabled bool) ui.Element {
@@ -207,6 +235,7 @@ func (a *App) streamQualitySettings(c *ui.Context) {
 				}
 			}
 			ui.Text(c, note).FontSize(10).TextColor(color)
+			ui.Text(c, "高刷档位需被控端显示器与编码器支持；超出实际能力时按真实生效的帧率运行。").FontSize(10).TextColor(colTxt2)
 			ui.Text(c, "中转连接遵循服务器带宽上限；实际目标以被控端确认为准。").FontSize(10).TextColor(colTxt2)
 		}
 	})

@@ -357,6 +357,10 @@ func (l *liveLink) applyPeerInfo(b []byte) {
 			q.appliedFPS = int32(pi.ActiveVideoFPS)
 		}
 		q.peerHz = pi.DisplayRefreshHz // selected physical mode or zero, never infer it from FPS
+		// A peer that never declared a ceiling keeps the legacy 144 FPS limit.
+		if pi.MaxQualityFPS != 0 && proto.ValidQualityFPS(pi.MaxQualityFPS) {
+			q.peerMaxFPS = int32(pi.MaxQualityFPS)
+		}
 		// Public-route identity comes from the authenticated invitation.
 		if l.desktop == nil {
 			if name := livePeerText(pi.DeviceName, 96); name != "" {

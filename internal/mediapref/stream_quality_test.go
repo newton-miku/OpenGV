@@ -28,7 +28,7 @@ func TestStreamQualityRequiresExplicitValidSelection(t *testing.T) {
 	if _, e := os.Stat(filepath.Dir(s.Path)); !errors.Is(e, os.ErrNotExist) {
 		t.Fatalf("read touched disk: %v", e)
 	}
-	for _, q := range []StreamQuality{{1000, 30}, {12500, 60}, {23125, 90}, {200000, 144}} {
+	for _, q := range []StreamQuality{{1000, 30}, {12500, 60}, {23125, 90}, {200000, 144}, {60000, 120}, {80000, 240}} {
 		if err := s.Save(q); err != nil {
 			t.Fatal(err)
 		}
@@ -37,13 +37,13 @@ func TestStreamQualityRequiresExplicitValidSelection(t *testing.T) {
 			t.Fatalf("lost %v => %d/%d", q, k, f)
 		}
 	}
-	for _, bad := range []StreamQuality{{-1, 60}, {999, 60}, {200001, 90}, {5000, 0}, {5000, 59}, {5000, 120}, {5000, 165}} {
+	for _, bad := range []StreamQuality{{-1, 60}, {999, 60}, {200001, 90}, {5000, 0}, {5000, 59}, {5000, 121}, {5000, 165}, {5000, 241}} {
 		if s.Save(bad) == nil {
 			t.Fatalf("accepted %v", bad)
 		}
 	}
 	got, ok, err := s.Read()
-	if !ok || err != nil || got != (StreamQuality{200000, 144}) {
+	if !ok || err != nil || got != (StreamQuality{80000, 240}) {
 		t.Fatal("failed save changed last valid quality", got, err)
 	}
 	m, _ := LocalStore()
@@ -51,7 +51,7 @@ func TestStreamQualityRequiresExplicitValidSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, ok, err = s.Read()
-	if !ok || err != nil || got.Kbps != 200000 {
+	if !ok || err != nil || got.Kbps != 80000 {
 		t.Fatal("preview switches rewrote quality")
 	}
 	if err := s.Clear(); err != nil {

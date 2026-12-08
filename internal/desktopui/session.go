@@ -96,14 +96,20 @@ type Session struct {
 	QualityTier       string // "Low" | "Medium" | "High" | ""
 	AdaptationPolicy  string // "FrameRate" | "Quality" | "Balanced" | ""
 	OnQualitySettings func(kbps, fps int32, color uint32)
-	OnFullscreen      func()
-	IsFullscreen      func() bool
-	OnDisconnect      func()
-	IsAlwaysOnTop     func() bool
-	SetAlwaysOnTop    func(bool)
-	AudioReady        bool
-	AudioMuted        bool
-	OnAudioMute       func(bool)
+	// Host picture capabilities, advertised during the handshake. Zero means
+	// "not declared": the legacy 144 FPS ceiling and an unknown capture size.
+	HostMaxFPS     int32
+	HostDisplayHz  uint32
+	HostWidth      int32
+	HostHeight     int32
+	OnFullscreen   func()
+	IsFullscreen   func() bool
+	OnDisconnect   func()
+	IsAlwaysOnTop  func() bool
+	SetAlwaysOnTop func(bool)
+	AudioReady     bool
+	AudioMuted     bool
+	OnAudioMute    func(bool)
 	// Interaction and privacy switches negotiated with the peer. A nil
 	// callback means this client has no channel for the option, so the panel
 	// keeps it visible but disabled instead of pretending it works.

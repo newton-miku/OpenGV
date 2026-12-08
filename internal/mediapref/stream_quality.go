@@ -23,7 +23,7 @@ func (q StreamQuality) Valid() bool {
 		return false
 	}
 	switch q.FPS {
-	case 30, 60, 90, 144:
+	case 30, 60, 90, 120, 144, 240:
 		return true
 	}
 	return false
@@ -71,7 +71,7 @@ func (s StreamQualityStore) Read() (StreamQuality, bool, error) {
 
 func (s StreamQualityStore) Save(q StreamQuality) error {
 	if !q.Valid() {
-		return errors.New("请选择 30、60、90 或 144 FPS；码率范围为 1–200 Mbps")
+		return errors.New("请选择 30、60、90、120、144 或 240 FPS；码率范围为 1–200 Mbps")
 	}
 	if _, _, err := s.Read(); err != nil {
 		return err
