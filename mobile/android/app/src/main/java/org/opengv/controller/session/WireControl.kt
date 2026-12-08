@@ -57,6 +57,21 @@ internal class WireControl(
         }
     }
 
+    /**
+     * Text is one message, not an input edge: it must not touch the edge buffer. It does need the
+     * same grant as the keyboard plus the epoch that grant belongs to, so a revoked session never
+     * types into the host behind the user's back.
+     */
+    fun text(e: Long, value: String, done: (Boolean) -> Unit) {
+        val token = synchronized(this) { if (open() && permit && e == epoch) revision else -1L }
+        if (token < 0L) { ui.post { done(false) }; return }
+        io.post {
+            if (!current(token)) { ui.post { done(false) }; return@post }
+            val ok = call { client.sendText(attempt, e, value) }
+            answer(token) { done(ok) }
+        }
+    }
+
     @Synchronized fun send(e: Long, edge: ControlEdge): Boolean {
         if (!open() || !permit || e != epoch) return false
         if (!edges.offer(edge)) { revoke(e, revision); return false }

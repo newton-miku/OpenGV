@@ -11,6 +11,7 @@ type sessionInputOps struct {
 	setRect func(l, t, r, b int)
 	clip    func(on bool, l, t, r, b int)
 	key     func(vk, scan int, down, extended bool)
+	text    func(text string)
 	button  func(button int, down bool)
 }
 
@@ -18,6 +19,7 @@ var nativeSessionInput = sessionInputOps{
 	setRect: winapi.SetRect,
 	clip:    winapi.ClipCursor,
 	key:     winapi.Key,
+	text:    winapi.KeyText,
 	button:  winapi.MouseButton,
 }
 
@@ -51,6 +53,21 @@ func (s *session) applyInput(e proto.InputEvent) {
 		s.videoInput.Store(true) // wake capture before an admitted event changes pixels
 		s.inject(e)
 	}
+}
+
+// typeText injects text that has no InputEvent shape. It shares the input gate
+// with applyInput: a watch-only session, or one that already stopped taking
+// input, must not type anything. Text bypasses the key whitelist on purpose:
+// that whitelist describes virtual-key codes, while a text payload carries the
+// characters the client could not express as key codes at all.
+func (s *session) typeText(text string) {
+	s.inputMu.Lock()
+	defer s.inputMu.Unlock()
+	if !s.inputAllowedLocked() {
+		return
+	}
+	s.videoInput.Store(true)
+	s.inputAPI().text(text)
 }
 
 // Release as soon as the local decision or typed peer becomes terminal, even

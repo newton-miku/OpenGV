@@ -634,6 +634,8 @@ func validDesktopMessage(fromController bool, typ uint32, b []byte) bool {
 			}
 		case proto.CtrlClipText:
 			return desktopBlob(b, 1<<20)
+		case proto.CtrlTextInput:
+			return desktopBlob(b, proto.MaxTextInputBytes)
 		case proto.CtrlSetMouseMode, proto.CtrlPrivacy, proto.CtrlSAS, proto.CtrlPowerAction:
 			return len(b) == 4
 		case proto.CtrlTerminalOpen, proto.CtrlTerminalResize, proto.CtrlPortMapClose:

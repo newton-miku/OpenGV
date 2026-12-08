@@ -1434,6 +1434,17 @@ func (s *session) controlLoop() {
 			}
 			s.applyInput(e)
 
+		case proto.CtrlTextInput:
+			b, err := proto.ReadBlob(s.c, proto.MaxTextInputBytes)
+			if err != nil {
+				return
+			}
+			if !proto.ValidTextInput(b) {
+				log.Printf("Text input rejected: %d bytes", len(b))
+				continue
+			}
+			s.typeText(string(b))
+
 		case proto.CtrlSelectDisplay:
 			b, err := proto.ReadN(s.c, 4)
 			if err != nil {
