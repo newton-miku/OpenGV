@@ -1,0 +1,66 @@
+package mobileapi
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+// A phone that never logged in is a supported controller: it may still join a
+// host on the local network, but it must not pretend to have a directory.
+func TestLANClientHasNoAccountPath(t *testing.T) {
+	c, err := NewLANClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Devices(); err == nil {
+		t.Fatal("a LAN client reported a device directory")
+	}
+	if _, err := c.Connect("123456789", "password", "123456"); !errors.Is(err, errNoAccount) {
+		t.Fatalf("account connect on a LAN client: %v", err)
+	}
+}
+
+// Validation happens before anything leaves the phone, so a typo never opens a
+// connection or leaves a half-built attempt behind.
+func TestLANConnectRejectsBadAddressOrPassword(t *testing.T) {
+	c, err := NewLANClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for _, tc := range []struct{ name, addr, password string }{
+		{"empty address", "", "secret"},
+		{"url instead of address", "https://example.test", "secret"},
+		{"empty password", "192.168.1.8:47000", ""},
+		{"control character", "192.168.1.8:47000", "sec\x00ret"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if id, err := c.ConnectLAN(tc.addr, tc.password, "phone", false); err == nil || id != 0 {
+				t.Fatalf("accepted %q/%q: id=%d err=%v", tc.addr, tc.password, id, err)
+			}
+		})
+	}
+	c.mu.Lock()
+	left := c.attempt
+	c.mu.Unlock()
+	if left != nil {
+		t.Fatalf("a rejected request left an attempt behind: %+v", left)
+	}
+}
+
+// The label the host shows is a display name only; it never carries the password.
+func TestLANIdentityIsBoundedAndPrintable(t *testing.T) {
+	b := lanIdentity("  Pixel\t9  ")
+	text := string(b)
+	if !strings.Contains(text, "Android") || strings.Contains(text, "\t") {
+		t.Fatalf("identity keeps its printable name: %s", text)
+	}
+	if got := len(lanIdentity(strings.Repeat("名", 200))); got > 512 {
+		t.Fatalf("identity grew past its bound: %d", got)
+	}
+	if !strings.Contains(string(lanIdentity("   ")), "Android") {
+		t.Fatal("an empty device name must fall back to a label")
+	}
+}

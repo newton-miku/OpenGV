@@ -15,7 +15,25 @@ internal class HomePages(private val v: HomeViews) {
         if (cancel != null) v.action(p, "取消并返回", run = cancel)
     }
 
-    fun login(origin: String, username: String, note: String, submit: (String, String, String) -> Unit): () -> Pair<String, String> {
+    /** A LAN host needs an address and its own password: no account, directory or relay. */
+    fun lan(note: String, address: String, submit: (String, String) -> Unit, back: () -> Unit) {
+        val p = v.page("局域网", "直连这台电脑", "手机与电脑在同一网络时，输入电脑地址和被控端密码即可连接，不需要账户。")
+        v.note(p, note)
+        val c = v.card(p, "同一网络", "地址填 IP 与端口，例如 192.168.1.8:47000；只填 IP 时使用默认端口 47000。密码是被控端启动时设置的访问密码。")
+        val host = v.field(c, "电脑地址", "例如 192.168.1.8:47000", text or InputType.TYPE_TEXT_VARIATION_URI, 255, address)
+        val pass = v.field(c, "访问密码", "输入被控端的访问密码", secret, 63, secret = true)
+        val go: () -> Unit = action@ {
+            val endpoint = AccountPolicy.lanAddress(host.text.toString())
+            if (endpoint == null) { v.error(host, "请输入电脑地址，例如 192.168.1.8:47000。"); return@action }
+            val credential = pass.text.toString()
+            if (!AccountPolicy.lanPassword(credential)) { v.error(pass, "请输入 1–63 个 UTF-8 字节的访问密码，不可含控制字符。"); return@action }
+            pass.text.clear(); submit(endpoint, credential)
+        }
+        v.action(c, "连接这台电脑", true, run = go); v.done(pass, go)
+        v.action(p, "返回账户登录", run = back)
+    }
+
+    fun login(origin: String, username: String, note: String, lan: () -> Unit, submit: (String, String, String) -> Unit): () -> Pair<String, String> {
         val p = v.page("账户", "登录 OpenGV", "登录后，管理你的设备，或向伙伴发起协助请求。")
         v.note(p, note)
         val c = v.card(p, "账户服务", "请核对服务地址；使用自建服务时可修改。密码不会保存在此手机。")
@@ -32,6 +50,7 @@ internal class HomePages(private val v: HomeViews) {
             password.text.clear(); submit(canonical, name, credential)
         }
         v.action(c, "登录并查看设备", true, run = go); v.done(password, go)
+        v.action(p, "不登录，直连局域网电脑", run = lan)
         // Rotation may keep a canonical origin + valid username, never partial URLs or credential fields.
         return { (AccountPolicy.origin(endpoint.text.toString()) ?: "") to (AccountPolicy.username(user.text.toString()) ?: "") }
     }

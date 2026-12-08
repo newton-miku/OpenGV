@@ -89,6 +89,9 @@ type attempt struct {
 	target, method string
 	phase          string
 	reason         string
+	// lan marks the attempt that never had an account: it stays usable while
+	// the client holds no identity.
+	lan bool
 }
 
 type screenInfo struct {
@@ -162,9 +165,13 @@ func (c *Client) Connect(target, method, credential string) (int64, error) {
 		return 0, errClosed
 	}
 	c.mu.Lock()
-	if c.closed || c.api == nil {
+	if c.closed || c.base == nil {
 		c.mu.Unlock()
 		return 0, errClosed
+	}
+	if c.api == nil {
+		c.mu.Unlock()
+		return 0, errNoAccount
 	}
 	u := c.user
 	if u == nil {
@@ -288,7 +295,10 @@ func (c *Client) stream(id int64) liveStream {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed || c.user == nil || c.attempt == nil || c.attempt.id != id || c.attempt.state != "streaming" {
+	if c.closed || c.attempt == nil || c.attempt.id != id || c.attempt.state != "streaming" {
+		return nil
+	}
+	if c.user == nil && !c.attempt.lan {
 		return nil
 	}
 	return c.attempt.live

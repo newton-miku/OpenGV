@@ -68,8 +68,11 @@ func (c *Client) beginAuth(restoreToken string) (*authentication, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed || c.api == nil || c.base == nil {
+	if c.closed || c.base == nil {
 		return nil, errClosed
+	}
+	if c.api == nil {
+		return nil, errNoAccount
 	}
 	if c.loggingOut || c.op != nil || c.user != nil || (c.revokeOnly != "" && c.revokeOnly != restoreToken) {
 		return nil, errAuthBusy

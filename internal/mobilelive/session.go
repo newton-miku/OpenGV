@@ -162,6 +162,25 @@ func Open(ctx context.Context, link nat.DesktopLink) (*Session, error) {
 		link.Close()
 		return nil, err
 	}
+	return OpenWith(ctx, link, setup)
+}
+
+// OpenWith starts a session on a link whose handshake has already finished. A
+// LAN link negotiates on its own stream and publishes real media ports, which
+// NegotiateMedia rejects by design, so the mobile client hands the equivalent
+// MediaSetup here instead of replaying the public-Internet negotiation.
+func OpenWith(ctx context.Context, link nat.DesktopLink, setup desktopcore.MediaSetup) (*Session, error) {
+	if link == nil || ctx == nil {
+		return nil, errors.New("缺少已授权的桌面通道")
+	}
+	if setup.DisplayIndex < 0 || setup.DisplayIndex >= len(setup.Displays) {
+		link.Close()
+		return nil, errors.New("协商结果缺少可用的显示屏")
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		link.Close()
+		return nil, cause
+	}
 	life, cancel := context.WithCancelCause(ctx)
 	s := &Session{link: link, ctx: life, cancel: cancel, deadline: time.Now().Add(firstTimeout)}
 	s.state = State{Epoch: 1, ActiveDisplay: setup.DisplayIndex, Displays: displayLabels(setup.Displays)}

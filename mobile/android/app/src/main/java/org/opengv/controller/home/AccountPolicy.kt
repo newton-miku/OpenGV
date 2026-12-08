@@ -49,6 +49,18 @@ internal object AccountPolicy {
     }
     fun password(text: String): Boolean = utf8Bytes(text, 128) in 8..128
     fun partnerPassword(text: String): Boolean = utf8Bytes(text, 128) in 1..128 && text.none { it.isISOControl() }
+
+    /** The host's password field is bounded on the wire (63 bytes); reject earlier than the handshake. */
+    fun lanPassword(text: String): Boolean = utf8Bytes(text, 63) in 1..63 && text.none { it.isISOControl() }
+    // A LAN endpoint is an address, not a URL: letters/digits/hex and dots, one optional port.
+    private val lanPattern = Regex("""(?:[0-9A-Za-z_.\-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?""")
+    fun lanAddress(text: String): String? {
+        val value = text.trim()
+        if (value.length !in 1..255 || value.any { it.code < 33 || it.code > 126 }) return null
+        if (!lanPattern.matches(value)) return null
+        return value
+    }
+
     fun deviceName(raw: String): String {
         val name = raw.trim().filterNot { it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() }
         return name.takeIf { it.isNotBlank() && it.toByteArray(Charsets.UTF_8).size <= 128 } ?: "Android 手机"

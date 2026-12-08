@@ -31,6 +31,23 @@ internal class AccountLane(context: Context) {
         return candidate
     }
 
+    // A LAN host is an address plus the host's own password: no account, directory or relay involved.
+    // One client is leased per foreground session, so a retry reuses it rather than
+    // failing to bind a second one.
+    fun connectLAN(ticket: Long, address: String, password: String, device: String, show: (Long, String?) -> Unit) = worker.execute {
+        if (!lease.current(ticket)) return@execute
+        var attempt = 0L
+        val client: Client? = lease.get(ticket) ?: try {
+            val fresh = Mobileapi.newLANClient()
+            if (lease.bind(ticket, fresh)) fresh else { close(fresh); null }
+        } catch (_: Exception) { null }
+        val note = if (client == null) "未能初始化局域网连接组件，请返回后重试。" else try {
+            attempt = client.connectLAN(address, password, device, false)
+            if (attempt <= 0L) "未能发起连接，请检查地址与端口。" else null
+        } catch (e: Exception) { AccountPolicy.message(e.message, "未能发起局域网连接。") }
+        main.post { if (lease.current(ticket)) show(attempt, note) }
+    }
+
     private fun deliver(ticket: Long, result: AccountPage, show: (AccountPage) -> Unit) {
         main.post { if (lease.current(ticket)) show(result) }
     }

@@ -10,8 +10,10 @@ import org.opengv.controller.session.ReconnectRequest
 import org.opengv.controller.session.SessionScreen
 
 /** One foreground viewer. No intent, saved-instance value, refresh or lifecycle callback can start a desktop attempt. */
+private const val ScreenshotOptOut = "org.opengv.controller.screenshots"
+
 class MainActivity : Activity() {
-    private enum class Place { WAIT, LOGIN, LOCKED, HUB, DIRECTORY, PARTNER, SESSION }
+    private enum class Place { WAIT, LOGIN, LOCKED, HUB, DIRECTORY, PARTNER, LAN, SESSION }
     private lateinit var lane: AccountLane
     private lateinit var views: HomeViews
     private lateinit var pages: HomePages
@@ -28,14 +30,33 @@ class MainActivity : Activity() {
     private var nameDraft = ""
     private var readDraft: (() -> Pair<String, String>)? = null
     private var notice = ""
+    // A LAN page is not an account state: it survives recreation without a login.
+    private var lanPage = false
+    private var lanDraft = ""
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        // Remote pixels are exactly what a screenshot must not capture, so the
+        // window is secure by default. The verification build opts out through a
+        // manifest meta-data flag to photograph the real device flow; a shipped
+        // manifest must never set it.
+        // The loaded ApplicationInfo carries no meta-data; the package manager
+        // must be asked for it explicitly.
+        val shots = @Suppress("DEPRECATION") try {
+            packageManager.getApplicationInfo(packageName, android.content.pm.PackageManager.GET_META_DATA)
+                .metaData?.getBoolean(ScreenshotOptOut, false) == true
+        } catch (e: Exception) {
+            false
+        }
+        if (!shots) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
         lane = AccountLane(applicationContext); views = HomeViews(this); pages = HomePages(views)
         originDraft = state?.getString("origin")?.let(AccountPolicy::origin).orEmpty()
         nameDraft = state?.getString("username")?.let(AccountPolicy::username).orEmpty()
         tab = if (state?.getBoolean("partnerTab") == true) Tab.PARTNER else Tab.DEVICES
+        lanPage = state?.getBoolean("lanPage") == true
+        lanDraft = state?.getString("lanAddress")?.let(AccountPolicy::lanAddress).orEmpty()
         if (state?.getBoolean("leftDesktop") == true) notice = pausedDesktop
     }
     override fun onResume() {
@@ -52,6 +73,7 @@ class MainActivity : Activity() {
         out.putString("origin", originDraft); out.putString("username", nameDraft)
         out.putBoolean("partnerTab", tab == Tab.PARTNER)
         out.putBoolean("leftDesktop", session != null || notice == pausedDesktop)
+        out.putBoolean("lanPage", lanPage); out.putString("lanAddress", lanDraft)
     }
     override fun onPause() {
         foreground = false; choices.clear(); rememberDraft(); readDraft = null
@@ -75,14 +97,16 @@ class MainActivity : Activity() {
         if (!foreground) return
         readDraft = null; ready = null
         when (page) {
-            is AccountPage.Ready -> { ready = page; originDraft = page.origin; nameDraft = ""; hub() }
+            is AccountPage.Ready -> { ready = page; originDraft = page.origin; nameDraft = ""; lanPage = false; hub() }
             is AccountPage.Saved -> {
                 place = Place.LOCKED; nameDraft = ""
                 pages.saved(page.origin, page.note, { if (can(Place.LOCKED)) load() }, { confirmLogout(page.origin) })
             }
             is AccountPage.Login -> {
+                if (lanPage) { lan(page.note); return }
                 place = Place.LOGIN; notice = ""
-                readDraft = pages.login(AccountPolicy.loginOrigin(originDraft, page.origin), nameDraft, page.note) { origin, user, passwd ->
+                readDraft = pages.login(AccountPolicy.loginOrigin(originDraft, page.origin), nameDraft, page.note,
+                    { if (can(Place.LOGIN)) lan("") }) { origin, user, passwd ->
                     if (can(Place.LOGIN)) {
                         originDraft = origin; nameDraft = user; readDraft = null; place = Place.WAIT
                         pages.wait("正在登录", "正在通过你确认的 HTTPS 服务验证账户。")
@@ -100,6 +124,32 @@ class MainActivity : Activity() {
             { if (can(Place.HUB)) refresh() }, { device -> if (can(Place.HUB)) confirmDevice(device) },
             { id -> if (can(Place.HUB)) partner(id, Method.CONSENT) }, { confirmLogout(account.origin) })
     }
+    /** LAN entry: independent of the account page, so it is reachable without a login. */
+    private fun lan(note: String) {
+        if (!foreground) return
+        lanPage = true; place = Place.LAN
+        pages.lan(note, lanDraft, { address, password -> if (can(Place.LAN)) connectLan(address, password) },
+            { if (can(Place.LAN)) { lanPage = false; lanDraft = ""; load() } })
+    }
+
+    private fun connectLan(address: String, password: String) {
+        if (!foreground || session != null || !can(Place.LAN)) return
+        lanDraft = address; lanPage = true; place = Place.WAIT
+        pages.wait("正在连接电脑", "目标地址：$address")
+        lane.connectLAN(ticket, address, password, AccountPolicy.deviceName(Build.MODEL.orEmpty()), ::applyLan)
+    }
+
+    /** A failed attempt returns to the form with the reason; it never leaves a blank screen. */
+    private fun applyLan(attempt: Long, note: String?) {
+        if (!foreground) return
+        val client = lane.client(ticket)
+        if (attempt <= 0L || client == null) {
+            lan(note ?: "未能连接这台电脑，请检查地址与密码后重试。")
+            return
+        }
+        openSession(client, attempt)
+    }
+
     private fun refresh() {
         val account = ready ?: return; ready = null; place = Place.WAIT
         pages.wait("正在更新目录", "只查看当前账户的设备状态，不会自动连接。")
@@ -144,7 +194,11 @@ class MainActivity : Activity() {
         try {
             screen = SessionScreen(this, client, attempt, { reason ->
                 if (foreground && ticket == born && session === screen) {
-                    session = null; notice = AccountPolicy.exit(reason); refresh()
+                    session = null
+                    if (ready != null) { notice = AccountPolicy.exit(reason); refresh() } else {
+                        lanDraft = lanDraft.ifEmpty { "" }
+                        lan(AccountPolicy.exit(reason))
+                    }
                 }
             }, { request ->
                 // 只有原因卡片上的按钮会走到这里；页面刷新、生命周期和重试计时器都不会。
