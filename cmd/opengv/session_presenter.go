@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"opengv/internal/desktopui"
+	"opengv/internal/power"
 	"opengv/internal/proto"
 )
 
@@ -63,7 +64,10 @@ type livePresenter struct {
 	// the control channel exists, so a reconnect never reopens a closed window.
 	autoTool string
 	// clipOff mirrors the panel switch; the clipboard poller owns the wire side.
-	clipOff              atomic.Bool
+	clipOff atomic.Bool
+	// pendingPower is the action asked for and not yet answered. A result only
+	// reports acceptance, so the notice must name what was actually requested.
+	pendingPower         atomic.Uint32
 	submitted, coalesced uint64
 }
 
@@ -85,6 +89,22 @@ func (p *livePresenter) sendControl(typ uint32, data []byte) bool {
 		return false
 	}
 	return fn(typ, data) == nil
+}
+
+// requestPower asks the host to restart or shut down. The action is recorded
+// before it goes on the wire so the result can name it; if the switch never left
+// this process the host cannot answer, so the action is cleared and the failure
+// is reported instead of leaving the panel waiting.
+func (p *livePresenter) requestPower(a power.Action) bool {
+	p.pendingPower.Store(uint32(a))
+	if p.sendControl(proto.CtrlPowerAction, proto.U32(uint32(a))) {
+		return true
+	}
+	p.pendingPower.Store(0)
+	p.update(func(m *liveSessionModel) {
+		m.status = a.Label() + "请求没有发出：控制通道尚未就绪"
+	})
+	return false
 }
 
 func (p *livePresenter) update(fn func(*liveSessionModel)) {

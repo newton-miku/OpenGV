@@ -346,7 +346,7 @@ func TestSessionControlCenterInvokesCallbacks(t *testing.T) {
 		if fullscreen {
 			full = "退出全屏"
 		}
-		want := []string{s.DisplayName, "切换下一个屏幕", "-", "画质", "窗口", "声音", "安全", "外设", "工具", "更多", "-", full, "退出远控"}
+		want := []string{s.DisplayName, "切换下一个屏幕", "-", "画质", "窗口", "声音", "安全", "外设", "电源", "工具", "更多", "-", full, "退出远控"}
 		if got := w.Menu(); strings.Join(got, "|") != strings.Join(want, "|") {
 			t.Fatalf("menu order = %q, want %q", got, want)
 		}

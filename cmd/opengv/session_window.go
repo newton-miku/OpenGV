@@ -12,6 +12,7 @@ import (
 
 	"opengv/internal/desktopui"
 	"opengv/internal/mediapref"
+	"opengv/internal/power"
 	"opengv/internal/proto"
 	"opengv/internal/winapi"
 )
@@ -181,6 +182,10 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		}
 		s.OnSendCtrlAltDel = func() { p.sendControl(proto.CtrlSAS, proto.U32(0)) }
 		if !viewOnly {
+			// Power requests ride the same control channel, and the host drops
+			// them from a watching session, so they live under this guard too.
+			s.OnRestartDevice = func() { p.requestPower(power.Restart) }
+			s.OnShutdownDevice = func() { p.requestPower(power.Shutdown) }
 			// Tool windows need the application control channel; a watching
 			// session never gets one, so the menu stays disabled there.
 			s.OnOpenTerminal = p.openTerminal

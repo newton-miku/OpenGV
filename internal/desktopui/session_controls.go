@@ -6,6 +6,8 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+
+	"opengv/internal/power"
 	"opengv/internal/shortcut"
 )
 
@@ -43,6 +45,7 @@ var (
 	menuSound   = sessionMenuIcon(lineIcon(`<path d="M3 9h4l5-4v14l-5-4H3zm12 0a4 4 0 0 1 0 6m2-8a7 7 0 0 1 0 10"/>`))
 	menuShield  = sessionMenuIcon(lineIcon(`<path d="M12 3c2.6 2.1 5.6 2.8 8 3.2v4.1c0 5.2-3.1 8.5-8 10.7-4.9-2.2-8-5.5-8-10.7V6.2c2.4-.4 5.4-1.1 8-3.2Zm-2.6 8.8 2 2.2 3.5-4.4"/>`))
 	menuDevice  = sessionMenuIcon(iconKeyboard)
+	menuPower   = sessionMenuIcon(lineIcon(`<path d="M12 3v9"/><path d="M6.4 6.4a8 8 0 1 0 11.2 0"/>`))
 	menuTools   = sessionMenuIcon(lineIcon(`<path d="m12 3 8 4.4v9.2L12 21l-8-4.4V7.4L12 3zm0 9 8-4.6M12 12 4 7.4m8 4.6v9"/>`))
 	menuMore    = sessionMenuIcon(iconMore)
 	menuFull    = sessionMenuIcon(iconFullScreen)
@@ -151,6 +154,10 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
 		}
 		sub.Item("手柄").Disabled(true).Tooltip("当前会话未接入手柄")
 	}).Icon(menuDevice)
+	m.Submenu("电源", func(sub *ui.Menu) {
+		powerItem(sub, s, "重启被控端", power.Restart, s.OnRestartDevice)
+		powerItem(sub, s, "关闭被控端", power.Shutdown, s.OnShutdownDevice)
+	}).Icon(menuPower)
 	m.Submenu("工具", func(sub *ui.Menu) {
 		if sub.Item("显示统计球").Checked(s.ShowStats).Chosen() {
 			s.ShowStats = !s.ShowStats

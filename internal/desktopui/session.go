@@ -8,6 +8,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"opengv/internal/power"
 	"opengv/internal/shortcut"
 )
 
@@ -129,6 +130,11 @@ type Session struct {
 	OnOpenTerminal func()
 	OnOpenPortMap  func()
 	OnOpenFiles    func()
+	// OnRestartDevice and OnShutdownDevice exist only inside a live session: the
+	// request needs the authenticated control channel, so a device page tells the
+	// user to start one instead of offering a button that cannot work.
+	OnRestartDevice  func()
+	OnShutdownDevice func()
 
 	// These are UI-thread state, retained across view rebuilds.
 	open, menuOpen, dismissed, fillVideo bool
@@ -139,11 +145,15 @@ type Session struct {
 	inputSurface                         ui.Handle
 	inputArmed                           bool
 	qualityOpen                          bool
-	qualityMbps                          string
-	qualityDraftFPS                      int32
-	qualityDraftColor                    uint32
-	echoText                             string
-	echoAt                               time.Time
+	// powerOpen gates the confirm dialog; powerAction is the pending request so
+	// the dialog can name it after a rebuild.
+	powerOpen         bool
+	powerAction       power.Action
+	qualityMbps       string
+	qualityDraftFPS   int32
+	qualityDraftColor uint32
+	echoText          string
+	echoAt            time.Time
 }
 
 var (
@@ -325,6 +335,7 @@ func (s *Session) stage(c *ui.Context) {
 		s.keyEchoLayer(c)
 		s.floatingBar(c)
 		s.optionsPanel(c)
+		s.powerDialog(c)
 	})
 }
 

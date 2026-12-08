@@ -155,6 +155,10 @@ func (a *App) availableDeviceTool(id deviceToolID) (deviceTool, string) {
 		case toolFiles, toolTerminal, toolPorts:
 			target, label := a.selectedAccountID, it.label
 			it.run = func() { a.openAccountTool(target, deviceToolName(id), label) }
+		case toolRestart, toolShutdown:
+			// Restart and shutdown only run inside an authenticated session, behind a
+			// confirmation box; this page can only say where that control lives.
+			reason = "需进入远程会话，在「控制中心 → 电源」中操作"
 		default:
 			reason = "尚未接入"
 		}

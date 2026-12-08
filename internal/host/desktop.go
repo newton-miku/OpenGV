@@ -12,6 +12,7 @@ import (
 	"opengv/internal/ident"
 	"opengv/internal/media"
 	"opengv/internal/nat"
+	"opengv/internal/power"
 	"opengv/internal/proto"
 	"opengv/internal/winapi"
 )
@@ -241,6 +242,24 @@ func (s *session) desktopControlLoop(ctx context.Context) error {
 				binary.LittleEndian.PutUint32(pl, 1)
 			}
 			if err := s.send(proto.CtrlSASResult, pl); err != nil {
+				return err
+			}
+		case proto.CtrlPowerAction:
+			if len(m.Payload) != 4 {
+				return errors.New("公网会话收到无效电源请求")
+			}
+			pl := make([]byte, 4)
+			// A viewer may watch this machine but never power it down; the check is
+			// explicit here because this loop is shared by both scopes.
+			if action, ok := power.Parse(binary.LittleEndian.Uint32(m.Payload)); ok && !s.watchOnly {
+				if err := power.Request(action); err != nil {
+					log.Printf("电源请求执行失败：%v", err)
+				} else {
+					binary.LittleEndian.PutUint32(pl, 1)
+					log.Printf("电源请求已受理：%s（%s）", action.Label(), power.AbortHint)
+				}
+			}
+			if err := s.send(proto.CtrlPowerResult, pl); err != nil {
 				return err
 			}
 		case proto.CtrlPunchOffer:

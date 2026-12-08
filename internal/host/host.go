@@ -28,6 +28,7 @@ import (
 	"opengv/internal/logx"
 	"opengv/internal/media"
 	"opengv/internal/mediapref"
+	"opengv/internal/power"
 	"opengv/internal/proto"
 	"opengv/internal/svc"
 	"opengv/internal/view"
@@ -1383,6 +1384,22 @@ func (s *session) controlLoop() {
 				binary.LittleEndian.PutUint32(pl, 1)
 			}
 			_ = s.send(proto.CtrlSASResult, pl)
+
+		case proto.CtrlPowerAction:
+			b, err := proto.ReadN(s.c, 4)
+			if err != nil {
+				return
+			}
+			pl := make([]byte, 4)
+			if action, ok := power.Parse(binary.LittleEndian.Uint32(b)); ok {
+				if err := power.Request(action); err != nil {
+					log.Printf("电源请求执行失败：%v", err)
+				} else {
+					binary.LittleEndian.PutUint32(pl, 1)
+					log.Printf("电源请求已受理：%s（%s）", action.Label(), power.AbortHint)
+				}
+			}
+			_ = s.send(proto.CtrlPowerResult, pl)
 
 		case proto.CtrlTerminalOpen, proto.CtrlTerminalInput, proto.CtrlTerminalResize,
 			proto.CtrlTerminalClose, proto.CtrlPortMapOpen, proto.CtrlPortMapData, proto.CtrlPortMapClose,
