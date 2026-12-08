@@ -118,3 +118,37 @@ func failureMessage(err error) string {
 		return "连接中断或媒体格式不受支持"
 	}
 }
+
+// failureReason is the stable classification behind failureMessage. The UI picks
+// its action from these codes, so a rejected or revoked grant is never offered a
+// silent retry, and a transient transport failure is never shown as final.
+func failureReason(err error) string {
+	switch {
+	case errors.Is(err, mobiledial.ErrDenied):
+		return "denied"
+	case errors.Is(err, mobiledial.ErrExpired):
+		return "expired"
+	case errors.Is(err, mobiledial.ErrRevoked):
+		return "revoked"
+	case errors.Is(err, mobiledial.ErrPeerClosed):
+		return "interrupted"
+	case errors.Is(err, mobiledial.ErrICE):
+		return "network"
+	case errors.Is(err, mobiledial.ErrInvalidRequest):
+		return "invalid"
+	case errors.Is(err, account.ErrDesktopUnavailable):
+		return "unavailable"
+	case errors.Is(err, account.ErrDesktopConflict):
+		return "changed"
+	case errors.Is(err, account.ErrBusy):
+		return "busy"
+	case errors.Is(err, account.ErrService):
+		return "service"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "interrupted"
+	}
+}

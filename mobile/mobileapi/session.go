@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"opengv/internal/account"
-	"opengv/internal/mobilelive"
 	"opengv/internal/mobiledial"
+	"opengv/internal/mobilelive"
 	"opengv/internal/proto"
 )
 
@@ -83,6 +83,9 @@ type attempt struct {
 	stop           context.CancelFunc
 	state, message string
 	live           liveStream
+	target, method string
+	phase          string
+	reason         string
 }
 
 type screenInfo struct {
@@ -113,6 +116,13 @@ type snapshot struct {
 	RequestedColor   uint32 `json:"requestedColor"`
 	Width            int    `json:"width"`
 	Height           int    `json:"height"`
+	// Progress and failure context are additive local metadata, never wire fields:
+	// the UI shows the stage the attempt reached and picks its action from a stable
+	// code instead of pattern-matching a translated sentence.
+	Phase  string `json:"phase"`
+	Reason string `json:"reason"`
+	Target string `json:"target"`
+	Method string `json:"method"`
 }
 
 func validTarget(s string) bool {
@@ -172,7 +182,8 @@ func (c *Client) Connect(target, method, credential string) (int64, error) {
 	}
 	c.seq++
 	ctx, stop := context.WithCancel(u.ctx)
-	a := &attempt{id: c.seq, ctx: ctx, stop: stop, state: "connecting", message: "正在请求授权…"}
+	// The credential is deliberately not kept: a new attempt always authorizes again.
+	a := &attempt{id: c.seq, ctx: ctx, stop: stop, state: "connecting", message: "正在请求授权…", target: target, method: method}
 	c.attempt = a
 	c.mu.Unlock()
 	go c.run(a, u, target, method, credential)
@@ -189,9 +200,9 @@ func (c *Client) run(a *attempt, u *identity, target, method, credential string)
 		}
 		switch p {
 		case "waiting":
-			a.message = "等待对方确认或验证…"
+			a.phase, a.message = "waiting", "等待对方确认或验证…"
 		case "connecting":
-			a.message = "授权处理中，正在协商网络连接…"
+			a.phase, a.message = "connecting", "授权处理中，正在协商网络连接…"
 		}
 	}
 	run := func(ctx context.Context, l liveStream) error {
@@ -206,6 +217,7 @@ func (c *Client) run(a *attempt, u *identity, target, method, credential string)
 		}
 		a.live = l
 		a.state = "streaming"
+		a.phase = "media"
 		a.message = "已获授权，等待当前屏幕呈现"
 		c.mu.Unlock()
 		defer func() { c.mu.Lock(); a.live = nil; c.mu.Unlock() }()
@@ -227,6 +239,7 @@ func (c *Client) run(a *attempt, u *identity, target, method, credential string)
 	if err != nil && a.ctx.Err() == nil {
 		a.state = "failed"
 		a.message = failureMessage(err)
+		a.reason = failureReason(err)
 	}
 }
 
@@ -286,6 +299,7 @@ func (c *Client) Status(id int64) string {
 		a := c.attempt
 		if !c.closed && a != nil && a.id == id {
 			s.State, s.Message = a.state, a.message
+			s.Target, s.Method, s.Phase, s.Reason = a.target, a.method, a.phase, a.reason
 			if a.live != nil && a.state == "streaming" {
 				v := a.live.state() // locked snapshot, never performs I/O
 				if v.presented {

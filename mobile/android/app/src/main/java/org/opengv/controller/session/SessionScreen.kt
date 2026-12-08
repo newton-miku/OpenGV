@@ -7,12 +7,17 @@ import android.graphics.SurfaceTexture
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.text.InputType
 import android.view.TextureView
+import android.widget.EditText
 import mobileapi.Client
 
-/** One explicit connect attempt. The Activity owns back/background and must call stop(); no auto-reconnect. */
+/**
+ * One explicit connect attempt. The Activity owns back/background and must call stop(); nothing here retries by itself.
+ * A failed attempt shows a reason card, and only the user's tap may hand the Activity a new request.
+ */
 class SessionScreen(private val activity: Activity, private val client: Client, private val attempt: Long,
-    private val onExit: (String) -> Unit) {
+    private val onExit: (String) -> Unit, private val onReconnect: (ReconnectRequest) -> Unit = {}) {
     private val ui = Handler(Looper.getMainLooper())
     private val mediaThread = HandlerThread("OpenGV-media-$attempt").apply { start() }
     private val ioThread = HandlerThread("OpenGV-control-$attempt").apply { start() }
@@ -61,7 +66,7 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
         ui.post { if (canAct()) observe(view) }
     }, { reason ->
         mediaRevoked = true // Close the control lane's admission before main-thread cleanup can run.
-        ui.post { if (!closing) finish(reason) }
+        ui.post { stopped(reason) }
     })
 
     fun start() {
@@ -487,6 +492,96 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
     }
 
     private fun stopAux() { stopAudio(null); stopClipboard(null) }
+
+    // ---- 失败原因与显式重连 ----------------------------------------------------------------
+    // 这里没有定时器、没有生命周期触发的重连，也没有「断线后自动恢复会话」：只有用户点按才会再试一次。
+
+    /** 重连请求只在两条旧通道都关完之后发出，避免 Go 侧旧 attempt 还没断就开新的。 */
+    private var reconnectAfter: ReconnectRequest? = null
+
+    /** 读失败现场：必须在 disconnect 之前读，Go 在断开时会把 failed 改写为 closed。 */
+    private fun failure(): SessionFailure? {
+        val raw = jniText { client.status(attempt) } ?: return null
+        val status = try { SessionStatus.parse(raw) } catch (_: Exception) { return null }
+        return if (status.state == "failed") SessionFailure.of(status) else null
+    }
+
+    /** 画面停了不等于会话结束：先给原因和下一步，用户选重连还是回设备列表。 */
+    private fun stopped(reason: String) {
+        if (closing) return
+        io.post {
+            val failure = failure()
+            ui.post {
+                if (closing) return@post
+                if (failure == null) finish(reason) else showFailure(failure)
+            }
+        }
+    }
+
+    private fun showFailure(failure: SessionFailure) {
+        if (!::gestures.isInitialized || !::chrome.isInitialized) { finish(ReconnectPolicy.BACK_TO_DEVICES); return }
+        gestures.abandon()
+        val card = ReconnectPolicy.card(failure.reason, failure.phase, failure.hint, failure.target, failure.method)
+        // 画面已停，卡片本身就是当前状态：收起控制中心，别让面板遮住操作。
+        chrome.openCentre(false)
+        chrome.render(ChromeState(card.title, card.detail, false, MenuMode.CONTROL_CENTER, emptyList(), pinned))
+        val builder = AlertDialog.Builder(activity).setTitle(card.title).setMessage(card.detail)
+        val primary = card.primary
+        if (primary == null) {
+            builder.setPositiveButton("返回设备列表") { _, _ -> finish(ReconnectPolicy.BACK_TO_DEVICES) }
+        } else {
+            builder.setPositiveButton(primary) { _, _ ->
+                if (ReconnectPolicy.needsCredential(failure.method)) askPassword(failure)
+                else handOff(ReconnectRequest(failure.target, failure.method))
+            }.setNegativeButton("返回设备列表") { _, _ -> finish(ReconnectPolicy.BACK_TO_DEVICES) }
+        }
+        // 只能从按钮离开：返回手势会把界面留在「既没连上也没退出」的状态。
+        builder.setCancelable(false)
+        showDialog(builder)
+    }
+
+    /** 密码类连接必须重新输入：口令只放进这一次请求，既不落盘也不复用上次的值。 */
+    private fun askPassword(failure: SessionFailure) {
+        val field = EditText(activity).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            hint = "验证码或设备密码"
+            setSingleLine(true)
+        }
+        showDialog(AlertDialog.Builder(activity)
+            .setTitle("重新连接需要重新授权")
+            .setMessage("请输入对方设备的验证码或密码。输入只用于这一次连接，连接结束后不再保留。")
+            .setView(field)
+            .setNegativeButton("返回设备列表") { _, _ -> finish(ReconnectPolicy.BACK_TO_DEVICES) }
+            .setPositiveButton("重新连接") { _, _ ->
+                handOff(ReconnectRequest(failure.target, failure.method, field.text?.toString().orEmpty()))
+            }
+            .setCancelable(false))
+    }
+
+    /** 安静地拆掉这次尝试，再把新请求交给 Activity：旧通道全关之前不会发新请求。 */
+    private fun handOff(next: ReconnectRequest) {
+        if (closing) return
+        closing = true; exitReason = null; reconnectAfter = next; remaining = 2
+        dismissDialog(); gate.lock()
+        if (::gestures.isInitialized) gestures.abandon()
+        if (::chrome.isInitialized) {
+            chrome.openCentre(false)
+            chrome.render(ChromeState("正在重新连接", "旧会话已停止，本次会重新发起授权", false,
+                MenuMode.CONTROL_CENTER, emptyList(), pinned))
+            chrome.restoreSystemBars()
+        }
+        stopAux()
+        media.close { mediaThread.quitSafely(); ui.post { retiredReconnect() } }
+        wire.close { ioThread.quitSafely(); ui.post { retiredReconnect() } }
+    }
+
+    private fun retiredReconnect() {
+        if (--remaining != 0) return
+        val request = reconnectAfter ?: return
+        reconnectAfter = null
+        if (!activity.isFinishing && !activity.isDestroyed) onReconnect(request)
+    }
+
     private companion object {
         /** SendInput VK_LWIN; RemoteKeys deliberately has no Windows key, these two shortcuts need it. */
         const val LWIN = 0x5BL
