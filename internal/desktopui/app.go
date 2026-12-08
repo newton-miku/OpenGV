@@ -189,6 +189,8 @@ type App struct {
 	OnKeyboardPreferences   func(shortcuts shortcut.Bindings, keyEcho bool) error
 	KeyboardPreferenceError string // Host read failure: do not overwrite unreadable preferences.
 	keyboardSaveError       string
+	shortcutDrafts          [shortcut.ActionCount]string
+	shortcutDraftsReady     bool
 
 	// The host resolves effective local media preferences from defaults, overrides or storage
 	// and locks only the preference it overrides. Callbacks run on explicit input.
@@ -200,10 +202,10 @@ type App struct {
 	DisplayCheck          string
 	OnCheckDisplays       func()
 	OnOpenDisplaySettings func()
-	
+
 	// Partner password mode selection dialog
-	partnerPasswordMode     string // "", "code", or "ask"
-	showPartnerModeDialog   bool
+	partnerPasswordMode   string // "", "code", or "ask"
+	showPartnerModeDialog bool
 }
 
 func (a *App) HasInboundSession() bool { return a.outboundBlocked() }
@@ -1593,4 +1595,3 @@ func (a *App) aboutPage(c *ui.Context) {
 	ui.Spacer(c)
 	ui.Text(c, "OpenGV · 开源远程桌面").FontSize(8).TextColor(colTxt3)
 }
-

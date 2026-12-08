@@ -1,13 +1,13 @@
 package account
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
-	"fmt"
+	"io"
 	"maps"
-	"math/rand"
 	"mime"
 	"net/http"
 	"net/netip"
@@ -94,6 +94,7 @@ type Server struct {
 	adminSessionsTTL          time.Duration
 	guests                    *guestReceiverRegistry
 	guestDeviceBindings       *GuestDeviceBinding
+	deviceIDRandom            io.Reader // used only for public nine-digit addresses
 	trustProfileLoopbackProxy atomic.Bool
 	guestProfileServerKey     *ViewKey   // process-local; lazily created for explicitly shared guest inventory
 	webID                     webIDQueue // process-local browser device-ID requests
@@ -138,6 +139,7 @@ func OpenServerWithRelayBandwidth(path string, limit RelayBandwidth) (*Server, e
 		adminSessions:       make(map[adminSessionKey]adminSession),
 		adminSessionsTTL:    time.Hour,
 		guestDeviceBindings: bindings,
+		deviceIDRandom:      rand.Reader,
 		now:                 time.Now,
 		mux:                 http.NewServeMux(),
 	}
@@ -349,7 +351,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			}
 			delete(u.Devices, victim.installation)
 		}
-		device = storedDevice{ID: s.newDeviceID(u.Devices), Name: name, LastLogin: now.Unix()}
+		id, err := s.newAccountDeviceIDLocked()
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		device = storedDevice{ID: id, Name: name, LastLogin: now.Unix()}
 	}
 	token := NewSecret()
 	key := sha256.Sum256([]byte(token))
@@ -397,25 +404,6 @@ func (s *Server) enrollmentLive(en enrollment, now time.Time) bool {
 	}
 	a, live := s.sessions[key]
 	return live && now.Before(a.expires)
-}
-
-// newDeviceID returns a nine-digit identifier unused anywhere in the directory.
-func (s *Server) newDeviceID(local map[string]storedDevice) string {
-	used := make(map[string]bool, 64)
-	for _, user := range s.data.Users {
-		for _, d := range user.Devices {
-			used[d.ID] = true
-		}
-	}
-	for _, d := range local {
-		used[d.ID] = true
-	}
-	for {
-		id := fmt.Sprintf("%d%08d", rand.Intn(9)+1, rand.Intn(100000000))
-		if !used[id] {
-			return id
-		}
-	}
 }
 
 // snapshot lists the account's devices that currently hold a live session.

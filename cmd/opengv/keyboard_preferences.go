@@ -19,7 +19,7 @@ func bindKeyboardPreferences(a *desktopui.App, store mediapref.KeyboardStore, er
 	a.Settings.Shortcuts, a.Settings.KeyEcho = v.Shortcuts, v.KeyEcho
 	a.KeyboardPreferenceError = ""
 	if err != nil {
-		a.KeyboardPreferenceError = "本机键盘设置读取失败；已保留原文件，两项设置均关闭。"
+		a.KeyboardPreferenceError = "本机键盘设置读取失败；使用默认快捷键，按键提示已关闭。原文件未被覆盖。"
 		a.OnKeyboardPreferences = nil
 		return
 	}

@@ -40,11 +40,11 @@ Everything can be self-hosted.
 | Feature | Details |
 |---------|---------|
 | **Browser viewer** | Host shares a one-time invite link; viewer joins in any modern browser — no install |
-| **Device ID** | 9-digit device ID assigned by the account server; connect from browser or desktop by ID |
-| **Guest receive** | No account needed on the host; a 10-digit temporary code rotates every 10 minutes |
+| **Device ID** | The broker assigns a 9-digit address. On the desktop, enter your partner’s ID, then enter a code or request their approval in a separate window. |
+| **Guest receive** | The host needs no account. Its ID stays visible in gray while receiving is off; a verification code is available only while receiving. The 8-character alphanumeric code ignores case and rotates every 10 minutes. |
 | **LAN mode** | Direct LAN assistance with a temporary code — no account or internet |
 | **High-quality video** | Native sessions: H.264 up to 4K 144 fps / 200 Mbps; browser viewer: up to 1920×1080 60 fps (H.264 Level 4.2 browser limit) |
-| **Desktop keyboard settings** | Under Settings → Keyboard, choose the disconnect shortcut and whether new sessions show local key presses. The page also lists the fullscreen, display-switch and control-bar shortcuts. |
+| **Desktop keyboard settings** | Customize fullscreen, next display, control bar and disconnect under Settings → Keyboard. Saved bindings and local key echo preferences apply to new sessions. |
 | **File transfer** | Bidirectional file transfer with a dedicated window |
 | **Clipboard sync** | Text clipboard forwarded both ways during a session |
 | **Floating toolbar** | In-session controls accessible in both windowed and fullscreen mode |

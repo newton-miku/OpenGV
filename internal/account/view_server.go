@@ -79,6 +79,7 @@ func (s *Server) registerViewRoutes() {
 	s.mux.HandleFunc("PUT "+desktopPrefix+"id-receiver", s.setDesktopReceiver)
 	s.mux.HandleFunc("POST "+desktopPrefix+"id-invitations", s.createIDInvite)
 	s.mux.HandleFunc("PUT "+desktopInvitations+"/{id}/device-proof", s.putIDPassword)
+	s.mux.HandleFunc("POST "+guestIdentityPath, s.handleGuestIdentity)
 	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
 		s.mux.HandleFunc(method+" "+guestReceiverPath, s.handleGuestReceiver)
 	}

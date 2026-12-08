@@ -225,12 +225,13 @@ func (s *Server) webIDCreate(w http.ResponseWriter, r *http.Request) {
 		!allowLoginBucket(q.peers, peer, now, rate.Every(5*time.Second), 6) ||
 		q.openFor(p.DeviceID) >= webIDMaxPerDevice
 	if !busy {
+		target, _ := s.deviceIDReceiverLocked(p.DeviceID, now)
 		q.requests[ticket.RequestID] = &webIDPending{
 			request:  WebIDRequest{RequestID: ticket.RequestID, ViewerKey: p.ViewerKey, DeviceID: p.DeviceID},
 			token:    sha256.Sum256([]byte(ticket.AccessToken)),
 			created:  now,
 			polls:    rate.NewLimiter(rate.Every(time.Second), 5),
-			declined: !s.webIDTargetLiveLocked(p.DeviceID, now),
+			declined: target == (tokenHash{}),
 		}
 	}
 	s.mu.Unlock()
@@ -397,32 +398,6 @@ func (s *Server) answerWebID(r *http.Request, id string, apply func(*webIDPendin
 	}
 	apply(pend)
 	return http.StatusNoContent
-}
-
-// webIDTargetLiveLocked reports whether a device ID has a live ID receiver,
-// as an enrolled login or as a guest lease.
-func (s *Server) webIDTargetLiveLocked(deviceID string, now time.Time) bool {
-	for name, user := range s.data.Users {
-		for install, d := range user.Devices {
-			if d.ID != deviceID {
-				continue
-			}
-			if b, ok := s.byDevice[enrollment{name, install}]; ok {
-				if peer, live := s.sessions[b]; live && now.Before(peer.expires) &&
-					peer.desktopMode.receiving() && peer.desktopIDKey != "" && now.Before(peer.desktopUntil) {
-					return true
-				}
-			}
-		}
-	}
-	if s.lock != nil && s.guests != nil {
-		if b, ok := s.guests.byID[deviceID]; ok {
-			if g := s.guests.byToken[b]; g.active(now) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // webIDPeer keys anonymous rate limits by the connecting address only.

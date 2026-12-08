@@ -4,6 +4,7 @@ import (
 	"math"
 
 	"github.com/egoist/mygo/ui"
+	"opengv/internal/shortcut"
 )
 
 // SessionInput is an event from the focused video surface, not from the
@@ -38,6 +39,60 @@ func (s *Session) inputAvailable() bool {
 		!s.ViewOnly && !s.Ended && !s.DisplayBusy
 }
 
+// shortcutKeyID pairs a release with its press, even after the modifiers have
+// changed. Use the keyboard position when supplied (e.g. keypad vs main
+// Enter). This is an identity only; never infer a shortcut from a raw Code.
+type shortcutKeyID struct {
+	code ui.KeyCode
+	key  ui.Key
+}
+
+func keyID(ev ui.InputEvent) shortcutKeyID {
+	if ev.Code != ui.CodeUnknown {
+		return shortcutKeyID{code: ev.Code}
+	}
+	if ev.PhysicalKey != ui.KeyUnknown {
+		return shortcutKeyID{key: ev.PhysicalKey}
+	}
+	return shortcutKeyID{key: ev.Key}
+}
+
+// MyGo shortcuts take the press before HandleInput, but deliver its release
+// to whoever has focus now. Observe the actual key-down before that routing.
+func (s *Session) observeShortcutPress(active [shortcut.ActionCount]sessionChord, ev ui.InputEvent) {
+	if ev.Kind != ui.InputKeyDown || ev.Repeat {
+		return
+	}
+	id := keyID(ev)
+	delete(s.localShortcutKeys, id) // a previous release may have gone to another focus
+	if ev.Key == ui.KeyUnknown {
+		return // modifier/lock/unmapped raw events never claim a shortcut
+	}
+	for _, chord := range active {
+		if chord.key == ev.Key && chord.mods == ev.Mods {
+			if s.localShortcutKeys == nil {
+				s.localShortcutKeys = make(map[shortcutKeyID]bool)
+			}
+			s.localShortcutKeys[id] = true
+			return
+		}
+	}
+}
+
+func (s *Session) takeShortcutTail(ev ui.InputEvent) bool {
+	if ev.Kind != ui.InputKeyUp && !(ev.Kind == ui.InputKeyDown && ev.Repeat) {
+		return false
+	}
+	id := keyID(ev)
+	if !s.localShortcutKeys[id] {
+		return false
+	}
+	if ev.Kind == ui.InputKeyUp {
+		delete(s.localShortcutKeys, id)
+	}
+	return true
+}
+
 func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element) ui.Element {
 	if !s.inputAvailable() || s.open || s.menuOpen || s.qualityOpen || s.powerOpen || s.keymapOpen {
 		s.ResetInput()
@@ -48,6 +103,9 @@ func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element) ui.Element {
 	}
 	return canvas.Label("远程画面").Focusable().FocusRing(false).Bind(&s.inputSurface).
 		InputMethod(false).HandleInput(func(ev ui.InputEvent) bool {
+		if s.takeShortcutTail(ev) {
+			return true
+		}
 		if ev.Canceled {
 			s.ResetInput()
 			return true

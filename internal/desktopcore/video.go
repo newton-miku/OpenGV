@@ -1,0 +1,142 @@
+package desktopcore
+
+import "opengv/internal/proto"
+
+const (
+	frameWindow  = 8
+	MaxFragments = 4096
+	// Bound all pending payload together to one maximum-sized access unit.
+	maxPendingBytes = MaxFragments * proto.VideoMTU
+)
+
+// AccessUnit owns its completed payload; it does not alias the input datagrams.
+type AccessUnit struct {
+	ID   uint16
+	Data []byte
+}
+
+type partialFrame struct {
+	chunks [][]byte
+	got    int
+	bytes  int
+}
+
+// Assembler reassembles v1 video fragments. Use one zero value per stream.
+type Assembler struct {
+	pendingBytes int
+	newest       uint16
+	started      bool
+	pending      map[uint16]*partialFrame
+	done         map[uint16]struct{}
+}
+
+// Push returns a complete access unit, the number of incomplete frames
+// displaced by the receive window or byte budget, and whether the datagram was well formed.
+func (a *Assembler) Push(datagram []byte) (unit AccessUnit, evicted uint64, valid bool) {
+	h, ok := proto.ParseVideoFrag(datagram)
+	if !ok || h.FragCount == 0 || h.FragCount > MaxFragments || h.FragIdx >= h.FragCount ||
+		h.PayloadLen == 0 || h.PayloadLen > proto.VideoMTU || len(datagram) != 10+int(h.PayloadLen) {
+		return unit, 0, false
+	}
+	valid = true
+	if !a.started {
+		a.pending = make(map[uint16]*partialFrame)
+		a.done = make(map[uint16]struct{})
+		a.newest, a.started = h.FrameID, true
+	} else if int16(h.FrameID-a.newest) > 0 {
+		a.newest = h.FrameID
+		for id := range a.pending {
+			if a.newest-id > frameWindow {
+				a.discard(id)
+				evicted++
+			}
+		}
+		for id := range a.done {
+			if a.newest-id > frameWindow {
+				delete(a.done, id)
+			}
+		}
+	} else if a.newest-h.FrameID > frameWindow {
+		return unit, evicted, valid
+	}
+	if _, seen := a.done[h.FrameID]; seen {
+		return unit, evicted, valid
+	}
+	p := a.pending[h.FrameID]
+	if p == nil {
+		p = &partialFrame{chunks: make([][]byte, h.FragCount)}
+		a.pending[h.FrameID] = p
+	} else if len(p.chunks) != int(h.FragCount) {
+		return unit, evicted, false
+	}
+	if p.chunks[h.FragIdx] != nil {
+		return unit, evicted, valid
+	}
+	// Prefer newer frames on pressure. Remember a displaced frame so its
+	// remaining fragments cannot keep allocating and displacing useful work.
+	for a.pendingBytes+int(h.PayloadLen) > maxPendingBytes {
+		oldest := h.FrameID
+		for id := range a.pending {
+			if a.newest-id > a.newest-oldest {
+				oldest = id
+			}
+		}
+		a.discard(oldest)
+		a.done[oldest] = struct{}{}
+		evicted++
+		if oldest == h.FrameID {
+			return unit, evicted, valid
+		}
+	}
+	p.chunks[h.FragIdx] = make([]byte, h.PayloadLen)
+	copy(p.chunks[h.FragIdx], datagram[10:])
+	a.pendingBytes += int(h.PayloadLen)
+	p.got++
+	p.bytes += int(h.PayloadLen)
+	if p.got == len(p.chunks) {
+		a.discard(h.FrameID)
+		a.done[h.FrameID] = struct{}{}
+		unit = AccessUnit{ID: h.FrameID, Data: make([]byte, 0, p.bytes)}
+		for _, chunk := range p.chunks {
+			unit.Data = append(unit.Data, chunk...)
+		}
+	}
+	return unit, evicted, valid
+}
+
+func (a *Assembler) discard(id uint16) {
+	a.pendingBytes -= a.pending[id].bytes
+	delete(a.pending, id)
+}
+
+// Order never submits a late access unit to the decoder. After a
+// gap (or a local queue drop) dependent pictures are skipped until an IDR.
+// This deliberately prefers low latency over waiting for out-of-order frames.
+type Order struct {
+	last    uint16
+	seen    bool
+	waitIDR bool
+}
+
+func (o *Order) Accept(id uint16, key bool) (decode, requestKey bool) {
+	if o.seen && int16(id-o.last) <= 0 {
+		return false, false
+	}
+	if !o.seen || id != o.last+1 {
+		o.waitIDR = true
+	}
+	o.last, o.seen = id, true
+	if key {
+		o.waitIDR = false
+	}
+	return !o.waitIDR, o.waitIDR
+}
+
+// Lost requires a fresh IDR without allowing late frames past the high-water mark.
+func (o *Order) Lost() { o.waitIDR = true }
+
+// BeginAt starts a new decoder epoch with first eligible frame id.
+func (o *Order) BeginAt(id uint16) { *o = Order{last: id - 1, seen: true, waitIDR: true} }
+
+// Last returns the sequence high-water mark (zero before the first frame).
+func (o *Order) Last() uint16 { return o.last }

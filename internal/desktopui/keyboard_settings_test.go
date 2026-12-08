@@ -2,8 +2,10 @@ package desktopui
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
+	"github.com/egoist/mygo/ui"
 	"opengv/internal/shortcut"
 )
 
@@ -26,24 +28,24 @@ func TestKeyboardSettingsSaveAndRetry(t *testing.T) {
 	}
 	w := basicSettingsWindow(a, 560, 740, 1.5)
 	mediaClick(t, w, "键盘")
-	
+
 	// Verify that the keyboard tab was opened and shortcut labels are visible
 	if !w.HasText("切换全屏") || !w.HasText("切换下一个屏幕") || !w.HasText("显示或隐藏控制栏") || !w.HasText("断开连接") {
 		t.Fatal("not all shortcut labels visible")
 	}
-	
+
 	// Verify that "显示按键提示" is present
 	if !w.HasText("显示按键提示") {
 		t.Fatal("key echo label not visible")
 	}
-	
+
 	// Switch to general settings and back to verify isolation
 	mediaClick(t, w, "常规")
 	if w.HasText("显示按键提示") {
 		t.Fatal("keyboard controls leaked into general settings")
 	}
 	mediaClick(t, w, "键盘")
-	
+
 	// Verify callbacks were registered
 	if len(calls) > 0 {
 		t.Fatalf("unexpected early calls: %d", len(calls))
@@ -53,7 +55,10 @@ func TestKeyboardSettingsSaveAndRetry(t *testing.T) {
 func TestKeyboardSettingsUnreadable(t *testing.T) {
 	a := &App{
 		KeyboardPreferenceError: "无法读取键盘设置",
-		OnKeyboardPreferences:   func(shortcut.Bindings, bool) error { t.Fatal("attempted to overwrite unreadable preferences"); return nil },
+		OnKeyboardPreferences: func(shortcut.Bindings, bool) error {
+			t.Fatal("attempted to overwrite unreadable preferences")
+			return nil
+		},
 	}
 	w := basicSettingsWindow(a, 920, 680, 1)
 	mediaClick(t, w, "键盘")
@@ -61,6 +66,19 @@ func TestKeyboardSettingsUnreadable(t *testing.T) {
 		t.Fatal("startup error hidden")
 	}
 	mediaSwitch(t, w, "显示按键提示", false, true)
+	assertShortcutReadOnly(t, w, shortcut.Defaults())
+}
+
+func assertShortcutReadOnly(t *testing.T, w *ui.Tester, b shortcut.Bindings) {
+	t.Helper()
+	for action := shortcut.Action(0); action < shortcut.ActionCount; action++ {
+		if _, editable := w.AccessByRole(ui.RoleTextField, action.Label()+"快捷键"); editable || !w.HasText(b.Get(action)) {
+			t.Fatalf("read-only %s: editable=%t displayed=%t", action.Label(), editable, w.HasText(b.Get(action)))
+		}
+	}
+	if w.HasText("保存快捷键") || w.HasText("恢复默认快捷键") {
+		t.Fatal("write controls visible in read-only keyboard settings")
+	}
 }
 
 func TestKeyboardSettingsUnbound(t *testing.T) {
@@ -68,4 +86,68 @@ func TestKeyboardSettingsUnbound(t *testing.T) {
 	w := basicSettingsWindow(a, 920, 680, 1)
 	mediaClick(t, w, "键盘")
 	mediaSwitch(t, w, "显示按键提示", false, true)
+	assertShortcutReadOnly(t, w, shortcut.Defaults())
+}
+
+func TestKeyboardDraftAcrossFramesAndConflict(t *testing.T) {
+	installed := shortcut.Defaults()
+	a := &App{Settings: Settings{Shortcuts: installed}}
+	var persisted []shortcut.Bindings
+	fail := false
+	a.OnKeyboardPreferences = func(b shortcut.Bindings, echo bool) error {
+		persisted = append(persisted, b)
+		if fail {
+			return errors.New("写入失败")
+		}
+		return nil
+	}
+	w := basicSettingsWindow(a, 960, 800, 1)
+	mediaClick(t, w, "键盘")
+	label := shortcut.Fullscreen.Label() + "快捷键"
+	field := func() ui.AccessInfo { return qualityNode(t, w, ui.RoleTextField, label) }
+	selectField := func() {
+		clickMediaRect(w, field().Bounds)
+		w.Key(ui.Ctrl, ui.KeyA)
+		w.Key(0, ui.KeyBackspace)
+	}
+	selectField()
+	w.Type("Shift+")
+	w.Frame()
+	if field().Value != "Shift+" || len(persisted) != 0 || a.Settings.Shortcuts != installed {
+		t.Fatalf("incomplete shortcut lost or saved: value=%q calls=%v", field().Value, persisted)
+	}
+	w.Type("F5")
+	w.Frame()
+	if field().Value != "Shift+F5" || len(persisted) != 0 {
+		t.Fatalf("typing committed a draft: value=%q calls=%v", field().Value, persisted)
+	}
+	selectField()
+	w.Type("Shift+Ctrl+M") // also the control-bar chord, with reordered modifiers
+	w.Key(0, ui.KeyEnter)
+	w.Frame()
+	if len(persisted) != 0 || a.Settings.Shortcuts != installed || !strings.Contains(a.keyboardSaveError, "重复") || !w.HasText(a.keyboardSaveError) || field().Value != "Shift+Ctrl+M" {
+		t.Fatalf("conflict: value=%q persisted=%v error=%q", field().Value, persisted, a.keyboardSaveError)
+	}
+	selectField()
+	w.Type("Shift+F5")
+	fail = true
+	w.Key(0, ui.KeyEnter)
+	w.Frame()
+	if len(persisted) != 1 || a.Settings.Shortcuts != installed || field().Value != "Shift+F5" || !w.HasText(a.keyboardSaveError) {
+		t.Fatalf("failed save: value=%q persisted=%v error=%q", field().Value, persisted, a.keyboardSaveError)
+	}
+	fail = false
+	mediaClick(t, w, "保存快捷键")
+	w.Frame()
+	installed.Fullscreen = "Shift+F5"
+	if len(persisted) != 2 || persisted[1] != installed || a.Settings.Shortcuts != installed || a.keyboardSaveError != "" {
+		t.Fatalf("retry: persisted=%v actual=%+v error=%q", persisted, a.Settings.Shortcuts, a.keyboardSaveError)
+	}
+	selectField()
+	w.Type("Ctrl+")
+	mediaClick(t, w, "恢复默认快捷键")
+	w.Frame()
+	if len(persisted) != 3 || a.Settings.Shortcuts != shortcut.Defaults() || field().Value != shortcut.Defaults().Fullscreen {
+		t.Fatalf("reset: value=%q persisted=%v", field().Value, persisted)
+	}
 }

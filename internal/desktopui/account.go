@@ -27,6 +27,7 @@ type AccountPage struct {
 	OnRemove            func(id string)
 	Desktop             AccountDesktopControls
 	Profile             ProfileShareControls
+	loginGeneration     uint64 // Invalidates open partner prompts on identity changes.
 	loginName, password string
 	confirmID           string
 	resetMode           bool
@@ -36,6 +37,7 @@ type AccountPage struct {
 // SetDirectory replaces the visible account list on the UI thread.
 func (p *AccountPage) SetDirectory(username string, devices []AccountDevice) {
 	if p.Username != username {
+		p.loginGeneration++
 		p.confirmID = ""
 		p.password = ""
 		p.Desktop.idNewPermanent, p.Desktop.idShowTemporary = "", false
@@ -139,6 +141,18 @@ func (a *App) CurrentDeviceID() string {
 		if id := assistID(d.ID); id != "" {
 			return id
 		}
+	}
+	return ""
+}
+
+// DisplayDeviceID is only a label. A remembered guest ID does not grant a
+// lease, make this host reachable, or allow its temporary code to be shared.
+func (a *App) DisplayDeviceID() string {
+	if current := a.CurrentDeviceID(); current != "" {
+		return current
+	}
+	if a.Account.Configured && a.Account.Username == "" {
+		return assistID(a.Account.Desktop.GuestDisplayID)
 	}
 	return ""
 }

@@ -54,7 +54,7 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		s := &desktopui.Session{PeerName: label, Status: "正在连接…", ShowStats: true, ViewOnly: viewOnly}
 		keyboardStore, keyboardErr := mediapref.LocalKeyboardStore()
 		if err := loadSessionKeyboardPreferences(s, keyboardStore, keyboardErr); err != nil {
-			log.Printf("本机键盘设置读取失败，已使用关闭状态：%v", err)
+			log.Printf("本机键盘设置读取失败，使用默认快捷键，按键提示已关闭：%v", err)
 		}
 		var input *liveInputQueue
 		if !viewOnly {

@@ -22,7 +22,7 @@ import (
 // Empty means this build works without an account service.
 var accountServerURL string
 
-func attachAccount(ctx context.Context, w *mygo.Window, a *desktopui.App, devHTTP bool, ice desktopICE, iceErr error, identityChanged func()) func() {
+func attachAccount(ctx context.Context, w *mygo.Window, a *desktopui.App, devHTTP, lookupGuestID bool, ice desktopICE, iceErr error, identityChanged func()) func() {
 	if strings.TrimSpace(accountServerURL) == "" {
 		return func() {}
 	}
@@ -40,6 +40,8 @@ func attachAccount(ctx context.Context, w *mygo.Window, a *desktopui.App, devHTT
 	c.profile = &deviceProfileShare{page: c.page, post: c.publish, api: client, collect: deviceprofilecollector.Collect, autoShare: true}
 	c.bind()
 	c.vault = openAccountVault(accountServerURL)
+	key := reuseGuestDeviceKey(loadGuestDeviceKey)
+	c.guestDisplay = newGuestDisplayIdentity(ctx, c.page, c.publish, key, accountServerURL, guestIDReservation(client, lookupGuestID))
 	options, err := ice.initialOptions()
 	if iceErr != nil {
 		err = iceErr
@@ -47,7 +49,7 @@ func attachAccount(ctx context.Context, w *mygo.Window, a *desktopui.App, devHTT
 	if err != nil {
 		a.Account.Desktop.Status = "公网远控配置有误：" + err.Error()
 		c.restoreAccount()
-		return func() { c.authWorkers.Wait(); c.profile.workers.Wait() }
+		return func() { c.authWorkers.Wait(); c.guestDisplay.workers.Wait(); c.profile.workers.Wait() }
 	}
 	d := &accountDesktopController{ctx: ctx, app: a, api: client, update: w.Update, ice: ice, options: options, devHTTP: devHTTP,
 		identityChanged: identityChanged,
@@ -60,12 +62,17 @@ func attachAccount(ctx context.Context, w *mygo.Window, a *desktopui.App, devHTT
 			return host.ServeAccountDesktopWithOptions(c, p, id, name, host.ServerDesktopOptions{RelayMaxKbps: relayMaxKbps})
 		}, view: newAccountViewSource(), launch: launchAccountDesktopWindow}
 	d.profile = c.profile
-	d.guestKey = loadGuestDeviceKey
+	d.guestKey, d.guestDisplay = key, c.guestDisplay
 	c.desktop = d
 	d.bind()
-	// Check the saved account before registering a signed-out guest receiver.
+	// Restore the account first; a signed-out startup only looks up a display label.
 	c.restoreAccount()
-	return func() { c.authWorkers.Wait(); d.workers.Wait(); c.profile.workers.Wait() }
+	return func() {
+		c.authWorkers.Wait()
+		d.workers.Wait()
+		c.guestDisplay.workers.Wait()
+		c.profile.workers.Wait()
+	}
 }
 
 func loadAccountInstallation() (string, error) {
@@ -105,6 +112,7 @@ type accountController struct {
 	token, deviceID string
 	pollCancel      context.CancelFunc
 	desktop         *accountDesktopController
+	guestDisplay    *guestDisplayIdentity
 	profile         *deviceProfileShare
 }
 
@@ -151,6 +159,7 @@ func (c *accountController) login(username, password string) {
 			c.publish(func() {
 				c.page.Busy = false
 				c.page.Message = "读取或保存本机设备标识失败，请检查应用配置目录后重试。"
+				c.guestDisplay.retryIfUnknown()
 			})
 			return
 		}
@@ -165,6 +174,7 @@ func (c *accountController) login(username, password string) {
 			c.page.Busy = false
 			if err != nil {
 				c.page.Message = err.Error()
+				c.guestDisplay.retryIfUnknown()
 				return
 			}
 			c.useAccount(res.Token, res.ExpiresAt, res.Snapshot, false)
@@ -327,7 +337,7 @@ func (c *accountController) logout() {
 			} else {
 				c.page.Message = "已退出登录。"
 			}
-			c.resumeGuest()
+			c.showGuestIdentity()
 		})
 	})
 }
@@ -346,9 +356,9 @@ func (c *accountController) clearSession(message string) {
 	}
 }
 
-func (c *accountController) resumeGuest() {
-	if c.desktop != nil && c.token == "" {
-		c.desktop.setGuestReceiving(true)
+func (c *accountController) showGuestIdentity() {
+	if c.token == "" {
+		c.guestDisplay.lookup()
 	}
 }
 
@@ -356,7 +366,7 @@ func (c *accountController) acceptSnapshot(snapshot account.Snapshot, err error)
 	if errors.Is(err, account.ErrSession) || (!c.expiresAt.IsZero() && !time.Now().Before(c.expiresAt)) {
 		_ = c.forgetAccount() // already expired or revoked; a stale disk copy cannot authorize
 		c.clearSession(account.ErrSession.Error())
-		c.resumeGuest()
+		c.showGuestIdentity()
 		return
 	}
 	if err != nil {

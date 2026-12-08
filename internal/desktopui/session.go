@@ -155,6 +155,7 @@ type Session struct {
 	relX, relY                           float32
 	inputSurface                         ui.Handle
 	inputArmed                           bool
+	localShortcutKeys                    map[shortcutKeyID]bool
 	qualityOpen                          bool
 	// powerOpen gates the confirm dialog; powerAction is the pending request so
 	// the dialog can name it after a rebuild.
@@ -186,9 +187,8 @@ var (
 )
 
 // ToggleControlBar hides or shows the session control bar, the title bar that
-// carries the window buttons and the control center. Ctrl+Shift+M keeps
-// running while the bar is hidden, so a hidden bar can always be restored;
-// fullscreen hides the bar regardless of this flag.
+// carries the window buttons and the control center. Its configured shortcut
+// stays active while the bar is hidden; fullscreen hides it regardless.
 func (s *Session) ToggleControlBar() {
 	s.controlBarHidden = !s.controlBarHidden
 }
@@ -205,9 +205,13 @@ func (s *Session) ControlBarVisible() bool {
 // View renders the whole session window.
 func (s *Session) View(c *ui.Context) {
 	s.dismissed = false
-	s.controlShortcuts(c)
+	active := s.controlShortcuts(c)
 
-	ui.Column(c).Fill().AlignItems(ui.Stretch).Background(colSessCanvas).Children(func() {
+	// Keep the root in the focus chain even before the first picture click.
+	// It observes shortcut edges without arming input or adding a Tab stop.
+	ui.Column(c).Fill().AlignItems(ui.Stretch).Background(colSessCanvas).
+		TabStop(false).FocusRing(false).AutoFocus().
+		ObserveInput(func(ev ui.InputEvent) { s.observeShortcutPress(active, ev) }).Children(func() {
 		if !s.controlBarHidden && (s.IsFullscreen == nil || !s.IsFullscreen()) {
 			s.titleBar(c)
 		}
