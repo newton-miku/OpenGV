@@ -157,6 +157,8 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
         out.add(soundControlSection(audioView, audioOn, clipView, clipOn, clipWriteBlocked,
             gate.eligible && !pendingConsent, ::toggleAudio, ::toggleClipboard))
 
+        out.add(textControlSection())
+
         if (remote.canSwitch && remote.displays.size > 1) {
             out.add(ControlSection("多显示屏管理", remote.displays.map { d ->
                 ControlRow(
@@ -491,4 +493,19 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
         /** SendInput VK_LWIN; RemoteKeys deliberately has no Windows key, these two shortcuts need it. */
         const val LWIN = 0x5BL
     }
+
+    /** 文本输入：中文与 emoji 没有虚拟键码，逐键通道表达不了，只能整段发到被控端。 */
+    private fun chooseText() {
+        if (!canAct() || !gate.inputAllowed) return
+        val e = gate.epoch
+        showDialog(textInputPanel(activity) { text, done -> wire.text(e, text, done) })
+    }
+
+    private fun textControlSection(): ControlSection = ControlSection("文本", listOf(
+        ControlRow(
+            id = "text.input", title = "文本输入",
+            value = if (gate.inputAllowed) "打开" else "需启用控制",
+            note = "用软键盘整段输入；单条上限 " + TextWire.LIMIT + " 字节，超出按行分条",
+            enabled = gate.inputAllowed, pinnable = true) { chooseText() },
+    ))
 }
