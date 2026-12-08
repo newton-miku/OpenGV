@@ -24,6 +24,25 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
     private var dialog: AlertDialog? = null; private var keyPad: KeyPadPolicy? = null
     private var surface: OutputSurface? = null; private var texture: SurfaceTexture? = null
     private var current: SessionViewState? = null; private var pendingConsent = false; private var notice: String? = null
+
+    /** 置顶是本地偏好：默认只把「远程控制」放在【操作】旁，其余由用户在控制中心长按加星。 */
+    private val pinned = linkedSetOf("control.toggle")
+
+    private val actions = object : SessionActions {
+        override fun leave() { finish(SessionMedia.ENDED) }
+        override fun chooseConsent() = this@SessionScreen.chooseConsent()
+        override fun chooseQuality() = this@SessionScreen.chooseQuality()
+        override fun chooseFrameRate() = this@SessionScreen.chooseFrameRate()
+        override fun switchDisplay(index: Long) = this@SessionScreen.switchTo(index)
+        override fun keyboard() = this@SessionScreen.chooseKey()
+        override fun showDesktop() = this@SessionScreen.shortcut(0x44L, "显示桌面")
+        override fun allWindows() = this@SessionScreen.shortcut(0x09L, "所有窗口")
+        override fun togglePin(id: String) {
+            if (!pinned.remove(id)) pinned.add(id)
+            render()
+        }
+    }
+
     private val wire = WireControl(client, attempt, Handler(ioThread.looper), ui, ::canAct) { e ->
         if (!closing && gate.epoch == e) { gate.lock(); gestures.abandon(); notice = "控制已暂停，请重新启用"; render() }
     }
@@ -38,8 +57,7 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
         check(Looper.myLooper() === ui.looper)
         if (started || closing) return
         started = true
-        chrome = SessionChrome(activity, { finish(SessionMedia.ENDED) }, ::chooseConsent, ::chooseDisplay,
-            { v -> click("button", v) }, { delta -> send(ControlEdge("wheel", delta, 0)) }, ::chooseKey)
+        chrome = SessionChrome(activity, actions)
         gestures = DesktopInput(chrome.viewport, { canAct() && gate.inputAllowed }, ::send)
         chrome.viewport.texture.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(t: SurfaceTexture, w: Int, h: Int) {
@@ -61,6 +79,7 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
             override fun onSurfaceTextureUpdated(t: SurfaceTexture) = Unit // Not proof of a specific PTS.
         }
         activity.setContentView(chrome.root)
+        chrome.attachWindow()
         media.refresh()
     }
 
@@ -76,6 +95,7 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
         if (!gate.inputAllowed) gestures.abandon()
         current = view; chrome.viewport.setVideoSize(view.w, view.h); render()
     }
+
     private fun render() {
         if (!started || closing) return
         if (keyPad?.active == false) dismissDialog()
@@ -88,15 +108,99 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
             gate.inputAllowed -> "控制已启用 · 轻点左击，拖动，长按右击，双指滚动" to null
             else -> (notice ?: "只读模式 · 画面已呈现") to null
         }
-        val active = v.remote.active.takeIf { id -> v.remote.displays.any { it.index == id } }
-        val showDisplays = v.remote.canSwitch && v.remote.displays.size > 1
-        chrome.show(label, cover, gate.eligible && !pendingConsent, gate.inputAllowed, gate.eligible && !pendingConsent && showDisplays,
-            if (active == null) "显示屏" else "显示屏 ${active + 1}")
+        val mode = when {
+            !v.visible -> MenuMode.CONTROL_CENTER   // 画面未到时只留「操作」，与 §3.1 mode5 极简一致
+            else -> MenuMode.DESKTOP               // 声音回传未接入前 mode4 收敛为 mode0
+        }
+        chrome.render(ChromeState(label, cover, gate.inputAllowed, mode, sections(v), pinned))
     }
+
+    private fun sections(v: SessionViewState): List<ControlSection> {
+        val q = v.remote.quality
+        val remote = v.remote
+        val active = remote.active.takeIf { id -> remote.displays.any { it.index == id } }
+        val out = ArrayList<ControlSection>(5)
+
+        val graphic = ArrayList<ControlRow>(3)
+        graphic.add(ControlRow(
+            id = "quality.preset", title = "预设画质", value = q.summary(),
+            note = listOfNotNull(q.ceilingNote(), q.appliedNote(), q.colourNote()).joinToString("；").ifEmpty { null },
+            enabled = q.supported && !q.pending, pinnable = true) { chooseQuality() })
+        graphic.add(ControlRow(
+            id = "quality.fps", title = "帧率上限",
+            value = when {
+                q.pending && q.requestedFps > 0 -> "已请求 ${q.requestedFps} fps"
+                q.appliedFps > 0 -> "${q.appliedFps} fps"
+                else -> "跟随被控端"
+            },
+            note = if (q.peerHz > 0) "被控端显示器 ${q.peerHz} Hz" else null,
+            enabled = q.supported && !q.pending) { chooseFrameRate() })
+        graphic.add(ControlRow(
+            id = "quality.custom", title = "自定义码率",
+            value = if (q.appliedKbps > 0) "${QualityCatalog.mbps(q.appliedKbps)} Mbps" else "未设置",
+            enabled = q.supported && !q.pending) { chooseCustom() })
+        out.add(ControlSection("帧率与画面", graphic))
+
+        out.add(ControlSection("声音", listOf(ControlRow(
+            id = "audio.sink", title = "声音回传", value = "未接入",
+            note = "当前版本只传输画面，被控端声音在下一阶段接入。", enabled = false))))
+
+        if (remote.canSwitch && remote.displays.size > 1) {
+            out.add(ControlSection("多显示屏管理", remote.displays.map { d ->
+                ControlRow(
+                    id = "display.${d.index}", title = d.label,
+                    value = if (d.index == active) "当前" else "切换",
+                    enabled = gate.eligible && !pendingConsent) { switchTo(d.index) }
+            }))
+        }
+
+        val pointer = ArrayList<ControlRow>(6)
+        pointer.add(ControlRow("pointer.keyboard", "远程键盘", if (gate.inputAllowed) "打开" else "需启用控制",
+            enabled = gate.inputAllowed) { chooseKey() })
+        pointer.add(ControlRow("pointer.left", "左键单击", "发送一次左击", enabled = gate.inputAllowed) { click("button", 1L) })
+        pointer.add(ControlRow("pointer.right", "右键单击", "发送一次右击", enabled = gate.inputAllowed) { click("button", 2L) })
+        pointer.add(ControlRow("pointer.middle", "中键单击", "发送一次中击", enabled = gate.inputAllowed) { click("button", 3L) })
+        pointer.add(ControlRow("pointer.up", "向上滚动", "滚轮上滚一格", enabled = gate.inputAllowed) {
+            send(ControlEdge("wheel", -120L, 0L))
+        })
+        pointer.add(ControlRow("pointer.down", "向下滚动", "滚轮下滚一格", enabled = gate.inputAllowed) {
+            send(ControlEdge("wheel", 120L, 0L))
+        })
+        out.add(ControlSection("键盘与鼠标", pointer))
+
+        out.add(ControlSection("安全", listOf(ControlRow(
+            id = "control.toggle", title = "远程控制",
+            value = when {
+                pendingConsent -> "正在更新"
+                gate.inputAllowed -> "已开启"
+                gate.eligible -> "未开启"
+                else -> "等待画面"
+            },
+            note = if (gate.inputAllowed) "对方可以看到并接受你的操作" else "默认只读，只有你主动开启后才发送输入",
+            enabled = gate.eligible && !pendingConsent, pinnable = true) { chooseConsent() })))
+
+        out.add(ControlSection("更多", listOf(ControlRow(
+            id = "session.leave", title = "结束会话", value = "",
+            note = "回到连接列表，本次连接不会自动重连。") { finish(SessionMedia.ENDED) })))
+        return out
+    }
+
     private fun send(edge: ControlEdge): Boolean = canAct() && gate.inputAllowed && wire.send(gate.epoch, edge)
+
     private fun click(kind: String, code: Long) {
         if (send(ControlEdge(kind, code, 1))) send(ControlEdge(kind, code, 0))
     }
+
+    /** Win+D / Win+Tab are absent from RemoteKeys; the host expects the modifier held around the key. */
+    private fun shortcut(key: Long, name: String) {
+        if (!gate.inputAllowed) { notice = "请先启用控制"; render(); return }
+        if (!send(ControlEdge("key", LWIN, 1))) return
+        if (!send(ControlEdge("key", key, 1))) { send(ControlEdge("key", LWIN, 0)); return }
+        send(ControlEdge("key", key, 0))
+        send(ControlEdge("key", LWIN, 0))
+        chrome.announce("已发送$name 快捷键")
+    }
+
     private fun chooseConsent() {
         if (closing || !gate.eligible || pendingConsent) return
         val e = gate.epoch
@@ -116,21 +220,63 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
             media.refresh(); render()
         }
     }
-    private fun chooseDisplay() {
+
+
+    private fun switchTo(id: Long) {
         val s = current?.remote ?: return
-        if (closing || !gate.eligible || pendingConsent || !s.canSwitch || s.displays.size < 2) return
-        val e = gate.epoch; val choices = s.displays
-        val labels = choices.map { d -> if (d.index == s.active) "${d.label} · 当前" else d.label }.toTypedArray()
-        showDialog(AlertDialog.Builder(activity).setTitle("选择显示屏").setItems(labels) { _, n ->
-            val id = choices[n].index; val newest = current?.remote ?: return@setItems
-            if (closing || !gate.eligible || e != gate.epoch || id == newest.active || !newest.canSwitch || newest.displays.none { it.index == id }) return@setItems
-            gate.switchRequested(); gestures.abandon(); notice = null; render()
-            wire.switch(e, id) { ok ->
-                if (!ok) { gate.switchRejected(e); notice = "切换未完成，控制保持关闭" }
-                media.refresh(); render()
-            }
-        }.setNegativeButton("取消", null))
+        if (closing || !gate.eligible || pendingConsent || !s.canSwitch) return
+        val e = gate.epoch
+        if (id == s.active || s.displays.none { it.index == id }) return
+        gate.switchRequested(); gestures.abandon(); notice = null; dismissDialog(); render()
+        wire.switch(e, id) { ok ->
+            if (!ok) { gate.switchRejected(e); notice = "切换未完成，控制保持关闭" }
+            media.refresh(); render()
+        }
     }
+
+    private fun chooseQuality() {
+        val q = current?.remote?.quality ?: return
+        if (closing || !gate.eligible) return
+        if (!q.supported) { notice = "被控端不支持画质调整"; render(); return }
+        val view = QualityPicker.tiers(activity, q, { tier -> pickTier(tier) }, { chooseCustom() })
+        showDialog(AlertDialog.Builder(activity).setTitle("预设画质").setView(view).setNegativeButton("关闭", null))
+    }
+
+    private fun pickTier(tier: QualityTier) = requestQuality(tier.kbps, tier.fps)
+
+    private fun chooseFrameRate() {
+        val q = current?.remote?.quality ?: return
+        if (closing || !gate.eligible) return
+        if (!q.supported) { notice = "被控端不支持画质调整"; render(); return }
+        val base = if (q.knownKbps > 0) q.knownKbps else q.requestedKbps
+        val view = QualityPicker.frames(activity, q) { fps -> requestQuality(base, fps) }
+        showDialog(AlertDialog.Builder(activity).setTitle("帧率上限").setView(view).setNegativeButton("关闭", null))
+    }
+
+    private fun chooseCustom() {
+        val q = current?.remote?.quality ?: return
+        if (closing || !gate.eligible) return
+        if (!q.supported) { notice = "被控端不支持画质调整"; render(); return }
+        val view = QualityPicker.custom(activity, q) { kbps -> requestQuality(kbps, q.appliedFps) }
+        showDialog(AlertDialog.Builder(activity).setTitle("自定义码率").setView(view).setNegativeButton("关闭", null))
+    }
+
+    private fun requestQuality(kbps: Int, fps: Int) {
+        val e = gate.epoch
+        if (closing || e <= 0 || !canAct()) return
+        val q = current?.remote?.quality ?: return
+        if (q.pending) { chrome.announce("上一次画质请求仍在等待被控端确认"); return }
+        dismissDialog()
+        wire.quality(e, kbps.toLong(), fps.toLong(), 0L) { ok ->
+            if (closing || e != gate.epoch) return@quality
+            if (!ok) { notice = "画质请求未发出，可重试"; render() } else {
+                chrome.announce("已请求 ${QualityCatalog.mbps(kbps)} Mbps" +
+                    if (fps > 0) " · $fps fps" else "，帧率沿用当前值")
+            }
+            media.refresh()
+        }
+    }
+
     private fun chooseKey() {
         if (!canAct() || !gate.inputAllowed) return
         val pad = KeyPadPolicy(gate.epoch, { e -> canAct() && gate.epoch == e && gate.inputAllowed }, wire::send)
@@ -138,6 +284,7 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
             if (keyPad === pad && dialog?.isShowing == true && !pad.press(key, shift)) dismissDialog()
         }, pad)
     }
+
     private fun showDialog(builder: AlertDialog.Builder, pad: KeyPadPolicy? = null) {
         dismissDialog(); gestures.releaseHeld()
         if (pad?.active == false) { pad.close(); return }
@@ -162,7 +309,12 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
         closing = true; exitReason = reason; remaining = 2
         dismissDialog(); gate.lock()
         if (::gestures.isInitialized) gestures.abandon()
-        if (::chrome.isInitialized) { chrome.show("正在结束会话", "会话已停止", false, false, false, "显示屏") }
+        if (::chrome.isInitialized) {
+            chrome.openCentre(false)
+            chrome.render(ChromeState("正在结束会话", "会话已停止", false, MenuMode.CONTROL_CENTER,
+                emptyList(), pinned))
+            chrome.restoreSystemBars()
+        }
         media.close { mediaThread.quitSafely(); ui.post { retired() } }
         wire.close { ioThread.quitSafely(); ui.post { retired() } }
     }
@@ -170,5 +322,10 @@ class SessionScreen(private val activity: Activity, private val client: Client, 
         if (--remaining != 0) return
         val reason = exitReason; exitReason = null
         if (!silent && reason != null && !activity.isFinishing && !activity.isDestroyed) onExit(reason)
+    }
+
+    private companion object {
+        /** SendInput VK_LWIN; RemoteKeys deliberately has no Windows key, these two shortcuts need it. */
+        const val LWIN = 0x5BL
     }
 }

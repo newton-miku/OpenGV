@@ -44,6 +44,19 @@ internal class WireControl(
 
     fun abandon(e: Long) { barrier(e) } // Called on wire epoch change; Go has already revoked the old grant.
 
+    /**
+     * Quality is not an input edge: it must not clear the control grant, and it is sent once,
+     * not queued. The receipt arrives asynchronously through the status fields.
+     */
+    fun quality(e: Long, kbps: Long, fps: Long, color: Long, done: (Boolean) -> Unit) {
+        val token = synchronized(this) { revision }
+        io.post {
+            if (!current(token)) { ui.post { done(false) }; return@post }
+            val ok = call { client.requestQuality(attempt, e, kbps, fps, color) }
+            answer(token) { done(ok) }
+        }
+    }
+
     @Synchronized fun send(e: Long, edge: ControlEdge): Boolean {
         if (!open() || !permit || e != epoch) return false
         if (!edges.offer(edge)) { revoke(e, revision); return false }
