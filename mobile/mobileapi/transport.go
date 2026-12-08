@@ -79,6 +79,13 @@ func (s sessionAdapter) sendClipboard(epoch int64, text string) bool {
 	return s.SendClipboard(text)
 }
 
+func (s sessionAdapter) SendText(epoch int64, text string) bool {
+	if s.State().Epoch != epoch || !s.State().Presented {
+		return false
+	}
+	return s.Session.SendText(epoch, text)
+}
+
 func productDial(ctx context.Context, api *account.Client, token, self, target, method, credential string, phase func(string), ready func(context.Context, liveStream) error) error {
 	return mobiledial.Run(ctx, api, token, self, target, method, credential, phase, func(admitted context.Context, link *nat.DesktopPeer) error {
 		s, err := mobilelive.Open(admitted, link)

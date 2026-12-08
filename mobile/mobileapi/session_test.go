@@ -11,6 +11,7 @@ import (
 
 	"opengv/internal/account"
 	"opengv/internal/mobiledial"
+	"opengv/internal/proto"
 )
 
 // This deterministic test double exercises only attempt dispatch, never media or transport correctness.
@@ -47,6 +48,9 @@ func (s *testStream) SwitchDisplay(epoch int64, index int) bool {
 func (s *testStream) RequestQuality(epoch int64, kbps, fps, color uint32) bool {
 	return s.admissible(epoch) && kbps == 8000 && fps == 60 && color == 0
 }
+func (s *testStream) SendText(epoch int64, text string) bool {
+	return s.admissible(epoch) && text != ""
+}
 func (s *testStream) audioState() audioView {
 	return audioView{Enabled: true, Ready: true, Rate: 48000, Channels: 2, Blocks: 5, Dropped: 2, Queued: 1}
 }
@@ -68,7 +72,9 @@ func (s *testStream) nextClipboard() string {
 	}
 	return "对端复制的文本"
 }
-func (s *testStream) sendClipboard(epoch int64, text string) bool { return s.admissible(epoch) && text != "" }
+func (s *testStream) sendClipboard(epoch int64, text string) bool {
+	return s.admissible(epoch) && text != ""
+}
 
 type dialRequest struct {
 	ctx    context.Context
@@ -184,6 +190,40 @@ func TestAttemptIsolationBeforeGrantAndAcrossReuse(t *testing.T) {
 	deadline(t, second.done)
 	if !live.closed.Load() || c.Rendered(b, 7, 1) || c.SetInput(b, 7, true) || sessionJSON(t, c, b).State != "closed" {
 		t.Fatal("ended stream still holds authority")
+	}
+}
+
+// Text is control input, so it follows the keyboard grant, the attempt id and the
+// epoch rules; an oversized or invalid payload is refused before the stream.
+func TestSendTextFollowsTheKeyboardGrant(t *testing.T) {
+	live := &testStream{started: make(chan struct{})}
+	c := logInFixture(t, func(ctx context.Context, _ *account.Client, _, _, _, _, _ string, _ func(string), ready func(context.Context, liveStream) error) error {
+		return ready(ctx, live)
+	})
+	if c.SendText(0, 0, "hi") {
+		t.Fatal("unknown attempt typed text")
+	}
+	target := "987654321"
+	if target == c.user.self {
+		target = "987654322"
+	}
+	id, err := c.Connect(target, "consent", "")
+	if err != nil || id <= 0 {
+		t.Fatalf("grant failed: %v", err)
+	}
+	deadline(t, live.started)
+	if c.SendText(id, 6, "hi") || c.SendText(id+1, 7, "hi") {
+		t.Fatal("stale or foreign attempt typed text")
+	}
+	if c.SendText(id, 7, strings.Repeat("a", proto.MaxTextInputBytes+1)) || c.SendText(id, 7, string([]byte{0xff})) {
+		t.Fatal("invalid payload reached the stream")
+	}
+	if !c.SendText(id, 7, "中文🙂") {
+		t.Fatal("current grant refused text")
+	}
+	c.Disconnect(id)
+	if c.SendText(id, 7, "hi") {
+		t.Fatal("ended attempt typed text")
 	}
 }
 

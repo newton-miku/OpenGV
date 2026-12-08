@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"opengv/internal/account"
-	"opengv/internal/mobilelive"
 	"opengv/internal/mobiledial"
+	"opengv/internal/mobilelive"
 	"opengv/internal/proto"
 )
 
@@ -63,6 +63,9 @@ type liveStream interface {
 	Input(int64, string, int64, int64) bool
 	SwitchDisplay(int64, int) bool
 	RequestQuality(int64, uint32, uint32, uint32) bool
+	// SendText types text on the host as Unicode input. It is control input, so
+	// it needs the same grant as the keyboard and a presented epoch.
+	SendText(int64, string) bool
 	// Audio and clipboard are local surfaces: the host only sends, and neither
 	// is on until the user turns it on for this exact grant.
 	audioState() audioView
@@ -348,6 +351,17 @@ func (c *Client) RequestQuality(id, epoch, kbps, fps, color int64) bool {
 	}
 	l := c.stream(id)
 	return l != nil && l.RequestQuality(epoch, uint32(kbps), uint32(fps), uint32(color))
+}
+
+// SendText types text on the host through the same control grant as the
+// keyboard. The payload is refused whole when it is empty, not valid UTF-8, or
+// longer than proto.MaxTextInputBytes, so a caller can never type half a line.
+func (c *Client) SendText(id, epoch int64, text string) bool {
+	if !proto.ValidTextInput([]byte(text)) {
+		return false
+	}
+	l := c.stream(id)
+	return l != nil && l.SendText(epoch, text)
 }
 
 // AudioStatus is metadata only. Ready comes from decoded packets, so a silent
