@@ -14,7 +14,15 @@ type sessionAdapter struct{ *mobilelive.Session }
 
 func (s sessionAdapter) state() liveState {
 	v := s.State()
-	return liveState{v.Epoch, v.Presented, v.InputEnabled, v.SwitchSupported, v.ActiveDisplay, v.Displays}
+	return liveState{
+		epoch: v.Epoch, presented: v.Presented, inputEnabled: v.InputEnabled,
+		switchSupported: v.SwitchSupported, activeDisplay: v.ActiveDisplay, displays: v.Displays,
+		qualitySupported: v.QualitySupported, qualityPending: v.QualityPending,
+		peerMaxFPS: v.PeerMaxFPS, peerHz: v.PeerHz,
+		appliedKbps: v.AppliedKbps, appliedFPS: v.AppliedFPS, appliedColor: v.AppliedColor,
+		requestedKbps: v.RequestedKbps, requestedFPS: v.RequestedFPS, requestedColor: v.RequestedColor,
+		width: v.ReceivedW, height: v.ReceivedH,
+	}
 }
 
 func (s sessionAdapter) nextFrame() *Frame {

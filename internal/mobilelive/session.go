@@ -35,6 +35,26 @@ type State struct {
 	SwitchSupported bool
 	ActiveDisplay   int
 	Displays        []string
+	// QualitySupported reports that the host accepts a 16-byte CtrlQualitySettings.
+	QualitySupported bool
+	// PeerMaxFPS and PeerHz bound the requested cadence. Zero means the host did not
+	// declare it, so the legacy 144 fps ceiling applies exactly as on the desktop.
+	PeerMaxFPS uint32
+	PeerHz     uint32
+	// Applied* are the values the host reported as running, never what we asked for.
+	AppliedKbps  uint32
+	AppliedFPS   uint32
+	AppliedColor uint32
+	// Requested* are the clamped values this session actually wrote, so a request
+	// the host never answered is still shown as requested rather than applied.
+	RequestedKbps  uint32
+	RequestedFPS   uint32
+	RequestedColor uint32
+	// ReceivedW and ReceivedH are the negotiated capture size, so the UI can gate 4K.
+	ReceivedW int
+	ReceivedH int
+	// QualityPending is true while one profile request awaits its receipt.
+	QualityPending bool
 }
 
 // Frame owns its Annex-B data. Only IDRs have separate matching SPS and PPS.
@@ -56,16 +76,19 @@ type Session struct {
 	wire    sync.Mutex
 	held    heldInput // wire only
 
-	mu        sync.Mutex
-	state     State
-	running   bool
-	closed    bool
-	video     videoStream
-	switchID  uint32
-	pending   *displayChange
-	deadline  time.Time // receipt or first real presentation; zero only when settled
-	lastKey   time.Time
-	closePong chan struct{} // only used by graceful release; no other outstanding pings
+	mu       sync.Mutex
+	state    State
+	running  bool
+	closed   bool
+	video    videoStream
+	switchID uint32
+	pending  *displayChange
+	// qualityID is monotonic; a receipt settles only the request it echoes.
+	qualityID      uint32
+	pendingQuality *qualityRequest
+	deadline       time.Time // receipt or first real presentation; zero only when settled
+	lastKey        time.Time
+	closePong      chan struct{} // only used by graceful release; no other outstanding pings
 }
 
 // Translate the transport message envelope; handshake ordering and validation
@@ -97,6 +120,7 @@ func Open(ctx context.Context, link nat.DesktopLink) (*Session, error) {
 	s := &Session{link: link, ctx: life, cancel: cancel, deadline: time.Now().Add(firstTimeout)}
 	s.state = State{Epoch: 1, ActiveDisplay: setup.DisplayIndex, Displays: displayLabels(setup.Displays)}
 	s.video = videoStream{width: int(setup.Server.Width), height: int(setup.Server.Height), since: time.Now(), needKey: true}
+	s.state.ReceivedW, s.state.ReceivedH = int(setup.Server.Width), int(setup.Server.Height)
 	if len(setup.CodecData) != 0 {
 		// A config blob may seed parameters, never an issued frame or output receipt.
 		s.video.gate.Feed(setup.CodecData)
@@ -143,6 +167,8 @@ func (s *Session) State() State {
 	}
 	v := s.state
 	v.Displays = append([]string(nil), v.Displays...)
+	// Derived from the tracker so no caller can read a stale pending flag.
+	v.QualityPending = s.pendingQuality != nil
 	return v
 }
 
@@ -209,6 +235,7 @@ func (s *Session) shutdown(cause error) {
 		s.state.Presented, s.state.InputEnabled = false, false
 		s.video.discard()
 		s.pending = nil
+		s.pendingQuality = nil
 		s.mu.Unlock()
 		if alive {
 			if err := s.releaseHeld(); err != nil || pong == nil || s.write(proto.CtrlPing, nil) != nil {

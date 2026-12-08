@@ -1,8 +1,6 @@
 package mobilelive
 
 import (
-	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"sort"
 	"time"
@@ -110,17 +108,13 @@ func (s *Session) readControl() error {
 				return err
 			}
 		case proto.CtrlPeerInfo:
-			// Strip the protocol blob length. Optional peer metadata cannot grant
-			// access or identify a user; only consume its advertised capability.
-			b := m.Payload
-			var peer struct {
-				Switch bool `json:"displaySwitchV1"`
-			}
-			if len(b) >= 4 && len(b) <= 8196 && binary.LittleEndian.Uint32(b) == uint32(len(b)-4) &&
-				json.Unmarshal(b[4:], &peer) == nil && peer.Switch {
-				s.mu.Lock()
-				s.state.SwitchSupported = len(s.state.Displays) > 1
-				s.mu.Unlock()
+			// Optional peer metadata cannot grant access or identify a user; only its
+			// advertised capability and running profile are consumed.
+			s.peerInfo(m.Payload)
+		case proto.CtrlQualityApplied:
+			// A malformed optional receipt must not break media that is already flowing.
+			if st, err := proto.ParseQualitySettings(m.Payload); err == nil {
+				s.qualityApplied(st)
 			}
 		case proto.CtrlPong:
 			s.mu.Lock()
@@ -162,6 +156,7 @@ func (s *Session) check(now time.Time) error {
 		s.mu.Unlock()
 		return nil
 	}
+	s.qualityExpired(now) // mu is held: the sweep is a field read, never I/O
 	pendingAck := s.pending != nil && s.pending.reply.ID == 0
 	if !s.deadline.IsZero() && !now.Before(s.deadline) {
 		s.mu.Unlock()

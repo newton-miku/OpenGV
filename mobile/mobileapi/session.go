@@ -9,6 +9,7 @@ import (
 
 	"opengv/internal/account"
 	"opengv/internal/mobiledial"
+	"opengv/internal/proto"
 )
 
 type liveState struct {
@@ -16,6 +17,12 @@ type liveState struct {
 	presented, inputEnabled, switchSupported bool
 	activeDisplay                            int
 	displays                                 []string
+	// The picture profile: what the host can run, what we asked for, what it applied.
+	qualitySupported, qualityPending            bool
+	peerMaxFPS, peerHz                          uint32
+	appliedKbps, appliedFPS, appliedColor       uint32
+	requestedKbps, requestedFPS, requestedColor uint32
+	width, height                               int
 }
 
 // No renderer or caller can obtain a liveStream before the grant + desktop handshake.
@@ -29,6 +36,7 @@ type liveStream interface {
 	SetInput(int64, bool) bool
 	Input(int64, string, int64, int64) bool
 	SwitchDisplay(int64, int) bool
+	RequestQuality(int64, uint32, uint32, uint32) bool
 }
 
 type connector func(context.Context, *account.Client, string, string, string, string, string, func(string), func(context.Context, liveStream) error) error
@@ -55,6 +63,20 @@ type snapshot struct {
 	SwitchSupported bool         `json:"switchSupported"`
 	ActiveDisplay   int          `json:"activeDisplay"`
 	Displays        []screenInfo `json:"displays"`
+	// Quality fields are additive: an older UI ignores them, a newer one can show
+	// the requested tier, the values the host reported, and why a tier is unavailable.
+	QualitySupported bool   `json:"qualitySupported"`
+	QualityPending   bool   `json:"qualityPending"`
+	PeerMaxFPS       uint32 `json:"peerMaxFps"`
+	PeerHz           uint32 `json:"peerHz"`
+	AppliedKbps      uint32 `json:"appliedKbps"`
+	AppliedFPS       uint32 `json:"appliedFps"`
+	AppliedColor     uint32 `json:"appliedColor"`
+	RequestedKbps    uint32 `json:"requestedKbps"`
+	RequestedFPS     uint32 `json:"requestedFps"`
+	RequestedColor   uint32 `json:"requestedColor"`
+	Width            int    `json:"width"`
+	Height           int    `json:"height"`
 }
 
 func validTarget(s string) bool {
@@ -234,6 +256,11 @@ func (c *Client) Status(id int64) string {
 					s.Message = "当前屏幕已呈现"
 				}
 				s.Epoch, s.Presented, s.InputEnabled, s.SwitchSupported, s.ActiveDisplay = v.epoch, v.presented, v.inputEnabled, v.switchSupported, v.activeDisplay
+				s.QualitySupported, s.QualityPending = v.qualitySupported, v.qualityPending
+				s.PeerMaxFPS, s.PeerHz = v.peerMaxFPS, v.peerHz
+				s.AppliedKbps, s.AppliedFPS, s.AppliedColor = v.appliedKbps, v.appliedFPS, v.appliedColor
+				s.RequestedKbps, s.RequestedFPS, s.RequestedColor = v.requestedKbps, v.requestedFPS, v.requestedColor
+				s.Width, s.Height = v.width, v.height
 				for i, d := range v.displays {
 					s.Displays = append(s.Displays, screenInfo{i, d})
 				}
@@ -273,4 +300,16 @@ func (c *Client) SwitchDisplay(id, epoch, index int64) bool {
 	}
 	l := c.stream(id)
 	return l != nil && l.SwitchDisplay(epoch, int(index))
+}
+
+// RequestQuality asks the host for one picture profile (kbps, fps, colour) and
+// reports only whether the request was written. Status() carries what the host
+// actually applied; a request is never shown as an applied value.
+func (c *Client) RequestQuality(id, epoch, kbps, fps, color int64) bool {
+	if kbps < int64(proto.MinQualityKbps) || kbps > int64(proto.MaxQualityKbps) ||
+		fps < 0 || fps > int64(proto.MaxQualityFPS) || color < 0 || color > int64(proto.QualityColorHDR) {
+		return false
+	}
+	l := c.stream(id)
+	return l != nil && l.RequestQuality(epoch, uint32(kbps), uint32(fps), uint32(color))
 }

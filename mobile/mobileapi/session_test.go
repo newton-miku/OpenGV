@@ -44,6 +44,9 @@ func (s *testStream) Input(epoch int64, _ string, p1, p2 int64) bool { return s.
 func (s *testStream) SwitchDisplay(epoch int64, index int) bool {
 	return s.admissible(epoch) && index == 1
 }
+func (s *testStream) RequestQuality(epoch int64, kbps, fps, color uint32) bool {
+	return s.admissible(epoch) && kbps == 8000 && fps == 60 && color == 0
+}
 
 type dialRequest struct {
 	ctx    context.Context
