@@ -29,6 +29,13 @@ func TestValidDesktopMessageAcceptsRemoteControls(t *testing.T) {
 	if !validDesktopMessage(true, proto.CtrlClipText, desktopTextBlob("hello")) {
 		t.Fatal("controller clipboard text rejected")
 	}
+	if !validDesktopMessage(true, proto.CtrlTextInput, desktopTextBlob("中文🙂")) {
+		t.Fatal("controller text input rejected")
+	}
+	// Text runs one way only: a host has no text panel to type into.
+	if validDesktopMessage(false, proto.CtrlTextInput, desktopTextBlob("text")) {
+		t.Fatal("host text input accepted")
+	}
 	if !validDesktopMessage(true, proto.CtrlSetMouseMode, []byte{1, 0, 0, 0}) {
 		t.Fatal("controller mouse mode rejected")
 	}
@@ -61,6 +68,8 @@ func TestValidDesktopMessageRejectsMalformedRemoteControls(t *testing.T) {
 		{"mouse mode with a long payload", true, proto.CtrlSetMouseMode, make([]byte, 8)},
 		{"clipboard with a lying length", true, proto.CtrlClipText, []byte{9, 0, 0, 0, 'x'}},
 		{"clipboard without a blob", false, proto.CtrlClipText, []byte{0, 0}},
+		{"text input with a lying length", true, proto.CtrlTextInput, []byte{9, 0, 0, 0, 'x'}},
+		{"text input past the limit", true, proto.CtrlTextInput, make([]byte, 4+proto.MaxTextInputBytes+1)},
 		{"secure attention result with a long payload", false, proto.CtrlSASResult, make([]byte, 8)},
 		{"unknown input type", true, proto.CtrlInputEvent, desktopInputFrame(77)},
 		{"unknown control", true, 250, nil},
