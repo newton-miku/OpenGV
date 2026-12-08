@@ -73,7 +73,13 @@ const (
 	CtrlSvcData        = 56 // 双向: 服务通道（文件传输）字节流分片，blob = svc 帧字节（单帧不超过 8KB）
 	CtrlPowerAction    = 57 // client -> host: u32 动作（1=重启，2=关机），仅已认证的控制会话
 	CtrlPowerResult    = 58 // host -> client: u32 状态（1=已受理，0=被拒绝或执行失败）
+	CtrlTextInput      = 59 // client -> host: blob UTF-8 文本，按 Unicode 码元注入（单条上限 MaxTextInputBytes）
 )
+
+// MaxTextInputBytes bounds one text-input message. A longer message is rejected
+// whole instead of being truncated: half a word or half a surrogate pair would
+// type the wrong thing on the host.
+const MaxTextInputBytes = 4096
 
 // 电源动作码。被控端在本机执行，控制端只会拿到「已受理」或「被拒绝」：
 // 被控端一旦关机就再也回不了任何消息。
