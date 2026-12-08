@@ -143,7 +143,9 @@ func (k *ViewKey) SealIDPassword(v DesktopInvitation, password string) (string, 
 	if _, err := rand.Read(nonce); err != nil {
 		return "", err
 	}
-	box := gcm.Seal(nonce, nonce, []byte(password), []byte(idPasswordInfo(v)))
+	plain := []byte(password)
+	defer clear(plain)
+	box := gcm.Seal(nonce, nonce, plain, []byte(idPasswordInfo(v)))
 	return base64.RawURLEncoding.EncodeToString(box), nil
 }
 
@@ -197,7 +199,7 @@ func (c *Client) SetDesktopIDReceiver(ctx context.Context, token string, mode De
 // password is sealed to the receiver's ID key and attached as the device
 // proof before the invitation becomes visible to the receiver.
 func (c *Client) CreateDesktopIDInvitation(ctx context.Context, token, self, deviceID string, key *ViewKey, password string) (*DesktopInvitation, error) {
-	if !validDeviceID(deviceID) || !validDeviceID(self) {
+	if !validDeviceID(deviceID) || !validDeviceID(self) || self == deviceID {
 		return nil, ErrDesktopUnavailable
 	}
 	public := key.Public()
@@ -213,19 +215,70 @@ func (c *Client) CreateDesktopIDInvitation(ctx context.Context, token, self, dev
 		idInviteRequest{deviceID, public, access}, &v); err != nil {
 		return nil, err
 	}
-	if !v.valid() || v.State != ViewPending || v.Receiver.ID != deviceID || v.Mode != DesktopAsk ||
+	if !v.valid() || v.State != ViewPending || v.Viewer.ID != self || v.Receiver.ID != deviceID || v.Mode != DesktopAsk ||
 		v.Access != access {
 		return nil, ErrService
 	}
 	if access == DesktopIDPassword {
-		box, err := key.SealIDPassword(v, password)
+		// Do not send a proof or DELETE based on an unconfirmed create response.
+		// Bind both roles, our fresh sending key, the opted-in receiver key and
+		// the opaque resource ID before making any request that changes it.
+		if v.SenderKey != public || !validViewPublicKey(v.IDKey) || v.IDKey == public || v.PasswordBox != "" {
+			return nil, ErrService
+		}
+		seen, err := c.DesktopInvitation(ctx, token, v.ID)
 		if err != nil {
+			c.cancelFailedIDProof(token, v, false) // retry confirmation; no proof has left this client
+			return nil, err
+		}
+		if !sameIDProofPair(v, seen) || seen.State != ViewPending || seen.IDKey != v.IDKey ||
+			seen.SenderKey != public || seen.PasswordBox != "" {
+			return nil, ErrService
+		}
+		box, err := key.SealIDPassword(v, password)
+		password = ""
+		if err != nil {
+			c.cancelFailedIDProof(token, v, false)
 			return nil, ErrService
 		}
 		if err := c.call(ctx, http.MethodPut, desktopInvitations+"/"+v.ID+"/device-proof", token,
 			idPasswordProof{PasswordBox: box}, nil); err != nil {
+			c.cancelFailedIDProof(token, v, true)
 			return nil, err
 		}
 	}
 	return &v, nil
+}
+
+func sameIDProofPair(a, b DesktopInvitation) bool {
+	return a.ID == b.ID && a.Viewer == b.Viewer && a.Receiver == b.Receiver && a.Access == b.Access && a.Mode == b.Mode
+}
+
+// A PUT can reach the receiver even when the viewer stops waiting for the
+// reply. Re-read under a bounded independent context and cancel only our
+// confirmed resource; never DELETE an unrelated or substituted invitation.
+func (c *Client) cancelFailedIDProof(token string, v DesktopInvitation, putAttempted bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	seen, err := c.DesktopInvitation(ctx, token, v.ID)
+	if err != nil || !sameIDProofPair(v, seen) {
+		return
+	}
+	if !putAttempted && (seen.State != ViewPending || seen.PasswordBox != "") {
+		return // before sending, clean only an untouched pending invitation
+	}
+	switch seen.State {
+	case ViewPending:
+		if seen.SenderKey != v.SenderKey || seen.IDKey != v.IDKey {
+			return
+		}
+	case ViewAccepted:
+		if seen.ViewerKey != v.SenderKey {
+			return
+		}
+	case ViewDeclined: // Verified resource; terminal replies contain no keys.
+	default:
+		return
+	}
+	_ = c.CancelDesktopInvitation(ctx, token, v.ID)
 }
