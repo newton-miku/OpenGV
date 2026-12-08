@@ -204,6 +204,13 @@ func (s *session) desktopControlLoop(ctx context.Context) error {
 				return errors.New("公网会话收到无效键鼠事件")
 			}
 			s.applyInput(e)
+		case proto.CtrlTextInput:
+			if len(m.Payload) < 4 || len(m.Payload) > 4+proto.MaxTextInputBytes ||
+				binary.LittleEndian.Uint32(m.Payload) != uint32(len(m.Payload)-4) ||
+				!proto.ValidTextInput(m.Payload[4:]) {
+				return errors.New("公网会话收到无效文本输入")
+			}
+			s.typeText(string(m.Payload[4:]))
 		case proto.CtrlClipText:
 			if len(m.Payload) < 4 || len(m.Payload) > 4+(1<<20) {
 				return errors.New("公网会话收到无效剪贴板消息")

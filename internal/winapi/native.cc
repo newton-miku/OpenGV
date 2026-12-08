@@ -2,6 +2,7 @@
 // OpenGV Windows 输入/显示/剪贴板 原生层（cgo）
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <cstdint>
 #include <cstring>
 #include <cstdlib>
 #include <string>
@@ -143,6 +144,25 @@ __declspec(dllexport) void ogv_key(int vk, int scan, int down, int ext) {
     in.ki.wScan = (WORD)scan;
     in.ki.dwFlags = (scan ? KEYEVENTF_SCANCODE : 0) | (down ? 0 : KEYEVENTF_KEYUP) | (ext ? KEYEVENTF_EXTENDEDKEY : 0);
     SendInput(1, &in, sizeof(in));
+}
+
+// 以 KEYEVENTF_UNICODE 注入文本：每个 UTF-16 码元一对按下/抬起，全部装进同一次
+// SendInput。中文按码元原样交给系统；emoji 的 surrogate pair 两个码元相邻送入，
+// 由系统合成一个字符。
+__declspec(dllexport) void ogv_key_unicode(const uint16_t* units, int n) {
+    if (units == nullptr || n <= 0) return;
+    INPUT* in = (INPUT*)calloc((size_t)n * 2, sizeof(INPUT));
+    if (in == nullptr) return;
+    for (int i = 0; i < n; i++) {
+        in[i * 2].type = INPUT_KEYBOARD;
+        in[i * 2].ki.wScan = units[i];
+        in[i * 2].ki.dwFlags = KEYEVENTF_UNICODE;
+        in[i * 2 + 1].type = INPUT_KEYBOARD;
+        in[i * 2 + 1].ki.wScan = units[i];
+        in[i * 2 + 1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+    }
+    SendInput((UINT)(n * 2), in, sizeof(INPUT));
+    free(in);
 }
 
 __declspec(dllexport) int ogv_touch_init(void) {

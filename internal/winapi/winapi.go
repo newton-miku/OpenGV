@@ -13,6 +13,7 @@ void ogv_mouse_rel(int dx, int dy);
 void ogv_mouse_btn(int idx, int down);
 void ogv_mouse_wheel(int delta);
 void ogv_key(int vk, int scan, int down, int ext);
+void ogv_key_unicode(const uint16_t* units, int n);
 int  ogv_touch_init(void);
 int  ogv_touch(int nx, int ny, int flags, int id);
 int  ogv_clip_get(char** out);
@@ -36,6 +37,7 @@ import "C"
 
 import (
 	"syscall"
+	"unicode/utf16"
 	"unsafe"
 )
 
@@ -82,6 +84,17 @@ func Key(vk, scan int, down, ext bool) {
 		e = 1
 	}
 	C.ogv_key(C.int(vk), C.int(scan), C.int(d), C.int(e))
+}
+
+// KeyText 把整段文本作为 Unicode 输入注入。每个 UTF-16 码元单独一对按键，
+// 因此中文原样到达，emoji 的 surrogate pair 也保持相邻。调用方必须保证 text
+// 是合法 UTF-8（proto.ValidTextInput 已做过同样的检查）。
+func KeyText(text string) {
+	units := utf16.Encode([]rune(text))
+	if len(units) == 0 {
+		return
+	}
+	C.ogv_key_unicode((*C.uint16_t)(unsafe.Pointer(&units[0])), C.int(len(units)))
 }
 
 func TouchInit() bool { return C.ogv_touch_init() != 0 }
