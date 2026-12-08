@@ -6,6 +6,7 @@ internal data class DisplayChoice(val index: Long, val label: String)
 internal data class SessionStatus(
     val state: String, val hint: String, val epoch: Long, val presented: Boolean, val input: Boolean,
     val canSwitch: Boolean, val active: Long, val displays: List<DisplayChoice>,
+    val quality: QualityView = QualityView(),
 ) {
     companion object {
         fun parse(raw: String): SessionStatus {
@@ -24,9 +25,26 @@ internal data class SessionStatus(
                 DisplayChoice(index, name)
             }
             val hint = SessionText.hint(state, json.optString("message"))
+            // Quality keys are additive: an older binding without them must still parse.
+            val quality = QualityView(
+                supported = json.optBoolean("qualitySupported", false),
+                pending = json.optBoolean("qualityPending", false),
+                appliedKbps = clamped(json, "appliedKbps", QualityCatalog.MAX_KBPS),
+                appliedFps = clamped(json, "appliedFps", QualityCatalog.MAX_FPS),
+                appliedColor = clamped(json, "appliedColor", 2),
+                requestedKbps = clamped(json, "requestedKbps", QualityCatalog.MAX_KBPS),
+                requestedFps = clamped(json, "requestedFps", QualityCatalog.MAX_FPS),
+                peerMaxFps = clamped(json, "peerMaxFps", QualityCatalog.MAX_FPS),
+                peerHz = clamped(json, "peerHz", 1000),
+                width = clamped(json, "width", 8192),
+                height = clamped(json, "height", 8192),
+            )
             return SessionStatus(state, hint, epoch, json.getBoolean("presented"), json.getBoolean("inputEnabled"),
-                json.getBoolean("switchSupported"), json.getLong("activeDisplay"), displays)
+                json.getBoolean("switchSupported"), json.getLong("activeDisplay"), displays, quality)
         }
+
+        private fun clamped(json: JSONObject, key: String, high: Int): Int =
+            json.optInt(key, 0).coerceIn(0, high)
     }
 }
 
