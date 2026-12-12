@@ -200,7 +200,7 @@ func (a *App) assistanceConsent(c *ui.Context) {
 	switch {
 	case r.AppWindows:
 		title, allow = "允许独立窗口远程？", "本次允许"
-		scope = "对方可查看窗口标题和被遮挡的内容，并操作应用。桌面仍在共享，授权仅本次有效。"
+		scope = "对方可读取窗口标题、图标和被遮挡的内容，操作应用并调整窗口大小。桌面仍在共享，仅本次有效。"
 	case r.WebInvite:
 		title, allow = "网页协助请求", "同意网页协助"
 		scope = "同意后，持有本次邀请的人可在浏览器中观看屏幕并操作键鼠。不共享声音、剪贴板或文件。"

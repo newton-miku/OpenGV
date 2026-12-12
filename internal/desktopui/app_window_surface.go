@@ -1,0 +1,109 @@
+package desktopui
+
+import "github.com/egoist/mygo/ui"
+
+// The application owns the entire client area. Local controls are siblings of
+// the remote surface, never part of its focus chain or coordinate transform.
+type AppWindowView struct {
+	Surface                    Session
+	Pinned, InputBlocked       bool
+	CanResize, LocalScaleOnly  bool
+	Desktop, TogglePin, Picker func()
+	barVisible                 bool
+}
+
+func (v *AppWindowView) View(c *ui.Context) {
+	s := &v.Surface
+	width, _ := c.Size()
+	root := ui.Box(c).Fill().Background(colSessCanvas)
+	x, y, over := root.PointerPosition()
+	root.Children(func() {
+		canvas := ui.Box(c.Key("surface")).Fill().Center()
+		// Do not cover an application's own menus, caption buttons or tabs
+		// unless the pointer deliberately enters the top-center hot area.
+		barWidth := min(float32(406), width-16)
+		hot := min(float32(96), width/5)
+		if v.barVisible {
+			hot = barWidth/2 + 8
+		}
+		near := over && x >= width/2-hot && x <= width/2+hot && y >= 0 && (y <= 18 || v.barVisible && y < 52)
+		v.barVisible = s.Frame == nil || s.menuOpen || near && !canvas.Pressed()
+		s.inputCanvas(c, canvas).Children(func() {
+			if s.Frame == nil {
+				ui.Text(c, s.Status).FontSize(13).TextColor(colSessInk).PassThrough()
+				return
+			}
+			ui.Image(c, s.Frame).Fill().Fit(s.videoFit()).PassThrough()
+			if v.InputBlocked {
+				ui.Box(c).Absolute().Bottom(12).Center().Padding(7, 12).Radius(6).Background(colStatLayer).PassThrough().Children(func() {
+					ui.Text(c, "请在远端将应用置前，再单击画面").FontSize(12).TextColor(colWhite).PassThrough()
+				})
+			}
+		})
+		if v.barVisible {
+			v.capsule(c.Key("app-controls"), width, barWidth)
+		}
+	})
+}
+
+var appGripIcon = lineIcon(`<path d="M8 5h.1M16 5h.1M8 12h.1M16 12h.1M8 19h.1M16 19h.1" stroke-width="3"/>`)
+
+func (v *AppWindowView) capsule(c *ui.Context, width, barWidth float32) {
+	s := &v.Surface
+	ui.Row(c).Absolute().Top(8).Left((width-barWidth)/2).Width(barWidth).Height(34).PaddingX(5).Gap(2).
+		AlignItems(ui.Center).Radius(17).Background(ui.RGBA(24, 31, 43, 0.94)).Border(1, ui.RGBA(255, 255, 255, 0.18)).
+		Shadow(0, 4, 14, -3, colMenuShade).DragWindow().Children(func() {
+		hint := "远程 · " + s.PeerName
+		ui.Row(c).Grow(1).MinWidth(0).FillHeight().AlignItems(ui.Center).PaddingX(3).Gap(4).DragWindow().
+			Label("拖动本地窗口").Tooltip(hint + " · 双击切换最大化").Children(func() {
+			chromeIcon(c, appGripIcon, 14, colSessInk)
+			if barWidth >= 296 {
+				ui.Text(c, hint).MinWidth(0).Shrink(1).SingleLine().FontSize(12).TextColor(colWhite).PassThrough()
+			}
+		})
+		button := func(label string, icon *ui.SVG, action func(), selected, danger bool) ui.Element {
+			b := ui.ButtonBase(c.Key(label)).Size(26, 26).Shrink(0).Center().Radius(13).Label(label).Tooltip(label)
+			if action != nil {
+				b.OnClick(func() { s.ResetInput(); action() })
+			}
+			if selected {
+				b.Background(colBlueD)
+			}
+			if b.Hovered() {
+				if danger {
+					b.Background(ui.RGB(0xD6, 0x36, 0x45))
+				} else {
+					b.Background(ui.RGBA(255, 255, 255, 0.2))
+				}
+			}
+			b.Children(func() { chromeIcon(c, icon, 14, colWhite) })
+			return b
+		}
+		button("窗口列表", appWindowIcon, v.Picker, false, false)
+		button("完整桌面", iconMonitor, v.Desktop, false, false)
+		pin := "置顶"
+		if v.Pinned {
+			pin = "取消置顶"
+		}
+		button(pin, sessPinIcon, v.TogglePin, v.Pinned, false)
+		zoom := button("窗口缩放", iconSettings, nil, s.menuOpen, false)
+		zoom.PopoverMenuButton(func(m *ui.Menu) {
+			if m.Item("拖边同步远端尺寸").Checked(v.CanResize && !v.LocalScaleOnly).Disabled(!v.CanResize).Chosen() && v.CanResize {
+				v.LocalScaleOnly = !v.LocalScaleOnly
+			}
+			m.Separator()
+			s.scaleChoices(m)
+		}, ui.PopoverMenuButtonOptions{At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd, Open: &s.menuOpen})
+		if s.menuOpen {
+			s.ResetInput()
+		}
+		ui.Box(c).Width(1).Height(14).Background(ui.RGBA(255, 255, 255, 0.22)).PassThrough()
+		button("最小化", iconMin, s.Window.Minimize, false, false)
+		label, icon := "最大化", iconMax
+		if s.Window.IsMaximized != nil && s.Window.IsMaximized() {
+			label, icon = "还原", iconRestore
+		}
+		button(label, icon, s.Window.ToggleMaximize, false, false)
+		button("关闭本地窗口", iconClose, s.Window.Close, false, true)
+	})
+}

@@ -19,11 +19,12 @@ const (
 
 var sessionScaleLabels = []string{"等比适应", "等比填满", "拉伸", "原始"}
 
-// setVideoScale is the only writer of the scaling mode. fillVideo stays a
-// mirror of sessionScaleFill for the window menu and the session tests.
+// Keep rendering and pointer projection on the same scaling mode.
 func (s *Session) setVideoScale(mode sessionScale) {
+	if mode != s.videoScale {
+		s.ResetInput()
+	}
 	s.videoScale = mode
-	s.fillVideo = mode == sessionScaleFill
 }
 
 // videoFit maps the scaling mode onto the MyGo image fit.
@@ -89,7 +90,7 @@ func (s *Session) openOptionsPanel() {
 	s.qualityMbps = sessionMbpsText(kbps)
 	s.qualityDraftFPS, s.qualityDraftColor = fps, s.QualityColor
 	s.qualityOpen = true
-	s.menuOpen, s.open = false, false
+	s.menuOpen, s.open, s.displayMenu = false, false, false
 }
 
 func (s *Session) closeOptionsPanel() { s.qualityOpen = false }
@@ -435,36 +436,55 @@ func (s *Session) floatingBar(c *ui.Context) {
 	if s.qualityOpen || s.controlBarHidden {
 		return
 	}
+	var info ui.Element
+	full := !s.ControlBarVisible()
 	ui.Row(c).Absolute().Left(0).Right(0).Bottom(10).Height(40).
 		AlignItems(ui.Center).Justify(ui.Center).PassThrough().Children(func() {
 		ui.Row(c).Height(36).Shrink(0).PaddingX(6).Gap(2).Radius(18).Background(colWhite).
 			Border(1, colLine).Shadow(0, 8, 24, -6, colMenuShade).AlignItems(ui.Center).Children(func() {
-			s.barButton(c, "连接信息", iconInfo, s.toggleSignal, false)
-			s.barDivider(c)
-			fullscreen := func() {}
-			if s.OnFullscreen != nil {
-				fullscreen = s.OnFullscreen
+			info = s.barButton(c, "连接信息", iconInfo, s.toggleSignal, false)
+			if full && s.canChooseDisplay() {
+				s.displayPickerButton(c.Key("full-display"), true)
 			}
-			s.barButton(c, "全屏", iconFullScreen, fullscreen, false)
-			pin := func() {}
+			if full && !s.ViewOnly && !s.Ended && s.OnAppWindows != nil {
+				s.barButton(c, "独立窗口", appWindowIcon, s.OnAppWindows, false).Label("独立窗口")
+			}
+			s.barDivider(c)
+			fullLabel := "全屏"
+			if full {
+				fullLabel = "退出全屏"
+			}
+			s.barButton(c, fullLabel, iconFullScreen, s.OnFullscreen, false)
+			var pin, audio func()
+			pinLabel := "窗口置顶"
 			if s.SetAlwaysOnTop != nil && s.IsAlwaysOnTop != nil {
 				pinned := s.IsAlwaysOnTop()
+				if pinned {
+					pinLabel = "取消置顶"
+				}
 				pin = func() { s.SetAlwaysOnTop(!pinned) }
 			}
-			s.barButton(c, "窗口置顶", sessPinIcon, pin, false)
-			audio := func() {}
+			s.barButton(c, pinLabel, sessPinIcon, pin, false)
+			audioLabel := "静音远端声音"
 			if s.AudioReady && s.OnAudioMute != nil && !s.Ended {
+				if s.AudioMuted {
+					audioLabel = "恢复远端声音"
+				}
 				audio = func() {
 					s.AudioMuted = !s.AudioMuted
 					s.OnAudioMute(s.AudioMuted)
 				}
 			}
-			s.barButton(c, "静音远端声音", iconMicOff, audio, false)
+			s.barButton(c, audioLabel, iconMicOff, audio, false)
 			s.barDivider(c)
 			s.barButton(c, "远控选项", iconSettings, s.openOptionsPanel, false)
 			s.barButton(c, "断开连接", iconDisconnect, s.OnDisconnect, true)
 		})
 	})
+	if full {
+		info.Label("连接信息")
+		s.signalPanel(c, info)
+	}
 }
 
 func (s *Session) barDivider(c *ui.Context) {
@@ -473,7 +493,7 @@ func (s *Session) barDivider(c *ui.Context) {
 
 // barButton renders a 32×32 icon button. It carries no label text so the
 // tester's text matching keeps pointing at the title-bar controls.
-func (s *Session) barButton(c *ui.Context, label string, icon *ui.SVG, action func(), danger bool) {
+func (s *Session) barButton(c *ui.Context, label string, icon *ui.SVG, action func(), danger bool) ui.Element {
 	btn := ui.ButtonBase(c).Size(32, 32).Shrink(0).Radius(16).Tooltip(label).Disabled(action == nil)
 	if label == "远控选项" {
 		btn = btn.Label(label)
@@ -493,4 +513,5 @@ func (s *Session) barButton(c *ui.Context, label string, icon *ui.SVG, action fu
 		color = colSessFaint
 	}
 	btn.Children(func() { chromeIcon(c, icon, 16, color) })
+	return btn
 }

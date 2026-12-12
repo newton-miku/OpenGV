@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -45,6 +46,11 @@ func TestMyGoWatchLoopback(t *testing.T) { runMyGoVideoLoopback(t, true, true, f
 func TestMyGoInputLoopback(t *testing.T) { runMyGoVideoLoopback(t, false, false, true, true) }
 
 func runMyGoVideoLoopback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedia bool) {
+	t.Helper()
+	runMyGoPlayback(t, switchDisplays, watchOnly, probeInput, bindMedia, nil)
+}
+
+func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedia bool, apps *appLoopback) {
 	t.Helper()
 	exe := os.Getenv("OGV_MYGO_TEST_CLIENT")
 	if exe == "" {
@@ -110,6 +116,7 @@ func runMyGoVideoLoopback(t *testing.T, switchDisplays, watchOnly, probeInput, b
 	go func() {
 		exitErr = cmd.Wait()
 		close(done)
+		_ = ln.Close() // unblock AcceptTCP also when child startup failed
 	}()
 	defer func() {
 		select {
@@ -151,7 +158,7 @@ func runMyGoVideoLoopback(t *testing.T, switchDisplays, watchOnly, probeInput, b
 	peer := ident.PeerInfo{
 		DeviceID: "00000000-0000-4000-8000-000000000001", DeviceName: "Loopback Fixture",
 		Version: "0.0.1-test", OS: "Windows fixture", Encoder: "H.264 · Media Foundation",
-		DisplaySwitchV1: switchDisplays,
+		DisplaySwitchV1: switchDisplays, AppWindowsV1: apps != nil, LimitedAssist: apps != nil,
 	}
 	peerJSON, err := json.Marshal(peer)
 	if err != nil {
@@ -197,7 +204,7 @@ func runMyGoVideoLoopback(t *testing.T, switchDisplays, watchOnly, probeInput, b
 	}
 	var controlErr error
 	go func() {
-		controlErr = serveMyGoFixtureControl(ctrl, statsReady, switches, watchOnly, inputEvents)
+		controlErr = serveMyGoFixtureControl(ctrl, statsReady, switches, watchOnly, inputEvents, apps)
 		close(controlDone)
 	}()
 	defer func() {
@@ -247,11 +254,19 @@ func runMyGoVideoLoopback(t *testing.T, switchDisplays, watchOnly, probeInput, b
 	if probeInput {
 		checkMyGoWindowInput(t, hwnd, cmd.Process.Pid, inputEvents)
 	}
-	probeOutput, err := runMyGoWindowProbe(cmd.Process.Pid, peer, switchDisplays, watchOnly)
-	if err != nil {
-		t.Fatalf("live MyGo window probe: %v\n%s", err, probeOutput)
+	if apps != nil {
+		apps.probe(t, cmd.Process.Pid, hwnd)
+		if !strings.Contains(output.String(), "OpenGV display 2 presented: 1280 × 720") || !strings.Contains(output.String(), "OpenGV display 1 presented: 640 × 480") {
+			t.Fatal("both tab switches must reach the renderer")
+		}
+		t.Log("display tabs switched 640×480 → 1280×720 → 640×480")
+	} else {
+		probeOutput, err := runMyGoWindowProbe(cmd.Process.Pid, peer, switchDisplays, watchOnly)
+		if err != nil {
+			t.Fatalf("live MyGo window probe: %v\n%s", err, probeOutput)
+		}
+		t.Logf("Live MyGo window probe:\n%s", probeOutput)
 	}
-	t.Logf("Live MyGo window probe:\n%s", probeOutput)
 	cancel()
 	select {
 	case <-done:
@@ -376,7 +391,7 @@ func sendMyGoFixtureAU(c *net.UDPConn, dst *net.UDPAddr, id uint16, au []byte) e
 	return nil
 }
 
-func serveMyGoFixtureControl(c net.Conn, statsReady chan<- struct{}, switches *mygoFixtureSwitch, watchOnly bool, input chan<- proto.InputEvent) error {
+func serveMyGoFixtureControl(c net.Conn, statsReady chan<- struct{}, switches *mygoFixtureSwitch, watchOnly bool, input chan<- proto.InputEvent, apps *appLoopback) error {
 	for {
 		typ, err := proto.ReadType(c)
 		if err != nil {
@@ -392,6 +407,13 @@ func serveMyGoFixtureControl(c net.Conn, statsReady chan<- struct{}, switches *m
 			}
 		case proto.CtrlKeyframe:
 			if err := switches.keyframe(); err != nil {
+				return err
+			}
+		case proto.CtrlAppWindowRequest:
+			if apps == nil {
+				return errors.New("app request without capability")
+			}
+			if err := apps.respond(c); err != nil {
 				return err
 			}
 		case proto.CtrlDisplaySwitch:

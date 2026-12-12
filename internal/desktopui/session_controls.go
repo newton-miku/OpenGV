@@ -1,7 +1,6 @@
 package desktopui
 
 import (
-	"strconv"
 	"strings"
 
 	"github.com/egoist/mygo"
@@ -64,7 +63,7 @@ func (s *Session) controlCenterButton(c *ui.Context) {
 			},
 		})
 		if s.menuOpen && !wasOpen {
-			s.open = false
+			s.open, s.displayMenu = false, false
 		}
 		if s.menuOpen {
 			btn.Background(colSessOn)
@@ -88,12 +87,7 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
 			sub.Item("当前显示屏").Trailing(s.screenLabel()).Disabled(true)
 			return
 		}
-		for i, label := range s.Displays {
-			if sub.Item(label).ID("select-display-"+strconv.Itoa(i)).Radio(s.DisplayIndex == i).
-				Disabled(s.DisplayBusy || s.DisplayIndex == i).Chosen() && !s.DisplayBusy && s.DisplayIndex != i {
-				s.OnSelectDisplay(i)
-			}
-		}
+		s.displayChoices(sub)
 	}).ID("current-display").Icon(menuDisplay)
 
 	if s.OnAppWindows != nil && !s.ViewOnly && !s.Ended && m.Item("独立窗口").Icon(menuWindow).Chosen() {
@@ -112,12 +106,7 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
 	m.Separator()
 	m.Submenu("画质", s.qualityMenu).Icon(menuQuality)
 	m.Submenu("窗口", func(sub *ui.Menu) {
-		if sub.Item("等比适应窗口").Radio(!s.fillVideo).Chosen() {
-			s.fillVideo = false
-		}
-		if sub.Item("等比填满窗口").Radio(s.fillVideo).Chosen() {
-			s.fillVideo = true
-		}
+		s.scaleChoices(sub)
 		pinned := s.IsAlwaysOnTop != nil && s.IsAlwaysOnTop()
 		if sub.Item("窗口置顶").Checked(pinned).Disabled(s.SetAlwaysOnTop == nil || s.IsAlwaysOnTop == nil).Chosen() && s.SetAlwaysOnTop != nil {
 			s.SetAlwaysOnTop(!pinned)
@@ -233,7 +222,7 @@ func (s *Session) controlShortcuts(c *ui.Context) (active [shortcut.ActionCount]
 		if !c.Shortcut(mods, key) || c.ShortcutRepeated() {
 			return
 		}
-		s.menuOpen, s.open = false, false
+		s.menuOpen, s.open, s.displayMenu = false, false, false
 		s.ResetInput()
 		run()
 	}

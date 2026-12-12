@@ -149,15 +149,15 @@ type Session struct {
 	KeymapRules []string
 
 	// These are UI-thread state, retained across view rebuilds.
-	open, menuOpen, dismissed, fillVideo bool
-	controlBarHidden                     bool
-	videoScale                           sessionScale
-	relSeen, relSkip                     bool
-	relX, relY                           float32
-	inputSurface                         ui.Handle
-	inputArmed                           bool
-	localShortcutKeys                    map[shortcutKeyID]bool
-	qualityOpen                          bool
+	open, menuOpen, dismissed     bool
+	controlBarHidden, displayMenu bool
+	videoScale                    sessionScale
+	relSeen, relSkip              bool
+	relX, relY                    float32
+	inputSurface                  ui.Handle
+	inputArmed                    bool
+	localShortcutKeys             map[shortcutKeyID]bool
+	qualityOpen                   bool
 	// powerOpen gates the confirm dialog; powerAction is the pending request so
 	// the dialog can name it after a rebuild.
 	powerOpen   bool
@@ -192,6 +192,7 @@ var (
 // stays active while the bar is hidden; fullscreen hides it regardless.
 func (s *Session) ToggleControlBar() {
 	s.controlBarHidden = !s.controlBarHidden
+	s.open, s.menuOpen, s.displayMenu = false, false, false
 }
 
 // ControlBarVisible reports whether the session control bar is currently
@@ -207,6 +208,10 @@ func (s *Session) ControlBarVisible() bool {
 func (s *Session) View(c *ui.Context) {
 	s.dismissed = false
 	active := s.controlShortcuts(c)
+	width, _ := c.Size()
+	if !s.canChooseDisplay() || s.controlBarHidden || (s.ControlBarVisible() && len(s.Displays) <= displayTabCapacity(width)) || s.qualityOpen {
+		s.displayMenu = false
+	}
 
 	// Keep the root in the focus chain even before the first picture click.
 	// It observes shortcut edges without arming input or adding a Tab stop.
@@ -238,12 +243,16 @@ func (s *Session) titleBar(c *ui.Context) {
 					ui.Text(c, "观看模式").FontSize(10).TextColor(colSessTitle).NoWrap()
 				})
 			}
-			ui.Row(c).Width(224).MinWidth(0).Height(34).AlignSelf(ui.End).Shrink(1).
-				PaddingX(10).Gap(7).AlignItems(ui.Center).Radius(10, 10, 0, 0).Background(colWhite).Children(func() {
-				chromeIcon(c, iconMonitor, 17, colSessTitle)
-				ui.Text(c, s.screenLabel()).MinWidth(0).Shrink(1).SingleLine().
-					FontSize(12).TextColor(colSessTitle).Tooltip(s.screenLabel())
-			})
+			if s.canChooseDisplay() {
+				s.displayTabs(c)
+			} else {
+				ui.Row(c).Width(224).MinWidth(0).Height(34).AlignSelf(ui.End).Shrink(1).
+					PaddingX(10).Gap(7).AlignItems(ui.Center).Radius(10, 10, 0, 0).Background(colWhite).Children(func() {
+					chromeIcon(c, iconMonitor, 17, colSessTitle)
+					ui.Text(c, s.screenLabel()).MinWidth(0).Shrink(1).SingleLine().
+						FontSize(12).TextColor(colSessTitle).Tooltip(s.screenLabel())
+				})
+			}
 			if s.OnAppWindows != nil && !s.ViewOnly && !s.Ended {
 				s.titleButton(c, "独立窗口", 88, 28, false, s.OnAppWindows, func() {
 					ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
@@ -251,7 +260,7 @@ func (s *Session) titleBar(c *ui.Context) {
 						ui.Text(c, "独立窗口").SingleLine().FontSize(12).TextColor(colSessTitle)
 					})
 				})
-			} else {
+			} else if s.OnAddDisplay != nil || !s.canChooseDisplay() {
 				s.titleButton(c, "添加显示屏", 28, 28, false, s.OnAddDisplay, func() {
 					color := colSessTitle
 					if s.OnAddDisplay == nil {
@@ -504,7 +513,7 @@ func (s *Session) toggleSignal() {
 	}
 	s.open = !s.open
 	if s.open {
-		s.menuOpen = false
+		s.menuOpen, s.displayMenu = false, false
 	}
 }
 

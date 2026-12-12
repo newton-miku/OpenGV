@@ -371,14 +371,14 @@ func TestSessionControlCenterInvokesCallbacks(t *testing.T) {
 		t.Fatal("statistics action did not hide the layer")
 	}
 	choose("窗口", "等比填满窗口")
-	if !s.fillVideo {
+	if s.videoScale != sessionScaleFill || s.videoFit() != ui.Cover {
 		t.Fatal("fill action did not change scaling")
 	}
 	choose("窗口", "等比适应窗口")
 	choose("窗口", "窗口置顶")
 	choose("声音", "静音远端声音")
-	if s.fillVideo || !pinned || !s.AudioMuted || !muted {
-		t.Fatalf("local controls: fill=%v pin=%v mute=%v audio=%v", s.fillVideo, pinned, s.AudioMuted, muted)
+	if s.videoScale != sessionScaleFit || s.videoFit() != ui.Contain || !pinned || !s.AudioMuted || !muted {
+		t.Fatalf("local controls: scale=%v pin=%v mute=%v audio=%v", s.videoScale, pinned, s.AudioMuted, muted)
 	}
 	choose("声音", "静音远端声音")
 	choose("窗口", "窗口置顶")

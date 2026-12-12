@@ -4,6 +4,7 @@ import (
 	"image"
 	"image/png"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -23,7 +24,7 @@ func TestAppWindowEntryAndPicker(t *testing.T) {
 	if header.HasText("独立窗口") {
 		t.Fatal("watcher offered independent apps")
 	}
-	p := &AppWindowPicker{Peer: "Studio-PC", Opened: map[uint64]bool{2: true}, Windows: []proto.AppWindow{
+	p := &AppWindowPicker{Peer: "Studio-PC", Opened: []AppWindowPreview{{WindowStream: proto.WindowStream{ID: 2, Stream: 1}, Title: "OpenGV — Visual Studio Code", Status: "连接中"}}, Windows: []proto.AppWindow{
 		{ID: 1, Title: "年度计划.docx - Word", Width: 1200, Height: 832},
 		{ID: 2, Title: "OpenGV — Visual Studio Code", Width: 1440, Height: 900},
 		{ID: 3, Title: "会议纪要 - 记事本", Minimized: true, Width: 410, Height: 290},
@@ -33,7 +34,7 @@ func TestAppWindowEntryAndPicker(t *testing.T) {
 	p.Open = func(w proto.AppWindow) { opened = w.ID }
 	p.Refresh = func() { p.Loading = true }
 	p.Desktop = func() {}
-	w := ui.NewTester(p.View, 510, 535)
+	w := ui.NewTester(p.View, 540, 675)
 	w.SetScale(1.5)
 	w.Frame()
 	if path := os.Getenv("OGV_APP_PICKER_PREVIEW"); path != "" {
@@ -118,17 +119,85 @@ func TestAppWindowInputRequiresImageAndFocus(t *testing.T) {
 	s.OnInputReset = func() { resets++ }
 	w := ui.NewTester(v.View, 800, 520)
 	w.SetFocused(true)
-	w.ClickAt(10, 280)
+	w.ClickAt(10, 260)
 	w.CodeDown(0, ui.CodeKeyA)
 	if len(events) != 0 {
 		t.Fatal("letterbox armed input")
 	}
-	w.ClickAt(400, 280)
+	w.ClickAt(400, 260)
 	if len(events) < 2 || events[0].X != 32768 || events[0].Y != 32768 {
 		t.Fatalf("center projected incorrectly: %+v", events)
 	}
 	w.SetFocused(false)
 	if resets != 1 {
 		t.Fatal("missing focus release")
+	}
+}
+
+func TestAppWindowSeamlessSurface(t *testing.T) {
+	var actions []string
+	local := func(s string) func() { return func() { actions = append(actions, s) } }
+	v := &AppWindowView{Desktop: local("desktop"), Picker: local("apps"), TogglePin: local("pin"), CanResize: true}
+	s := &v.Surface
+	s.PeerName = "Studio-PC"
+	s.Window = WindowControls{Minimize: local("min"), ToggleMaximize: local("max"), Close: local("close")}
+	s.Frame, s.FrameWidth, s.FrameHeight = sampleWindowFrame(true), 1080, 792
+	clicks := 0
+	s.OnInput = func(in SessionInput) bool {
+		if in.Event.Kind == ui.InputPointerDown {
+			clicks++
+		}
+		return true
+	}
+	w := ui.NewTester(v.View, 720, 528)
+	w.SetFocused(true)
+	w.Move(300, 220)
+	w.Frame()
+	r, ok := w.Find("远程画面")
+	if !ok || r.X != 0 || r.Y != 0 || r.W != 720 || r.H != 528 || v.barVisible {
+		t.Fatal("app does not own the full client area", r, w.Texts())
+	}
+	w.Move(28, 10)
+	if v.barVisible {
+		t.Fatal("remote application menu covered by local controls")
+	}
+	w.Press(360, 240)
+	w.Move(360, 12)
+	if v.barVisible {
+		t.Fatal("controls intercepted a drag")
+	}
+	w.Release(360, 12)
+	w.Move(360, 12)
+	w.Frame()
+	if !v.barVisible {
+		t.Fatal("top edge did not reveal controls")
+	}
+	for _, label := range []string{"窗口列表", "完整桌面", "置顶", "最小化", "最大化", "关闭本地窗口"} {
+		if err := w.Click(label); err != nil {
+			t.Fatal(label, err)
+		}
+	}
+	if clicks != 1 || !slices.Equal(actions, []string{"apps", "desktop", "pin", "min", "max", "close"}) {
+		t.Fatalf("local control leaked through: %v, %d", actions, clicks)
+	}
+	if err := w.Click("窗口缩放"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.ChooseMenuItem("拖边同步远端尺寸"); err != nil || !v.LocalScaleOnly {
+		t.Fatal("resize opt-out failed", err)
+	}
+	w.Move(360, 320)
+	w.Frame()
+	if v.barVisible {
+		t.Fatal("local controls did not recede")
+	}
+	w.SetSize(260, 150)
+	w.Move(130, 12)
+	w.Frame()
+	for _, label := range []string{"拖动本地窗口", "窗口列表", "关闭本地窗口"} {
+		r, ok := w.Find(label)
+		if !ok || r.X < 0 || r.W < 18 || r.X+r.W > 260 {
+			t.Fatal("compact controls clipped", label, r)
+		}
 	}
 }

@@ -5,6 +5,8 @@ package winapi
 #include <stdint.h>
 int ogv_proxy_taskbar(uintptr_t, uint32_t);
 int ogv_window_supported(void);
+int ogv_window_details(uintptr_t, uint32_t, uint32_t, uint16_t*, uint8_t*, int*, int*);
+int ogv_window_resize(uintptr_t, uint32_t, uint32_t, int, int, int, int);
 int ogv_window_state(uintptr_t, uint32_t, uint32_t);
 int ogv_window_point(uintptr_t, uint32_t, uint32_t, int, int, int, int, int, int);
 void* ogv_window_open(uintptr_t);
@@ -15,6 +17,7 @@ import "C"
 
 import (
 	"image"
+	"syscall"
 	"unsafe"
 )
 
@@ -78,4 +81,38 @@ func (c *WindowCapture) Close() {
 		C.ogv_window_close(c.ptr)
 		c.ptr = nil
 	}
+}
+
+// WindowDetails is read only after a window is opened. Icon contains 32x32
+// premultiplied RGBA pixels if the source has a usable application icon.
+type WindowDetails struct {
+	DPI       int
+	Resizable bool
+	Title     string
+	Icon      []byte
+}
+
+func (w ShareableWindow) Details(withIcon bool) (WindowDetails, bool) {
+	var title [256]uint16
+	var icon []byte
+	var pixels *C.uint8_t
+	if withIcon {
+		icon = make([]byte, 32*32*4)
+		pixels = (*C.uint8_t)(&icon[0])
+	}
+	var dpi, resize C.int
+	v := C.ogv_window_details(C.uintptr_t(w.WindowID), C.uint32_t(w.ProcessID), C.uint32_t(w.ThreadID), (*C.uint16_t)(&title[0]), pixels, &dpi, &resize)
+	if v == 0 {
+		return WindowDetails{}, false
+	}
+	if v != 2 {
+		icon = nil
+	}
+	return WindowDetails{DPI: int(dpi), Resizable: resize != 0, Title: syscall.UTF16ToString(title[:]), Icon: icon}, true
+}
+
+// ResizeVisible accepts dimensions in DIPs and checks the source's last
+// captured physical size. The only permitted change is to its size.
+func (w ShareableWindow) ResizeVisible(frame image.Point, width, height int) bool {
+	return C.ogv_window_resize(C.uintptr_t(w.WindowID), C.uint32_t(w.ProcessID), C.uint32_t(w.ThreadID), C.int(frame.X), C.int(frame.Y), C.int(width), C.int(height)) != 0
 }

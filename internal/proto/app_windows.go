@@ -20,7 +20,9 @@ const (
 	MaxAppWindowList     = 512 << 10
 	windowHeaderSize     = 13
 	MaxAppWindowRequest  = windowHeaderSize + 4 + 20
-	MaxAppWindowJPEG     = MaxAppWindowFrame - windowHeaderSize
+	maxNativeInfo        = 8 << 10
+	MaxAppWindowJPEG     = MaxAppWindowFrame - windowHeaderSize - 2 - maxNativeInfo
+	AppIconEdge          = 32
 )
 
 const (
@@ -29,6 +31,7 @@ const (
 	WindowClose
 	WindowBlur
 	WindowInput
+	WindowPullNative // opt-in via the catalog; optional requested logical size
 )
 
 const (
@@ -52,13 +55,14 @@ type AppWindow struct {
 }
 
 type AppWindowList struct {
+	Native  bool        `json:"native,omitempty"`
 	Denied  bool        `json:"denied,omitempty"`
 	Windows []AppWindow `json:"windows,omitempty"`
 }
 
 func ParseAppWindowList(b []byte) (AppWindowList, error) {
 	var l AppWindowList
-	if len(b) > MaxAppWindowList || !utf8.Valid(b) || json.Unmarshal(b, &l) != nil || len(l.Windows) > 256 || (l.Denied && len(l.Windows) > 0) {
+	if len(b) > MaxAppWindowList || !utf8.Valid(b) || json.Unmarshal(b, &l) != nil || len(l.Windows) > 256 || (l.Denied && (l.Native || len(l.Windows) > 0)) {
 		return AppWindowList{}, errWindow
 	}
 	seen := map[uint64]bool{}
@@ -92,14 +96,18 @@ func windowStream(b []byte) WindowStream {
 
 type AppWindowRequest struct {
 	WindowStream
-	Op    byte
-	X, Y  uint16 // pointer at the time of the event, normalized against the image
-	Event InputEvent
+	Op            byte
+	X, Y          uint16 // pointer at the time of the event, normalized against the image
+	Event         InputEvent
+	Width, Height uint16 // DIPs; both zero unless a user resized this proxy
 }
 
 func (q AppWindowRequest) Marshal() []byte {
 	b := q.header(q.Op)
-	if q.Op == WindowInput {
+	if q.Op == WindowPullNative {
+		b = binary.LittleEndian.AppendUint16(b, q.Width)
+		b = binary.LittleEndian.AppendUint16(b, q.Height)
+	} else if q.Op == WindowInput {
 		b = binary.LittleEndian.AppendUint16(b, q.X)
 		b = binary.LittleEndian.AppendUint16(b, q.Y)
 		b = append(b, q.Event.Marshal()...)
@@ -118,10 +126,19 @@ func ParseAppWindowRequest(b []byte) (AppWindowRequest, error) {
 		}
 		return q, nil
 	}
-	if q.Op < WindowPull || q.Op > WindowInput || q.ID == 0 || q.Stream == 0 {
+	if q.Op < WindowPull || q.Op > WindowPullNative || q.ID == 0 || q.Stream == 0 {
 		return AppWindowRequest{}, errWindow
 	}
-	if q.Op == WindowInput {
+	if q.Op == WindowPullNative {
+		if len(b) != windowHeaderSize+4 {
+			return AppWindowRequest{}, errWindow
+		}
+		q.Width = binary.LittleEndian.Uint16(b[13:])
+		q.Height = binary.LittleEndian.Uint16(b[15:])
+		if (q.Width != 0 || q.Height != 0) && (q.Width < 160 || q.Height < 100 || q.Width > 8192 || q.Height > 8192) {
+			return AppWindowRequest{}, errWindow
+		}
+	} else if q.Op == WindowInput {
 		if len(b) != MaxAppWindowRequest {
 			return AppWindowRequest{}, errWindow
 		}
@@ -139,17 +156,43 @@ func ParseAppWindowRequest(b []byte) (AppWindowRequest, error) {
 	return q, nil
 }
 
+// NativeWindowInfo describes the actual capture, not the downscaled JPEG.
+// Only open windows have metadata. Fixed-size RGBA avoids decoding arbitrary
+// icon files from a peer; no executable path, PID or HWND leaves the host.
+type NativeWindowInfo struct {
+	Width     int    `json:"w"`
+	Height    int    `json:"h"`
+	DPI       int    `json:"dpi"`
+	Resizable bool   `json:"resize,omitempty"`
+	Title     string `json:"title,omitempty"`
+	Icon      []byte `json:"icon,omitempty"`
+}
+
+func (n *NativeWindowInfo) valid() bool {
+	return n.Width > 0 && n.Width <= 32768 && n.Height > 0 && n.Height <= 32768 && n.DPI >= 48 && n.DPI <= 960 &&
+		len(n.Title) <= 1024 && (len(n.Icon) == 0 || len(n.Icon) == AppIconEdge*AppIconEdge*4)
+}
+
 type AppWindowFrame struct {
 	WindowStream
 	Status       byte
 	InputBlocked bool
 	JPEG         []byte
+	Native       *NativeWindowInfo
 }
 
 func (f AppWindowFrame) Marshal() []byte {
 	code := f.Status
 	if f.InputBlocked {
 		code |= 128
+	}
+	if f.Native != nil {
+		info, err := json.Marshal(f.Native)
+		if err != nil || len(info) > maxNativeInfo {
+			return nil
+		}
+		b := binary.LittleEndian.AppendUint16(f.header(code|64), uint16(len(info)))
+		return append(append(b, info...), f.JPEG...)
 	}
 	return append(f.header(code), f.JPEG...)
 }
@@ -158,7 +201,24 @@ func ParseAppWindowFrame(b []byte) (AppWindowFrame, error) {
 	if len(b) < windowHeaderSize || len(b) > MaxAppWindowFrame {
 		return AppWindowFrame{}, errWindow
 	}
-	f := AppWindowFrame{WindowStream: windowStream(b), Status: b[12] & 127, InputBlocked: b[12]&128 != 0, JPEG: b[windowHeaderSize:]}
+	f := AppWindowFrame{WindowStream: windowStream(b), Status: b[12] & 63, InputBlocked: b[12]&128 != 0}
+	payload := b[windowHeaderSize:]
+	if b[12]&64 != 0 {
+		if len(payload) < 2 || (f.Status != WindowImage && f.Status != WindowIdle) {
+			return AppWindowFrame{}, errWindow
+		}
+		n := int(binary.LittleEndian.Uint16(payload))
+		payload = payload[2:]
+		if n > maxNativeInfo || n > len(payload) {
+			return AppWindowFrame{}, errWindow
+		}
+		var info NativeWindowInfo
+		if !utf8.Valid(payload[:n]) || json.Unmarshal(payload[:n], &info) != nil || !info.valid() {
+			return AppWindowFrame{}, errWindow
+		}
+		f.Native, payload = &info, payload[n:]
+	}
+	f.JPEG = payload
 	if f.ID == 0 || f.Stream == 0 || f.Status < WindowImage || f.Status > WindowResizing || (f.Status == WindowImage) != (len(f.JPEG) > 0) {
 		return AppWindowFrame{}, errWindow
 	}

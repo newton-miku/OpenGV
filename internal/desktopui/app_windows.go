@@ -10,12 +10,23 @@ import (
 
 var appWindowIcon = lineIcon(`<rect x="3" y="7" width="14" height="14" rx="2"/><path d="M7 7V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-2M3 11h14"/>`)
 
+// AppWindowPreview shares the current decoded bitmap, not a second capture.
+// A generation-qualified close can never target a reopened window.
+type AppWindowPreview struct {
+	proto.WindowStream
+	Title, Status string
+	Frame         ui.ImageSource
+}
+
 // AppWindowPicker is attached to an existing desktop, not a new connection.
 type AppWindowPicker struct {
 	Peer, Search, Notice string
 	Loading, Denied      bool
 	Windows              []proto.AppWindow
-	Opened               map[uint64]bool
+	Opened               []AppWindowPreview // opening order, independent of catalog refresh
+	Activate, Close      func(proto.WindowStream)
+	Tiled                bool
+	ToggleLayout         func()
 	Refresh, Desktop     func()
 	Open                 func(proto.AppWindow)
 }
@@ -30,6 +41,9 @@ func (p *AppWindowPicker) View(c *ui.Context) {
 				ui.Text(c, p.Peer).Grow(1).MinWidth(0).SingleLine().TextColor(colTxt2).FontSize(12)
 				deviceDialogButton(c.Key("desktop"), "完整桌面", 84, 30, false, p.Desktop)
 			})
+			if len(p.Opened) != 0 {
+				p.previews(c.Key("open-windows"))
+			}
 			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
 				ui.TextInputBase(c.Key("window-search"), &p.Search).Grow(1).MinWidth(0).Height(34).PaddingX(12).Radius(6).Background(colField).Label("搜索窗口").Placeholder("搜索远端窗口标题").FontSize(13).TextColor(colTxt)
 				if !p.Loading && !p.Denied {
@@ -40,7 +54,11 @@ func (p *AppWindowPicker) View(c *ui.Context) {
 		ui.Row(c).FillWidth().Padding(12, 20).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, fmt.Sprintf("正在运行 · %d", len(p.Windows))).FontSize(12).TextColor(colTxt2)
 			ui.Spacer(c)
-			ui.Text(c, fmt.Sprintf("已打开 %d / %d", len(p.Opened), proto.MaxAppWindows)).FontSize(12).TextColor(colTxt2)
+			if query != "" {
+				ui.Text(c, "按标题筛选").FontSize(12).TextColor(colTxt2)
+			} else if len(p.Opened) == 0 {
+				ui.Text(c, fmt.Sprintf("最多可打开 %d 个", proto.MaxAppWindows)).FontSize(12).TextColor(colTxt2)
+			}
 		})
 		ui.Scroll(c.Key("catalog")).FillWidth().Grow(1).MinHeight(0).Children(func() {
 			ui.Column(c).FillWidth().Padding(0, 16, 12, 16).Gap(6).AlignItems(ui.Stretch).Children(func() {
@@ -72,7 +90,7 @@ func (p *AppWindowPicker) View(c *ui.Context) {
 		})
 		hint := p.Notice
 		if hint == "" {
-			hint = "桌面仍在共享。关闭本地独立窗口不会退出远端应用。"
+			hint = "鼠标移到窗口顶部中央可显示控制条。完整桌面仍在共享。"
 		}
 		ui.Row(c).FillWidth().Padding(12, 18).Background(colWhite).Children(func() {
 			ui.Text(c, hint).FillWidth().FontSize(12).TextColor(colTxt2)
@@ -81,7 +99,13 @@ func (p *AppWindowPicker) View(c *ui.Context) {
 }
 
 func (p *AppWindowPicker) row(c *ui.Context, w proto.AppWindow) {
-	active := p.Opened[w.ID]
+	active := false
+	for _, opened := range p.Opened {
+		if opened.ID == w.ID {
+			active = true
+			break
+		}
+	}
 	desc := fmt.Sprintf("%d × %d", w.Width, w.Height)
 	if w.Minimized {
 		desc = "已最小化 · 远端还原后可用"
@@ -110,34 +134,51 @@ func (p *AppWindowPicker) row(c *ui.Context, w proto.AppWindow) {
 	})
 }
 
-// Reuse the main session's focus/drag guards and exact Contain transform,
-// but none of its desktop controls, overlays or global shortcuts.
-type AppWindowView struct {
-	Surface                    Session
-	Pinned                     bool
-	Desktop, TogglePin, Picker func()
-}
-
-func (v *AppWindowView) View(c *ui.Context) {
-	s := &v.Surface
-	ui.Column(c).Fill().AlignItems(ui.Stretch).Background(colSessCanvas).Children(func() {
-		ui.Row(c).FillWidth().Height(40).Shrink(0).PaddingX(10).Gap(6).AlignItems(ui.Center).Background(colWhite).Children(func() {
-			ui.Text(c, s.DisplayNotice).Grow(1).MinWidth(0).SingleLine().FontSize(12).TextColor(colTxt2).Tooltip(s.DisplayNotice)
-			pin := "置顶"
-			if v.Pinned {
-				pin = "取消置顶"
+// Show only windows the user already opened. No preview pulls or host-side
+// thumbnails are needed, even when filtering or refreshing the catalog.
+func (p *AppWindowPicker) previews(c *ui.Context) {
+	ui.Row(c).Height(26).FillWidth().AlignItems(ui.Center).Children(func() {
+		ui.Text(c, fmt.Sprintf("已打开 %d / %d", len(p.Opened), proto.MaxAppWindows)).FontSize(12).Bold().TextColor(colTxt)
+		ui.Spacer(c)
+		if len(p.Opened) > 1 && p.ToggleLayout != nil {
+			label := "平铺窗口"
+			if p.Tiled {
+				label = "还原布局"
 			}
-			deviceDialogButton(c.Key("pin"), pin, 72, 26, v.Pinned, v.TogglePin)
-			deviceDialogButton(c.Key("picker"), "窗口列表", 76, 26, false, v.Picker)
-			deviceDialogButton(c.Key("desktop"), "完整桌面", 76, 26, false, v.Desktop)
-		})
-		canvas := ui.Box(c).Fill().MinHeight(0).Center()
-		s.inputCanvas(c, canvas).Children(func() {
-			if s.Frame != nil {
-				ui.Image(c, s.Frame).Fill().Fit(ui.Contain).PassThrough()
-			} else {
-				ui.Text(c, s.Status).FontSize(14).TextColor(colSessInk).PassThrough()
-			}
-		})
+			deviceDialogButton(c.Key("layout"), label, 82, 26, false, p.ToggleLayout)
+		}
+	})
+	ui.Row(c).FillWidth().Height(102).Gap(8).AlignItems(ui.Stretch).Children(func() {
+		for _, item := range p.Opened {
+			key := item.WindowStream
+			ui.Column(c.Key(key.Stream)).Grow(1).Basis(0).MinWidth(0).Radius(7).Border(1, colLine).Background(colPage).Padding(4).AlignItems(ui.Stretch).Children(func() {
+				bg := ui.RGB(0xE4, 0xEA, 0xF3)
+				if item.Frame == nil {
+					bg = colSessCanvas
+				}
+				b := ui.ButtonBase(c.Key("activate")).FillWidth().Height(66).Radius(5).Center().Background(bg).
+					Label("切回 " + item.Title).Tooltip(item.Title).OnClick(func() {
+					if p.Activate != nil {
+						p.Activate(key)
+					}
+				})
+				if b.Hovered() {
+					b.Border(2, colBlueD)
+				}
+				b.Children(func() {
+					if item.Frame != nil {
+						ui.Image(c, item.Frame).Fill().Fit(ui.Contain).PassThrough()
+					} else {
+						ui.Text(c, item.Status).FontSize(11).TextColor(colSessInk).SingleLine().PassThrough()
+					}
+				})
+				ui.Row(c).Height(26).FillWidth().PaddingX(3).Gap(4).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, item.Title).FontSize(11).TextColor(colTxt).Grow(1).MinWidth(0).SingleLine().Tooltip(item.Title)
+					if p.Close != nil {
+						iconButton(c.Key("close"), "关闭本地窗口 "+item.Title, iconClose, 20, 20, 12, false, func() { p.Close(key) })
+					}
+				})
+			})
+		}
 	})
 }

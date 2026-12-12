@@ -8,7 +8,7 @@ import (
 
 func TestAppWindowWire(t *testing.T) {
 	key := WindowStream{ID: 0xfabe123456789abc, Stream: 42}
-	for _, q := range []AppWindowRequest{{Op: WindowList}, {WindowStream: key, Op: WindowPull}, {WindowStream: key, Op: WindowClose}, {WindowStream: key, Op: WindowBlur}, {WindowStream: key, Op: WindowInput, X: 65535, Y: 421, Event: InputEvent{Type: InMouseBtn, P1: 1, P2: 1}}} {
+	for _, q := range []AppWindowRequest{{Op: WindowList}, {WindowStream: key, Op: WindowPull}, {WindowStream: key, Op: WindowPullNative, Width: 1280, Height: 800}, {WindowStream: key, Op: WindowClose}, {WindowStream: key, Op: WindowBlur}, {WindowStream: key, Op: WindowInput, X: 65535, Y: 421, Event: InputEvent{Type: InMouseBtn, P1: 1, P2: 1}}} {
 		b := q.Marshal()
 		if got, err := ParseAppWindowRequest(b); err != nil || got != q {
 			t.Fatalf("%+v: %v, %v", q, got, err)
@@ -22,7 +22,7 @@ func TestAppWindowWire(t *testing.T) {
 			t.Fatal("accepted trailing data")
 		}
 	}
-	for _, q := range []AppWindowRequest{{Op: WindowPull}, {WindowStream: key, Op: WindowList}, {WindowStream: key, Op: WindowInput, Event: InputEvent{Type: InMouseRel}}, {WindowStream: key, Op: 99}} {
+	for _, q := range []AppWindowRequest{{Op: WindowPull}, {WindowStream: key, Op: WindowList}, {WindowStream: key, Op: WindowInput, Event: InputEvent{Type: InMouseRel}}, {WindowStream: key, Op: WindowPullNative, Width: 1920}, {WindowStream: key, Op: WindowPullNative, Width: 8200, Height: 720}, {WindowStream: key, Op: 99}} {
 		if _, err := ParseAppWindowRequest(q.Marshal()); err == nil {
 			t.Fatal("accepted invalid request", q)
 		}
@@ -50,5 +50,31 @@ func TestAppWindowCatalogRejectsAmbiguousSources(t *testing.T) {
 		if _, err := ParseAppWindowList(b); err == nil {
 			t.Fatal(l)
 		}
+	}
+}
+
+func TestAppWindowNativeInfo(t *testing.T) {
+	key := WindowStream{ID: 93, Stream: 3}
+	info := &NativeWindowInfo{Width: 1920, Height: 1200, DPI: 144, Title: "示例文档", Icon: make([]byte, AppIconEdge*AppIconEdge*4), Resizable: true}
+	f := AppWindowFrame{WindowStream: key, Native: info, Status: WindowImage, JPEG: []byte{42}}
+	b := f.Marshal()
+	got, err := ParseAppWindowFrame(b)
+	if err != nil || got.Native == nil || got.Native.Title != info.Title || got.Native.DPI != 144 || !got.Native.Resizable || !bytes.Equal(got.Native.Icon, info.Icon) || !bytes.Equal(got.JPEG, f.JPEG) {
+		t.Fatal("native metadata did not survive a round trip", err)
+	}
+	for _, n := range []int{13, 14, 15, len(b) - 2, len(b) - 1} {
+		if _, err := ParseAppWindowFrame(b[:n]); err == nil {
+			t.Fatal("accepted truncated metadata", n)
+		}
+	}
+	for _, bad := range []NativeWindowInfo{{Width: 1, Height: 1, DPI: 0}, {Width: 1, Height: 1, DPI: 96, Icon: []byte{0}}, {Width: 40000, Height: 12, DPI: 96}} {
+		f.Native = &bad
+		if _, err := ParseAppWindowFrame(f.Marshal()); err == nil {
+			t.Fatal("bad native info accepted")
+		}
+	}
+	f.Status, f.JPEG, f.Native = WindowGone, nil, info
+	if _, err := ParseAppWindowFrame(f.Marshal()); err == nil {
+		t.Fatal("metadata leaked after close")
 	}
 }

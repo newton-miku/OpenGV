@@ -116,7 +116,9 @@ go test ./...
 
 **Independent app windows (Windows LAN preview)**
 
-In an active LAN control session, choose **独立窗口**. After the host approves the additional permission, search by title and open up to three remote windows alongside local apps. **The full desktop stays shared**; this is not a single-app privacy boundary. [Usage and limitations (Chinese)](docs/independent-window-remote.md)
+After the host accepts desktop assistance, choose **独立窗口** and request the additional permission. Open up to three remote apps as separate Windows tasks. Hover at the top center to move the local window or return to the desktop. Dragging a border asks a resizable app to reflow on the host; disable this in the floating settings menu for local scaling only.
+
+Use the desktop tabs or the full-screen toolbar to switch monitors. **The full desktop remains shared**; app windows are not a privacy boundary. [Controls, usage and limitations (Chinese)](docs/independent-window-remote.md)
 
 **Browser viewer (share by link)**
 

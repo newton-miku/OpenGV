@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/draw"
 	"image/jpeg"
+	"slices"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -26,27 +27,31 @@ type appWorkspace struct {
 	replies  chan appReply
 	overflow chan struct{}
 	// The viewer window, picker and proxies below are exclusively UI-thread owned.
-	parent, picker *mygo.Window
-	desktop        *desktopui.Session
-	input          *liveInputQueue
-	view           desktopui.AppWindowPicker
-	windows        map[uint64]*appProxy
-	generation     uint32
-	closed         bool
+	parent, picker                *mygo.Window
+	desktop                       *desktopui.Session
+	input                         *liveInputQueue
+	view                          desktopui.AppWindowPicker
+	windows                       map[uint64]*appProxy
+	placements                    map[proto.WindowStream]appPlacement
+	generation                    uint32
+	closed, native, desktopParked bool
 }
 
 type appProxy struct {
 	proto.WindowStream
-	window *mygo.Window
-	view   desktopui.AppWindowView
-	bitmap *ui.Bitmap
-	timer  *time.Timer
+	window            *mygo.Window
+	view              desktopui.AppWindowView
+	bitmap            *ui.Bitmap
+	timer             *time.Timer
+	native, presented bool
+	size              proxySize
 }
 
 func newAppWorkspace(parent *mygo.Window, s *desktopui.Session, input *liveInputQueue) *appWorkspace {
 	a := &appWorkspace{parent: parent, desktop: s, input: input, windows: make(map[uint64]*appProxy),
 		requests: make(chan proto.AppWindowRequest, 128), replies: make(chan appReply, proto.MaxAppWindows+1), overflow: make(chan struct{}, 1)}
-	a.view = desktopui.AppWindowPicker{Opened: make(map[uint64]bool), Refresh: a.refresh, Open: a.open, Desktop: a.showDesktop}
+	a.view = desktopui.AppWindowPicker{Refresh: a.refresh, Open: a.open, Desktop: a.showDesktop,
+		Activate: a.activatePreview, Close: a.closePreview, ToggleLayout: a.toggleLayout}
 	return a
 }
 
@@ -55,7 +60,7 @@ func newAppWorkspace(parent *mygo.Window, s *desktopui.Session, input *liveInput
 // frame only after presentation, never on an unbounded push from a peer.
 func (l *liveLink) runAppWindows(ctx context.Context) error {
 	a := l.presenter.apps
-	pending := map[proto.WindowStream]bool{}
+	pending := map[proto.WindowStream]byte{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -63,11 +68,11 @@ func (l *liveLink) runAppWindows(ctx context.Context) error {
 		case <-a.overflow:
 			return errors.New("窗口输入积压，会话已断开")
 		case req := <-a.requests:
-			if req.Op == proto.WindowPull || req.Op == proto.WindowList {
-				if pending[req.WindowStream] {
+			if req.Op == proto.WindowPull || req.Op == proto.WindowPullNative || req.Op == proto.WindowList {
+				if pending[req.WindowStream] != 0 {
 					continue
 				}
-				pending[req.WindowStream] = true
+				pending[req.WindowStream] = req.Op
 			}
 			if err := l.send(proto.CtrlAppWindowRequest, proto.Blob(req.Marshal())); err != nil {
 				return err
@@ -75,7 +80,7 @@ func (l *liveLink) runAppWindows(ctx context.Context) error {
 		case reply := <-a.replies:
 			if reply.typ == proto.CtrlAppWindowList {
 				key := proto.WindowStream{}
-				if !pending[key] {
+				if pending[key] != proto.WindowList {
 					return errors.New("收到未请求的窗口列表")
 				}
 				delete(pending, key)
@@ -93,7 +98,7 @@ func (l *liveLink) runAppWindows(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			if !pending[f.WindowStream] {
+			if op := pending[f.WindowStream]; op == 0 || (f.Native != nil && op != proto.WindowPullNative) {
 				return errors.New("收到未请求的独立窗口画面")
 			}
 			delete(pending, f.WindowStream)
@@ -163,6 +168,9 @@ func (a *appWorkspace) send(q proto.AppWindowRequest) {
 }
 
 func showAppWindow(w *mygo.Window) {
+	if !w.IsVisible() {
+		w.Show()
+	}
 	if w.IsMinimized() {
 		w.Restore()
 	}
@@ -171,12 +179,13 @@ func showAppWindow(w *mygo.Window) {
 
 func (a *appWorkspace) showDesktop() {
 	if !a.closed {
+		a.desktopParked = false
 		showAppWindow(a.parent)
 	}
 }
 
 func (a *appWorkspace) invalidatePicker() {
-	if a.picker != nil {
+	if a.picker != nil && a.picker.IsVisible() && !a.picker.IsMinimized() {
 		a.picker.Invalidate()
 	}
 }
@@ -199,10 +208,11 @@ func (a *appWorkspace) showPicker() {
 	a.desktop.ResetInput()
 	if a.picker != nil {
 		showAppWindow(a.picker)
+		a.invalidatePicker()
 		return
 	}
 	a.view.Peer = a.desktop.PeerName
-	a.picker = mygo.NewWindow(mygo.WindowOptions{Title: "OpenGV · 独立窗口", Width: 510, Height: 535, MinWidth: 420, MinHeight: 360, UseContentSize: true, Content: ui.View(a.view.View)})
+	a.picker = mygo.NewWindow(mygo.WindowOptions{Title: "OpenGV · 独立窗口", Width: 540, Height: 645, MinWidth: 420, MinHeight: 450, UseContentSize: true, Content: ui.View(a.view.View)})
 	a.picker.OnClosed(func() { a.picker = nil })
 	a.refresh()
 }
@@ -213,16 +223,20 @@ func (a *appWorkspace) receiveList(list proto.AppWindowList) {
 	}
 	a.view.Loading, a.view.Denied = false, list.Denied
 	a.view.Windows = list.Windows
+	a.native = list.Native
 	for _, item := range list.Windows {
 		if p := a.windows[item.ID]; p != nil {
-			p.window.SetTitle(a.title(item))
+			p.window.SetTitle(a.title(item.Title))
+			if preview := a.preview(p.WindowStream); preview != nil {
+				preview.Title = item.Title
+			}
 		}
 	}
 	a.invalidatePicker()
 }
 
-func (a *appWorkspace) title(item proto.AppWindow) string {
-	return "OpenGV · " + item.Title + " — " + a.desktop.PeerName
+func (a *appWorkspace) title(title string) string {
+	return title + "  ·  远程 — " + a.desktop.PeerName
 }
 
 func (a *appWorkspace) open(item proto.AppWindow) {
@@ -240,15 +254,19 @@ func (a *appWorkspace) open(item proto.AppWindow) {
 		a.view.Notice = "请先在完整桌面切换为绝对鼠标模式。"
 		return
 	}
+	if a.view.Tiled {
+		a.restoreLayout()
+	}
 	a.generation++
-	p := &appProxy{WindowStream: proto.WindowStream{ID: item.ID, Stream: a.generation}}
-	a.windows[item.ID], a.view.Opened[item.ID] = p, true
+	p := &appProxy{native: a.native, WindowStream: proto.WindowStream{ID: item.ID, Stream: a.generation}}
+	a.windows[item.ID] = p
+	a.view.Opened = append(a.view.Opened, desktopui.AppWindowPreview{WindowStream: p.WindowStream, Title: item.Title, Status: "连接中…"})
 	a.view.Notice = ""
 	a.invalidatePicker()
 	v := &p.view
 	s := &v.Surface
 	s.Status = "正在连接应用窗口…"
-	s.DisplayNotice = "远程窗口 · " + a.desktop.PeerName
+	s.PeerName = a.desktop.PeerName
 	s.OnInput = func(in desktopui.SessionInput) bool {
 		it, ok := liveInputFromUI(in, a.input.wheelDIPs)
 		if !ok {
@@ -260,10 +278,24 @@ func (a *appWorkspace) open(item proto.AppWindow) {
 	s.OnInputReset = func() { a.send(proto.AppWindowRequest{WindowStream: p.WindowStream, Op: proto.WindowBlur}) }
 	v.Picker, v.Desktop = a.showPicker, a.showDesktop
 	v.TogglePin = func() { v.Pinned = !v.Pinned; p.window.SetAlwaysOnTop(v.Pinned) }
-	scale := min(1.0, 1120/float64(item.Width), 720/float64(item.Height))
-	p.window = mygo.NewWindow(mygo.WindowOptions{Title: a.title(item), UseContentSize: true, Hidden: true,
-		Width: max(410, int(float64(item.Width)*scale)), Height: max(230, 40+int(float64(item.Height)*scale)),
-		MinWidth: 400, MinHeight: 210, Content: ui.View(v.View)})
+	anchor := a.parent.Bounds()
+	if a.picker != nil {
+		anchor = a.picker.Bounds()
+	}
+	area := mygo.Screen.DisplayMatching(anchor).WorkArea
+	center := image.Pt(area.X+area.Width/2, area.Y+area.Height/2)
+	offset := (len(a.windows) - 1) * 24
+	b := proxyBounds(area, center.Add(image.Pt(offset, offset)), image.Pt(item.Width, item.Height))
+	p.window = mygo.NewWindow(mygo.WindowOptions{Title: a.title(item.Title), UseContentSize: true, Hidden: true,
+		Width: b.Width, Height: b.Height, MinWidth: 260, MinHeight: 150,
+		TitleBarStyle: mygo.TitleBarHidden, HideWindowButtons: true, Content: ui.View(v.View)})
+	p.window.SetContentBounds(b)
+	s.Window = desktopui.WindowControls{Minimize: p.window.Minimize, ToggleMaximize: p.window.ToggleMaximize, IsMaximized: p.window.IsMaximized, Close: p.window.Close}
+	p.window.OnMaximize(p.window.Invalidate)
+	p.window.OnUnmaximize(p.window.Invalidate)
+	if p.native {
+		p.trackResize()
+	}
 	winapi.SetProxyTaskbarGroup(p.window.NativeHandle(), p.Stream)
 	p.window.OnClose(func(*mygo.CloseEvent) { winapi.SetProxyTaskbarGroup(p.window.NativeHandle(), 0) })
 	p.window.OnBlur(s.ResetInput)
@@ -273,12 +305,19 @@ func (a *appWorkspace) open(item proto.AppWindow) {
 		}
 		s.ResetInput()
 		delete(a.windows, p.ID)
-		delete(a.view.Opened, p.ID)
+		p.bitmap, s.Frame = nil, nil
+		a.view.Opened = slices.DeleteFunc(a.view.Opened, func(v desktopui.AppWindowPreview) bool { return v.WindowStream == p.WindowStream })
+		if !a.closed && a.view.Tiled {
+			a.restoreLayout()
+		}
 		a.send(proto.AppWindowRequest{WindowStream: p.WindowStream, Op: proto.WindowClose})
 		a.invalidatePicker()
+		if !a.closed && len(a.windows) == 0 && a.desktopParked && !a.parent.IsDestroyed() {
+			a.showDesktop()
+		}
 	})
 	p.window.Show()
-	a.send(proto.AppWindowRequest{WindowStream: p.WindowStream, Op: proto.WindowPull})
+	a.pull(p)
 }
 
 func (a *appWorkspace) present(f proto.AppWindowFrame, pic *image.RGBA) {
@@ -287,19 +326,29 @@ func (a *appWorkspace) present(f proto.AppWindowFrame, pic *image.RGBA) {
 		return
 	}
 	s := &p.view.Surface
-	s.DisplayNotice = "远程窗口 · " + a.desktop.PeerName
-	if f.InputBlocked {
-		s.DisplayNotice = "请在远端将应用置前，再单击画面"
+	p.view.InputBlocked = f.InputBlocked
+	if f.Status == proto.WindowImage || f.Status == proto.WindowIdle {
+		a.updateNative(p, f.Native)
 	}
-	delay := 80 * time.Millisecond
+	// Give the active app priority. A resize keeps the previous frame visible
+	// during WGC pool recreation, but its obsolete coordinates cannot be used.
+	delay := 140 * time.Millisecond
+	if p.window.IsFocused() {
+		delay = 40 * time.Millisecond
+	}
 	if f.Status != proto.WindowIdle && f.Status != proto.WindowImage {
 		s.ResetInput()
-		s.Frame = nil
-		p.bitmap = nil
-		s.FrameWidth, s.FrameHeight = 0, 0
+		s.DisplayBusy = f.Status == proto.WindowResizing
+		if !s.DisplayBusy {
+			s.Frame = nil
+			p.bitmap = nil
+			p.size.changed = false
+			s.FrameWidth, s.FrameHeight = 0, 0
+		}
 	}
 	switch f.Status {
 	case proto.WindowImage:
+		s.DisplayBusy = false
 		w, h := pic.Rect.Dx(), pic.Rect.Dy()
 		if w != s.FrameWidth || h != s.FrameHeight {
 			s.ResetInput()
@@ -310,20 +359,52 @@ func (a *appWorkspace) present(f proto.AppWindowFrame, pic *image.RGBA) {
 			p.bitmap.Update(pic)
 		}
 		s.Frame, s.FrameWidth, s.FrameHeight = p.bitmap, w, h
+		if !p.presented {
+			p.presented = true
+			// Do not take away a desktop the user switched back to while
+			// waiting for first paint, or park anything on a failed open.
+			if p.window.IsFocused() {
+				if a.picker != nil {
+					a.picker.Hide()
+				}
+				if a.parent.IsVisible() && !a.parent.IsMinimized() {
+					a.desktopParked = true
+					a.parent.Minimize()
+				}
+			}
+		}
 	case proto.WindowMinimized:
 		s.Status = "远端窗口已最小化，还原后自动继续"
 		delay = 600 * time.Millisecond
 	case proto.WindowResizing:
 		s.Status = "正在适应远端窗口…"
 	case proto.WindowGone:
-		s.Status = "远端窗口已关闭或不可见，请刷新窗口列表"
-		s.Ended = true
+		// A closed source should disappear from Alt+Tab just as a local
+		// application does. The proxy's close handler retires only this stream.
+		a.view.Windows = slices.DeleteFunc(a.view.Windows, func(item proto.AppWindow) bool { return item.ID == p.ID })
+		a.view.Notice = "远端窗口已关闭或隐藏，可刷新列表查看其他应用。"
+		p.window.Close()
+		return
 	case proto.WindowUnavailable:
 		s.Status = "无法采集该窗口，请关闭此窗口后重试"
 		s.Ended = true
 	case proto.WindowBusy:
 		s.Status = "独立窗口数量已达上限"
 		s.Ended = true
+	}
+	if f.Status != proto.WindowIdle {
+		if preview := a.preview(p.WindowStream); preview != nil {
+			preview.Frame, preview.Status = s.Frame, "连接中…"
+			switch f.Status {
+			case proto.WindowMinimized:
+				preview.Status = "远端已最小化"
+			case proto.WindowResizing:
+				preview.Status = "调整中…"
+			case proto.WindowBusy, proto.WindowUnavailable:
+				preview.Status = "不可用"
+			}
+			a.invalidatePicker()
+		}
 	}
 	p.window.Invalidate()
 	if s.Ended {
@@ -336,7 +417,7 @@ func (a *appWorkspace) present(f proto.AppWindowFrame, pic *image.RGBA) {
 	p.timer = time.AfterFunc(delay, func() {
 		p.window.Update(func() {
 			if !a.closed && a.windows[p.ID] == p {
-				a.send(proto.AppWindowRequest{WindowStream: p.WindowStream, Op: proto.WindowPull})
+				a.pull(p)
 			}
 		})
 	})
@@ -353,5 +434,5 @@ func (a *appWorkspace) close() {
 	for _, p := range a.windows {
 		p.window.Close()
 	}
-	a.view.Windows = nil
+	a.view.Windows, a.view.Opened, a.placements = nil, nil, nil
 }

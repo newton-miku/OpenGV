@@ -44,7 +44,7 @@ func TestAppWindowScopeAndCatalog(t *testing.T) {
 	list := a.refresh([]winapi.ShareableWindow{w, own})
 	b, _ := json.Marshal(list)
 	decoded, err := proto.ParseAppWindowList(b)
-	if err != nil || len(decoded.Windows) != 1 || decoded.Windows[0].Title != "文档" || decoded.Windows[0].Width != 400 || bytes.Contains(b, []byte("ProcessID")) {
+	if err != nil || !decoded.Native || len(decoded.Windows) != 1 || decoded.Windows[0].Title != "文档" || decoded.Windows[0].Width != 400 || bytes.Contains(b, []byte("ProcessID")) {
 		t.Fatalf("catalog: %v %s", err, b)
 	}
 	id := list.Windows[0].ID
@@ -66,6 +66,7 @@ func TestAppWindowScopeAndCatalog(t *testing.T) {
 func TestAppWindowConsentSuspendsInputAndIsOneShot(t *testing.T) {
 	for _, allow := range []bool{true, false} {
 		s, effects := newShutdownSession(false)
+		s.inputOps.text = func(string) { effects.add("text") }
 		_, s.c = watchTestPipe(t)
 		s.h = &Host{localAssistance: true}
 		s.h.SetEnabled(true)
@@ -82,6 +83,11 @@ func TestAppWindowConsentSuspendsInputAndIsOneShot(t *testing.T) {
 		}
 		down := proto.InputEvent{Type: proto.InMouseBtn, P1: 1, P2: 1}
 		s.applyInput(down)
+		s.typeText("test")
+		key := proto.WindowStream{ID: 42, Stream: 1}
+		s.appInput(&appCapture{WindowStream: key, size: image.Pt(200, 100)},
+			proto.AppWindowRequest{WindowStream: key, Op: proto.WindowInput, Event: down},
+			func(image.Point, int32, int32, bool, bool) bool { effects.add("focus"); return true })
 		if len(effects.snapshot()) != 0 {
 			t.Fatal("remote could approve its own request")
 		}
@@ -170,7 +176,7 @@ func TestAppWindowPrivateStream(t *testing.T) {
 	go func() { defer close(ctrl); s.controlLoop() }()
 	defer func() { viewer.Close(); <-ctrl; close(s.apps.done); <-complete }()
 	pull := func() proto.AppWindowFrame {
-		q := proto.AppWindowRequest{WindowStream: proto.WindowStream{ID: 7, Stream: 9}, Op: proto.WindowPull}
+		q := proto.AppWindowRequest{WindowStream: proto.WindowStream{ID: 7, Stream: 9}, Op: proto.WindowPullNative}
 		if e := proto.WriteMsg(viewer, proto.CtrlAppWindowRequest, proto.Blob(q.Marshal())); e != nil {
 			t.Fatal(e)
 		}
@@ -196,6 +202,9 @@ func TestAppWindowPrivateStream(t *testing.T) {
 			pic, e := jpeg.Decode(bytes.NewReader(f.JPEG))
 			if e != nil || f.Status != proto.WindowImage {
 				t.Fatalf("frame status=%d err=%v", f.Status, e)
+			}
+			if f.Native == nil || f.Native.Width != pic.Bounds().Dx() || f.Native.Height != pic.Bounds().Dy() || f.Native.DPI < 48 || f.Native.Resizable {
+				t.Fatalf("capture metadata mismatch: %+v", f.Native)
 			}
 			r, _, _, _ := pic.At(80, 50).RGBA()
 			if r < 60000 {

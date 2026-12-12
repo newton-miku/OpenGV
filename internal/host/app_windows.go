@@ -38,7 +38,11 @@ type appCapture struct {
 	source                 *winapi.WindowCapture
 	size                   image.Point
 	lastPull, waitingSince time.Time
+	reopened               bool
 	blocked                bool
+	detailsAt, resizedAt   time.Time
+	nativeSize             image.Point
+	details                winapi.WindowDetails
 }
 
 func newAppWindowHub() *appWindowHub {
@@ -82,7 +86,7 @@ func (s *session) approveAppWindows() bool {
 }
 
 func (a *appWindowHub) refresh(rows []winapi.ShareableWindow) proto.AppWindowList {
-	var list proto.AppWindowList
+	list := proto.AppWindowList{Native: true}
 	next := make(map[uint64]winapi.ShareableWindow)
 	for _, w := range rows {
 		w.Title = strings.TrimSpace(w.Title)
@@ -152,8 +156,8 @@ func (s *session) serveAppWindows() {
 			continue
 		}
 		c := a.open[q.ID]
-		if q.Op == proto.WindowPull {
-			frame := s.pullWindow(q.WindowStream, time.Now())
+		if q.Op == proto.WindowPull || q.Op == proto.WindowPullNative {
+			frame := s.pullAppRequest(q, time.Now())
 			if s.stop.Load() || s.send(proto.CtrlAppWindowFrame, proto.Blob(frame.Marshal())) != nil {
 				return
 			}
@@ -174,6 +178,47 @@ func (s *session) retireApp(c *appCapture) {
 	s.releaseApp(c.WindowStream)
 	c.source.Close()
 	delete(s.apps.open, c.ID)
+}
+
+// The extension is requested only after the host advertised it in an approved
+// catalog. Size hints can target an existing stream only, never a catalog row.
+func (s *session) pullAppRequest(q proto.AppWindowRequest, now time.Time) proto.AppWindowFrame {
+	if q.Op != proto.WindowPullNative {
+		return s.pullWindow(q.WindowStream, now)
+	}
+	c := s.apps.open[q.ID]
+	if q.Width != 0 && c != nil && c.WindowStream == q.WindowStream && c.size.X > 0 && c.details.Resizable &&
+		now.Sub(c.resizedAt) >= 100*time.Millisecond {
+		c.resizedAt = now
+		s.inputMu.Lock()
+		if s.canInjectLocked() && c.target.ResizeVisible(c.size, int(q.Width), int(q.Height)) {
+			if s.inputOwner == q.WindowStream {
+				s.changeInputOwner(proto.WindowStream{})
+			}
+			c.size = image.Point{}
+		}
+		s.inputMu.Unlock()
+	}
+	f := s.pullWindow(q.WindowStream, now)
+	c = s.apps.open[q.ID]
+	if c == nil || c.WindowStream != q.WindowStream || c.size.X <= 0 || (f.Status != proto.WindowImage && f.Status != proto.WindowIdle) {
+		return f
+	}
+	if c.size == c.nativeSize && now.Sub(c.detailsAt) < time.Second {
+		return f
+	}
+	d, ok := c.target.Details(c.detailsAt.IsZero())
+	if !ok {
+		return f
+	}
+	c.detailsAt = now
+	if c.nativeSize != c.size || d.DPI != c.details.DPI || d.Title != c.details.Title || d.Resizable != c.details.Resizable {
+		f.Native = &proto.NativeWindowInfo{Width: c.size.X, Height: c.size.Y, DPI: d.DPI, Resizable: d.Resizable, Title: d.Title, Icon: d.Icon}
+		c.nativeSize = c.size
+		d.Icon = nil
+		c.details = d
+	}
+	return f
 }
 
 // One outstanding pull per proxy. Idle applications cost no JPEG traffic, and
@@ -197,7 +242,7 @@ func (s *session) pullWindow(key proto.WindowStream, now time.Time) proto.AppWin
 		return f
 	}
 	f.InputBlocked = c.blocked
-	if now.Sub(c.lastPull) < 65*time.Millisecond {
+	if now.Sub(c.lastPull) < 32*time.Millisecond {
 		f.Status = proto.WindowIdle
 		return f
 	}
@@ -213,7 +258,9 @@ func (s *session) pullWindow(key proto.WindowStream, now time.Time) proto.AppWin
 			s.retireApp(c)
 			return f
 		}
-		c.waitingSince = now
+		if c.waitingSince.IsZero() {
+			c.waitingSince = now
+		}
 	}
 	pic, size, ok := c.source.Next(proto.MaxAppWindowEdge)
 	if !ok {
@@ -233,9 +280,18 @@ func (s *session) pullWindow(key proto.WindowStream, now time.Time) proto.AppWin
 			if c.waitingSince.IsZero() {
 				c.waitingSince = now
 			}
-			if now.Sub(c.waitingSince) > 5*time.Second {
+			elapsed := now.Sub(c.waitingSince)
+			if elapsed > 5*time.Second {
 				f.Status = proto.WindowUnavailable
 				s.retireApp(c)
+			} else if elapsed > 700*time.Millisecond && !c.reopened {
+				// A static window may have painted its last frame into the old,
+				// now undersized pool. Reopen this HWND once to prime a full
+				// frame, without requiring another user interaction or extending
+				// the deadline. Never fall back to capturing the desktop.
+				c.source.Close()
+				c.source = nil
+				c.reopened = true
 			}
 		}
 		return f
@@ -253,7 +309,7 @@ func (s *session) pullWindow(key proto.WindowStream, now time.Time) proto.AppWin
 		return f
 	}
 	c.size = size
-	c.waitingSince = time.Time{}
+	c.waitingSince, c.reopened = time.Time{}, false
 	f.Status, f.JPEG = proto.WindowImage, buf.Bytes()
 	return f
 }
@@ -273,6 +329,8 @@ func (s *session) appVisibility(c *appCapture) byte {
 		c.source = nil
 		c.size = image.Point{}
 		c.blocked = false
+		c.nativeSize = image.Point{}
+		c.waitingSince, c.reopened = time.Time{}, false
 		return proto.WindowMinimized
 	}
 	return 0
@@ -300,7 +358,7 @@ func (s *session) appInput(c *appCapture, q proto.AppWindowRequest, prepare func
 	s.inputMu.Lock()
 	defer s.inputMu.Unlock()
 	e := q.Event
-	if !s.inputAllowedLocked() || c.size.X == 0 || s.mouseRelative || !validDesktopInput(e) || c.WindowStream != q.WindowStream {
+	if !s.canInjectLocked() || c.size.X == 0 || s.mouseRelative || !validDesktopInput(e) || c.WindowStream != q.WindowStream {
 		return
 	}
 	click := e.Type == proto.InMouseBtn && e.P2 == 1

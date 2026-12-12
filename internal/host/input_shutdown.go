@@ -68,10 +68,17 @@ func (s *session) recordInputRejections(before uint32) {
 	s.inputRejected += uint64(delta)
 }
 
+// Pause input while the local user reviews the additional window permission.
+// Keep display geometry updates active so a concurrent switch cannot leave
+// stale coordinates behind after the prompt is dismissed.
+func (s *session) canInjectLocked() bool {
+	return s.inputAllowedLocked() && (s.apps == nil || !s.apps.prompt)
+}
+
 func (s *session) applyInput(e proto.InputEvent) {
 	s.inputMu.Lock()
 	defer s.inputMu.Unlock()
-	if s.inputAllowedLocked() && (s.apps == nil || !s.apps.prompt) {
+	if s.canInjectLocked() {
 		s.changeInputOwner(proto.WindowStream{})
 		s.videoInput.Store(true) // wake capture before an admitted event changes pixels
 		before := s.inputAPI().rejectedCount()
@@ -88,7 +95,7 @@ func (s *session) applyInput(e proto.InputEvent) {
 func (s *session) typeText(text string) {
 	s.inputMu.Lock()
 	defer s.inputMu.Unlock()
-	if !s.inputAllowedLocked() {
+	if !s.canInjectLocked() {
 		return
 	}
 	s.videoInput.Store(true)
