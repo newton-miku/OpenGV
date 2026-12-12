@@ -9,13 +9,14 @@ import (
 // AssistanceRequest represents one pending connection; Decide never applies
 // an answer to another request, even when both requests have the same address.
 type AssistanceRequest struct {
-	Peer      string
-	WatchOnly bool
-	FilesOnly bool
-	Public    bool
-	ByID      bool
-	WebInvite bool
-	Decide    func(bool) bool
+	Peer       string
+	WatchOnly  bool
+	AppWindows bool
+	FilesOnly  bool
+	Public     bool
+	ByID       bool
+	WebInvite  bool
+	Decide     func(bool) bool
 }
 
 // AssistanceSession describes one approved connection. Disconnect closes only it.
@@ -50,6 +51,13 @@ func (a *App) activeAssistance() AssistanceStatus {
 }
 
 func (a *App) pendingAssistance() *AssistanceRequest {
+	// This is an extra permission on the active LAN session, not an inbound connection.
+	if r, s := a.assistReceiver.Request, a.assistReceiver.Session; r != nil && r.AppWindows {
+		if !a.assistBusy && s != nil && !s.WatchOnly && s == a.activeAssistance().Session && s.Peer == r.Peer {
+			return r
+		}
+		return nil
+	}
 	if a.outboundBlocked() {
 		return nil
 	}
@@ -97,6 +105,11 @@ func (a *App) refreshAssistance(previousRequest *AssistanceRequest, previousSess
 	}
 	if request != previousRequest {
 		a.assistConsentOpen = request != nil
+		wasWindow := previousRequest != nil && previousRequest.AppWindows
+		isWindow := request != nil && request.AppWindows
+		if a.OnWindowConsent != nil && wasWindow != isWindow {
+			a.OnWindowConsent(isWindow)
+		}
 		if request != nil {
 			a.mainMenuOpen, a.deviceMenuOpen = false, false
 			a.closeMoreTools()
@@ -185,6 +198,9 @@ func (a *App) assistanceConsent(c *ui.Context) {
 	title, allow := "远程协助请求", "同意协助"
 	scope := "同意后，对方可查看屏幕、听取声音并操作键鼠。"
 	switch {
+	case r.AppWindows:
+		title, allow = "允许独立窗口远程？", "本次允许"
+		scope = "对方可查看窗口标题和被遮挡的内容，并操作应用。桌面仍在共享，授权仅本次有效。"
 	case r.WebInvite:
 		title, allow = "网页协助请求", "同意网页协助"
 		scope = "同意后，持有本次邀请的人可在浏览器中观看屏幕并操作键鼠。不共享声音、剪贴板或文件。"

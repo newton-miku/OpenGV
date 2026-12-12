@@ -40,6 +40,7 @@ func runLiveSession(parent context.Context, addr, password string, watchOnly boo
 	self := ident.SelfPeer()
 	self.DisplaySwitchV1 = true
 	self.MediaBindingV1 = true
+	self.AppWindowsV1 = !watchOnly && p.apps != nil
 	identity, err := json.Marshal(self)
 	if err != nil {
 		return fmt.Errorf("读取本机设备信息：%w", err)
@@ -63,6 +64,9 @@ func runLiveSession(parent context.Context, addr, password string, watchOnly boo
 	defer audio.Close()
 
 	link := &liveLink{ctrl: ctrl, presenter: p, input: input, watchOnly: watchOnly}
+	// A new LAN receiver advertises its permission scope just after codec
+	// negotiation. Never forward a local copy before that first peer report.
+	link.blockClipboard.Store(true)
 	p.setControl(link.send)
 	p.setToolControl(link.sendTool)
 	return link.play(ctx, neg, directSessionConnection(ctrl.RemoteAddr()),
@@ -122,6 +126,9 @@ func (l *liveLink) play(parent context.Context, neg sessionNegotiated, conn desk
 		start(func() error { return l.readDesktopControl(ctx) })
 	} else {
 		start(l.readControl)
+		if !l.watchOnly && !l.videoOnly && l.presenter.apps != nil {
+			start(func() error { return l.runAppWindows(ctx) })
+		}
 	}
 	if !l.watchOnly && !l.videoOnly && l.presenter.qualityRequests != nil {
 		start(func() error { return l.sendQualityRequests(ctx) })
@@ -218,6 +225,7 @@ type liveLink struct {
 	displayCount, initialDisplay int
 	displayResults               chan proto.DisplaySwitchResult
 	writeMu                      sync.Mutex
+	blockClipboard               atomic.Bool
 	clipMu                       sync.Mutex
 	clipText                     string
 	// punch is the controller half of -desktop-punch; nil keeps ICE only.
@@ -260,6 +268,8 @@ func (l *liveLink) readControl() error {
 			return fmt.Errorf("仅观看会话收到意外控制消息：%d", typ)
 		}
 		switch typ {
+		case proto.CtrlAppWindowList, proto.CtrlAppWindowFrame:
+			err = l.readAppReply(typ)
 		case proto.CtrlPong:
 			l.pong(time.Now())
 		case proto.CtrlPeerInfo:
@@ -342,6 +352,11 @@ func (l *liveLink) applyPeerInfo(b []byte) {
 		m.displaySwitchV1 = m.displaySwitchV1 || pi.DisplaySwitchV1
 		q := &m.quality
 		controlling := q.authorized && !l.watchOnly && !l.videoOnly
+		if l.desktop == nil {
+			m.limitedAssist = m.limitedAssist || pi.LimitedAssist
+			l.blockClipboard.Store(m.limitedAssist)
+		}
+		m.appWindowsV1 = controlling && l.desktop == nil && l.presenter.apps != nil && pi.AppWindowsV1
 		q.supported = controlling && (q.supported || pi.QualityControlV1)
 		q.settings = controlling && (q.settings || pi.QualitySettingsV1)
 		// Only the admitted public desktop peer receives a broker policy.

@@ -1,0 +1,127 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"image"
+	"image/jpeg"
+	"net"
+	"testing"
+	"time"
+
+	"opengv/internal/desktopui"
+	"opengv/internal/proto"
+)
+
+func TestAppWindowControllerCapability(t *testing.T) {
+	p := &livePresenter{apps: newAppWorkspace(nil, &desktopui.Session{}, nil), schedule: func(func()) {}}
+	l := &liveLink{presenter: p}
+	info := []byte(`{"appWindowsV1":true}`)
+	l.applyPeerInfo(info)
+	if p.model.appWindowsV1 {
+		t.Fatal("pre-admission")
+	}
+	p.model.quality.authorized = true
+	l.applyPeerInfo(info)
+	if !p.model.appWindowsV1 {
+		t.Fatal("LAN capability missing")
+	}
+	l.watchOnly = true
+	l.applyPeerInfo(info)
+	if p.model.appWindowsV1 {
+		t.Fatal("watcher")
+	}
+	l.watchOnly = false
+	l.applyPeerInfo([]byte(`{}`))
+	if p.model.appWindowsV1 {
+		t.Fatal("legacy peer")
+	}
+}
+
+func TestAppWindowLANScopeDoesNotSyncClipboard(t *testing.T) {
+	f := &clipboardFixture{text: "local"}
+	withClipboard(t, f)
+	p := &livePresenter{schedule: func(func()) {}}
+	l := &liveLink{presenter: p}
+	l.applyPeerInfo([]byte(`{"limitedAssist":true,"appWindowsV1":true}`))
+	l.applyPeerInfo([]byte(`{}`)) // an encoder update cannot expand the session's scope
+	if !p.model.limitedAssist || !l.blockClipboard.Load() {
+		t.Fatal("lost LAN restrictions")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	l.remoteClipboard("remote")
+	if err := l.syncClipboard(ctx); err != nil || l.clipText != "" || len(f.writes()) != 0 {
+		t.Fatal("restricted LAN session accessed the clipboard")
+	}
+}
+
+func TestAppWindowControllerWire(t *testing.T) {
+	client, host := net.Pipe()
+	host.SetDeadline(time.Now().Add(3 * time.Second))
+	ctx, cancel := context.WithCancel(context.Background())
+	callbacks := make(chan func(), 4)
+	a := newAppWorkspace(nil, &desktopui.Session{}, nil)
+	p := &livePresenter{apps: a, schedule: func(f func()) { callbacks <- f }}
+	l := &liveLink{presenter: p, ctrl: client}
+	done := make(chan error, 2)
+	go func() { done <- l.runAppWindows(ctx) }()
+	go func() { done <- l.readControl() }()
+	defer func() { cancel(); host.Close(); client.Close(); <-done; <-done }()
+	roundtrip := func(op byte, typ uint32, body []byte) {
+		t.Helper()
+		if got, err := proto.ReadType(host); err != nil || got != proto.CtrlAppWindowRequest {
+			t.Fatalf("request: %v %v", got, err)
+		}
+		b, err := proto.ReadBlob(host, proto.MaxAppWindowRequest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, err := proto.ParseAppWindowRequest(b)
+		if err != nil || q.Op != op {
+			t.Fatal("bad request", err)
+		}
+		if err = proto.WriteMsg(host, typ, proto.Blob(body)); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case fn := <-callbacks:
+			fn()
+		case <-time.After(time.Second):
+			t.Fatal("UI update timeout")
+		}
+	}
+	a.refresh()
+	b, _ := json.Marshal(proto.AppWindowList{Windows: []proto.AppWindow{{ID: 3, Title: "文档\n测试", Width: 500, Height: 360}}})
+	roundtrip(proto.WindowList, proto.CtrlAppWindowList, b)
+	if a.view.Loading || len(a.view.Windows) != 1 || a.view.Windows[0].Title != "文档 测试" {
+		t.Fatal(a.view.Windows)
+	}
+	key := proto.WindowStream{ID: 3, Stream: 5}
+	a.send(proto.AppWindowRequest{WindowStream: key, Op: proto.WindowPull})
+	// Closing a proxy and reopening it can race its first response. No native
+	// window is allocated in this test: stale frames must not reach one.
+	newer := &appProxy{WindowStream: proto.WindowStream{ID: 3, Stream: 6}}
+	a.windows[3] = newer
+	roundtrip(proto.WindowPull, proto.CtrlAppWindowFrame, proto.AppWindowFrame{WindowStream: key, Status: proto.WindowGone}.Marshal())
+	if newer.view.Surface.Ended || len(a.requests) != 0 {
+		t.Fatal("stale response reached new proxy")
+	}
+}
+
+func TestAppWindowDecoderBounds(t *testing.T) {
+	for _, w := range []int{321, proto.MaxAppWindowEdge + 1} {
+		var b bytes.Buffer
+		if err := jpeg.Encode(&b, image.NewRGBA(image.Rect(0, 0, w, 21)), nil); err != nil {
+			t.Fatal(err)
+		}
+		img := decodeAppImage(b.Bytes())
+		if (img == nil) != (w > proto.MaxAppWindowEdge) {
+			t.Errorf("width %d", w)
+		}
+	}
+	if decodeAppImage([]byte("malformed")) != nil {
+		t.Fatal("invalid JPEG accepted")
+	}
+}

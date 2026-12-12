@@ -21,6 +21,13 @@ import (
 // Only the test executable has this entry point: MyGo's native loop needs
 // the main goroutine. The shipping client gets no picker-test flag.
 func TestMain(m *testing.M) {
+	if os.Getenv("OGV_TEST_APP_WINDOW") == "1" && os.Getenv("OGV_APP_PROXY_FIXTURE") == "1" {
+		if err := runAppProxyFixture(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if os.Getenv("OGV_PICKER_FIXTURE_CHILD") == "1" && os.Getenv("OGV_MYGO_PICKER_TEST") == "1" {
 		if err := runSingleFilePickerFixture(); err != nil {
 			fmt.Fprintln(os.Stderr, err)

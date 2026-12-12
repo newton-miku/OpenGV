@@ -35,6 +35,8 @@ type PeerInfo struct {
 	Transport        string `json:"transport,omitempty"`
 	Encryption       string `json:"encryption,omitempty"`
 	DisplaySwitchV1  bool   `json:"displaySwitchV1,omitempty"`
+	AppWindowsV1     bool   `json:"appWindowsV1,omitempty"`
+	LimitedAssist    bool   `json:"limitedAssist,omitempty"` // LAN receiver: no desktop tools or clipboard
 	MediaBindingV1   bool   `json:"mediaBindingV1,omitempty"`
 	Invite1080p60    bool   `json:"invite1080p60,omitempty"` // only consumed by the private invite host
 	QualityControlV1 bool   `json:"qualityControlV1,omitempty"`

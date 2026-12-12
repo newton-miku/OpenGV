@@ -1,0 +1,325 @@
+package host
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/json"
+	"image"
+	"image/jpeg"
+	"os"
+	"runtime"
+	"strings"
+	"time"
+
+	"opengv/internal/proto"
+	"opengv/internal/winapi"
+)
+
+// Only the built-in LAN receiver has the local UI for the additional consent.
+// The web adapter shares that receiver implementation, but not this scope.
+func (s *session) allowAppWindows(client bool) bool {
+	return client && !s.watchOnly && s.limitedAssist && s.h != nil && s.h.localAssistance && !s.h.webInvite && s.desktop == nil
+}
+
+type appWindowHub struct {
+	requests chan proto.AppWindowRequest
+	done     chan struct{}
+	prompt   bool // protected by session.inputMu, including desktop input
+	// Everything below belongs to the single WGC worker.
+	asked, allowed bool
+	catalog        map[uint64]winapi.ShareableWindow
+	open           map[uint64]*appCapture
+}
+
+type appCapture struct {
+	proto.WindowStream
+	target                 winapi.ShareableWindow
+	source                 *winapi.WindowCapture
+	size                   image.Point
+	lastPull, waitingSince time.Time
+	blocked                bool
+}
+
+func newAppWindowHub() *appWindowHub {
+	return &appWindowHub{requests: make(chan proto.AppWindowRequest, 128), done: make(chan struct{}), open: make(map[uint64]*appCapture)}
+}
+
+// Don't read the socket here: the original desktop and its pings keep running
+// during the prompt. The request is tied to this connection and expires once.
+func (s *session) approveAppWindows() bool {
+	// Suspend the ordinary desktop controls before publishing the prompt. The
+	// requesting viewer must not be able to click its own approval button.
+	s.inputMu.Lock()
+	if !s.inputAllowedLocked() {
+		s.inputMu.Unlock()
+		return false
+	}
+	s.apps.prompt = true
+	s.releaseAll()
+	s.inputMu.Unlock()
+	defer func() { s.inputMu.Lock(); s.apps.prompt = false; s.inputMu.Unlock() }()
+	h := s.h
+	r := &ConsentRequest{host: h, peer: s.c.RemoteAddr().String(), appWindows: true, decision: make(chan bool, 1), expires: time.Now().Add(controlConsentTimeout)}
+	h.confirmMu.Lock()
+	if h.confirmReq != nil || !h.enabled.Load() || h.closing.Load() {
+		h.confirmMu.Unlock()
+		return false
+	}
+	h.confirmReq = r
+	h.confirmMu.Unlock()
+	var allow bool
+	select {
+	case allow = <-r.decision:
+	case <-s.apps.done:
+	case <-s.inputLocalDone:
+	case <-time.After(time.Until(r.expires)):
+	}
+	h.confirmMu.Lock()
+	defer h.confirmMu.Unlock()
+	h.confirmReq = nil
+	return allow && !r.revoked && !s.stop.Load() && h.enabled.Load() && !h.closing.Load() && time.Now().Before(r.expires)
+}
+
+func (a *appWindowHub) refresh(rows []winapi.ShareableWindow) proto.AppWindowList {
+	var list proto.AppWindowList
+	next := make(map[uint64]winapi.ShareableWindow)
+	for _, w := range rows {
+		w.Title = strings.TrimSpace(w.Title)
+		if w.Title == "" || w.ProcessID == uint32(os.Getpid()) {
+			continue
+		}
+		var id uint64
+		// Retain only currently open identities across catalog generations.
+		for key, c := range a.open {
+			if t := c.target; t.WindowID == w.WindowID && t.ProcessID == w.ProcessID && t.ThreadID == w.ThreadID {
+				id = key
+				break
+			}
+		}
+		for id == 0 {
+			var buf [8]byte
+			rand.Read(buf[:])
+			candidate := binary.LittleEndian.Uint64(buf[:])
+			if _, used := next[candidate]; !used && a.open[candidate] == nil {
+				id = candidate
+			}
+		}
+		next[id] = w
+		list.Windows = append(list.Windows, proto.AppWindow{ID: id, Title: w.Title, Width: int(w.Bounds.Width()), Height: int(w.Bounds.Height()), Minimized: w.Minimized})
+	}
+	a.catalog = next
+	return list
+}
+
+func (s *session) serveAppWindows() {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	a := s.apps
+	defer func() {
+		for _, c := range a.open {
+			c.source.Close()
+		}
+	}()
+	for !s.stop.Load() {
+		var q proto.AppWindowRequest
+		select {
+		case <-a.done:
+			return
+		case <-s.inputLocalDone:
+			return
+		case q = <-a.requests:
+		}
+		if s.stop.Load() || s.h.closing.Load() {
+			return
+		}
+		if q.Op == proto.WindowList {
+			if !a.asked {
+				a.asked = true
+				a.allowed = s.approveAppWindows()
+			}
+			list := proto.AppWindowList{Denied: !a.allowed}
+			if a.allowed && !s.stop.Load() {
+				list = a.refresh(winapi.ShareableWindows())
+			}
+			b, err := json.Marshal(list)
+			if err != nil || len(b) > proto.MaxAppWindowList || s.send(proto.CtrlAppWindowList, proto.Blob(b)) != nil {
+				return
+			}
+			continue
+		}
+		if !a.allowed {
+			continue
+		}
+		c := a.open[q.ID]
+		if q.Op == proto.WindowPull {
+			frame := s.pullWindow(q.WindowStream, time.Now())
+			if s.stop.Load() || s.send(proto.CtrlAppWindowFrame, proto.Blob(frame.Marshal())) != nil {
+				return
+			}
+		} else if c != nil && c.WindowStream == q.WindowStream {
+			switch q.Op {
+			case proto.WindowClose:
+				s.retireApp(c)
+			case proto.WindowBlur:
+				s.releaseApp(c.WindowStream)
+			case proto.WindowInput:
+				s.appInput(c, q, c.target.PrepareInput)
+			}
+		}
+	}
+}
+
+func (s *session) retireApp(c *appCapture) {
+	s.releaseApp(c.WindowStream)
+	c.source.Close()
+	delete(s.apps.open, c.ID)
+}
+
+// One outstanding pull per proxy. Idle applications cost no JPEG traffic, and
+// a slow viewer naturally reduces capture rate instead of building a queue.
+func (s *session) pullWindow(key proto.WindowStream, now time.Time) proto.AppWindowFrame {
+	a := s.apps
+	f := proto.AppWindowFrame{WindowStream: key, Status: proto.WindowGone}
+	c := a.open[key.ID]
+	if c == nil {
+		target, ok := a.catalog[key.ID]
+		if !ok {
+			return f
+		}
+		if len(a.open) >= proto.MaxAppWindows {
+			f.Status = proto.WindowBusy
+			return f
+		}
+		c = &appCapture{WindowStream: key, target: target}
+		a.open[key.ID] = c
+	} else if c.WindowStream != key {
+		return f
+	}
+	f.InputBlocked = c.blocked
+	if now.Sub(c.lastPull) < 65*time.Millisecond {
+		f.Status = proto.WindowIdle
+		return f
+	}
+	c.lastPull = now
+	if status := s.appVisibility(c); status != 0 {
+		f.Status = status
+		return f
+	}
+	f.Status = proto.WindowUnavailable
+	if c.source == nil {
+		c.source = winapi.OpenWindowCapture(c.target)
+		if c.source == nil {
+			s.retireApp(c)
+			return f
+		}
+		c.waitingSince = now
+	}
+	pic, size, ok := c.source.Next(proto.MaxAppWindowEdge)
+	if !ok {
+		if status := s.appVisibility(c); status != 0 {
+			f.Status = status
+		} else {
+			s.retireApp(c)
+		}
+		return f
+	}
+	if pic == nil {
+		f.Status = proto.WindowIdle
+		if c.size != size {
+			s.releaseApp(key)
+			c.size = image.Point{}
+			f.Status = proto.WindowResizing
+			if c.waitingSince.IsZero() {
+				c.waitingSince = now
+			}
+			if now.Sub(c.waitingSince) > 5*time.Second {
+				f.Status = proto.WindowUnavailable
+				s.retireApp(c)
+			}
+		}
+		return f
+	}
+	var buf bytes.Buffer
+	if jpeg.Encode(&buf, pic, &jpeg.Options{Quality: 82}) != nil || buf.Len() > proto.MaxAppWindowJPEG {
+		buf.Reset()
+		if jpeg.Encode(&buf, pic, &jpeg.Options{Quality: 48}) != nil || buf.Len() > proto.MaxAppWindowJPEG {
+			s.retireApp(c)
+			return f
+		}
+	}
+	if status := s.appVisibility(c); status != 0 {
+		f.Status = status
+		return f
+	}
+	c.size = size
+	c.waitingSince = time.Time{}
+	f.Status, f.JPEG = proto.WindowImage, buf.Bytes()
+	return f
+}
+
+// Recheck after GPU readback/encoding as well: minimizing during a pull is
+// a reversible pause, not an error, and no last frame should be sent.
+func (s *session) appVisibility(c *appCapture) byte {
+	ok, mini := c.target.State()
+	if !ok {
+		s.retireApp(c)
+		delete(s.apps.catalog, c.ID)
+		return proto.WindowGone
+	}
+	if mini {
+		s.releaseApp(c.WindowStream)
+		c.source.Close()
+		c.source = nil
+		c.size = image.Point{}
+		c.blocked = false
+		return proto.WindowMinimized
+	}
+	return 0
+}
+
+func (s *session) releaseApp(key proto.WindowStream) {
+	s.inputMu.Lock()
+	defer s.inputMu.Unlock()
+	if s.inputOwner == key {
+		s.changeInputOwner(proto.WindowStream{})
+	}
+}
+
+// inputMu serializes the desktop and all proxies. Release held input on a
+// source transition, even if a delayed blur or key-up arrives afterwards.
+func (s *session) changeInputOwner(key proto.WindowStream) {
+	if s.inputOwner == key {
+		return
+	}
+	s.releaseAll()
+	s.inputOwner = key
+}
+
+func (s *session) appInput(c *appCapture, q proto.AppWindowRequest, prepare func(image.Point, int32, int32, bool, bool) bool) {
+	s.inputMu.Lock()
+	defer s.inputMu.Unlock()
+	e := q.Event
+	if !s.inputAllowedLocked() || c.size.X == 0 || s.mouseRelative || !validDesktopInput(e) || c.WindowStream != q.WindowStream {
+		return
+	}
+	click := e.Type == proto.InMouseBtn && e.P2 == 1
+	if !click && s.inputOwner != c.WindowStream {
+		return
+	}
+	if !prepare(c.size, int32(q.X), int32(q.Y), click, e.Type == proto.InKey) {
+		if s.inputOwner == c.WindowStream {
+			s.changeInputOwner(proto.WindowStream{})
+		}
+		c.blocked = true
+		return
+	}
+	s.changeInputOwner(c.WindowStream)
+	c.blocked = false
+	if e.Type == proto.InMouseAbs {
+		return // already positioned, not desktop-relative
+	}
+	before := s.inputAPI().rejectedCount()
+	s.inject(e)
+	s.recordInputRejections(before)
+}

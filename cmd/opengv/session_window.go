@@ -130,6 +130,20 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 				s.Conn, s.Stats, s.Ended, s.AudioReady = m.conn, m.stats, m.ended, m.audioReady
 				s.Displays, s.DisplayIndex = m.displays, m.displayIndex
 				s.DisplayBusy, s.DisplayNotice = m.displayBusy, m.displayNotice
+				if m.limitedAssist {
+					// Unsupported controls would end the entire LAN session, including proxies.
+					s.OnClipboardSync, s.OnSetMouseMode, s.OnSetPrivacy, s.OnSendCtrlAltDel = nil, nil, nil, nil
+					s.ClipboardSyncOn, s.MouseModeRelative = false, false
+					s.OnRestartDevice, s.OnShutdownDevice = nil, nil
+					s.OnOpenTerminal, s.OnOpenPortMap, s.OnOpenFiles = nil, nil, nil
+				}
+				s.OnAppWindows = nil
+				if m.appWindowsV1 && m.videoReady && !m.ended && !viewOnly && p.apps != nil {
+					s.OnAppWindows = p.apps.showPicker
+				}
+				if m.ended {
+					p.apps.close()
+				}
 				s.PrivacyOn = m.privacy
 				m.projectQuality(s, viewOnly)
 				if s.QualityControl {
@@ -179,6 +193,9 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 				displayedIndex = m.displayIndex
 				return old
 			},
+		}
+		if !viewOnly {
+			p.apps = newAppWorkspace(w, s, input)
 		}
 		s.OnAudioMute = p.audioMuted.Store
 		// Interaction switches travel over the live transport; the panel shows the
@@ -231,6 +248,7 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		w.OnClosed(func() {
 			stopParentClose()
 			s.ResetInput()
+			p.apps.close()
 			p.close()
 			cancel()
 		})

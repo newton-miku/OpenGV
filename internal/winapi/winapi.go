@@ -6,6 +6,7 @@ package winapi
 #cgo LDFLAGS: -lstdc++ -lwinpthread -luser32 -lgdi32 -lole32
 #include <stdlib.h>
 #include <stdint.h>
+#include "window_catalog.h"
 void ogv_win_init(void);
 void ogv_set_rect(int l, int t, int r, int b);
 void ogv_mouse_abs(int nx, int ny);
@@ -13,6 +14,7 @@ void ogv_mouse_rel(int dx, int dy);
 void ogv_mouse_btn(int idx, int down);
 void ogv_mouse_wheel(int delta);
 void ogv_key(int vk, int scan, int down, int ext);
+int  ogv_input_rejected(void);
 void ogv_key_unicode(const uint16_t* units, int n);
 int  ogv_touch_init(void);
 int  ogv_touch(int nx, int ny, int flags, int id);
@@ -60,6 +62,65 @@ func SendSAS() bool { return C.ogv_send_sas() != 0 }
 // area, so relative mouse mode can keep turning without hitting an edge.
 func CenterCursor(hwnd uintptr) { C.ogv_center_cursor(C.uintptr_t(hwnd)) }
 
+// WindowBounds is the top-level window rectangle in physical virtual-desktop
+// coordinates. It is local metadata; do not send a raw HWND to a peer.
+type WindowBounds struct {
+	Left, Top, Right, Bottom int32
+}
+
+// Width and Height return the outer-window dimensions in physical pixels.
+func (r WindowBounds) Width() int32  { return r.Right - r.Left }
+func (r WindowBounds) Height() int32 { return r.Bottom - r.Top }
+
+// ShareableWindow is a best-effort snapshot of a visible top-level window.
+// WindowID is an HWND valid only on this host and only while that window lives.
+// ZOrder is top-to-bottom among the returned windows. Enumeration does not
+// capture pixels, activate a window, or confer sharing permission.
+type ShareableWindow struct {
+	WindowID  uintptr
+	ProcessID uint32
+	ThreadID  uint32
+	Title     string
+	Bounds    WindowBounds
+	Minimized bool
+	ZOrder    int
+}
+
+// ShareableWindows lists titled, visible, non-shell top-level windows. The
+// result is capped to bound work when a desktop contains many helper windows.
+func ShareableWindows() []ShareableWindow {
+	const maxWindows = 256
+	var buf [maxWindows]C.OgvWindow
+	n := int(C.ogv_enum_shareable_windows(&buf[0], C.int(len(buf))))
+	if n < 0 {
+		n = 0
+	}
+	if n > len(buf) {
+		n = len(buf)
+	}
+	out := make([]ShareableWindow, 0, n)
+	for i := 0; i < n; i++ {
+		row := &buf[i]
+		if row.hwnd == 0 {
+			continue
+		}
+		title := syscall.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(&row.title[0])), len(row.title)))
+		out = append(out, ShareableWindow{
+			WindowID:  uintptr(row.hwnd),
+			ProcessID: uint32(row.pid),
+			ThreadID:  uint32(row.tid),
+			Title:     title,
+			Bounds: WindowBounds{
+				Left: int32(row.left), Top: int32(row.top),
+				Right: int32(row.right), Bottom: int32(row.bottom),
+			},
+			Minimized: uint32(row.flags)&1 != 0,
+			ZOrder:    i,
+		})
+	}
+	return out
+}
+
 func Init() { C.ogv_win_init() }
 
 // SetRect 指定被推流的显示器在虚拟桌面中的矩形，绝对坐标会映射到这里。
@@ -85,6 +146,10 @@ func Key(vk, scan int, down, ext bool) {
 	}
 	C.ogv_key(C.int(vk), C.int(scan), C.int(d), C.int(e))
 }
+
+// InputRejected 返回进程内 SendInput 未完整写入的累计批次数（32 位回绕）。
+// 该计数不能说明失败原因，也不能确认目标应用是否处理了输入。
+func InputRejected() int { return int(C.ogv_input_rejected()) }
 
 // KeyText 把整段文本作为 Unicode 输入注入。每个 UTF-16 码元单独一对按键，
 // 因此中文原样到达，emoji 的 surrogate pair 也保持相邻。调用方必须保证 text

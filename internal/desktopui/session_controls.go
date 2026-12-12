@@ -96,6 +96,9 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
 		}
 	}).ID("current-display").Icon(menuDisplay)
 
+	if s.OnAppWindows != nil && !s.ViewOnly && !s.Ended && m.Item("独立窗口").Icon(menuWindow).Chosen() {
+		s.OnAppWindows()
+	}
 	next := m.Item("切换下一个屏幕").Icon(menuSwitch).Trailing(bindings.NextDisplay).
 		Disabled(s.OnSwitchDisplay == nil || s.Ended || s.DisplayBusy)
 	if s.DisplayBusy {

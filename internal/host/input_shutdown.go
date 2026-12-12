@@ -8,19 +8,21 @@ import (
 // sessionInputOps lets tests observe cleanup without sending keys or changing
 // the cursor on the physical desktop. It is fixed before the session starts.
 type sessionInputOps struct {
-	setRect func(l, t, r, b int)
-	clip    func(on bool, l, t, r, b int)
-	key     func(vk, scan int, down, extended bool)
-	text    func(text string)
-	button  func(button int, down bool)
+	setRect  func(l, t, r, b int)
+	clip     func(on bool, l, t, r, b int)
+	key      func(vk, scan int, down, extended bool)
+	text     func(text string)
+	button   func(button int, down bool)
+	rejected func() int
 }
 
 var nativeSessionInput = sessionInputOps{
-	setRect: winapi.SetRect,
-	clip:    winapi.ClipCursor,
-	key:     winapi.Key,
-	text:    winapi.KeyText,
-	button:  winapi.MouseButton,
+	setRect:  winapi.SetRect,
+	clip:     winapi.ClipCursor,
+	key:      winapi.Key,
+	text:     winapi.KeyText,
+	button:   winapi.MouseButton,
+	rejected: winapi.InputRejected,
 }
 
 func (s *session) inputAPI() *sessionInputOps {
@@ -46,12 +48,35 @@ func (s *session) inputAllowedLocked() bool {
 	}
 }
 
+// The native counter is a process-wide LONG. Read it only around an admitted
+// operation under inputMu; unsigned subtraction handles a 32-bit wrap.
+func (ops *sessionInputOps) rejectedCount() uint32 {
+	if ops.rejected == nil {
+		return 0
+	}
+	return uint32(ops.rejected())
+}
+
+func (s *session) recordInputRejections(before uint32) {
+	delta := s.inputAPI().rejectedCount() - before
+	if delta == 0 {
+		return
+	}
+	if s.inputRejected == 0 {
+		log.Printf("Windows 未完整接受输入（本次有 %d 批 SendInput 未全部写入）。仅凭返回值无法确定原因，可能与目标窗口权限有关。", delta)
+	}
+	s.inputRejected += uint64(delta)
+}
+
 func (s *session) applyInput(e proto.InputEvent) {
 	s.inputMu.Lock()
 	defer s.inputMu.Unlock()
-	if s.inputAllowedLocked() {
+	if s.inputAllowedLocked() && (s.apps == nil || !s.apps.prompt) {
+		s.changeInputOwner(proto.WindowStream{})
 		s.videoInput.Store(true) // wake capture before an admitted event changes pixels
+		before := s.inputAPI().rejectedCount()
 		s.inject(e)
+		s.recordInputRejections(before)
 	}
 }
 
@@ -67,7 +92,10 @@ func (s *session) typeText(text string) {
 		return
 	}
 	s.videoInput.Store(true)
-	s.inputAPI().text(text)
+	input := s.inputAPI()
+	before := input.rejectedCount()
+	input.text(text)
+	s.recordInputRejections(before)
 }
 
 // Release as soon as the local decision or typed peer becomes terminal, even
@@ -105,7 +133,9 @@ func (s *session) stopInput() {
 		s.mouseRelative = false
 		s.inputAPI().clip(false, 0, 0, 0, 0)
 	}
+	before := s.inputAPI().rejectedCount()
 	if n := s.releaseAll(); n > 0 {
+		s.recordInputRejections(before)
 		log.Printf("input_release_all count=%d", n)
 	}
 }

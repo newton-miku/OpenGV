@@ -22,13 +22,15 @@ type ConsentRequest struct {
 	host              *Host
 	peer              string
 	watchOnly         bool
+	appWindows        bool
 	decision          chan bool
 	expires           time.Time
 	answered, revoked bool // guarded by host.confirmMu
 }
 
-func (r *ConsentRequest) Peer() string    { return r.peer }
-func (r *ConsentRequest) WatchOnly() bool { return r.watchOnly }
+func (r *ConsentRequest) AppWindows() bool { return r.appWindows }
+func (r *ConsentRequest) Peer() string     { return r.peer }
+func (r *ConsentRequest) WatchOnly() bool  { return r.watchOnly }
 
 func (r *ConsentRequest) Answer(allow bool) bool {
 	h := r.host

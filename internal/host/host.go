@@ -124,6 +124,7 @@ type session struct {
 	dispCh           chan proto.DisplaySwitchRequest
 	displays         []media.Display // immutable selection list sent during negotiation
 	displaySwitchV1  bool
+	apps             *appWindowHub
 	watchOnly        bool // fixed by the first control message
 	limitedAssist    bool
 	lanDeviceID      string // display label snapshotted after admission
@@ -139,11 +140,13 @@ type session struct {
 
 	inputMu        sync.Mutex
 	inputDisplay   media.Display
+	inputOwner     proto.WindowStream
 	mouseRelative  bool
 	inputStopped   bool
 	inputLocalDone <-chan struct{}
 	inputPeerDone  <-chan struct{}
 	inputOps       *sessionInputOps // nil uses the native input functions
+	inputRejected  uint64           // 本会话未完整写入的 SendInput 批次数（inputMu 保护）
 	clipMu         sync.Mutex
 	clipLast       string
 	clipImgHash    atomic.Uint32
@@ -274,6 +277,8 @@ func (s *session) reportEncoder(name string) {
 	pi.QualityControlV1 = !s.watchOnly
 	pi.QualitySettingsV1 = !s.watchOnly
 	pi.DisplaySwitchV1 = s.displaySwitchV1
+	pi.AppWindowsV1 = s.apps != nil
+	pi.LimitedAssist = s.limitedAssist
 	if jb, err := json.Marshal(pi); err == nil {
 		if err := s.send(proto.CtrlPeerInfo, proto.Blob(jb)); err != nil {
 			log.Printf("send peer info: %v", err)
@@ -671,6 +676,9 @@ func (h *Host) handle(c net.Conn, typ uint32) {
 		heldKey:        make(map[heldKeyID]heldKey),
 		heldBtn:        make(map[int]bool),
 	}
+	if s.allowAppWindows(cliInfo.AppWindowsV1) && winapi.WindowCaptureSupported() {
+		s.apps = newAppWindowHub()
+	}
 	defer s.closePipeline()
 	defer s.stopInput()
 	defer s.watchInputStop()()
@@ -739,7 +747,13 @@ func (h *Host) handle(c net.Conn, typ uint32) {
 		workers.Go(s.clipLoop)
 	}
 	defer s.closeTools()
+	if s.apps != nil {
+		workers.Go(s.serveAppWindows)
+	}
 	s.controlLoop()
+	if s.apps != nil {
+		close(s.apps.done)
+	}
 	s.finishStreaming(func() { _ = c.Close() }, workers.Wait)
 	log.Printf("Session closed, waiting for next client...")
 }
@@ -1360,8 +1374,12 @@ func (s *session) controlLoop() {
 		if s.h != nil && s.h.closing.Load() {
 			return
 		}
-		if s.limitedAssist && !s.watchOnly && !proto.WatchClientControl(typ) && typ != proto.CtrlInputEvent && typ != proto.CtrlStats && typ != proto.CtrlQualityRequest && typ != proto.CtrlQualitySettings {
-			return
+		if s.limitedAssist && !s.watchOnly && !proto.WatchClientControl(typ) {
+			switch typ {
+			case proto.CtrlInputEvent, proto.CtrlStats, proto.CtrlQualityRequest, proto.CtrlQualitySettings, proto.CtrlAppWindowRequest:
+			default:
+				return
+			}
 		}
 		if s.watchOnly && !proto.WatchClientControl(typ) {
 			// Stop before any payload is parsed or a callback touches the host.
@@ -1369,6 +1387,27 @@ func (s *session) controlLoop() {
 			return
 		}
 		switch typ {
+		case proto.CtrlAppWindowRequest:
+			if s.apps == nil {
+				return
+			}
+			b, err := proto.ReadBlob(s.c, proto.MaxAppWindowRequest)
+			if err != nil {
+				return
+			}
+			q, err := proto.ParseAppWindowRequest(b)
+			if err != nil {
+				return
+			}
+			select {
+			case s.apps.requests <- q:
+			default:
+				// Pointer positions are also attached to discrete button and wheel
+				// events. Never disconnect on a burst of redundant hover motion.
+				if q.Op != proto.WindowInput || q.Event.Type != proto.InMouseAbs {
+					return
+				}
+			}
 		case proto.CtrlSetMouseMode:
 			b, err := proto.ReadN(s.c, 4)
 			if err != nil {

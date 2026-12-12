@@ -20,6 +20,7 @@ type liveSessionModel struct {
 	displays                      []string // immutable after negotiation
 	displayIndex                  int
 	displaySwitchV1, displayBusy  bool
+	appWindowsV1, limitedAssist   bool
 	displayNotice                 string
 	displayNoticeUntil            time.Time
 	quality                       liveQualityState
@@ -37,6 +38,7 @@ type liveFrame struct {
 // a growing queue of older ones. The presented backing slice is returned by
 // apply only after the bitmap has stopped referring to it.
 type livePresenter struct {
+	apps             *appWorkspace
 	audioMuted       atomic.Bool // UI sets it; the audio thread owns the renderer.
 	qualityRequests  chan proto.QualityChange
 	settingsRequests chan proto.QualitySettings

@@ -151,3 +151,57 @@ func TestReceiverInputWatchHasNoNativeEffects(t *testing.T) {
 	}
 	blockShutdownInput(t, effects, nil)
 }
+
+func TestReceiverInputRejections(t *testing.T) {
+	button := proto.InputEvent{Type: proto.InMouseBtn, P1: 1, P2: 1}
+	key := proto.InputEvent{Type: proto.InKey, P1: 13, P2: 28, P3: 1}
+	t.Run("reconnect", func(t *testing.T) {
+		total := 7 // Failures from an earlier connection in the same process.
+		s, _ := newShutdownSession(false)
+		s.inputOps.rejected = func() int { return total }
+		s.applyInput(button)
+		if s.inputRejected != 0 {
+			t.Errorf("new session inherited %d failures", s.inputRejected)
+		}
+		s.inputOps.button = func(int, bool) { total++ }
+		s.applyInput(button)
+		if s.inputRejected != 1 {
+			t.Errorf("session failures = %d, want 1", s.inputRejected)
+		}
+	})
+	for _, name := range []string{"first-event", "key-up", "virtual-key-up", "text", "disconnect"} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := newShutdownSession(false)
+			total := 0
+			s.inputOps.rejected = func() int { return total }
+			s.inputOps.key = func(_, _ int, down, _ bool) {
+				if !down {
+					total++
+				}
+			}
+			switch name {
+			case "first-event":
+				s.inputOps.button = func(int, bool) { total++ }
+				s.applyInput(button)
+			case "key-up", "virtual-key-up":
+				s.applyInput(key)
+				up := key
+				up.P3 = 0
+				if name == "virtual-key-up" {
+					up.P2 = 0 // Legacy release resolves the held key via trackKey.
+				}
+				s.applyInput(up)
+			case "text":
+				s.inputOps.text = func(string) { total++ }
+				s.typeText("test")
+			case "disconnect":
+				s.applyInput(key)
+				s.stopInput()
+				s.stopInput()
+			}
+			if total != 1 || s.inputRejected != 1 {
+				t.Fatalf("simulated failures = %d, session = %d, want 1 each", total, s.inputRejected)
+			}
+		})
+	}
+}

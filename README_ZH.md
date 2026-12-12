@@ -103,6 +103,10 @@ go test ./...
 2. 在 **设置 → 安全** 中开启局域网接收，将显示的地址和验证码告知协助者。
 3. 协助者在自己的 `OpenGV.exe` → 输入地址和验证码 → **连接**。
 
+**独立窗口远程（Windows 局域网预览）**
+
+两端使用新版桌面客户端，连接后点击 **独立窗口**。被控端选择 **本次允许** 后，主控端可搜索应用标题、独立打开最多三个窗口并置顶。**原桌面仍在共享**，这不是只允许查看一个应用的隐私模式。[使用方法与限制](docs/independent-window-remote.md)
+
 **浏览器协助（分享链接）**
 
 1. 将 `opengv-webinvite.json` 放在 `OpenGV.exe` 旁（参考 [deploy/opengv-webinvite.example.json](deploy/opengv-webinvite.example.json)）。

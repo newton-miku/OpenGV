@@ -29,6 +29,9 @@ const (
 // remembered value also suppresses the poller, so the peer's own paste is not
 // echoed back to it.
 func (l *liveLink) remoteClipboard(text string) {
+	if l.blockClipboard.Load() {
+		return
+	}
 	text = strings.ToValidUTF8(text, "")
 	if text == "" || len(text) > maxClipboardBytes {
 		return
@@ -50,18 +53,28 @@ func (l *liveLink) syncClipboard(ctx context.Context) error {
 	if clipboardRead == nil || l.watchOnly || l.videoOnly {
 		return nil
 	}
+	tick := time.NewTicker(clipboardPollInterval)
+	defer tick.Stop()
+	for l.blockClipboard.Load() {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tick.C:
+		}
+	}
 	if text, err := clipboardRead(); err == nil {
 		l.clipMu.Lock()
 		l.clipText = text
 		l.clipMu.Unlock()
 	}
-	tick := time.NewTicker(clipboardPollInterval)
-	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-tick.C:
+		}
+		if l.blockClipboard.Load() {
+			return nil
 		}
 		text, err := clipboardRead()
 		if err != nil || text == "" || len(text) > maxClipboardBytes {

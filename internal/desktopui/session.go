@@ -67,6 +67,7 @@ type Session struct {
 	ViewOnly                bool // Watching never enables the remote-input surface.
 	ShowMicrophone          bool
 	OnAddDisplay            func()
+	OnAppWindows            func()
 
 	Displays           []string
 	DisplayIndex       int
@@ -243,13 +244,22 @@ func (s *Session) titleBar(c *ui.Context) {
 				ui.Text(c, s.screenLabel()).MinWidth(0).Shrink(1).SingleLine().
 					FontSize(12).TextColor(colSessTitle).Tooltip(s.screenLabel())
 			})
-			s.titleButton(c, "添加显示屏", 28, 28, false, s.OnAddDisplay, func() {
-				color := colSessTitle
-				if s.OnAddDisplay == nil {
-					color = colSessFaint
-				}
-				chromeIcon(c, iconPlus, 16, color)
-			})
+			if s.OnAppWindows != nil && !s.ViewOnly && !s.Ended {
+				s.titleButton(c, "独立窗口", 88, 28, false, s.OnAppWindows, func() {
+					ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
+						chromeIcon(c, appWindowIcon, 16, colSessTitle)
+						ui.Text(c, "独立窗口").SingleLine().FontSize(12).TextColor(colSessTitle)
+					})
+				})
+			} else {
+				s.titleButton(c, "添加显示屏", 28, 28, false, s.OnAddDisplay, func() {
+					color := colSessTitle
+					if s.OnAddDisplay == nil {
+						color = colSessFaint
+					}
+					chromeIcon(c, iconPlus, 16, color)
+				})
+			}
 			signal = s.titleButton(c, "连接信息", 24, 28, s.open, s.toggleSignal, func() {
 				ui.Row(c).AlignItems(ui.End).Gap(2).Children(func() {
 					color := colSessFaint

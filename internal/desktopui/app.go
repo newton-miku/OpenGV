@@ -144,6 +144,7 @@ type App struct {
 	assistExpanded    bool
 	assistEnding      bool
 	OnSetAssistance   func(bool)
+	OnWindowConsent   func(pending bool)
 
 	devicesCollapsed, assistCollapsed   bool
 	accountDevicesCollapsed             bool
@@ -939,7 +940,7 @@ func (a *App) manualConnectionPage(c *ui.Context) {
 	assistCard(c, func() {
 		ui.Column(c).FillWidth().Padding(18).Gap(10).AlignItems(ui.Stretch).Children(func() {
 			ui.Text(c, "连接到远程设备").FontSize(13).Bold().TextColor(colTxt)
-			ui.Text(c, "局域网设备会自动出现在设备列表，也可以直接输入地址连接。").FontSize(10).TextColor(colTxt2)
+			ui.Text(c, "输入对方的局域网地址（含端口），在「访问密码」处填入局域网验证码。连接后可在标题栏申请独立窗口。").FontSize(10).TextColor(colTxt2)
 			settingsDivider(c)
 			a.connectionForm(c.Key("connection-footer"))
 		})

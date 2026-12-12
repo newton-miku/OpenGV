@@ -114,6 +114,10 @@ go test ./...
 2. In **Settings → Security**, enable LAN receive. Share the displayed address and verification code.
 3. On the viewer PC, open `OpenGV.exe` → enter the address and code → **Connect**.
 
+**Independent app windows (Windows LAN preview)**
+
+In an active LAN control session, choose **独立窗口**. After the host approves the additional permission, search by title and open up to three remote windows alongside local apps. **The full desktop stays shared**; this is not a single-app privacy boundary. [Usage and limitations (Chinese)](docs/independent-window-remote.md)
+
 **Browser viewer (share by link)**
 
 1. Click **Copy & Share** in the desktop app.

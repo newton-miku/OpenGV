@@ -13,6 +13,14 @@ import (
 // The worker owns the listener and its shutdown. A window update never opens
 // or closes sockets, and an old listener cannot put its code back into the UI.
 func attachAssistance(ctx context.Context, w *mygo.Window, app *desktopui.App, loopback bool, deviceID func() string) <-chan struct{} {
+	// A minimized or tray-resident receiver must still surface the extra
+	// consent prompt. Do not move keyboard focus to an approval button.
+	app.OnWindowConsent = func(pending bool) {
+		if pending && (!w.IsVisible() || w.IsMinimized()) {
+			w.ShowInactive()
+		}
+		w.FlashFrame(pending && !w.IsFocused())
+	}
 	return bindAssistance(ctx, app, w.Update, func() (*host.Host, error) {
 		return host.StartLANAssistance(loopback, func() (func(), error) { return acquireSessionRole(true) }, deviceID)
 	})
@@ -105,7 +113,7 @@ func bindAssistance(ctx context.Context, app *desktopui.App, post func(func()), 
 				if request != pending {
 					pending, state.Request = request, nil
 					if request != nil {
-						state.Request = &desktopui.AssistanceRequest{Peer: request.Peer(), WatchOnly: request.WatchOnly(), Decide: request.Answer}
+						state.Request = &desktopui.AssistanceRequest{Peer: request.Peer(), WatchOnly: request.WatchOnly(), AppWindows: request.AppWindows(), Decide: request.Answer}
 					}
 				}
 				if peer != active {

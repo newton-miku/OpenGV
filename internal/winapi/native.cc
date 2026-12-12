@@ -6,12 +6,85 @@
 #include <cstring>
 #include <cstdlib>
 #include <string>
+#include <dwmapi.h>
+#include "window_catalog.h"
 
 namespace {
 
 RECT gRect{0, 0, 0, 0};
 HSYNTHETICPOINTERDEVICE gTouch = nullptr;
 bool gTouchTried = false;
+volatile LONG gInputRejected = 0;
+
+struct WindowEnumContext {
+    OgvWindow* out;
+    int max;
+    int count;
+};
+
+BOOL CALLBACK collectShareableWindow(HWND hwnd, LPARAM value) {
+    auto* ctx = reinterpret_cast<WindowEnumContext*>(value);
+    if (!ctx || !ctx->out || ctx->count >= ctx->max) return FALSE;
+    if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || GetAncestor(hwnd, GA_ROOT) != hwnd) return TRUE;
+
+    const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (exStyle & WS_EX_TOOLWINDOW) return TRUE;
+
+    wchar_t className[128]{};
+    const int classLen = GetClassNameW(hwnd, className, (int)(sizeof(className) / sizeof(className[0])));
+    if (classLen <= 0 ||
+        lstrcmpW(className, L"Progman") == 0 ||
+        lstrcmpW(className, L"WorkerW") == 0 ||
+        lstrcmpW(className, L"Shell_TrayWnd") == 0 ||
+        lstrcmpW(className, L"Shell_SecondaryTrayWnd") == 0) return TRUE;
+
+    DWORD cloaked = 0, affinity = 0, pid = 0;
+    const DWORD tid = GetWindowThreadProcessId(hwnd, &pid);
+    // GetWindowText sends WM_GETTEXT synchronously inside our own process.
+    // Never wait for a different GUI thread (it may be joining this worker).
+    if (!tid || !pid || (pid == GetCurrentProcessId() && tid != GetCurrentThreadId()) ||
+        FAILED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) ||
+        cloaked || (GetWindowDisplayAffinity(hwnd, &affinity) && affinity != WDA_NONE)) return TRUE;
+
+    wchar_t title[256]{};
+    const int titleLen = GetWindowTextW(hwnd, title, (int)(sizeof(title) / sizeof(title[0])));
+    if (titleLen <= 0) return TRUE;
+    if (titleLen >= 255 && title[254] >= 0xD800 && title[254] <= 0xDBFF) title[254] = 0;
+
+    RECT bounds{};
+    if (!GetWindowRect(hwnd, &bounds)) return TRUE;
+    const int64_t width = (int64_t)bounds.right - bounds.left;
+    const int64_t height = (int64_t)bounds.bottom - bounds.top;
+    if (width <= 0 || height <= 0 || width > 32768 || height > 32768) return TRUE;
+
+    DWORD check = 0;
+    if (GetWindowThreadProcessId(hwnd, &check) != tid || check != pid) return TRUE;
+
+    OgvWindow& row = ctx->out[ctx->count++];
+    row.hwnd = reinterpret_cast<uintptr_t>(hwnd);
+    row.pid = pid;
+    row.tid = tid;
+    row.left = bounds.left;
+    row.top = bounds.top;
+    row.right = bounds.right;
+    row.bottom = bounds.bottom;
+    row.flags = IsIconic(hwnd) ? 1u : 0u;
+    for (int i = 0; i < 255 && title[i] != 0; ++i) row.title[i] = (uint16_t)title[i];
+    row.title[255] = 0;
+    return ctx->count < ctx->max;
+}
+
+// Count incomplete calls, not characters or individual key transitions. A full
+// return does not establish that the target application handled the input.
+void sendInputs(INPUT* inputs, UINT count) {
+    if (SendInput(count, inputs, sizeof(INPUT)) != count) {
+        InterlockedIncrement(&gInputRejected);
+    }
+}
+
+void sendInput(INPUT& in) {
+    sendInputs(&in, 1);
+}
 
 void toVirtual(int x, int y, int* ox, int* oy) {
     const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -25,6 +98,17 @@ void toVirtual(int x, int y, int* ox, int* oy) {
 }  // namespace
 
 extern "C" {
+
+// Snapshot visible top-level app windows without activating, restoring or
+// capturing them. HWND values are host-local and must never be trusted as a
+// remotely supplied target identifier.
+int ogv_enum_shareable_windows(OgvWindow* out, int max) {
+    if (!out || max <= 0) return 0;
+    std::memset(out, 0, sizeof(OgvWindow) * (size_t)max);
+    WindowEnumContext ctx{out, max, 0};
+    EnumWindows(collectShareableWindow, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.count;
+}
 
 // 发送安全注意序列。SendSAS 只对拥有 SeTcbPrivilege 的进程生效（以系统服务
 // 运行时可用）；普通用户进程调用会失败，调用方必须据此提示用户。
@@ -92,6 +176,11 @@ __declspec(dllexport) void ogv_set_rect(int l, int t, int r, int b) {
     gRect.left = l; gRect.top = t; gRect.right = r; gRect.bottom = b;
 }
 
+// Process-wide count of incomplete SendInput calls (32-bit, wrapping).
+__declspec(dllexport) int ogv_input_rejected(void) {
+    return (int)InterlockedCompareExchange(&gInputRejected, 0, 0);
+}
+
 // 归一化绝对坐标（0..65535）映射到被推流的显示器矩形
 __declspec(dllexport) void ogv_mouse_abs(int nx, int ny) {
     const int w = gRect.right - gRect.left, h = gRect.bottom - gRect.top;
@@ -104,7 +193,7 @@ __declspec(dllexport) void ogv_mouse_abs(int nx, int ny) {
     in.type = INPUT_MOUSE;
     in.mi.dx = ax; in.mi.dy = ay;
     in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    SendInput(1, &in, sizeof(in));
+    sendInput(in);
 }
 
 __declspec(dllexport) void ogv_mouse_rel(int dx, int dy) {
@@ -112,7 +201,7 @@ __declspec(dllexport) void ogv_mouse_rel(int dx, int dy) {
     in.type = INPUT_MOUSE;
     in.mi.dx = dx; in.mi.dy = dy;
     in.mi.dwFlags = MOUSEEVENTF_MOVE;
-    SendInput(1, &in, sizeof(in));
+    sendInput(in);
 }
 
 __declspec(dllexport) void ogv_mouse_btn(int idx, int down) {
@@ -126,7 +215,7 @@ __declspec(dllexport) void ogv_mouse_btn(int idx, int down) {
     case 5: in.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP; in.mi.mouseData = XBUTTON2; break;
     default: return;
     }
-    SendInput(1, &in, sizeof(in));
+    sendInput(in);
 }
 
 __declspec(dllexport) void ogv_mouse_wheel(int delta) {
@@ -134,7 +223,7 @@ __declspec(dllexport) void ogv_mouse_wheel(int delta) {
     in.type = INPUT_MOUSE;
     in.mi.dwFlags = MOUSEEVENTF_WHEEL;
     in.mi.mouseData = (DWORD)delta;
-    SendInput(1, &in, sizeof(in));
+    sendInput(in);
 }
 
 __declspec(dllexport) void ogv_key(int vk, int scan, int down, int ext) {
@@ -143,7 +232,7 @@ __declspec(dllexport) void ogv_key(int vk, int scan, int down, int ext) {
     in.ki.wVk = (WORD)(scan ? 0 : vk);
     in.ki.wScan = (WORD)scan;
     in.ki.dwFlags = (scan ? KEYEVENTF_SCANCODE : 0) | (down ? 0 : KEYEVENTF_KEYUP) | (ext ? KEYEVENTF_EXTENDEDKEY : 0);
-    SendInput(1, &in, sizeof(in));
+    sendInput(in);
 }
 
 // 以 KEYEVENTF_UNICODE 注入文本：每个 UTF-16 码元一对按下/抬起，全部装进同一次
@@ -161,7 +250,7 @@ __declspec(dllexport) void ogv_key_unicode(const uint16_t* units, int n) {
         in[i * 2 + 1].ki.wScan = units[i];
         in[i * 2 + 1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
     }
-    SendInput((UINT)(n * 2), in, sizeof(INPUT));
+    sendInputs(in, static_cast<UINT>(n) * 2u);
     free(in);
 }
 
