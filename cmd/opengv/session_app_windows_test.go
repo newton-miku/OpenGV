@@ -125,3 +125,66 @@ func TestAppWindowDecoderBounds(t *testing.T) {
 		t.Fatal("invalid JPEG accepted")
 	}
 }
+
+func TestAppWindowTextNegotiation(t *testing.T) {
+	a := newAppWorkspace(nil, &desktopui.Session{}, nil)
+	p := &appProxy{WindowStream: proto.WindowStream{ID: 7, Stream: 3}}
+	a.windows[p.ID] = p
+	a.receiveList(proto.AppWindowList{Native: true})
+	if p.view.OnText != nil {
+		t.Fatal("native-only host implicitly accepted text")
+	}
+	a.receiveList(proto.AppWindowList{Native: true, TextInput: true})
+	send := p.view.OnText
+	if send == nil {
+		t.Fatal("text was not enabled")
+	}
+	send("text\n")
+	send("编辑🙂")
+	if len(a.requests) != 1 {
+		t.Fatal("expected one valid commit")
+	}
+	if q := <-a.requests; q.WindowStream != p.WindowStream || q.Op != proto.WindowText || q.Text != "编辑🙂" {
+		t.Fatal("wrong commit destination")
+	}
+	a.receiveList(proto.AppWindowList{Denied: true})
+	send("revoked")
+	if p.view.OnText != nil || len(a.requests) != 0 {
+		t.Fatal("denied catalog retained text access")
+	}
+	a.receiveList(proto.AppWindowList{TextInput: true})
+	a.windows[p.ID] = &appProxy{WindowStream: proto.WindowStream{ID: 7, Stream: 4}}
+	send("stale")
+	if len(a.requests) != 0 {
+		t.Fatal("commit reached a replacement proxy")
+	}
+}
+
+func TestAppWindowWakeCoalescesPolls(t *testing.T) {
+	a := newAppWorkspace(nil, &desktopui.Session{}, nil)
+	p := &appProxy{WindowStream: proto.WindowStream{ID: 7, Stream: 1}, native: true}
+	a.windows[p.ID] = p
+	a.pollAppNow(p) // opening: no reply yet
+	p.timer = time.NewTimer(time.Hour)
+	a.pollAppNow(p) // restore
+	a.pollAppNow(p) // focus
+	if p.timer != nil || len(a.requests) != 1 {
+		t.Fatal("focus and restore did not coalesce")
+	}
+	if q := <-a.requests; q.WindowStream != p.WindowStream || q.Op != proto.WindowPullNative {
+		t.Fatal("wrong stream after wake")
+	}
+	p.timer = time.NewTimer(time.Hour)
+	defer p.cancelPoll()
+	p.view.Surface.Ended = true
+	a.pollAppNow(p)
+	p.view.Surface.Ended = false
+	delete(a.windows, p.ID)
+	a.pollAppNow(p)
+	a.windows[p.ID] = p
+	a.closed = true
+	a.pollAppNow(p)
+	if len(a.requests) != 0 {
+		t.Fatal("stale wake restarted polling")
+	}
+}

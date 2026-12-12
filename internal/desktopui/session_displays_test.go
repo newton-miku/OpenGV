@@ -200,7 +200,7 @@ func TestAppWindowZoomTracksPixels(t *testing.T) {
 	for i, choice := range []string{"等比适应窗口", "等比填满窗口", "拉伸填满窗口", "原始大小"} {
 		w.Move(400, 12)
 		w.Frame()
-		if err := w.Click("窗口缩放"); err != nil {
+		if err := w.Click("窗口设置"); err != nil {
 			t.Fatal(err)
 		}
 		if err := w.ChooseMenuItem(choice); err != nil {

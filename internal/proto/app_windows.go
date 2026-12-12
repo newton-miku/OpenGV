@@ -5,24 +5,27 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
 // AppWindowsV1 is opt-in on both ends of a LAN control session. All three
 // messages use the normal blob prefix. No native handle or PID crosses the wire.
 const (
-	CtrlAppWindowRequest = 60
-	CtrlAppWindowList    = 61
-	CtrlAppWindowFrame   = 62
-	MaxAppWindows        = 3
-	MaxAppWindowEdge     = 1440
-	MaxAppWindowFrame    = 768 << 10
-	MaxAppWindowList     = 512 << 10
-	windowHeaderSize     = 13
-	MaxAppWindowRequest  = windowHeaderSize + 4 + 20
-	maxNativeInfo        = 8 << 10
-	MaxAppWindowJPEG     = MaxAppWindowFrame - windowHeaderSize - 2 - maxNativeInfo
-	AppIconEdge          = 32
+	CtrlAppWindowRequest  = 60
+	CtrlAppWindowList     = 61
+	CtrlAppWindowFrame    = 62
+	MaxAppWindows         = 3
+	MaxAppWindowEdge      = 1440
+	MaxAppWindowFrame     = 768 << 10
+	MaxAppWindowList      = 512 << 10
+	windowHeaderSize      = 13
+	windowInputSize       = windowHeaderSize + 4 + 20
+	MaxAppWindowTextBytes = 1024
+	MaxAppWindowRequest   = windowHeaderSize + MaxAppWindowTextBytes
+	maxNativeInfo         = 8 << 10
+	MaxAppWindowJPEG      = MaxAppWindowFrame - windowHeaderSize - 2 - maxNativeInfo
+	AppIconEdge           = 32
 )
 
 const (
@@ -32,6 +35,7 @@ const (
 	WindowBlur
 	WindowInput
 	WindowPullNative // opt-in via the catalog; optional requested logical size
+	WindowText       // a single local IME commit, only after TextInput is advertised
 )
 
 const (
@@ -55,14 +59,15 @@ type AppWindow struct {
 }
 
 type AppWindowList struct {
-	Native  bool        `json:"native,omitempty"`
-	Denied  bool        `json:"denied,omitempty"`
-	Windows []AppWindow `json:"windows,omitempty"`
+	TextInput bool        `json:"textInput,omitempty"`
+	Native    bool        `json:"native,omitempty"`
+	Denied    bool        `json:"denied,omitempty"`
+	Windows   []AppWindow `json:"windows,omitempty"`
 }
 
 func ParseAppWindowList(b []byte) (AppWindowList, error) {
 	var l AppWindowList
-	if len(b) > MaxAppWindowList || !utf8.Valid(b) || json.Unmarshal(b, &l) != nil || len(l.Windows) > 256 || (l.Denied && (l.Native || len(l.Windows) > 0)) {
+	if len(b) > MaxAppWindowList || !utf8.Valid(b) || json.Unmarshal(b, &l) != nil || len(l.Windows) > 256 || (l.Denied && (l.TextInput || l.Native || len(l.Windows) > 0)) {
 		return AppWindowList{}, errWindow
 	}
 	seen := map[uint64]bool{}
@@ -94,11 +99,27 @@ func windowStream(b []byte) WindowStream {
 	return WindowStream{binary.LittleEndian.Uint64(b), binary.LittleEndian.Uint32(b[8:])}
 }
 
+// ValidAppWindowText accepts one bounded, single-line commit. Do not split a
+// commit across requests: the focused window may change between them. Enter,
+// Tab, Backspace and other controls must take the ordinary key path.
+func ValidAppWindowText(text string) bool {
+	if len(text) == 0 || len(text) > MaxAppWindowTextBytes || !utf8.ValidString(text) {
+		return false
+	}
+	for _, r := range text {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return false
+		}
+	}
+	return true
+}
+
 type AppWindowRequest struct {
 	WindowStream
 	Op            byte
 	X, Y          uint16 // pointer at the time of the event, normalized against the image
 	Event         InputEvent
+	Text          string // WindowText only, never composition or clipboard data
 	Width, Height uint16 // DIPs; both zero unless a user resized this proxy
 }
 
@@ -111,12 +132,14 @@ func (q AppWindowRequest) Marshal() []byte {
 		b = binary.LittleEndian.AppendUint16(b, q.X)
 		b = binary.LittleEndian.AppendUint16(b, q.Y)
 		b = append(b, q.Event.Marshal()...)
+	} else if q.Op == WindowText {
+		b = append(b, q.Text...)
 	}
 	return b
 }
 
 func ParseAppWindowRequest(b []byte) (AppWindowRequest, error) {
-	if len(b) < windowHeaderSize {
+	if len(b) < windowHeaderSize || len(b) > MaxAppWindowRequest {
 		return AppWindowRequest{}, errWindow
 	}
 	q := AppWindowRequest{WindowStream: windowStream(b), Op: b[12]}
@@ -126,7 +149,7 @@ func ParseAppWindowRequest(b []byte) (AppWindowRequest, error) {
 		}
 		return q, nil
 	}
-	if q.Op < WindowPull || q.Op > WindowPullNative || q.ID == 0 || q.Stream == 0 {
+	if q.Op < WindowPull || q.Op > WindowText || q.ID == 0 || q.Stream == 0 {
 		return AppWindowRequest{}, errWindow
 	}
 	if q.Op == WindowPullNative {
@@ -139,7 +162,7 @@ func ParseAppWindowRequest(b []byte) (AppWindowRequest, error) {
 			return AppWindowRequest{}, errWindow
 		}
 	} else if q.Op == WindowInput {
-		if len(b) != MaxAppWindowRequest {
+		if len(b) != windowInputSize {
 			return AppWindowRequest{}, errWindow
 		}
 		q.X = binary.LittleEndian.Uint16(b[13:])
@@ -150,16 +173,49 @@ func ParseAppWindowRequest(b []byte) (AppWindowRequest, error) {
 		default:
 			return AppWindowRequest{}, errWindow
 		}
+	} else if q.Op == WindowText {
+		q.Text = string(b[windowHeaderSize:])
+		if !ValidAppWindowText(q.Text) {
+			return AppWindowRequest{}, errWindow
+		}
 	} else if len(b) != windowHeaderSize {
 		return AppWindowRequest{}, errWindow
 	}
 	return q, nil
 }
 
+// Only standard cursor shapes can be selected, never images or OS handles.
+// Their order matches the Win32 system cursor table in window_capture_windows.cc.
+const (
+	AppCursorArrow byte = iota
+	AppCursorText
+	AppCursorPointer
+	AppCursorMove
+	AppCursorEW
+	AppCursorNS
+	AppCursorNWSE
+	AppCursorNESW
+	AppCursorNotAllowed
+	AppCursorCrosshair
+	AppCursorWait
+	AppCursorProgress
+	AppCursorHelp
+)
+
+// WindowHints are relative to the captured source, not the host desktop.
+// An absent system caret is encoded as an all-zero rectangle.
+type WindowHints struct {
+	Cursor byte `json:"cursor,omitempty"`
+	CaretX int  `json:"cx,omitempty"`
+	CaretY int  `json:"cy,omitempty"`
+	CaretH int  `json:"ch,omitempty"`
+}
+
 // NativeWindowInfo describes the actual capture, not the downscaled JPEG.
 // Only open windows have metadata. Fixed-size RGBA avoids decoding arbitrary
 // icon files from a peer; no executable path, PID or HWND leaves the host.
 type NativeWindowInfo struct {
+	WindowHints
 	Width     int    `json:"w"`
 	Height    int    `json:"h"`
 	DPI       int    `json:"dpi"`
@@ -169,7 +225,9 @@ type NativeWindowInfo struct {
 }
 
 func (n *NativeWindowInfo) valid() bool {
-	return n.Width > 0 && n.Width <= 32768 && n.Height > 0 && n.Height <= 32768 && n.DPI >= 48 && n.DPI <= 960 &&
+	caret := n.CaretX == 0 && n.CaretY == 0 && n.CaretH == 0 ||
+		n.CaretX >= 0 && n.CaretX < n.Width && n.CaretY >= 0 && n.CaretH > 0 && n.CaretH <= n.Height && n.CaretY <= n.Height-n.CaretH
+	return caret && n.Cursor <= AppCursorHelp && n.Width > 0 && n.Width <= 32768 && n.Height > 0 && n.Height <= 32768 && n.DPI >= 48 && n.DPI <= 960 &&
 		len(n.Title) <= 1024 && (len(n.Icon) == 0 || len(n.Icon) == AppIconEdge*AppIconEdge*4)
 }
 

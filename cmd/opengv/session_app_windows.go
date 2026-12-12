@@ -27,14 +27,15 @@ type appWorkspace struct {
 	replies  chan appReply
 	overflow chan struct{}
 	// The viewer window, picker and proxies below are exclusively UI-thread owned.
-	parent, picker                *mygo.Window
-	desktop                       *desktopui.Session
-	input                         *liveInputQueue
-	view                          desktopui.AppWindowPicker
-	windows                       map[uint64]*appProxy
-	placements                    map[proto.WindowStream]appPlacement
-	generation                    uint32
-	closed, native, desktopParked bool
+	parent, picker        *mygo.Window
+	desktop               *desktopui.Session
+	input                 *liveInputQueue
+	view                  desktopui.AppWindowPicker
+	windows               map[uint64]*appProxy
+	placements            map[proto.WindowStream]appPlacement
+	generation            uint32
+	closed, desktopParked bool
+	native, textInput     bool
 }
 
 type appProxy struct {
@@ -224,6 +225,12 @@ func (a *appWorkspace) receiveList(list proto.AppWindowList) {
 	a.view.Loading, a.view.Denied = false, list.Denied
 	a.view.Windows = list.Windows
 	a.native = list.Native
+	if a.textInput != list.TextInput {
+		a.textInput = list.TextInput
+		for _, p := range a.windows {
+			a.configureAppText(p)
+		}
+	}
 	for _, item := range list.Windows {
 		if p := a.windows[item.ID]; p != nil {
 			p.window.SetTitle(a.title(item.Title))
@@ -233,6 +240,21 @@ func (a *appWorkspace) receiveList(list proto.AppWindowList) {
 		}
 	}
 	a.invalidatePicker()
+}
+
+// Only the approved catalog can enable text. In particular, native size
+// support alone does not mean that an older host accepts WindowText.
+func (a *appWorkspace) configureAppText(p *appProxy) {
+	v := &p.view
+	v.Surface.ResetInput()
+	v.OnText = nil
+	if a.textInput {
+		v.OnText = func(text string) {
+			if a.textInput && a.windows[p.ID] == p && proto.ValidAppWindowText(text) {
+				a.send(proto.AppWindowRequest{WindowStream: p.WindowStream, Op: proto.WindowText, Text: text})
+			}
+		}
+	}
 }
 
 func (a *appWorkspace) title(title string) string {
@@ -276,6 +298,7 @@ func (a *appWorkspace) open(item proto.AppWindow) {
 		return true
 	}
 	s.OnInputReset = func() { a.send(proto.AppWindowRequest{WindowStream: p.WindowStream, Op: proto.WindowBlur}) }
+	a.configureAppText(p)
 	v.Picker, v.Desktop = a.showPicker, a.showDesktop
 	v.TogglePin = func() { v.Pinned = !v.Pinned; p.window.SetAlwaysOnTop(v.Pinned) }
 	anchor := a.parent.Bounds()
@@ -299,10 +322,12 @@ func (a *appWorkspace) open(item proto.AppWindow) {
 	winapi.SetProxyTaskbarGroup(p.window.NativeHandle(), p.Stream)
 	p.window.OnClose(func(*mygo.CloseEvent) { winapi.SetProxyTaskbarGroup(p.window.NativeHandle(), 0) })
 	p.window.OnBlur(s.ResetInput)
+	p.window.OnMinimize(s.ResetInput)
+	wake := func() { a.pollAppNow(p) }
+	p.window.OnRestore(wake)
+	p.window.OnFocus(wake)
 	p.window.OnClosed(func() {
-		if p.timer != nil {
-			p.timer.Stop()
-		}
+		p.cancelPoll()
 		s.ResetInput()
 		delete(a.windows, p.ID)
 		p.bitmap, s.Frame = nil, nil
@@ -326,6 +351,13 @@ func (a *appWorkspace) present(f proto.AppWindowFrame, pic *image.RGBA) {
 		return
 	}
 	s := &p.view.Surface
+	if s.Ended {
+		return
+	}
+	p.cancelPoll()
+	if f.InputBlocked && !p.view.InputBlocked {
+		s.ResetInput()
+	}
 	p.view.InputBlocked = f.InputBlocked
 	if f.Status == proto.WindowImage || f.Status == proto.WindowIdle {
 		a.updateNative(p, f.Native)
@@ -414,13 +446,35 @@ func (a *appWorkspace) present(f proto.AppWindowFrame, pic *image.RGBA) {
 	if p.window.IsMinimized() {
 		delay = time.Second
 	}
-	p.timer = time.AfterFunc(delay, func() {
+	var next *time.Timer
+	next = time.AfterFunc(delay, func() {
 		p.window.Update(func() {
-			if !a.closed && a.windows[p.ID] == p {
-				a.pull(p)
+			// A callback already posted when the user restored this window
+			// must not consume the timer belonging to a newer frame.
+			if p.timer == next {
+				a.pollAppNow(p)
 			}
 		})
 	})
+	p.timer = next
+}
+
+func (p *appProxy) cancelPoll() {
+	if p.timer != nil {
+		p.timer.Stop()
+		p.timer = nil
+	}
+}
+
+// The presence of a timer means we have presented the last reply and no
+// request is in flight. Focus and restore often arrive together: only the
+// first one may take that slot, skipping the background/minimized delay.
+func (a *appWorkspace) pollAppNow(p *appProxy) {
+	if p.timer == nil || a.closed || a.windows[p.ID] != p || p.view.Surface.Ended {
+		return
+	}
+	p.cancelPoll()
+	a.pull(p)
 }
 
 func (a *appWorkspace) close() {

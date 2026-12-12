@@ -43,6 +43,7 @@ type appCapture struct {
 	detailsAt, resizedAt   time.Time
 	nativeSize             image.Point
 	details                winapi.WindowDetails
+	hints                  proto.WindowHints
 }
 
 func newAppWindowHub() *appWindowHub {
@@ -86,7 +87,7 @@ func (s *session) approveAppWindows() bool {
 }
 
 func (a *appWindowHub) refresh(rows []winapi.ShareableWindow) proto.AppWindowList {
-	list := proto.AppWindowList{Native: true}
+	list := proto.AppWindowList{Native: true, TextInput: true}
 	next := make(map[uint64]winapi.ShareableWindow)
 	for _, w := range rows {
 		w.Title = strings.TrimSpace(w.Title)
@@ -167,7 +168,7 @@ func (s *session) serveAppWindows() {
 				s.retireApp(c)
 			case proto.WindowBlur:
 				s.releaseApp(c.WindowStream)
-			case proto.WindowInput:
+			case proto.WindowInput, proto.WindowText:
 				s.appInput(c, q, c.target.PrepareInput)
 			}
 		}
@@ -204,21 +205,46 @@ func (s *session) pullAppRequest(q proto.AppWindowRequest, now time.Time) proto.
 	if c == nil || c.WindowStream != q.WindowStream || c.size.X <= 0 || (f.Status != proto.WindowImage && f.Status != proto.WindowIdle) {
 		return f
 	}
-	if c.size == c.nativeSize && now.Sub(c.detailsAt) < time.Second {
-		return f
+	f.Native = c.nativeInfo(now, s.windowHints(c))
+	return f
+}
+
+// Sample the system caret and pointer only for the live, clicked foreground
+// app. Other captures and background previews never see desktop cursor data.
+func (s *session) windowHints(c *appCapture) (h proto.WindowHints) {
+	s.inputMu.Lock()
+	defer s.inputMu.Unlock()
+	if s.canInjectLocked() && !s.mouseRelative && s.inputOwner == c.WindowStream && s.apps.allowed && !c.blocked {
+		h.Cursor, h.CaretX, h.CaretY, h.CaretH = c.target.InputHints(c.size)
 	}
-	d, ok := c.target.Details(c.detailsAt.IsZero())
-	if !ok {
-		return f
+	return h
+}
+
+// Cursor-only changes can accompany idle replies without requesting icons,
+// reading the title on every frame or constructing a new JPEG.
+func (c *appCapture) nativeInfo(now time.Time, hints proto.WindowHints) *proto.NativeWindowInfo {
+	d := c.details
+	if c.size != c.nativeSize || now.Sub(c.detailsAt) >= time.Second {
+		var ok bool
+		d, ok = c.target.Details(c.detailsAt.IsZero())
+		if !ok {
+			return nil
+		}
+		c.detailsAt = now
 	}
-	c.detailsAt = now
-	if c.nativeSize != c.size || d.DPI != c.details.DPI || d.Title != c.details.Title || d.Resizable != c.details.Resizable {
-		f.Native = &proto.NativeWindowInfo{Width: c.size.X, Height: c.size.Y, DPI: d.DPI, Resizable: d.Resizable, Title: d.Title, Icon: d.Icon}
+	changed := c.nativeSize != c.size || d.DPI != c.details.DPI || d.Title != c.details.Title || d.Resizable != c.details.Resizable
+	if !changed && c.hints == hints {
+		return nil
+	}
+	n := &proto.NativeWindowInfo{Width: c.size.X, Height: c.size.Y, DPI: d.DPI, Resizable: d.Resizable, WindowHints: hints}
+	if changed {
+		n.Title, n.Icon = d.Title, d.Icon
 		c.nativeSize = c.size
 		d.Icon = nil
 		c.details = d
 	}
-	return f
+	c.hints = hints
+	return n
 }
 
 // One outstanding pull per proxy. Idle applications cost no JPEG traffic, and
@@ -357,27 +383,48 @@ func (s *session) changeInputOwner(key proto.WindowStream) {
 func (s *session) appInput(c *appCapture, q proto.AppWindowRequest, prepare func(image.Point, int32, int32, bool, bool) bool) {
 	s.inputMu.Lock()
 	defer s.inputMu.Unlock()
-	e := q.Event
-	if !s.canInjectLocked() || c.size.X == 0 || s.mouseRelative || !validDesktopInput(e) || c.WindowStream != q.WindowStream {
+	if !s.canInjectLocked() || c.size.X <= 0 || c.size.Y <= 0 || s.mouseRelative || c.WindowStream != q.WindowStream {
 		return
 	}
-	click := e.Type == proto.InMouseBtn && e.P2 == 1
+	e := q.Event
+	text := q.Op == proto.WindowText
+	if text {
+		if s.apps == nil || !s.apps.allowed || s.apps.open[q.ID] != c || !proto.ValidAppWindowText(q.Text) {
+			return
+		}
+	} else if q.Op != proto.WindowInput || !validDesktopInput(e) {
+		return
+	}
+	// Only a deliberate left press can acquire ownership. A queued commit or
+	// shortcut must not bring a window to the front or move the pointer.
+	click := !text && e.Type == proto.InMouseBtn && e.P1 == 1 && e.P2 == 1
 	if !click && s.inputOwner != c.WindowStream {
 		return
 	}
-	if !prepare(c.size, int32(q.X), int32(q.Y), click, e.Type == proto.InKey) {
+	if !prepare(c.size, int32(q.X), int32(q.Y), click, text || e.Type == proto.InKey) {
 		if s.inputOwner == c.WindowStream {
 			s.changeInputOwner(proto.WindowStream{})
 		}
 		c.blocked = true
 		return
 	}
+	if s.inputOwner != c.WindowStream {
+		c.hints = proto.WindowHints{} // resend even if a previous owner had the same caret
+	}
 	s.changeInputOwner(c.WindowStream)
 	c.blocked = false
-	if e.Type == proto.InMouseAbs {
-		return // already positioned, not desktop-relative
+	rejected := s.inputRejected
+	if text {
+		s.injectTextLocked(q.Text)
+	} else if e.Type != proto.InMouseAbs { // already positioned by PrepareInput
+		before := s.inputAPI().rejectedCount()
+		s.inject(e)
+		s.recordInputRejections(before)
 	}
-	before := s.inputAPI().rejectedCount()
-	s.inject(e)
-	s.recordInputRejections(before)
+	// A failed press cannot authorize subsequent text. Never retry a partial
+	// Unicode write: a prefix may already have reached the application.
+	if s.inputRejected != rejected {
+		s.changeInputOwner(proto.WindowStream{})
+		c.blocked = true
+	}
 }

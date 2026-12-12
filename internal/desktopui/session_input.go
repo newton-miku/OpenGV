@@ -29,6 +29,7 @@ func (s *Session) ResetInput() {
 		return
 	}
 	s.inputArmed = false
+	s.appKeys = appWindowKeys{}
 	if s.OnInputReset != nil {
 		s.OnInputReset()
 	}
@@ -93,7 +94,7 @@ func (s *Session) takeShortcutTail(ev ui.InputEvent) bool {
 	return true
 }
 
-func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element) ui.Element {
+func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element, app *AppWindowView) ui.Element {
 	if !s.inputAvailable() || s.open || s.menuOpen || s.displayMenu || s.qualityOpen || s.powerOpen || s.keymapOpen {
 		s.ResetInput()
 		return canvas
@@ -124,10 +125,20 @@ func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element) ui.Element {
 			}
 			if ev.Pointer == ui.PointerMouse && ev.Button == 0 {
 				s.inputArmed = true
+				if app != nil {
+					s.appKeys.x, s.appKeys.y = ev.X, ev.Y
+					s.appKeys.rejected = false
+				}
 			}
 		}
 		if !s.inputArmed {
 			return false
+		}
+		if app != nil {
+			switch ev.Kind {
+			case ui.InputKeyDown, ui.InputKeyUp, ui.InputText, ui.InputCompose, ui.InputCommand:
+				return app.keyboardInput(ev)
+			}
 		}
 		s.echoKey(ev)
 		if !s.MouseModeRelative {
@@ -174,9 +185,15 @@ func sessionInputPosition(w, h float32, iw, ih int, cover bool, x, y float32) (i
 // the coordinate the peer receives is the pixel under the cursor in every
 // mode, including the stretched and the 1:1 views.
 func (s *Session) inputPosition(w, h, x, y float32) (int32, int32, bool) {
+	sx, sy := s.videoScales(w, h)
+	return sessionInputPlaced(w, h, s.FrameWidth, s.FrameHeight, sx, sy, x, y)
+}
+
+// Share the exact projection between remote pointer input and local IME placement.
+func (s *Session) videoScales(w, h float32) (float32, float32) {
 	iw, ih := s.FrameWidth, s.FrameHeight
 	if !(w > 0 && h > 0) || iw <= 0 || ih <= 0 {
-		return 0, 0, false
+		return 0, 0
 	}
 	fit := min(w/float32(iw), h/float32(ih))
 	scaleX, scaleY := fit, fit
@@ -189,7 +206,7 @@ func (s *Session) inputPosition(w, h, x, y float32) (int32, int32, bool) {
 	case sessionScaleOriginal:
 		scaleX, scaleY = 1, 1
 	}
-	return sessionInputPlaced(w, h, iw, ih, scaleX, scaleY, x, y)
+	return scaleX, scaleY
 }
 
 // sessionInputPlaced is the shared projection: the image is drawn centred at

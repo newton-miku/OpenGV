@@ -11,10 +11,14 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 
 	"opengv/internal/proto"
 )
@@ -29,13 +33,14 @@ func TestMyGoAppWindowLoopback(t *testing.T) {
 	if err := jpeg.Encode(&b, image.NewRGBA(image.Rect(0, 0, 720, 420)), nil); err != nil {
 		t.Fatal(err)
 	}
-	runMyGoPlayback(t, true, false, false, true, &appLoopback{jpeg: b.Bytes(), closed: make(chan struct{})})
+	runMyGoPlayback(t, true, false, false, true, &appLoopback{jpeg: b.Bytes(), closed: make(chan struct{}), inputs: make(chan proto.AppWindowRequest, 16)})
 }
 
 type appLoopback struct {
 	jpeg   []byte
 	opened proto.WindowStream
 	closed chan struct{}
+	inputs chan proto.AppWindowRequest
 }
 
 func (a *appLoopback) respond(c net.Conn) error {
@@ -48,7 +53,7 @@ func (a *appLoopback) respond(c net.Conn) error {
 		return err
 	}
 	if q.Op == proto.WindowList {
-		list := proto.AppWindowList{Native: true, Windows: []proto.AppWindow{{ID: 27, Title: "OpenGV fixture", Width: 720, Height: 420}}}
+		list := proto.AppWindowList{Native: true, TextInput: true, Windows: []proto.AppWindow{{ID: 27, Title: "OpenGV fixture", Width: 720, Height: 420}}}
 		data, _ := json.Marshal(list)
 		return proto.WriteMsg(c, proto.CtrlAppWindowList, proto.Blob(data))
 	}
@@ -64,6 +69,16 @@ func (a *appLoopback) respond(c net.Conn) error {
 			f.Native = &proto.NativeWindowInfo{Width: 720, Height: 420, DPI: 144, Title: "OpenGV rendered fixture", Resizable: true}
 		}
 		return proto.WriteMsg(c, proto.CtrlAppWindowFrame, proto.Blob(f.Marshal()))
+	case proto.WindowInput, proto.WindowText, proto.WindowBlur:
+		if q.Op == proto.WindowInput && q.Event.Type == proto.InMouseAbs {
+			return nil
+		}
+		select {
+		case a.inputs <- q:
+			return nil
+		default:
+			return errors.New("unexpected extra proxy inputs")
+		}
 	case proto.WindowClose:
 		if a.opened.ID == 0 {
 			return errors.New("closed before first pull")
@@ -133,6 +148,7 @@ Find-ChildControl '远程画面' 'OpenGV rendered fixture'
 	if err != nil || proxy == desktop || sessionWindowPID(proxy) != pid {
 		t.Fatalf("invalid proxy: %s", out)
 	}
+	a.checkText(t, pid, proxy)
 	if err := closeSessionWindow(proxy); err != nil {
 		t.Fatal(err)
 	}
@@ -141,6 +157,14 @@ Find-ChildControl '远程画面' 'OpenGV rendered fixture'
 	case <-time.After(3 * time.Second):
 		t.Fatal("closed proxy did not retire its stream")
 	}
+	select {
+	case q := <-a.inputs:
+		if q.Op != proto.WindowBlur || len(a.inputs) != 0 {
+			t.Fatal("duplicate input or missing blur before close")
+		}
+	default:
+		t.Fatal("closed an armed proxy without releasing input")
+	}
 	if sessionWindowPID(desktop) != pid {
 		t.Fatal("closing proxy destroyed the desktop")
 	}
@@ -148,4 +172,68 @@ Find-ChildControl '远程画面' 'OpenGV rendered fixture'
 		t.Fatal(err)
 	}
 	t.Log("app list, native proxy first frame, updated caption, independent close and desktop teardown")
+}
+
+// Exercise the actual Windows event handler and transport, not a desktop
+// input injector. Send only to this fixture's verified child control. The
+// other end is a loopback recorder: it cannot type into any host application.
+func (a *appLoopback) checkText(t *testing.T, pid int, proxy uintptr) {
+	t.Helper()
+	u := windows.NewLazySystemDLL("user32.dll")
+	class, _ := windows.UTF16PtrFromString("MyGoSurface")
+	surface, _, _ := u.NewProc("FindWindowExW").Call(proxy, 0, uintptr(unsafe.Pointer(class)), 0)
+	runtime.KeepAlive(class)
+	var r windows.Rect
+	if surface == 0 || sessionWindowPID(surface) != pid {
+		t.Fatal("missing viewer surface")
+	}
+	if ok, _, _ := u.NewProc("GetClientRect").Call(surface, uintptr(unsafe.Pointer(&r))); ok == 0 || r.Right < 100 || r.Bottom < 100 {
+		t.Fatal("bad surface dimensions")
+	}
+	send := u.NewProc("SendMessageTimeoutW")
+	msg := func(code, wp, lp uintptr) {
+		t.Helper()
+		if sessionWindowPID(proxy) != pid || sessionWindowPID(surface) != pid {
+			t.Fatal("fixture closed")
+		}
+		if ok, _, err := send.Call(surface, code, wp, lp, 2, 1500, 0); ok == 0 {
+			t.Fatalf("surface message %x: %v", code, err)
+		}
+	}
+	center := uintptr(r.Right/2) | uintptr(r.Bottom/2)<<16
+	msg(0x102, 'x', 1) // before click: ignored
+	msg(0x201, 1, center)
+	msg(0x202, 0, center)
+	msg(0x100, 'A', 0x001e0001)
+	msg(0x102, 'a', 0x001e0001)
+	msg(0x101, 'A', 0xc01e0001)
+	msg(0x102, '中', 1)
+	msg(0x102, 0xd83d, 1)
+	msg(0x102, 0xde42, 1)
+	msg(0x100, 13, 0x001c0001)
+	msg(0x102, 13, 0x001c0001)
+	msg(0x101, 13, 0xc01c0001)
+	for i := range 7 {
+		var q proto.AppWindowRequest
+		select {
+		case q = <-a.inputs:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("missing input %d", i)
+		}
+		switch i {
+		case 0, 1:
+			if q.Op != proto.WindowInput || q.Event.Type != proto.InMouseBtn || q.Event.P1 != 1 || q.Event.P2 != int32(1-i) {
+				t.Fatal("wrong arming sequence", i)
+			}
+		case 2, 3, 4:
+			if q.Op != proto.WindowText || q.Text != []string{"a", "中", "🙂"}[i-2] {
+				t.Fatal("missing or duplicated commit", i, q.Op)
+			}
+		case 5, 6:
+			if q.Op != proto.WindowInput || q.Event.Type != proto.InKey || q.Event.P1 != 13 || q.Event.P3 != int32(6-i) {
+				t.Fatal("wrong Enter key pair", i)
+			}
+		}
+	}
+	t.Log("proxy click, Latin key + WM_CHAR, Chinese, UTF-16 surrogate pair and physical Enter received once in order")
 }

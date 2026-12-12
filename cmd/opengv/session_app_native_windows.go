@@ -94,6 +94,7 @@ func (a *appWorkspace) updateNative(p *appProxy, n *proto.NativeWindowInfo) {
 	if !p.native || n == nil {
 		return
 	}
+	p.view.UpdateInputHints(n)
 	if title := livePeerText(n.Title, 200); title != "" {
 		p.window.SetTitle(a.title(title))
 		if row := a.preview(p.WindowStream); row != nil {

@@ -79,19 +79,19 @@ func runAppProxyFixture() error {
 				result = errors.New("previews do not share the current frames")
 				return
 			}
-			left.timer.Stop()
+			left.cancelPoll()
 			a.present(proto.AppWindowFrame{WindowStream: left.WindowStream, Status: proto.WindowResizing}, nil)
 			if !left.view.Surface.DisplayBusy || left.view.Surface.Frame == nil || a.view.Opened[0].Frame == nil {
 				result = errors.New("resize lost last pixels or allowed stale input")
 				return
 			}
-			left.timer.Stop()
+			left.cancelPoll()
 			a.present(proto.AppWindowFrame{WindowStream: left.WindowStream, Status: proto.WindowMinimized}, nil)
 			if a.view.Opened[0].Frame != nil || a.view.Opened[1].Frame == nil {
 				result = errors.New("minimized proxy retained its last frame or cleared another preview")
 				return
 			}
-			left.timer.Stop()
+			left.cancelPoll()
 			a.present(proto.AppWindowFrame{WindowStream: left.WindowStream, Status: proto.WindowImage}, image.NewRGBA(image.Rect(0, 0, 420, 240)))
 			before := left.window.Bounds()
 			right.window.Minimize()
@@ -108,9 +108,21 @@ func runAppProxyFixture() error {
 				result = fmt.Errorf("placement not restored: %v -> %v; minimized=%v", before, after, right.window.IsMinimized())
 				return
 			}
+			// Present while minimized to start the one-second timer. The real
+			// restore/focus callbacks must request a frame on this UI turn.
+			a.present(proto.AppWindowFrame{WindowStream: right.WindowStream, Status: proto.WindowIdle}, nil)
+			for len(a.requests) > 0 {
+				<-a.requests
+			}
 			a.view.Activate(right.WindowStream)
-			if right.window.IsMinimized() {
-				result = errors.New("preview did not restore window")
+			pulls := 0
+			for len(a.requests) > 0 {
+				if q := <-a.requests; q.WindowStream == right.WindowStream && q.Op == proto.WindowPullNative {
+					pulls++
+				}
+			}
+			if right.window.IsMinimized() || right.timer != nil || pulls != 1 {
+				result = fmt.Errorf("expected one immediate pull on restore, got %d", pulls)
 				return
 			}
 			a.view.Close(proto.WindowStream{ID: left.ID, Stream: left.Stream + 1})
@@ -210,7 +222,7 @@ func TestAppWindowTileGeometry(t *testing.T) {
 // Exercise the same subclass, icon and content-sizing API as a live proxy,
 // but direct the messages only to this test's own synthetic window.
 func checkNativeProxy(a *appWorkspace, p *appProxy) error {
-	p.timer.Stop()
+	p.cancelPoll()
 	n := &proto.NativeWindowInfo{Width: 720, Height: 360, DPI: 144, Title: "示例.txt\n- 记事本", Resizable: true, Icon: make([]byte, proto.AppIconEdge*proto.AppIconEdge*4)}
 	a.updateNative(p, n)
 	w, h := p.window.ContentSize()

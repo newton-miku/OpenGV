@@ -118,6 +118,8 @@ go test ./...
 
 After the host accepts desktop assistance, choose **独立窗口** and request the additional permission. Open up to three remote apps as separate Windows tasks. Hover at the top center to move the local window or return to the desktop. Dragging a border asks a resizable app to reflow on the host; disable this in the floating settings menu for local scaling only.
 
+Click a field in the remote app to use your local input method. Only committed text is sent. Uncheck **使用本机输入法** in the floating settings menu to use physical keys instead. Older hosts stay in physical key mode. Click again after switching apps or restoring a window.
+
 Use the desktop tabs or the full-screen toolbar to switch monitors. **The full desktop remains shared**; app windows are not a privacy boundary. [Controls, usage and limitations (Chinese)](docs/independent-window-remote.md)
 
 **Browser viewer (share by link)**

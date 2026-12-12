@@ -98,6 +98,12 @@ func (s *session) typeText(text string) {
 	if !s.canInjectLocked() {
 		return
 	}
+	s.injectTextLocked(text)
+}
+
+// The caller holds inputMu and has admitted the specific input source. A
+// window commit must never fall back to the unrestricted desktop text route.
+func (s *session) injectTextLocked(text string) {
 	s.videoInput.Store(true)
 	input := s.inputAPI()
 	before := input.rejectedCount()

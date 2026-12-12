@@ -9,12 +9,14 @@ type AppWindowView struct {
 	Pinned, InputBlocked       bool
 	CanResize, LocalScaleOnly  bool
 	Desktop, TogglePin, Picker func()
-	barVisible                 bool
+	// OnText is set only for an approved peer advertising per-window commits.
+	OnText                   func(string)
+	physicalKeys, barVisible bool
 }
 
 func (v *AppWindowView) View(c *ui.Context) {
 	s := &v.Surface
-	width, _ := c.Size()
+	width, height := c.Size()
 	root := ui.Box(c).Fill().Background(colSessCanvas)
 	x, y, over := root.PointerPosition()
 	root.Children(func() {
@@ -28,15 +30,33 @@ func (v *AppWindowView) View(c *ui.Context) {
 		}
 		near := over && x >= width/2-hot && x <= width/2+hot && y >= 0 && (y <= 18 || v.barVisible && y < 52)
 		v.barVisible = s.Frame == nil || s.menuOpen || near && !canvas.Pressed()
-		s.inputCanvas(c, canvas).Children(func() {
+		canvas = s.inputCanvas(c, canvas, v)
+		var box, caret ui.Rect
+		if s.inputArmed {
+			if _, _, inside := s.inputPosition(width, height, x, y); over && inside && !v.InputBlocked {
+				canvas.Cursor(s.appKeys.shape)
+			}
+			if v.localIME() {
+				box, caret = s.compositionBounds(c)
+				canvas.InputMethod(true).TextCaret(caret)
+			}
+		}
+		canvas.Children(func() {
 			if s.Frame == nil {
 				ui.Text(c, s.Status).FontSize(13).TextColor(colSessInk).PassThrough()
 				return
 			}
 			ui.Image(c, s.Frame).Fill().Fit(s.videoFit()).PassThrough()
-			if v.InputBlocked {
+			if s.appKeys.preedit != "" && v.localIME() {
+				s.appKeys.drawComposition(c, box, caret)
+			}
+			if v.InputBlocked || s.appKeys.rejected {
 				ui.Box(c).Absolute().Bottom(12).Center().Padding(7, 12).Radius(6).Background(colStatLayer).PassThrough().Children(func() {
-					ui.Text(c, "请在远端将应用置前，再单击画面").FontSize(12).TextColor(colWhite).PassThrough()
+					hint := "输入受阻，请将远端应用置前再单击"
+					if !v.InputBlocked {
+						hint = "文字未发送，请分段输入单行文字"
+					}
+					ui.Text(c, hint).FontSize(12).TextColor(colWhite).PassThrough()
 				})
 			}
 		})
@@ -86,8 +106,17 @@ func (v *AppWindowView) capsule(c *ui.Context, width, barWidth float32) {
 			pin = "取消置顶"
 		}
 		button(pin, sessPinIcon, v.TogglePin, v.Pinned, false)
-		zoom := button("窗口缩放", iconSettings, nil, s.menuOpen, false)
-		zoom.PopoverMenuButton(func(m *ui.Menu) {
+		settings := button("窗口设置", iconSettings, nil, s.menuOpen, false)
+		if v.localIME() {
+			settings.Tooltip("窗口设置 · 本机输入法")
+		} else {
+			settings.Tooltip("窗口设置 · 物理键盘")
+		}
+		settings.PopoverMenuButton(func(m *ui.Menu) {
+			if v.OnText != nil && m.Item("使用本机输入法").Checked(v.localIME()).Chosen() {
+				s.ResetInput()
+				v.physicalKeys = !v.physicalKeys
+			}
 			if m.Item("拖边同步远端尺寸").Checked(v.CanResize && !v.LocalScaleOnly).Disabled(!v.CanResize).Chosen() && v.CanResize {
 				v.LocalScaleOnly = !v.LocalScaleOnly
 			}

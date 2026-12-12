@@ -180,7 +180,7 @@ func TestAppWindowSeamlessSurface(t *testing.T) {
 	if clicks != 1 || !slices.Equal(actions, []string{"apps", "desktop", "pin", "min", "max", "close"}) {
 		t.Fatalf("local control leaked through: %v, %d", actions, clicks)
 	}
-	if err := w.Click("窗口缩放"); err != nil {
+	if err := w.Click("窗口设置"); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.ChooseMenuItem("拖边同步远端尺寸"); err != nil || !v.LocalScaleOnly {

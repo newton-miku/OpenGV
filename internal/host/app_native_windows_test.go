@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"testing"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -114,5 +115,87 @@ func TestAppWindowNativeResizeAndIcon(t *testing.T) {
 	u.NewProc("ShowWindow").Call(hwnd, 0)
 	if _, ok := target.Details(true); ok || target.ResizeVisible(after, 400, 240) {
 		t.Fatal("hidden window reachable")
+	}
+}
+
+// Only this opt-in fixture creates a focused edit control. Neither the global
+// cursor nor SendInput is used: the final sink posts UTF-16 directly to this
+// process's temporary child. The host's target/focus checks are the real ones.
+func TestAppWindowNativeCaretAndText(t *testing.T) {
+	if os.Getenv("OGV_TEST_APP_WINDOW_FOCUS") != "1" {
+		t.Skip("requires a foreground test window")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	u := windows.NewLazySystemDLL("user32.dll")
+	dpi := u.NewProc("SetThreadDpiAwarenessContext")
+	old, _, _ := dpi.Call(^uintptr(3))
+	defer dpi.Call(old)
+	create := func(class string, parent, style, x, y, w, h uintptr) uintptr {
+		name, _ := windows.UTF16PtrFromString(class)
+		hwnd, _, err := u.NewProc("CreateWindowExW").Call(0, uintptr(unsafe.Pointer(name)), 0, style, x, y, w, h, parent, 0, 0, 0)
+		runtime.KeepAlive(name)
+		if hwnd == 0 {
+			t.Fatal(err)
+		}
+		return hwnd
+	}
+	wnd := create("STATIC", 0, 0x10cf0000, 100, 90, 480, 210)
+	defer u.NewProc("DestroyWindow").Call(wnd)
+	edit := create("EDIT", wnd, 0x50000004, 24, 31, 420, 144)
+	u.NewProc("ShowWindow").Call(wnd, 5)
+	u.NewProc("UpdateWindow").Call(wnd)
+	fg, _, _ := u.NewProc("SetForegroundWindow").Call(wnd)
+	u.NewProc("SetFocus").Call(edit)
+	if foreground, _, _ := u.NewProc("GetForegroundWindow").Call(); foreground != wnd {
+		visible, _, _ := u.NewProc("IsWindowVisible").Call(wnd)
+		enabled, _, _ := u.NewProc("IsWindowEnabled").Call(wnd)
+		focused, _, _ := u.NewProc("GetFocus").Call()
+		t.Fatalf("Windows did not foreground the test application; no input attempted (visible=%d enabled=%d accepted=%d focus=%t)", visible, enabled, fg, focused == edit)
+	}
+	target := winapi.ShareableWindow{WindowID: wnd, ProcessID: windows.GetCurrentProcessId(), ThreadID: windows.GetCurrentThreadId()}
+	key := proto.WindowStream{ID: 1, Stream: 4}
+	c := &appCapture{WindowStream: key, target: target, size: image.Pt(480, 210)}
+	s, _ := newShutdownSession(false)
+	s.apps = newAppWindowHub()
+	s.apps.allowed = true
+	s.apps.open[c.ID] = c
+	if s.windowHints(c) != (proto.WindowHints{}) {
+		t.Fatal("unowned caret exposed")
+	}
+	s.inputOwner = key
+	before := s.windowHints(c)
+	if before.CaretX < 24 || before.CaretY < 31 || before.CaretH == 0 {
+		t.Fatalf("missing editor caret: %+v", before)
+	}
+	send := u.NewProc("SendMessageW")
+	commits := 0
+	s.inputOps.text = func(text string) {
+		commits++
+		for _, unit := range utf16.Encode([]rune(text)) {
+			send.Call(edit, 0x102, uintptr(unit), 1)
+		}
+	}
+	q := proto.AppWindowRequest{WindowStream: key, Op: proto.WindowText, Text: "OpenGV 中文🙂"}
+	s.appInput(c, q, target.PrepareInput)
+	var buf [80]uint16
+	u.NewProc("GetWindowTextW").Call(edit, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	after := s.windowHints(c)
+	if commits != 1 || windows.UTF16ToString(buf[:]) != q.Text || after.CaretX <= before.CaretX {
+		t.Fatalf("expected one commit and caret advance: %d, %+v -> %+v", commits, before, after)
+	}
+	t.Logf("own EDIT: caret (%d,%d) -> (%d,%d), height %d", before.CaretX, before.CaretY, after.CaretX, after.CaretY, after.CaretH)
+	c.size.X++
+	s.appInput(c, q, target.PrepareInput)
+	if !c.blocked || commits != 1 || s.inputOwner == key || s.windowHints(c) != (proto.WindowHints{}) {
+		t.Fatal("stale dimensions allowed text")
+	}
+	c.size.X--
+	c.blocked = false
+	s.inputOwner = key
+	u.NewProc("ShowWindow").Call(wnd, 0)
+	s.appInput(c, q, target.PrepareInput)
+	if commits != 1 || !c.blocked {
+		t.Fatal("hidden window accepted text")
 	}
 }

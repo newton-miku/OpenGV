@@ -156,6 +156,7 @@ type Session struct {
 	relX, relY                    float32
 	inputSurface                  ui.Handle
 	inputArmed                    bool
+	appKeys                       appWindowKeys
 	localShortcutKeys             map[shortcutKeyID]bool
 	qualityOpen                   bool
 	// powerOpen gates the confirm dialog; powerAction is the pending request so
@@ -347,7 +348,7 @@ func (s *Session) stage(c *ui.Context) {
 	if s.OnSurfaceClick != nil && !s.ViewOnly {
 		canvas = canvas.OnClick(s.OnSurfaceClick)
 	}
-	canvas = s.inputCanvas(c, canvas)
+	canvas = s.inputCanvas(c, canvas, nil)
 	canvas.Children(func() {
 		if s.Frame != nil {
 			ui.Image(c, s.Frame).Fill().Fit(s.videoFit()).PassThrough()

@@ -32,10 +32,51 @@ int target(HWND h, DWORD pid, DWORD tid) {
         (GetWindowDisplayAffinity(h, &affinity) && affinity != WDA_NONE)) return 0;
     return IsIconic(h) ? 2 : 1;
 }
+
+bool frameRect(HWND hwnd, int w, int h, RECT& r) {
+    // WGC may use DWM's visible frame or the full outer rectangle. Never
+    // project a click or a caret against a stale size during a resize.
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof(r))) &&
+        r.right-r.left == w && r.bottom-r.top == h) return true;
+    return GetWindowRect(hwnd, &r) && r.right-r.left == w && r.bottom-r.top == h;
+}
 }
 
 extern "C" int ogv_window_state(uintptr_t h, uint32_t pid, uint32_t tid) {
     return target((HWND)h, pid, tid);
+}
+
+// Only expose geometry of a standard caret in this foreground window. Never
+// query the focused control's text, return a handle, or send cursor pixels.
+extern "C" int ogv_window_hints(uintptr_t handle, uint32_t pid, uint32_t tid, int w, int h,
+                                int* x, int* y, int* height) {
+    HWND hwnd = (HWND)handle;
+    RECT r{};
+    if (GetForegroundWindow() != hwnd || target(hwnd, pid, tid) != 1 || !frameRect(hwnd, w, h, r)) return 0;
+    GUITHREADINFO info{sizeof(GUITHREADINFO)};
+    if (GetGUIThreadInfo(tid, &info) && info.hwndCaret && GetAncestor(info.hwndCaret, GA_ROOT) == hwnd) {
+        POINT top{info.rcCaret.left, info.rcCaret.top}, bottom{info.rcCaret.left, info.rcCaret.bottom};
+        if (ClientToScreen(info.hwndCaret, &top) && ClientToScreen(info.hwndCaret, &bottom) &&
+            PtInRect(&r, top) && bottom.y > top.y && bottom.y <= r.bottom) {
+            *x = top.x - r.left;
+            *y = top.y - r.top;
+            *height = bottom.y - top.y;
+        }
+    }
+    CURSORINFO cursor{sizeof(CURSORINFO)};
+    if (!GetCursorInfo(&cursor) || !(cursor.flags & CURSOR_SHOWING) || !cursor.hCursor ||
+        !PtInRect(&r, cursor.ptScreenPos) || GetAncestor(WindowFromPoint(cursor.ptScreenPos), GA_ROOT) != hwnd) return 0;
+    // Indices are proto.AppCursor*. Unknown/custom cursors use the local arrow.
+    static const HCURSOR cursors[] = {
+        LoadCursor(nullptr, IDC_ARROW), LoadCursor(nullptr, IDC_IBEAM), LoadCursor(nullptr, IDC_HAND),
+        LoadCursor(nullptr, IDC_SIZEALL), LoadCursor(nullptr, IDC_SIZEWE), LoadCursor(nullptr, IDC_SIZENS),
+        LoadCursor(nullptr, IDC_SIZENWSE), LoadCursor(nullptr, IDC_SIZENESW), LoadCursor(nullptr, IDC_NO),
+        LoadCursor(nullptr, IDC_CROSS), LoadCursor(nullptr, IDC_WAIT), LoadCursor(nullptr, IDC_APPSTARTING),
+        LoadCursor(nullptr, IDC_HELP)
+    };
+    for (int i = 0; i < int(sizeof(cursors)/sizeof(*cursors)); ++i)
+        if (cursor.hCursor == cursors[i]) return i;
+    return 0;
 }
 
 // Never activate on hover and never click through an occluding window. Position
@@ -46,13 +87,14 @@ extern "C" int ogv_window_point(uintptr_t handle, uint32_t pid, uint32_t tid, in
     if (target(hwnd, pid, tid) != 1) return 0;
     if (activate && GetForegroundWindow() != hwnd) SetForegroundWindow(hwnd);
     if (GetForegroundWindow() != hwnd) return 0;
-    if (keyboard) return 1;
     RECT r{};
-    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof(r))) ||
-        r.right-r.left != w || r.bottom-r.top != h) {
-        // Some non-client renderers return the complete outer rectangle.
-        // Accept only an exact match, never rescale a stale frame on resize.
-        if (!GetWindowRect(hwnd, &r) || r.right-r.left != w || r.bottom-r.top != h) return 0;
+    if (!frameRect(hwnd, w, h, r)) return 0;
+    if (keyboard) {
+        // Never activate a target for a text commit. A modal dialog or
+        // focus transfer invalidates the original click.
+        GUITHREADINFO info{sizeof(GUITHREADINFO)};
+        return GetGUIThreadInfo(tid, &info) && info.hwndFocus &&
+               GetAncestor(info.hwndFocus, GA_ROOT) == hwnd && GetForegroundWindow() == hwnd;
     }
     POINT pt{r.left + MulDiv(x, w-1, 65535), r.top + MulDiv(y, h-1, 65535)};
     if (GetAncestor(WindowFromPoint(pt), GA_ROOT) != hwnd || !SetCursorPos(pt.x, pt.y)) return 0;
@@ -112,11 +154,18 @@ struct WindowStream {
         ComPtr<IInspectable> bridge;
         using Wrap = HRESULT (WINAPI*)(IDXGIDevice*, IInspectable**);
         auto wrap = (Wrap)GetProcAddress(GetModuleHandleW(L"d3d11.dll"), "CreateDirect3D11DeviceFromDXGIDevice");
-        return wrap && SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)) &&
-            SUCCEEDED(device.As(&dxgi)) && SUCCEEDED(wrap(dxgi.Get(), &bridge)) && SUCCEEDED(bridge.As(&winrt)) &&
-            SUCCEEDED(pools->CreateFreeThreaded(winrt.Get(), format, 2, size, &pool)) &&
-            SUCCEEDED(pool->CreateCaptureSession(item.Get(), &session)) && SUCCEEDED(session->StartCapture());
+        if (!wrap || FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)) ||
+            FAILED(device.As(&dxgi)) || FAILED(wrap(dxgi.Get(), &bridge)) || FAILED(bridge.As(&winrt)) ||
+            FAILED(pools->CreateFreeThreaded(winrt.Get(), format, 2, size, &pool)) ||
+            FAILED(pool->CreateCaptureSession(item.Get(), &session))) return false;
+#ifdef ____x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureSession2_INTERFACE_DEFINED__
+        // Prefer the immediate local cursor over a second cursor baked into
+        // delayed JPEG frames. Older Windows builds can still start capture.
+        ComPtr<GC::IGraphicsCaptureSession2> options;
+        if (SUCCEEDED(session.As(&options))) options->put_IsCursorCaptureEnabled(false);
+#endif
+        return SUCCEEDED(session->StartCapture());
     }
     int read(int limit, int* width, int* height, uint8_t** data) {
         ComPtr<GC::IDirect3D11CaptureFrame> frame;

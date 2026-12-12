@@ -44,7 +44,7 @@ func TestAppWindowScopeAndCatalog(t *testing.T) {
 	list := a.refresh([]winapi.ShareableWindow{w, own})
 	b, _ := json.Marshal(list)
 	decoded, err := proto.ParseAppWindowList(b)
-	if err != nil || !decoded.Native || len(decoded.Windows) != 1 || decoded.Windows[0].Title != "文档" || decoded.Windows[0].Width != 400 || bytes.Contains(b, []byte("ProcessID")) {
+	if err != nil || !decoded.Native || !decoded.TextInput || len(decoded.Windows) != 1 || decoded.Windows[0].Title != "文档" || decoded.Windows[0].Width != 400 || bytes.Contains(b, []byte("ProcessID")) {
 		t.Fatalf("catalog: %v %s", err, b)
 	}
 	id := list.Windows[0].ID
@@ -227,5 +227,127 @@ func TestAppWindowPrivateStream(t *testing.T) {
 	time.Sleep(90 * time.Millisecond)
 	if f := pull(); f.Status != proto.WindowGone || len(f.JPEG) != 0 {
 		t.Fatal("hidden source not retired")
+	}
+}
+
+func TestAppWindowTextRequiresLiveFocusedOwner(t *testing.T) {
+	s, effects := newShutdownSession(false)
+	s.apps = newAppWindowHub()
+	s.apps.allowed = true
+	c := &appCapture{WindowStream: proto.WindowStream{ID: 42, Stream: 3}, size: image.Pt(640, 360)}
+	s.apps.open[c.ID] = c
+	text := proto.AppWindowRequest{WindowStream: c.WindowStream, Op: proto.WindowText, Text: "文字🙂"}
+	checks := 0
+	s.inputOps.text = func(got string) {
+		if got != text.Text {
+			t.Fatal("altered commit")
+		}
+		effects.add("commit")
+	}
+	focused := true
+	check := func(size image.Point, x, y int32, activate, keyboard bool) bool {
+		if size != c.size || x != 0 || y != 0 || activate || !keyboard {
+			t.Fatal("commit tried to click, move or activate")
+		}
+		checks++
+		return focused
+	}
+	s.appInput(c, text, check) // not armed
+	button := proto.AppWindowRequest{WindowStream: c.WindowStream, Op: proto.WindowInput, Event: proto.InputEvent{Type: proto.InMouseBtn, P1: 1, P2: 1}}
+	s.appInput(c, button, func(_ image.Point, _, _ int32, activate, keyboard bool) bool { return activate && !keyboard })
+	if s.inputOwner != c.WindowStream {
+		t.Fatal("left press did not arm input")
+	}
+	other := text
+	other.Stream++
+	s.appInput(c, other, check)
+	invalid := text
+	invalid.Text = "no\n"
+	s.appInput(c, invalid, check)
+	s.apps.prompt = true
+	s.appInput(c, text, check)
+	s.apps.prompt, s.apps.allowed = false, false
+	s.appInput(c, text, check)
+	s.apps.allowed = true
+	s.mouseRelative = true
+	s.appInput(c, text, check)
+	s.mouseRelative = false
+	s.watchOnly = true
+	s.appInput(c, text, check)
+	s.watchOnly = false
+	c.size.Y = 0
+	s.appInput(c, text, check)
+	c.size.Y = 360
+	delete(s.apps.open, c.ID)
+	s.appInput(c, text, check)
+	s.apps.open[c.ID] = c
+	if checks != 0 || len(effects.snapshot()) != 1 {
+		t.Fatal("invalid source reached the target")
+	}
+	s.appInput(c, text, check)
+	if checks != 1 || c.blocked || !s.videoInput.Load() {
+		t.Fatal("commit did not use the input gate")
+	}
+	focused = false
+	s.appInput(c, text, check)
+	if !c.blocked || s.inputOwner != (proto.WindowStream{}) {
+		t.Fatal("lost foreground did not disarm")
+	}
+	focused = true
+	s.appInput(c, text, check) // foreground alone does not re-arm
+	s.appInput(c, button, func(_ image.Point, _, _ int32, _, _ bool) bool { return true })
+	s.releaseApp(c.WindowStream)
+	s.appInput(c, text, check)
+	s.appInput(c, button, func(_ image.Point, _, _ int32, _, _ bool) bool { return true })
+	s.stopInput()
+	s.appInput(c, text, check)
+	if checks != 2 {
+		t.Fatalf("unexpected focus checks: %d", checks)
+	}
+	blockShutdownInput(t, effects, []string{"button 1 true", "commit", "button 1 false", "button 1 true", "button 1 false", "button 1 true", "button 1 false"})
+}
+
+func TestAppWindowHintChangesOnIdle(t *testing.T) {
+	now := time.Now()
+	c := &appCapture{size: image.Pt(600, 300), nativeSize: image.Pt(600, 300), detailsAt: now, details: winapi.WindowDetails{Title: "title", DPI: 120, Resizable: true}}
+	h := proto.WindowHints{Cursor: proto.AppCursorPointer, CaretX: 500, CaretY: 120, CaretH: 24}
+	if c.nativeInfo(now, proto.WindowHints{}) != nil {
+		t.Fatal("unchanged metadata")
+	}
+	n := c.nativeInfo(now, h)
+	if n == nil || n.WindowHints != h || n.Width != 600 || n.DPI != 120 || !n.Resizable || n.Title != "" || n.Icon != nil {
+		t.Fatal("expected only geometry and hints", n)
+	}
+	if c.nativeInfo(now, h) != nil {
+		t.Fatal("unchanged hints retransmitted")
+	}
+	if n := c.nativeInfo(now, proto.WindowHints{}); n == nil || n.WindowHints != (proto.WindowHints{}) {
+		t.Fatal("failed to clear hints on blur")
+	}
+}
+
+func TestAppWindowRejectedInputDisarms(t *testing.T) {
+	for _, rejectPress := range []bool{false, true} {
+		s, _ := newShutdownSession(false)
+		s.apps = newAppWindowHub()
+		s.apps.allowed = true
+		c := &appCapture{WindowStream: proto.WindowStream{ID: 8, Stream: 9}, size: image.Pt(320, 240)}
+		s.apps.open[c.ID] = c
+		rejects, commits := 0, 0
+		s.inputOps.rejected = func() int { return rejects }
+		s.inputOps.button = func(_ int, down bool) {
+			if down && rejectPress {
+				rejects++
+			}
+		}
+		s.inputOps.text = func(string) { commits++; rejects++ }
+		prepare := func(image.Point, int32, int32, bool, bool) bool { return true }
+		s.appInput(c, proto.AppWindowRequest{WindowStream: c.WindowStream, Op: proto.WindowInput, Event: proto.InputEvent{Type: proto.InMouseBtn, P1: 1, P2: 1}}, prepare)
+		q := proto.AppWindowRequest{WindowStream: c.WindowStream, Op: proto.WindowText, Text: "abc"}
+		s.appInput(c, q, prepare)
+		s.appInput(c, q, prepare)
+		if !c.blocked || s.inputOwner != (proto.WindowStream{}) || s.inputRejected != 1 || (rejectPress && commits != 0) || (!rejectPress && commits != 1) {
+			t.Fatal("rejected input retried or retained focus", rejectPress, commits)
+		}
 	}
 }

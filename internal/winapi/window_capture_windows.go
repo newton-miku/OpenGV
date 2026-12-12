@@ -8,6 +8,7 @@ int ogv_window_supported(void);
 int ogv_window_details(uintptr_t, uint32_t, uint32_t, uint16_t*, uint8_t*, int*, int*);
 int ogv_window_resize(uintptr_t, uint32_t, uint32_t, int, int, int, int);
 int ogv_window_state(uintptr_t, uint32_t, uint32_t);
+int ogv_window_hints(uintptr_t, uint32_t, uint32_t, int, int, int*, int*, int*);
 int ogv_window_point(uintptr_t, uint32_t, uint32_t, int, int, int, int, int, int);
 void* ogv_window_open(uintptr_t);
 int ogv_window_read(void*, int, int*, int*, int*, int*, uint8_t**);
@@ -32,6 +33,14 @@ func WindowCaptureSupported() bool { return C.ogv_window_supported() != 0 }
 func (w ShareableWindow) State() (available, minimized bool) {
 	v := C.ogv_window_state(C.uintptr_t(w.WindowID), C.uint32_t(w.ProcessID), C.uint32_t(w.ThreadID))
 	return v != 0, v == 2
+}
+
+// InputHints returns a standard pointer shape and a frame-relative system
+// caret, if any. A custom-drawn caret is not inferred from pixels or text.
+func (w ShareableWindow) InputHints(size image.Point) (cursor byte, x, y, height int) {
+	var cx, cy, ch C.int
+	shape := C.ogv_window_hints(C.uintptr_t(w.WindowID), C.uint32_t(w.ProcessID), C.uint32_t(w.ThreadID), C.int(size.X), C.int(size.Y), &cx, &cy, &ch)
+	return byte(shape), int(cx), int(cy), int(ch)
 }
 
 // PrepareInput checks the current target, focus and hit-test before any event.
