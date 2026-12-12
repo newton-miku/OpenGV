@@ -27,14 +27,18 @@ type Info struct {
 
 // PeerInfo 是握手时双方互换的信息（连接信息面板的数据源）。
 type PeerInfo struct {
-	DeviceID         string `json:"deviceId"`
-	DeviceName       string `json:"deviceName"`
-	Version          string `json:"version"`
-	OS               string `json:"os"`
-	Encoder          string `json:"encoder,omitempty"`
-	Transport        string `json:"transport,omitempty"`
-	Encryption       string `json:"encryption,omitempty"`
-	DisplaySwitchV1  bool   `json:"displaySwitchV1,omitempty"`
+	DeviceID        string `json:"deviceId"`
+	DeviceName      string `json:"deviceName"`
+	Version         string `json:"version"`
+	OS              string `json:"os"`
+	Encoder         string `json:"encoder,omitempty"`
+	Transport       string `json:"transport,omitempty"`
+	Encryption      string `json:"encryption,omitempty"`
+	DisplaySwitchV1 bool   `json:"displaySwitchV1,omitempty"`
+	// Optional desktop cursor hint on the existing authenticated peer report.
+	// Zero means a free pointer; positive values are one-based display slots.
+	SmartMouseV1     bool   `json:"smartMouseV1,omitempty"`
+	RelativeDisplay  uint32 `json:"relativeDisplay,omitempty"`
 	AppWindowsV1     bool   `json:"appWindowsV1,omitempty"`
 	LimitedAssist    bool   `json:"limitedAssist,omitempty"` // LAN receiver: no desktop tools or clipboard
 	MediaBindingV1   bool   `json:"mediaBindingV1,omitempty"`

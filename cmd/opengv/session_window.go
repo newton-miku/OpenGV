@@ -130,10 +130,11 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 				s.Conn, s.Stats, s.Ended, s.AudioReady = m.conn, m.stats, m.ended, m.audioReady
 				s.Displays, s.DisplayIndex = m.displays, m.displayIndex
 				s.DisplayBusy, s.DisplayNotice = m.displayBusy, m.displayNotice
+				s.SetMouseScene(m.smartMouse, m.mouseDeadline())
 				if m.limitedAssist {
 					// Unsupported controls would end the entire LAN session, including proxies.
-					s.OnClipboardSync, s.OnSetMouseMode, s.OnSetPrivacy, s.OnSendCtrlAltDel = nil, nil, nil, nil
-					s.ClipboardSyncOn, s.MouseModeRelative = false, false
+					s.OnClipboardSync, s.OnSetPrivacy, s.OnSendCtrlAltDel = nil, nil, nil
+					s.ClipboardSyncOn = false
 					s.OnRestartDevice, s.OnShutdownDevice = nil, nil
 					s.OnOpenTerminal, s.OnOpenPortMap, s.OnOpenFiles = nil, nil, nil
 				}
@@ -200,9 +201,6 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		s.OnAudioMute = p.audioMuted.Store
 		// Interaction switches travel over the live transport; the panel shows the
 		// peer's confirmation and stays disabled until a transport exists.
-		s.OnSetMouseMode = func(rel bool) {
-			p.sendControl(proto.CtrlSetMouseMode, proto.U32(uint32(liveInputBit(rel))))
-		}
 		s.OnClipboardSync = func(on bool) { p.clipOff.Store(!on) }
 		s.OnSetPrivacy = func(on bool) {
 			p.sendControl(proto.CtrlPrivacy, proto.U32(uint32(liveInputBit(on))))
@@ -232,9 +230,10 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 				return nil
 			}
 		}
-		s.OnRecenterCursor = func() { winapi.CenterCursor(w.NativeHandle()) }
 		if input != nil {
+			bindDesktopMouse(w, s)
 			w.OnBlur(s.ResetInput)
+			w.OnMinimize(s.ResetInput)
 		}
 		stopParentClose := context.AfterFunc(parent, func() { w.Update(w.Close) })
 

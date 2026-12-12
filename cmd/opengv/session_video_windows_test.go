@@ -158,7 +158,7 @@ func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMe
 	peer := ident.PeerInfo{
 		DeviceID: "00000000-0000-4000-8000-000000000001", DeviceName: "Loopback Fixture",
 		Version: "0.0.1-test", OS: "Windows fixture", Encoder: "H.264 · Media Foundation",
-		DisplaySwitchV1: switchDisplays, AppWindowsV1: apps != nil, LimitedAssist: apps != nil,
+		DisplaySwitchV1: switchDisplays, AppWindowsV1: apps != nil, LimitedAssist: apps != nil, SmartMouseV1: apps != nil,
 	}
 	peerJSON, err := json.Marshal(peer)
 	if err != nil {
@@ -199,7 +199,7 @@ func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMe
 	}
 	statsReady, controlDone := make(chan struct{}), make(chan struct{})
 	var inputEvents chan proto.InputEvent
-	if probeInput {
+	if probeInput || apps != nil {
 		inputEvents = make(chan proto.InputEvent, 128)
 	}
 	var controlErr error
@@ -255,6 +255,7 @@ func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMe
 		checkMyGoWindowInput(t, hwnd, cmd.Process.Pid, inputEvents)
 	}
 	if apps != nil {
+		checkDesktopKeys(t, cmd.Process.Pid, hwnd, inputEvents)
 		apps.probe(t, cmd.Process.Pid, hwnd)
 		if !strings.Contains(output.String(), "OpenGV display 2 presented: 1280 × 720") || !strings.Contains(output.String(), "OpenGV display 1 presented: 640 × 480") {
 			t.Fatal("both tab switches must reach the renderer")
@@ -427,6 +428,14 @@ func serveMyGoFixtureControl(c net.Conn, statsReady chan<- struct{}, switches *m
 			}
 			if err := switches.respond(c, req); err != nil {
 				return err
+			}
+			if apps != nil && switches.requests == 3 {
+				// The display switch disarmed the surface. A hint for the new
+				// display may show a prompt, never move or capture the mouse.
+				hint, _ := json.Marshal(ident.PeerInfo{DisplaySwitchV1: true, AppWindowsV1: true, LimitedAssist: true, SmartMouseV1: true, RelativeDisplay: 2})
+				if err := proto.WriteMsg(c, proto.CtrlPeerInfo, proto.Blob(hint)); err != nil {
+					return err
+				}
 			}
 		case proto.CtrlInputEvent:
 			if input == nil {

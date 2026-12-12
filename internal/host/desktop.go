@@ -135,7 +135,7 @@ func ServeAccountDesktopWithOptions(ctx context.Context, peer *nat.DesktopPeer, 
 		DeviceID: id, DeviceName: name, Version: ident.AppVersion, OS: ident.OSVersion(),
 	}}
 	defer link.closePunch()
-	s := &session{h: h, desktop: link, displays: displays, displaySwitchV1: true,
+	s := &session{h: h, desktop: link, displays: displays, displaySwitchV1: true, smartMouse: true,
 		dispCh: make(chan proto.DisplaySwitchRequest, 4), heldKey: make(map[heldKeyID]heldKey), heldBtn: make(map[int]bool),
 		inputLocalDone: ctx.Done(), inputPeerDone: switchLink.Done()}
 	defer s.closeTools()

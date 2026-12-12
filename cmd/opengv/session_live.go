@@ -39,6 +39,7 @@ func runLiveSession(parent context.Context, addr, password string, watchOnly boo
 	defer stopClose()
 	self := ident.SelfPeer()
 	self.DisplaySwitchV1 = true
+	self.SmartMouseV1 = !watchOnly && input != nil
 	self.MediaBindingV1 = true
 	self.AppWindowsV1 = !watchOnly && p.apps != nil
 	identity, err := json.Marshal(self)
@@ -355,6 +356,12 @@ func (l *liveLink) applyPeerInfo(b []byte) {
 		if l.desktop == nil {
 			m.limitedAssist = m.limitedAssist || pi.LimitedAssist
 			l.blockClipboard.Store(m.limitedAssist)
+		}
+		m.smartMouse = controlling && pi.SmartMouseV1
+		m.relativeDisplay, m.relativeUntil = 0, time.Time{}
+		if m.smartMouse && pi.RelativeDisplay > 0 && int64(pi.RelativeDisplay) <= int64(len(m.displays)) {
+			m.relativeDisplay = int(pi.RelativeDisplay)
+			m.relativeUntil = time.Now().Add(3 * time.Second)
 		}
 		m.appWindowsV1 = controlling && l.desktop == nil && l.presenter.apps != nil && pi.AppWindowsV1
 		q.supported = controlling && (q.supported || pi.QualityControlV1)

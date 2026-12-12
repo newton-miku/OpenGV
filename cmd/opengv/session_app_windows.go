@@ -272,10 +272,6 @@ func (a *appWorkspace) open(item proto.AppWindow) {
 	if item.Minimized || len(a.windows) >= proto.MaxAppWindows || a.view.Loading {
 		return
 	}
-	if a.desktop.MouseModeRelative {
-		a.view.Notice = "请先在完整桌面切换为绝对鼠标模式。"
-		return
-	}
 	if a.view.Tiled {
 		a.restoreLayout()
 	}

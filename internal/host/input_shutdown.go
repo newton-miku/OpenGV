@@ -9,6 +9,9 @@ import (
 // the cursor on the physical desktop. It is fixed before the session starts.
 type sessionInputOps struct {
 	setRect  func(l, t, r, b int)
+	absolute func(x, y int)
+	relative func(dx, dy int)
+	observe  func(x, y, w, h int) winapi.HiddenPointer
 	clip     func(on bool, l, t, r, b int)
 	key      func(vk, scan int, down, extended bool)
 	text     func(text string)
@@ -18,6 +21,9 @@ type sessionInputOps struct {
 
 var nativeSessionInput = sessionInputOps{
 	setRect:  winapi.SetRect,
+	absolute: winapi.MouseAbs,
+	relative: winapi.MouseRel,
+	observe:  winapi.ObservePointer,
 	clip:     winapi.ClipCursor,
 	key:      winapi.Key,
 	text:     winapi.KeyText,
@@ -81,9 +87,13 @@ func (s *session) applyInput(e proto.InputEvent) {
 	if s.canInjectLocked() {
 		s.changeInputOwner(proto.WindowStream{})
 		s.videoInput.Store(true) // wake capture before an admitted event changes pixels
+		rejected := s.inputRejected
 		before := s.inputAPI().rejectedCount()
 		s.inject(e)
 		s.recordInputRejections(before)
+		if s.smartMouse && e.Type == proto.InMouseAbs && validDesktopInput(e) && s.inputRejected == rejected {
+			s.mouseTarget = e
+		}
 	}
 }
 

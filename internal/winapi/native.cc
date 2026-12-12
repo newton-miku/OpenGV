@@ -125,18 +125,6 @@ __declspec(dllexport) int ogv_send_sas(void) {
     return fn(FALSE) ? 1 : 0;
 }
 
-// 把本机光标移到窗口客户区中心，供相对鼠标模式在画面内循环移动。
-__declspec(dllexport) void ogv_center_cursor(uintptr_t hwnd) {
-    HWND h = (HWND)hwnd;
-    RECT r;
-    if (!h || !GetClientRect(h, &r)) return;
-    POINT p;
-    p.x = (r.right - r.left) / 2;
-    p.y = (r.bottom - r.top) / 2;
-    if (!ClientToScreen(h, &p)) return;
-    SetCursorPos(p.x, p.y);
-}
-
 // 尽早设置 DPI 感知（PER_MONITOR_AWARE_V2）。返回 GetLastError：0 表示成功。
 __declspec(dllexport) int ogv_set_dpi_aware(void) {
     SetLastError(0);

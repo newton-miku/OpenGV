@@ -165,6 +165,9 @@ func (s *Session) basicOptionsSummary(c *ui.Context) {
 		settingsDivider(c)
 		ui.Text(c, "当前画质").FontSize(13).Bold().TextColor(colTxt)
 		ui.Text(c, current).FontSize(13).TextColor(colTxt)
+		if !s.ViewOnly && !s.Ended && s.OnCaptureMouse != nil {
+			ui.Text(c, "鼠标："+mousePolicies[s.mouse.policy]+"  ·  输入法：远端").FontSize(12).TextColor(colTxt2)
+		}
 		if !s.Ended && s.QualityBusy {
 			ui.Text(c, "正在等待对方确认。").FontSize(12).TextColor(colTxt2)
 		}
@@ -312,27 +315,26 @@ func (s *Session) optionsDisplaySection(c *ui.Context) {
 }
 
 func (s *Session) optionsInputSection(c *ui.Context) {
-	sessOptionsHeader(c, "交互", "需被控端确认")
+	sessOptionsHeader(c, "交互", "完整桌面 · 由远端处理输入法")
 	ui.Text(c, "鼠标模式").FontSize(11).TextColor(colTxt2)
-	mouseDisabled := s.OnSetMouseMode == nil || s.ViewOnly || s.Ended
-	sel := 0
-	if s.MouseModeRelative {
-		sel = 1
-	}
-	seg := ui.Segmented(c, &sel, "绝对坐标", "相对移动").FillEqually().Disabled(mouseDisabled)
+	mouseDisabled := s.OnCaptureMouse == nil || s.ViewOnly || s.Ended
+	sel := int(s.mouse.policy)
+	seg := ui.Segmented(c, &sel, mousePolicies...).FillEqually().Disabled(mouseDisabled)
 	if seg.Changed() && !mouseDisabled {
-		s.MouseModeRelative = sel == 1
-		s.OnSetMouseMode(s.MouseModeRelative)
+		s.setMousePolicy(mousePolicy(sel))
 	}
-	if s.OnSetMouseMode == nil {
-		sessOptionsNote(c, "当前客户端未接入鼠标模式控制通道")
+	switch {
+	case mouseDisabled:
+		sessOptionsNote(c, "当前会话不可控制鼠标")
+	case s.mouse.policy == mouseDesktop:
+		sessOptionsNote(c, "始终使用桌面指针，适合办公和需要点击定位的游戏。")
+	case s.mouse.policy == mouseGame:
+		sessOptionsNote(c, "单击画面捕获相对移动，按 Shift + Esc 释放鼠标。")
+	case !s.mouse.supported:
+		sessOptionsNote(c, "对端未提供视角状态，默认使用桌面指针。可手动选游戏。")
+	default:
+		sessOptionsNote(c, "跟随远端锁定与释放指针。游戏中按 Shift + Esc 可临时释放。")
 	}
-	ui.Text(c, "键盘映射").FontSize(11).TextColor(colTxt2)
-	// The input pipeline always forwards English (US) scan codes today; the
-	// choice is shown so the limitation stays visible, not switchable.
-	layout := 1
-	ui.Segmented(c, &layout, "跟随本机布局", "映射为英文键盘").FillEqually().Disabled(true)
-	sessOptionsNote(c, "本版本固定映射为英文（美式）扫描码")
 	clip := s.ClipboardSyncOn
 	sessOptionsSwitch(c, "剪贴板同步", &clip, s.OnClipboardSync == nil || s.ViewOnly || s.Ended, func() {
 		s.ClipboardSyncOn = clip
@@ -433,7 +435,7 @@ var sessPinIcon = lineIcon(`<path d="M12 21v-4M8 3h8l-1 5 3 3v2H6v-2l3-3z"/>`)
 // floatingBar is the control strip that survives fullscreen, where the
 // session title bar is hidden. It hides while the options overlay is open.
 func (s *Session) floatingBar(c *ui.Context) {
-	if s.qualityOpen || s.controlBarHidden {
+	if s.qualityOpen || s.controlBarHidden || s.mouse.captured {
 		return
 	}
 	var info ui.Element

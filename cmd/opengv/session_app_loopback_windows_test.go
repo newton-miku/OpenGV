@@ -118,6 +118,7 @@ function Find-ChildControl([string]$label,[string]$title) {
             $el=$root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$condition)
             if ($null -eq $el -or !$el.Current.IsEnabled) {continue}
             if ($label -eq '远程画面') {return $root.Current.NativeWindowHandle}
+            if ($label.StartsWith('鼠标：') -or $label.StartsWith('单击画面')) {return}
             $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
             return
         }
@@ -125,9 +126,13 @@ function Find-ChildControl([string]$label,[string]$title) {
     }
     throw "Child control not found: $label"
 }
+Find-ChildControl '远控选项' 'OpenGV'
+Find-ChildControl '鼠标：智能  ·  输入法：远端' 'OpenGV'
+Find-ChildControl '关闭选项' 'OpenGV'
 # Reuse the display fixture: rejection, restoration, new pixels ahead of
 # the switch reply, and a switch back requiring a fresh keyframe.
 foreach ($index in @(2,2,2,1)) {
+    if ($index -eq 1) {Find-ChildControl '单击画面进入游戏视角  ·  Shift + Esc 释放鼠标' 'OpenGV'}
     Find-ChildControl "切换到显示屏 $index" 'OpenGV'
     Start-Sleep -Milliseconds 400
 }
@@ -148,6 +153,7 @@ Find-ChildControl '远程画面' 'OpenGV rendered fixture'
 	if err != nil || proxy == desktop || sessionWindowPID(proxy) != pid {
 		t.Fatalf("invalid proxy: %s", out)
 	}
+	t.Log("smart mouse default and disarmed game hint on second display observed")
 	a.checkText(t, pid, proxy)
 	if err := closeSessionWindow(proxy); err != nil {
 		t.Fatal(err)
@@ -177,7 +183,7 @@ Find-ChildControl '远程画面' 'OpenGV rendered fixture'
 // Exercise the actual Windows event handler and transport, not a desktop
 // input injector. Send only to this fixture's verified child control. The
 // other end is a loopback recorder: it cannot type into any host application.
-func (a *appLoopback) checkText(t *testing.T, pid int, proxy uintptr) {
+func fixtureSurface(t *testing.T, pid int, proxy uintptr) (func(uintptr, uintptr, uintptr), uintptr) {
 	t.Helper()
 	u := windows.NewLazySystemDLL("user32.dll")
 	class, _ := windows.UTF16PtrFromString("MyGoSurface")
@@ -200,7 +206,51 @@ func (a *appLoopback) checkText(t *testing.T, pid int, proxy uintptr) {
 			t.Fatalf("surface message %x: %v", code, err)
 		}
 	}
-	center := uintptr(r.Right/2) | uintptr(r.Bottom/2)<<16
+	return msg, uintptr(r.Right/2) | uintptr(r.Bottom/2)<<16
+}
+
+func checkDesktopKeys(t *testing.T, pid int, desktop uintptr, events <-chan proto.InputEvent) {
+	t.Helper()
+	msg, center := fixtureSurface(t, pid, desktop)
+	msg(0x201, 1, center)
+	msg(0x202, 0, center)
+	msg(0x100, 'W', 0x00110001)
+	msg(0x102, 'w', 0x00110001)
+	msg(0x101, 'W', 0xc0110001)
+	msg(0x102, '中', 1)
+	msg(0x100, 9, 0x000f0001)
+	msg(0x101, 9, 0xc00f0001)
+	msg(0x100, 0x1b, 0x00010001)
+	msg(0x101, 0x1b, 0xc0010001)
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	for _, want := range []proto.InputEvent{
+		{Type: proto.InMouseBtn, P1: 1, P2: 1}, {Type: proto.InMouseBtn, P1: 1},
+		{Type: proto.InKey, P1: 'W', P2: 0x11, P3: 1}, {Type: proto.InKey, P1: 'W', P2: 0x11},
+		{Type: proto.InKey, P1: 9, P2: 0x0f, P3: 1}, {Type: proto.InKey, P1: 9, P2: 0x0f},
+		{Type: proto.InKey, P1: 0x1b, P2: 1, P3: 1}, {Type: proto.InKey, P1: 0x1b, P2: 1},
+	} {
+		for {
+			select {
+			case got := <-events:
+				if got.Type == proto.InMouseAbs {
+					continue
+				}
+				if got != want {
+					t.Fatalf("desktop: got %+v; want %+v", got, want)
+				}
+			case <-timer.C:
+				t.Fatalf("desktop: missing %+v", want)
+			}
+			break
+		}
+	}
+	t.Log("full desktop: click, physical W, Tab and Esc pairs; Latin and Chinese WM_CHAR not sent as text")
+}
+
+func (a *appLoopback) checkText(t *testing.T, pid int, proxy uintptr) {
+	t.Helper()
+	msg, center := fixtureSurface(t, pid, proxy)
 	msg(0x102, 'x', 1) // before click: ignored
 	msg(0x201, 1, center)
 	msg(0x202, 0, center)

@@ -111,20 +111,16 @@ type Session struct {
 	AudioReady     bool
 	AudioMuted     bool
 	OnAudioMute    func(bool)
+	OnCaptureMouse func(bool) bool // local foreground desktop only; acquisition can fail
 	// Interaction and privacy switches negotiated with the peer. A nil
 	// callback means this client has no channel for the option, so the panel
 	// keeps it visible but disabled instead of pretending it works.
-	OnSetMouseMode   func(bool)
 	OnClipboardSync  func(bool)
 	OnSetPrivacy     func(bool)
 	OnSendCtrlAltDel func()
 	OnReconnect      func()
-	// OnRecenterCursor warps the local pointer back into the video surface. Relative
-	// mouse mode needs it after every delta so the gesture never hits a screen edge.
-	OnRecenterCursor  func()
-	MouseModeRelative bool
-	ClipboardSyncOn   bool
-	PrivacyOn         bool
+	ClipboardSyncOn  bool
+	PrivacyOn        bool
 	// KeyEcho shows the combination the local keyboard sends, over the bottom of
 	// the video, for demos and screen recordings. It stays on this client and is
 	// never negotiated with the peer.
@@ -152,8 +148,7 @@ type Session struct {
 	open, menuOpen, dismissed     bool
 	controlBarHidden, displayMenu bool
 	videoScale                    sessionScale
-	relSeen, relSkip              bool
-	relX, relY                    float32
+	mouse                         desktopMouse
 	inputSurface                  ui.Handle
 	inputArmed                    bool
 	appKeys                       appWindowKeys
@@ -369,10 +364,11 @@ func (s *Session) stage(c *ui.Context) {
 				ui.Text(c, hint).FontSize(9).TextColor(colSessFaint).NoWrap()
 			})
 		}
-		if s.ShowStats {
+		if s.ShowStats && !s.mouse.captured {
 			s.statsLayer(c)
 		}
 		s.keyEchoLayer(c)
+		s.desktopMouseHint(c)
 		s.floatingBar(c)
 		s.optionsPanel(c)
 		s.powerDialog(c)

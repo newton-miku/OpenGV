@@ -33,7 +33,6 @@ int  ogv_set_dpi_aware(void);
 int  ogv_dpi_of_window(uintptr_t hwnd);
 void* ogv_global_lock(uintptr_t handle);
 int  ogv_send_sas(void);
-void ogv_center_cursor(uintptr_t hwnd);
 */
 import "C"
 
@@ -57,10 +56,6 @@ func GlobalLockPtr(handle uintptr) unsafe.Pointer { return C.ogv_global_lock(C.u
 // reports false unless this process holds SeTcbPrivilege, so a caller running
 // as the signed-in user must surface the failure instead of pretending.
 func SendSAS() bool { return C.ogv_send_sas() != 0 }
-
-// CenterCursor moves the local pointer to the centre of a window's client
-// area, so relative mouse mode can keep turning without hitting an edge.
-func CenterCursor(hwnd uintptr) { C.ogv_center_cursor(C.uintptr_t(hwnd)) }
 
 // WindowBounds is the top-level window rectangle in physical virtual-desktop
 // coordinates. It is local metadata; do not send a raw HWND to a peer.

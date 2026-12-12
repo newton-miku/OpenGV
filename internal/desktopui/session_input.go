@@ -16,7 +16,7 @@ type SessionInput struct {
 	X, Y   int32
 	Inside bool
 	// Rel marks a relative-mode event: DX and DY carry the pointer movement in
-	// surface pixels, and X/Y are not used for positioning the peer cursor.
+	// raw mouse counts, and X/Y are not used for positioning the peer cursor.
 	Rel    bool
 	DX, DY int32
 }
@@ -24,7 +24,8 @@ type SessionInput struct {
 // ResetInput lets go of all forwarded inputs and disarms the canvas until
 // the user clicks the video again. It is called only on the UI thread.
 func (s *Session) ResetInput() {
-	s.relSeen, s.relSkip = false, false
+	s.releaseMouse()
+	s.mouse.swallowClick, s.mouse.gameButtons = false, 0
 	if !s.inputArmed {
 		return
 	}
@@ -94,13 +95,20 @@ func (s *Session) takeShortcutTail(ev ui.InputEvent) bool {
 	return true
 }
 
+func (s *Session) acceptsInput() bool {
+	return s.inputAvailable() && !s.open && !s.menuOpen && !s.displayMenu && !s.qualityOpen && !s.powerOpen && !s.keymapOpen
+}
+
 func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element, app *AppWindowView) ui.Element {
-	if !s.inputAvailable() || s.open || s.menuOpen || s.displayMenu || s.qualityOpen || s.powerOpen || s.keymapOpen {
+	if !s.acceptsInput() {
 		s.ResetInput()
 		return canvas
 	}
 	if canvas.FocusLeft() || (s.inputArmed && !s.inputSurface.Focused(c)) {
 		s.ResetInput()
+	}
+	if app == nil {
+		s.updateDesktopMouse(c, canvas)
 	}
 	return canvas.Label("远程画面").Focusable().FocusRing(false).Bind(&s.inputSurface).
 		InputMethod(false).HandleInput(func(ev ui.InputEvent) bool {
@@ -112,7 +120,7 @@ func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element, app *AppWindowVi
 			return true
 		}
 		// Focus can change between two input events without a view rebuild.
-		if !s.inputAvailable() || s.open || s.menuOpen || s.displayMenu || s.qualityOpen || s.powerOpen || s.keymapOpen || !s.inputSurface.Focused(c) {
+		if !s.acceptsInput() || !s.inputSurface.Focused(c) {
 			s.ResetInput()
 			return false
 		}
@@ -125,6 +133,11 @@ func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element, app *AppWindowVi
 			}
 			if ev.Pointer == ui.PointerMouse && ev.Button == 0 {
 				s.inputArmed = true
+				if app == nil && s.OnCaptureMouse != nil && !s.mouse.captured && s.mouse.game() {
+					s.startMouse()
+					s.mouse.swallowClick = s.mouse.captured
+					return true
+				}
 				if app != nil {
 					s.appKeys.x, s.appKeys.y = ev.X, ev.Y
 					s.appKeys.rejected = false
@@ -134,38 +147,43 @@ func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element, app *AppWindowVi
 		if !s.inputArmed {
 			return false
 		}
+		relative := s.mouse.captured
 		if app != nil {
 			switch ev.Kind {
 			case ui.InputKeyDown, ui.InputKeyUp, ui.InputText, ui.InputCompose, ui.InputCommand:
 				return app.keyboardInput(ev)
 			}
+		} else {
+			switch ev.Kind {
+			case ui.InputText, ui.InputCompose, ui.InputCommand:
+				// The complete desktop always uses the remote layout and IME.
+				return true
+			case ui.InputPointerDown:
+				if relative && ev.Button >= 0 && ev.Pointer == ui.PointerMouse {
+					s.mouse.gameButtons |= 1 << ev.Button
+				}
+			case ui.InputPointerUp:
+				if ev.Button >= 0 && ev.Pointer == ui.PointerMouse && s.mouse.gameButtons&(1<<ev.Button) != 0 {
+					s.mouse.gameButtons &^= 1 << ev.Button
+					relative = true
+				}
+				if s.mouse.swallowClick && ev.Pointer == ui.PointerMouse && ev.Button == 0 {
+					s.mouse.swallowClick = false
+					return true
+				}
+			case ui.InputKeyDown:
+				if s.mouse.captured && ev.Mods == ui.Shift && (ev.Key == ui.KeyEscape || ev.Code == ui.CodeEscape) {
+					s.ResetInput()
+					return true
+				}
+			case ui.InputPointerMove:
+				if s.mouse.captured {
+					return true // only WM_INPUT supplies motion while captured
+				}
+			}
 		}
 		s.echoKey(ev)
-		if !s.MouseModeRelative {
-			return s.OnInput(SessionInput{Event: ev, X: x, Y: y, Inside: inside})
-		}
-		// Relative mode reports movement, so the pointer is warped back to the middle
-		// after each delta. The warp itself generates one synthetic move: it re-seeds
-		// the origin and must never reach the peer as motion.
-		if s.relSkip {
-			s.relSkip = false
-			s.relSeen, s.relX, s.relY = true, ev.X, ev.Y
-			return true
-		}
-		dx, dy := int32(0), int32(0)
-		if s.relSeen {
-			dx = int32(math.Round(float64(ev.X - s.relX)))
-			dy = int32(math.Round(float64(ev.Y - s.relY)))
-		}
-		s.relSeen, s.relX, s.relY = true, ev.X, ev.Y
-		if ev.Kind == ui.InputPointerMove && dx == 0 && dy == 0 {
-			return true
-		}
-		if (dx != 0 || dy != 0) && s.OnRecenterCursor != nil {
-			s.OnRecenterCursor()
-			s.relSkip = true
-		}
-		return s.OnInput(SessionInput{Event: ev, X: x, Y: y, Inside: inside, Rel: true, DX: dx, DY: dy})
+		return s.OnInput(SessionInput{Event: ev, X: x, Y: y, Inside: inside, Rel: relative})
 	})
 }
 

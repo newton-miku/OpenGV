@@ -100,9 +100,16 @@ func (q *liveInputQueue) handle(in desktopui.SessionInput) bool {
 		// Relative motion is additive: a newer delta never replaces an older one.
 		if q.count > 0 && q.items[q.count-1].event.Type == proto.InMouseRel {
 			last := &q.items[q.count-1].event
-			last.P1 = min(32767, max(-32767, last.P1+item.event.P1))
-			last.P2 = min(32767, max(-32767, last.P2+item.event.P2))
-			return true
+			x, y := last.P1+item.event.P1, last.P2+item.event.P2
+			if x >= -32767 && x <= 32767 && y >= -32767 && y <= 32767 {
+				last.P1, last.P2 = x, y
+				if x == 0 && y == 0 {
+					q.count--
+				}
+				return true
+			}
+			// A fast turn may exceed one wire packet. Keep the next delta
+			// in a separate slot rather than discarding the remainder.
 		}
 	}
 	if q.count == len(q.items) {

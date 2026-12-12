@@ -124,6 +124,8 @@ type session struct {
 	dispCh           chan proto.DisplaySwitchRequest
 	displays         []media.Display // immutable selection list sent during negotiation
 	displaySwitchV1  bool
+	smartMouse       bool
+	mouseScene       desktopMouseScene // video worker only
 	apps             *appWindowHub
 	watchOnly        bool // fixed by the first control message
 	limitedAssist    bool
@@ -140,6 +142,7 @@ type session struct {
 
 	inputMu        sync.Mutex
 	inputDisplay   media.Display
+	mouseTarget    proto.InputEvent // last admitted absolute move since the previous observation
 	inputOwner     proto.WindowStream
 	mouseRelative  bool
 	inputStopped   bool
@@ -277,6 +280,10 @@ func (s *session) reportEncoder(name string) {
 	pi.QualityControlV1 = !s.watchOnly
 	pi.QualitySettingsV1 = !s.watchOnly
 	pi.DisplaySwitchV1 = s.displaySwitchV1
+	pi.SmartMouseV1 = s.smartMouse && !s.watchOnly
+	if pi.SmartMouseV1 && s.mouseScene.relative {
+		pi.RelativeDisplay = uint32(s.dispIdx + 1)
+	}
 	pi.AppWindowsV1 = s.apps != nil
 	pi.LimitedAssist = s.limitedAssist
 	if jb, err := json.Marshal(pi); err == nil {
@@ -284,6 +291,8 @@ func (s *session) reportEncoder(name string) {
 			log.Printf("send peer info: %v", err)
 		} else {
 			s.reportedProfile = p
+			s.mouseScene.reported = pi.RelativeDisplay
+			s.mouseScene.sent = time.Now()
 		}
 	}
 }
@@ -668,6 +677,7 @@ func (h *Host) handle(c net.Conn, typ uint32) {
 	s := &session{
 		h: h, c: c, dispIdx: sel, devName: disp.DeviceName,
 		displays: displays, displaySwitchV1: cliInfo.DisplaySwitchV1, watchOnly: watchOnly,
+		smartMouse:     cliInfo.SmartMouseV1 && !watchOnly && !h.webInvite,
 		inputLocalDone: assistDone,
 		limitedAssist:  h.localAssistance,
 		lanDeviceID:    lanDeviceID,
@@ -913,7 +923,7 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 		if !s.applyRequestedBitrate(configure, restart) || s.enc == nil {
 			return
 		}
-		if s.lastEncoder != "" && s.reportedProfile != s.activeProfile() {
+		if s.lastEncoder != "" && (s.reportedProfile != s.activeProfile() || s.updateMouseScene(time.Now())) {
 			s.reportEncoder(s.lastEncoder)
 		}
 		// Charge every acquisition attempt, including buffered inputs and dropped
@@ -1334,8 +1344,10 @@ func (s *session) reopenCapture(device string, attempts int, delay time.Duration
 
 func (s *session) setActiveDisplay(index int, d media.Display) {
 	s.dispIdx, s.devName = index, d.DeviceName
+	s.mouseScene = desktopMouseScene{reported: s.mouseScene.reported}
 	s.inputMu.Lock()
 	defer s.inputMu.Unlock()
+	s.mouseTarget = proto.InputEvent{}
 	if !s.inputAllowedLocked() {
 		return
 	}
@@ -1689,10 +1701,9 @@ func (s *session) inject(e proto.InputEvent) {
 	input := s.inputAPI()
 	switch e.Type {
 	case proto.InMouseAbs:
-		winapi.MouseAbs(int(e.P1), int(e.P2))
+		input.absolute(int(e.P1), int(e.P2))
 	case proto.InMouseRel:
-		winapi.MouseRel(int(e.P1), int(e.P2))
-		log.Printf("Relative mouse injected: dx=%d dy=%d", e.P1, e.P2)
+		input.relative(int(e.P1), int(e.P2))
 	case proto.InMouseBtn:
 		s.heldMu.Lock()
 		if e.P2 != 0 {

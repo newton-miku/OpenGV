@@ -21,6 +21,9 @@ type liveSessionModel struct {
 	displayIndex                  int
 	displaySwitchV1, displayBusy  bool
 	appWindowsV1, limitedAssist   bool
+	smartMouse                    bool
+	relativeDisplay               int // one-based; zero means free pointer
+	relativeUntil                 time.Time
 	displayNotice                 string
 	displayNoticeUntil            time.Time
 	quality                       liveQualityState
@@ -150,6 +153,7 @@ func (p *livePresenter) requestDisplay(index int) bool {
 			q.autoDone, q.autoReason = true, "已手动切换显示屏，沿用被控端"
 		}
 		m.displayBusy, m.displayNotice = true, "正在切换显示屏…"
+		m.relativeDisplay, m.relativeUntil = 0, time.Time{}
 		m.displayNoticeUntil = time.Time{}
 		p.afterChangeLocked()
 		return true
@@ -157,6 +161,13 @@ func (p *livePresenter) requestDisplay(index int) bool {
 		p.mu.Unlock()
 		return false
 	}
+}
+
+func (m *liveSessionModel) mouseDeadline() time.Time {
+	if !m.smartMouse || !m.videoReady || m.displayBusy || m.relativeDisplay != m.displayIndex+1 || m.ended {
+		return time.Time{}
+	}
+	return m.relativeUntil
 }
 
 func (m *liveSessionModel) displaySettled(notice string) {

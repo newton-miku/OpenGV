@@ -79,23 +79,23 @@ func TestLiveInputQueueAddsRelativeMotion(t *testing.T) {
 	if got := q.items[0].event; got.Type != proto.InMouseRel || got.P1 != 30007 || got.P2 != -2 {
 		t.Fatalf("merged motion = %+v, want InMouseRel 30007,-2", got)
 	}
-	// Two more 20000 deltas must saturate instead of wrapping.
+	// Two more 20000 deltas must survive without saturating or wrapping.
 	for i := 0; i < 2; i++ {
 		if !q.handle(move(20000, 0)) {
-			t.Fatal("saturating motion not queued")
+			t.Fatal("large motion not queued")
 		}
 	}
-	if got := q.items[0].event; got.P1 != 32767 || q.count != 1 {
-		t.Fatalf("merged motion = %+v count=%d, want saturation at 32767", got, q.count)
+	if q.count != 3 || q.items[0].event.P1 != 30007 || q.items[1].event.P1 != 20000 || q.items[2].event.P1 != 20000 {
+		t.Fatalf("dropped part of a turn: %+v", q.items[:q.count])
 	}
 
 	if !q.handle(desktopui.SessionInput{Event: ui.InputEvent{Kind: ui.InputPointerDown, Pointer: ui.PointerMouse, Button: 0}, Inside: true, X: 10, Y: 20}) {
 		t.Fatal("click after motion not queued")
 	}
-	if q.count != 2 || q.items[1].event.Type != proto.InMouseBtn {
+	if q.count != 4 || q.items[3].event.Type != proto.InMouseBtn {
 		t.Fatalf("click did not land behind the merged motion: count=%d", q.count)
 	}
-	if q.items[1].position.Type != proto.InMouseAbs || q.items[1].position.P1 != 10 {
-		t.Fatalf("absolute click lost its position: %+v", q.items[1].position)
+	if q.items[3].position.Type != proto.InMouseAbs || q.items[3].position.P1 != 10 {
+		t.Fatalf("absolute click lost its position: %+v", q.items[3].position)
 	}
 }

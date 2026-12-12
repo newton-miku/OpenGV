@@ -139,9 +139,11 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
 				status = "已启用"
 			}
 		}
-		for _, label := range []string{"键盘", "鼠标"} {
-			sub.Item(label).Trailing(status).Disabled(true)
+		sub.Item("键盘").Trailing(status).Disabled(true)
+		if s.OnCaptureMouse != nil && s.inputAvailable() {
+			status = mousePolicies[s.mouse.policy]
 		}
+		sub.Item("鼠标").Trailing(status).Disabled(true)
 		sub.Item("手柄").Disabled(true).Tooltip("当前会话未接入手柄")
 		// Key mapping edits what this side sends, so it needs a control channel
 		// but nothing from the host; a watching session stays disabled with why.
@@ -215,7 +217,7 @@ func (s *Session) controlShortcuts(c *ui.Context) (active [shortcut.ActionCount]
 			return
 		}
 		mods, key, err := shortcut.ParseToMyGo(bindings.Get(action))
-		if err != nil {
+		if err != nil || s.mouse.captured && mods == ui.Shift && key == ui.KeyEscape {
 			return
 		}
 		active[action] = sessionChord{mods, key}
