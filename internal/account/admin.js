@@ -37,7 +37,7 @@
     429: "尝试过于频繁，请稍后重试。",
     500: "服务器未能确认密码更改，请检查服务状态，再核对登录结果。"
   };
-  async function request(url, options = {}, readJSON = true, expectedStatus = null) {
+  async function request(url, options = {}, readJSON = true, expectedStatus = null, onHeaders = null) {
     let response;
     try { response = await fetch(url, {credentials: "same-origin", cache: "no-store", redirect: "error", ...options}); }
     catch (error) {
@@ -59,6 +59,7 @@
     }
     if (url === passwordURL && response.status !== 204) throw new Error("服务端未按约定确认更改（HTTP " + response.status + "），请核对登录状态。");
     if (expectedStatus !== null && response.status !== expectedStatus) throw new Error("服务端未按约定确认操作（HTTP " + response.status + "）。");
+    if (onHeaders) onHeaders(response.headers);
     if (!readJSON) return null;
     try { return await response.json(); }
     catch (error) { if (options.signal?.aborted) throw error; throw new Error("服务端未返回有效 JSON 数据。"); }
@@ -786,6 +787,30 @@
     if (pendingSystem) { pendingSystem.abort(); pendingSystem = null; }
     window.clearTimeout(unlockTimer); $("systemRefresh").disabled = false;
   }
+  async function loadRelay(controller) {
+    const currentView = () => pendingSystem === controller && systemVisible();
+    try {
+      const r = await request("/v1/admin/relay", {signal: controller.signal});
+      if (!currentView()) return;
+      if (![r.Active, r.MaxAllocations, r.UserBPS, r.IPBPS, r.TotalBPS, r.ToPeerBytes, r.ToClientBytes,
+        r.RateDrops, r.ControlDrops, r.QuotaDenials].every(nonnegativeInt) || typeof r.Accepting !== "boolean") throw new Error();
+      const speed = v => (v / 125000).toLocaleString("zh-CN", {maximumFractionDigits: 3}) + " Mbps";
+      $("relayActive").textContent = r.Active + " / " + r.MaxAllocations;
+      $("relayUser").textContent = speed(r.UserBPS);
+      $("relayIP").textContent = speed(r.IPBPS);
+      $("relayTotal").textContent = speed(r.TotalBPS);
+      $("relayPeer").textContent = bytes(r.ToPeerBytes);
+      $("relayClient").textContent = bytes(r.ToClientBytes);
+      $("relayDrops").textContent = r.RateDrops + " / " + r.ControlDrops;
+      $("relayDenials").textContent = r.QuotaDenials;
+      $("relayGrid").hidden = false;
+      notice("relayStatus", (r.Accepting ? "允许新分配" : "暂停新分配") + " · 累计值自服务启动起统计，不包括直连流量。");
+    } catch {
+      if (!currentView()) return;
+      $("relayGrid").hidden = true;
+      notice("relayStatus", "中继统计暂不可用。", true);
+    }
+  }
   async function loadSystem() {
     const button = $("systemRefresh");
     if (!systemVisible() || pendingSystem || button.disabled) return;
@@ -795,11 +820,18 @@
     else if (breakBeforeNext) notice("systemStatus", "正在刷新；当前仍显示 " + localDate.format(old.at) + " 的旧快照。");
     const timeout = window.setTimeout(() => controller.abort(), 12000);
     try {
-      const m = await request("/v1/admin/system", {signal: controller.signal});
-      if (pendingSystem === controller && systemVisible()) observeSystem(m);
+      let relay = false;
+      const m = await request("/v1/admin/system", {signal: controller.signal}, true, null,
+        headers => { relay = headers?.get?.("X-OpenGV-Relay-Stats") === "1"; });
+      if (pendingSystem === controller && systemVisible()) {
+        observeSystem(m);
+        $("relayCard").hidden = !relay;
+        if (relay) await loadRelay(controller);
+      }
     } catch (error) {
       if (pendingSystem !== controller || !systemVisible()) return;
       breakBeforeNext = true;
+      $("relayCard").hidden = true;
       const why = controller.signal.aborted ? "采样请求超时。" : error.status && ![401, 403].includes(error.status) ?
         "系统读取返回 HTTP " + error.status + "。" : error.message;
       notice("systemStatus", "刷新失败：" + why + (old ? " 当前显示旧快照，采样于 " + localDate.format(old.at) + "。" : " 尚无系统快照。"), true);

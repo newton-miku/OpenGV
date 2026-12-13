@@ -366,3 +366,18 @@ func (s *Server) issueICECredentials(w http.ResponseWriter, r *http.Request) {
 	clear(secret)
 	writeJSON(w, ICECredentials{Revision: cfg.Revision, TURN: cfg.ICE.TURN, Username: username, Credential: credential, ExpiresAt: expires})
 }
+
+// TURNEnabled gates new embedded allocations without invalidating active calls.
+func (s *Server) TURNEnabled() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ice := s.runtime.config.ICE
+	return ice.TURNEnabled && ice.TURN != ""
+}
+
+// HandleRelayStats registers a separate authenticated resource before serving.
+// Strict v1 clients continue to receive the original system and config shapes.
+func (s *Server) HandleRelayStats(h http.Handler) {
+	s.hasRelayStats = true
+	s.mux.Handle("GET /v1/admin/relay", s.withAdminAuth(h))
+}

@@ -30,20 +30,27 @@ client:
 	@mkdir -p $(BIN)
 	CGO_ENABLED=1 GOOS=windows GOARCH=amd64 CGO_LDFLAGS="-static-libgcc -static-libstdc++" go build $(LDFLAGS) -o $(BIN)/OpenGV.exe ./cmd/opengv/
 
-## Linux server binaries (no CGO)
-server:
+## One Linux service; legacy entry points and diagnostics remain optional.
+.PHONY: unified-server
+SERVER_ARCH ?= amd64
+unified-server:
 	@mkdir -p $(BIN)
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o $(BIN)/ogv-accountd      ./cmd/ogv-accountd/
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o $(BIN)/ogv-invitesignal  ./cmd/ogv-invitesignal/
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o $(BIN)/ogv-webcontroller ./cmd/ogv-webcontroller/
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o $(BIN)/ogvctl            ./cmd/ogvctl/
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o $(BIN)/ogv-p2pcheck      ./cmd/ogv-p2pcheck/
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(SERVER_ARCH) go build $(LDFLAGS_SERVER) -o $(BIN)/opengv-server ./cmd/ogv-accountd/
+
+## Linux server binaries (no CGO)
+server: unified-server
+	@mkdir -p $(BIN)
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $(LDFLAGS_SERVER) -o $(BIN)/ogv-accountd      ./cmd/ogv-accountd/
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $(LDFLAGS_SERVER) -o $(BIN)/ogv-invitesignal  ./cmd/ogv-invitesignal/
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $(LDFLAGS_SERVER) -o $(BIN)/ogv-webcontroller ./cmd/ogv-webcontroller/
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $(LDFLAGS_SERVER) -o $(BIN)/ogvctl            ./cmd/ogvctl/
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $(LDFLAGS_SERVER) -o $(BIN)/ogv-p2pcheck      ./cmd/ogv-p2pcheck/
 
 test:
-	CGO_ENABLED=0 go test ./internal/account/ ./internal/invitesignal/ ./internal/hostedinvite/ ./internal/nat/ ./internal/proto/ ./internal/singlefile/ ./internal/codec/
+	CGO_ENABLED=0 go test ./internal/turnrelay/ ./cmd/ogv-accountd/ ./internal/account/ ./internal/invitesignal/ ./internal/hostedinvite/ ./internal/nat/ ./internal/proto/ ./internal/singlefile/ ./internal/codec/
 
 vet:
-	CGO_ENABLED=0 go vet ./internal/account/... ./internal/invitesignal/... ./cmd/ogv-accountd/... ./cmd/ogv-invitesignal/... ./cmd/ogv-webcontroller/...
+	CGO_ENABLED=0 go vet ./internal/turnrelay/ ./internal/account/... ./internal/invitesignal/... ./cmd/ogv-accountd/... ./cmd/ogv-invitesignal/... ./cmd/ogv-webcontroller/...
 
 clean:
 	rm -rf $(BIN)

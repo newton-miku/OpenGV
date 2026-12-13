@@ -65,7 +65,8 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/ogv-webcontroller ./cmd/ogv-webcontroller/
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/ogvctl            ./cmd/ogvctl/
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" -o dist/ogv-p2pcheck      ./cmd/ogv-p2pcheck/
-          sha256sum dist/* > dist/SHA256SUMS.txt
+          cp dist/ogv-accountd dist/opengv-server-linux-amd64
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=$GITHUB_REF_NAME" -o dist/opengv-server-linux-arm64 ./cmd/ogv-accountd/
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -94,6 +95,11 @@ jobs:
           for f in release/ogv-* release/ogvctl; do
             [ -f "$f" ] && mv "$f" "${f}-${TAG}-linux-amd64"
           done
+          for arch in amd64 arm64; do
+            mv "release/opengv-server-linux-$arch" "release/opengv-server-$TAG-linux-$arch"
+          done
+          cd release
+          sha256sum * > SHA256SUMS.txt
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
@@ -106,6 +112,7 @@ jobs:
             | 文件 | 说明 |
             |------|------|
             | `OpenGV-*-windows-amd64.exe` | Windows 客户端（被控端 / 控制端）|
+            | `opengv-server-*-linux-{amd64,arm64}` | Linux 统一服务端（账号、可选邀请信令与 UDP TURN） |
             | `ogv-accountd-*-linux-amd64` | Linux 账户服务 |
             | `ogv-invitesignal-*-linux-amd64` | Linux 信令服务 |
             | `ogv-webcontroller-*-linux-amd64` | Linux Web 控制器 |
@@ -119,6 +126,7 @@ jobs:
             见 [完整提交历史](https://github.com/newton-miku/OpenGV/commits/${{ github.ref_name }})
           files: |
             release/OpenGV-*-windows-amd64.exe
+            release/opengv-server-*-linux-*
             release/ogv-*-linux-amd64
             release/ogvctl-*-linux-amd64
             release/SHA256SUMS.txt

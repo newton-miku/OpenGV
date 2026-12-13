@@ -306,6 +306,22 @@
           </section>
 
           <section class="view" id="view-system" aria-labelledby="pageTitle" hidden>
+            <section class="card mb-3" aria-labelledby="relayTitle" id="relayCard" hidden>
+              <div class="card-header"><h2 class="card-title" id="relayTitle">内置 TURN 中继</h2></div>
+              <div class="card-body">
+                <dl class="datagrid mb-0" id="relayGrid">
+                  <div class="datagrid-item"><dt class="datagrid-title">当前分配 / 上限</dt><dd class="datagrid-content" id="relayActive">—</dd></div>
+                  <div class="datagrid-item"><dt class="datagrid-title">每账号或邀请 · 单向上限</dt><dd class="datagrid-content" id="relayUser">—</dd></div>
+                  <div class="datagrid-item"><dt class="datagrid-title">每来源 IP · 单向上限</dt><dd class="datagrid-content" id="relayIP">—</dd></div>
+                  <div class="datagrid-item"><dt class="datagrid-title">媒体总出口上限</dt><dd class="datagrid-content" id="relayTotal">—</dd></div>
+                  <div class="datagrid-item"><dt class="datagrid-title">累计发往对端</dt><dd class="datagrid-content" id="relayPeer">—</dd></div>
+                  <div class="datagrid-item"><dt class="datagrid-title">累计发往客户端</dt><dd class="datagrid-content" id="relayClient">—</dd></div>
+                  <div class="datagrid-item"><dt class="datagrid-title">限速丢包 / 控制丢包</dt><dd class="datagrid-content" id="relayDrops">—</dd></div>
+                  <div class="datagrid-item"><dt class="datagrid-title">拒绝分配次数</dt><dd class="datagrid-content" id="relayDenials">—</dd></div>
+                </dl>
+                <p class="small text-secondary mt-3 mb-0" id="relayStatus" role="status"></p>
+              </div>
+            </section>
             <section class="card mb-3" aria-labelledby="sysResourceTitle">
               <div class="card-header d-flex flex-wrap gap-2"><h2 class="card-title" id="sysResourceTitle">主机资源</h2><button type="button" class="btn btn-sm ms-auto" id="systemRefresh">立即刷新</button></div>
               <div class="card-body">

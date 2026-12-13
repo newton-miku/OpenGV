@@ -54,6 +54,11 @@ OpenGV-runtime/
 deploy/README.md
 deploy/nginx-ogv-account.conf
 deploy/opengv-accountd.service
+deploy/opengv-server.service
+deploy/server.env
+deploy/turn-secret
+deploy/admin-password
+deploy/invite-host-key
 deploy/ogv-turn.service
 deploy/turnserver.conf
 deploy/migrate-accountd-mnt.sh

@@ -61,6 +61,7 @@ OpenGV 通过一次性邀请链接或九位设备 ID，将 Windows 桌面与浏�
 |------|------|------|
 | `OpenGV.exe` | Windows 10/11 x64 | 桌面被控端 + 控制端 |
 | 浏览器协助端 | 任意现代浏览器 | 无需安装，打开邀请链接即可 |
+| `opengv-server` | Linux (amd64 / arm64) | 统一服务端（推荐） |
 | `ogv-accountd` | Linux (amd64) | 账号、设备 ID、密码找回 |
 | `ogv-invitesignal` | Linux (amd64) | WebSocket 信令服务器 |
 
@@ -133,6 +134,8 @@ go test ./...
 ---
 
 ## 自建部署
+
+推荐使用[统一 Linux 服务端](docs/unified-server.md)：一个进程运行账号、可选邀请信令和限速 UDP TURN。以下分体部署方式仍然兼容。
 
 在 Linux VPS 上部署账户服务器和信令服务器，将浏览器协助端上传至任意静态托管服务或 CDN。
 

@@ -88,6 +88,7 @@ type Server struct {
 	runtime                   runtimeConfigStore
 	relayBandwidth            RelayBandwidth // immutable, set at process startup
 	turnSecret                []byte
+	hasRelayStats             bool // set once before serving
 	adminUser                 string
 	adminPassword             []byte
 	adminSessions             map[adminSessionKey]adminSession

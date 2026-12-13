@@ -54,9 +54,26 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: go vet
-        run: CGO_ENABLED=0 go vet ./internal/account/... ./internal/invitesignal/... ./cmd/ogv-accountd/... ./cmd/ogv-invitesignal/... ./cmd/ogv-webcontroller/... ./cmd/ogv-p2pcheck/... ./cmd/ogvctl/...
+        run: CGO_ENABLED=0 go vet ./internal/turnrelay/ ./internal/account/... ./internal/invitesignal/... ./cmd/ogv-accountd/... ./cmd/ogv-invitesignal/... ./cmd/ogv-webcontroller/... ./cmd/ogv-p2pcheck/... ./cmd/ogvctl/...
       - name: go test (server packages)
-        run: CGO_ENABLED=0 go test ./internal/account/ ./internal/invitesignal/ ./internal/hostedinvite/ ./internal/nat/ ./internal/proto/ ./internal/singlefile/ ./internal/codec/
+        run: CGO_ENABLED=0 go test ./internal/turnrelay/ ./cmd/ogv-accountd/ ./internal/account/ ./internal/invitesignal/ ./internal/hostedinvite/ ./internal/nat/ ./internal/proto/ ./internal/singlefile/ ./internal/codec/
+      - name: Relay concurrency and real WebRTC loopback
+        run: go test -race ./internal/turnrelay ./cmd/ogv-accountd ./internal/nat -run 'Test(Config|AuthAndQuotas|Limits|CombinedServer|Embedded.*)$'
+      - name: Package Linux unified servers
+        run: |
+          for arch in amd64 arm64; do
+            make unified-server SERVER_ARCH="$arch" VERSION="ci-$GITHUB_SHA"
+            mv bin/opengv-server "bin/opengv-server-linux-$arch"
+          done
+          cd bin
+          ./opengv-server-linux-amd64 version
+          sha256sum opengv-server-linux-* > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unified-linux-servers
+          path: |
+            bin/opengv-server-linux-*
+            bin/SHA256SUMS.txt
 
   package-windows:
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'

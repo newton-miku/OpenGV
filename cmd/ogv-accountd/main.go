@@ -21,6 +21,8 @@ import (
 	"opengv/internal/account"
 )
 
+var version = "dev"
+
 const turnBandwidthEnv = "OGV_TURN_BANDWIDTH_ARG"
 
 func main() {
@@ -40,7 +42,11 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	f.SetOutput(out)
 	data := f.String("data-dir", "", "账户数据库目录（必填）")
 	switch args[0] {
+	case "version":
+		fmt.Fprintln(out, version)
+		return nil
 	case "serve":
+		modules := moduleFlags(f)
 		addr := f.String("listen", "127.0.0.1:8443", "监听地址")
 		cert := f.String("tls-cert", "", "TLS 证书链文件")
 		key := f.String("tls-key", "", "TLS 私钥文件")
@@ -62,7 +68,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			}
 			defaultBPS = value
 		}
-		maxBPS := f.String("max-bps", defaultBPS, "与 coturn max-bps 一致：每个 TURN 会话每方向的字节/秒，0（不宣告）或 125000..25000000")
+		maxBPS := f.String("max-bps", defaultBPS, "每方向 B/s，内置按账号共享（默认 1500000），外部对应 coturn max-bps（默认 0 不宣告）；125000..25000000")
 		checkBandwidth := f.Bool("check-relay-bandwidth", false, "仅校验并显示中转带宽，不打开数据库或监听端口")
 		guestDesktop := f.Bool("enable-guest-desktop", true, "允许未登录客户端通过设备 ID 接收（默认开启）")
 		allowReg := f.Bool("allow-registration", false, "允许任何人自助注册账户（默认关闭；仅在受控环境中启用）")
@@ -79,6 +85,9 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		if err := parseFlags(f, args[1:]); err != nil {
 			return err
 		}
+		if err := modules.validate(f, maxBPS, fromDeployment); err != nil {
+			return err
+		}
 		if fromDeployment && *maxBPS != defaultBPS {
 			return fmt.Errorf("--max-bps 与 %s 中的 coturn 配置不同", turnBandwidthEnv)
 		}
@@ -92,6 +101,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		}
 		return serveConfigured(ctx, *data, *addr, *cert, *key, *dev, adminOptions{
 			relayBandwidth: limit,
+			modules:        *modules,
 			user:           *adminUser, passwordFile: *adminPasswordFile, turnSecretFile: *turnSecretFile,
 			guestDesktop: *guestDesktop, allowRegistration: *allowReg, trustProfileLoopbackProxy: *profileProxy, trustRiskLoopbackProxy: *riskProxy,
 			captchaSceneID: *captchaSceneID, captchaKeyID: *captchaKeyID, captchaKeySecret: *captchaKeySecret,
@@ -121,7 +131,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		fmt.Fprintln(out, "账户已开通。")
 		return nil
 	default:
-		return errors.New("未知子命令；可用命令：serve、add-user")
+		return errors.New("未知子命令；可用命令：serve、add-user、version")
 	}
 }
 
@@ -150,6 +160,7 @@ func readAdminPassword(in io.Reader) (string, error) {
 }
 
 type adminOptions struct {
+	modules                            modules
 	user, passwordFile, turnSecretFile string
 	guestDesktop                       bool
 	allowRegistration                  bool
@@ -254,6 +265,7 @@ func serveConfigured(ctx context.Context, data, addr, cert, key string, dev bool
 		}
 		db.ConfigurePasswordReset(mailer)
 	}
+	var turnSecret []byte
 	if admin.user != "" || admin.passwordFile != "" || admin.turnSecretFile != "" {
 		if admin.user == "" || admin.passwordFile == "" || admin.turnSecretFile == "" {
 			return errors.New("管理后台需要同时指定 --admin-user、--admin-password-file 和 --turn-secret-file")
@@ -269,7 +281,14 @@ func serveConfigured(ctx context.Context, data, addr, cert, key string, dev bool
 		if err := db.ConfigureAdmin(admin.user, password, []byte(secret)); err != nil {
 			return err
 		}
+		turnSecret = []byte(secret)
+		defer clear(turnSecret)
 	}
+	handler, stopModules, err := admin.modules.start(db, turnSecret)
+	if err != nil {
+		return err
+	}
+	defer stopModules()
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
@@ -284,7 +303,7 @@ func serveConfigured(ctx context.Context, data, addr, cert, key string, dev bool
 	}
 	defer stopHistory()
 	server := &http.Server{
-		Handler: db, TLSConfig: tlsConfig, ErrorLog: logger,
+		Handler: handler, TLSConfig: tlsConfig, ErrorLog: logger,
 		ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second,
 		IdleTimeout: 45 * time.Second, MaxHeaderBytes: 16 << 10,
 	}

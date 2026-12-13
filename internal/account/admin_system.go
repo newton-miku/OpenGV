@@ -140,5 +140,8 @@ func (m *systemSampler) sample(dir string, now func() time.Time, collect func(st
 }
 
 func (s *Server) adminSystem(w http.ResponseWriter, _ *http.Request) {
+	if s.hasRelayStats {
+		w.Header().Set("X-OpenGV-Relay-Stats", "1")
+	}
 	writeJSON(w, s.system.sample(filepath.Dir(s.path), time.Now, collectSystemHost))
 }

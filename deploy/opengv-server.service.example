@@ -1,0 +1,22 @@
+[Unit]
+Description=OpenGV unified server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=opengv
+Group=opengv
+StateDirectory=opengv-accountd
+StateDirectoryMode=0700
+UMask=0077
+EnvironmentFile=/etc/opengv/server.env
+ExecStart=/opt/opengv/opengv-server serve --data-dir /var/lib/opengv-accountd $SERVER_ARGS
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

@@ -68,6 +68,7 @@ Self-host the browser viewer and account server: see [docs/hosted-web-quickstart
 |-----------|----------|-------|
 | `OpenGV.exe` | Windows 10/11 x64 | Desktop host + controller |
 | Browser viewer | Any modern browser | No install; open the invite link |
+| `opengv-server` | Linux (amd64 / arm64) | Unified server (recommended) |
 | `ogv-accountd` | Linux (amd64) | Account, device ID, password recovery |
 | `ogv-invitesignal` | Linux (amd64) | WebSocket signal server |
 
@@ -145,6 +146,8 @@ Use the desktop tabs or the full-screen toolbar to switch monitors. **The full d
 <a id="self-hosting"></a>
 
 ## Self-hosting
+
+[Unified Linux service](docs/unified-server.md): accounts, optional hosted signaling and rate-limited UDP TURN in one process. The split deployment below is still supported.
 
 Deploy the account server and signal server on a Linux VPS, then upload the web viewer to any static host or CDN.
 

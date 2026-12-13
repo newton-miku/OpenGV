@@ -13,7 +13,8 @@ const (
 	bytesPerKilobit    = 1_000 / 8
 )
 
-// RelayBandwidth is an administrator-configured, per-TURN-session ceiling.
+// RelayBandwidth advertises a per-session ceiling. The embedded relay also
+// shares this budget between simultaneous allocations of one principal.
 // Its zero value leaves grants unchanged; it does not imply unlimited TURN.
 type RelayBandwidth struct{ maxKbps uint32 }
 
