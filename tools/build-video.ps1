@@ -1,6 +1,8 @@
 # Build against the pinned MyGo version without changing the module cache.
-param([string]$Output='OpenGV.exe')
+param([string]$Output='OpenGV.exe', [string]$LinkFlags='-H windowsgui')
 $ErrorActionPreference='Stop'
+go mod download github.com/egoist/mygo
+if ($LASTEXITCODE) { throw 'MyGo download failed' }
 $module=go list -m -f '{{.Dir}}' github.com/egoist/mygo
 if ($LASTEXITCODE) { throw 'MyGo unavailable' }
 $temp=New-Item -ItemType Directory -Path (Join-Path $env:TEMP ('ogv-overlay-'+[guid]::NewGuid()))
@@ -32,5 +34,5 @@ foreach ($file in 'd3d11.go','uncapped.go') {
 Add-VideoOverlay "$PSScriptRoot/../internal/mygobridge/video_windows.go" '// Present callback' 's.VideoPresent = callback'
 $overlay=Join-Path $temp.FullName 'overlay.json'
 [IO.File]::WriteAllText($overlay,(@{Replace=$files}|ConvertTo-Json))
-go build "-modfile=$mod" "-overlay=$overlay" -ldflags '-H windowsgui' -o $Output ./cmd/opengv
+go build "-modfile=$mod" "-overlay=$overlay" -trimpath -ldflags $LinkFlags -o $Output ./cmd/opengv
 if ($LASTEXITCODE) {throw 'OpenGV build failed'}

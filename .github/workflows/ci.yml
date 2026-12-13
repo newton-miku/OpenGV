@@ -57,3 +57,35 @@ jobs:
         run: CGO_ENABLED=0 go vet ./internal/account/... ./internal/invitesignal/... ./cmd/ogv-accountd/... ./cmd/ogv-invitesignal/... ./cmd/ogv-webcontroller/... ./cmd/ogv-p2pcheck/... ./cmd/ogvctl/...
       - name: go test (server packages)
         run: CGO_ENABLED=0 go test ./internal/account/ ./internal/invitesignal/ ./internal/hostedinvite/ ./internal/nat/ ./internal/proto/ ./internal/singlefile/ ./internal/codec/
+
+  package-windows:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build unconfigured Windows test client
+        shell: pwsh
+        env:
+          CGO_ENABLED: '1'
+          CC: gcc
+          CXX: g++
+          CGO_LDFLAGS: -Wl,-Bstatic -l:libstdc++.a -l:libwinpthread.a -l:libgcc_eh.a -l:libgcc.a -Wl,-Bdynamic
+        run: |
+          $flags = "-s -w -H windowsgui -X main.version=ci-$($env:GITHUB_SHA.Substring(0,8))"
+          ./tools/build-video.ps1 -LinkFlags $flags
+          (Get-FileHash OpenGV.exe).Hash + '  OpenGV.exe' | Set-Content -Encoding ascii OpenGV.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenGV-unconfigured-windows-amd64-${{ github.run_number }}
+          path: |
+            OpenGV.exe
+            OpenGV.sha256
+          if-no-files-found: error
+          retention-days: 7
