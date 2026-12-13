@@ -4,8 +4,10 @@ package nat
 import (
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
+	"os"
 	"time"
 )
 
@@ -20,6 +22,10 @@ const (
 // Query 向 STUN 服务器发一次 Binding 请求，返回这条 socket 看到的公网映射地址。
 // conn 会短暂设置读超时，调用方应在会话空闲期使用（或用独立 socket）。
 func Query(conn *net.UDPConn, server *net.UDPAddr, timeout time.Duration) (string, int, error) {
+	return queryBinding(conn, server, timeout, 1)
+}
+
+func queryBinding(conn *net.UDPConn, server *net.UDPAddr, timeout time.Duration, attempts int) (string, int, error) {
 	var tx [12]byte
 	if _, err := rand.Read(tx[:]); err != nil {
 		return "", 0, err
@@ -29,22 +35,43 @@ func Query(conn *net.UDPConn, server *net.UDPAddr, timeout time.Duration) (strin
 	binary.BigEndian.PutUint16(req[2:], 0)
 	binary.BigEndian.PutUint32(req[4:], stunMagic)
 	copy(req[8:], tx[:])
-	if _, err := conn.WriteToUDP(req, server); err != nil {
-		return "", 0, err
-	}
+	deadline := time.Now().Add(timeout)
 	buf := make([]byte, 512)
-	_ = conn.SetReadDeadline(time.Now().Add(timeout))
-	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
-	for {
-		n, _, err := conn.ReadFromUDP(buf)
-		if err != nil {
+	defer conn.SetReadDeadline(time.Time{})
+	for i := 0; i < attempts; i++ {
+		if !time.Now().Before(deadline) {
+			break
+		}
+		if _, err := conn.WriteToUDP(req, server); err != nil {
 			return "", 0, err
 		}
-		ip, port, ok := parseBinding(buf[:n], tx)
-		if ok {
-			return ip, port, nil
+		until := deadline
+		if i+1 < attempts {
+			until = time.Now().Add(300 * time.Millisecond << i)
+			if until.After(deadline) {
+				until = deadline
+			}
+		}
+		if err := conn.SetReadDeadline(until); err != nil {
+			return "", 0, err
+		}
+		for {
+			n, from, err := conn.ReadFromUDP(buf)
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				break
+			}
+			if err != nil {
+				return "", 0, err
+			}
+			if from.Port != server.Port || !from.IP.Equal(server.IP) {
+				continue
+			}
+			if ip, port, ok := parseBinding(buf[:n], tx); ok {
+				return ip, port, nil
+			}
 		}
 	}
+	return "", 0, os.ErrDeadlineExceeded
 }
 
 // parseBinding 解析 Binding Response，取出 XOR-MAPPED-ADDRESS（兼容老式 MAPPED-ADDRESS）。

@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -50,40 +52,105 @@ func DiscoverMapping(ctx context.Context, servers []string, timeout time.Duratio
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
-	conn, err := net.ListenUDP("udp4", nil)
-	if err != nil {
-		return nil, fmt.Errorf("打开打洞端口：%w", err)
-	}
-	for _, server := range servers {
-		if err := context.Cause(ctx); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		addr, err := ParseSTUNServer(server)
-		if err != nil {
-			continue
-		}
-		ip, port, err := Query(conn, addr, timeout)
-		if err != nil || port <= 0 || port > 65535 {
-			continue
-		}
-		observed, err := netip.ParseAddr(ip)
-		if err == nil && !observed.IsUnspecified() {
-			return &Mapping{Conn: conn, Local: addrPortOf(conn.LocalAddr()), Public: netip.AddrPortFrom(observed, uint16(port))}, nil
+	// Race independent sockets so replies cannot be consumed by another reader.
+	race, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	jobs := make(chan string, len(servers))
+	seen := map[string]bool{}
+	for _, raw := range servers {
+		server := stunAddress(raw)
+		if server != "" && !seen[server] {
+			jobs <- server
+			seen[server] = true
 		}
 	}
-	_ = conn.Close()
+	close(jobs)
+	results := make(chan *Mapping)
+	var workers sync.WaitGroup
+	const parallel = 4
+	deadline, _ := race.Deadline()
+	for range min(parallel, len(seen)) {
+		workers.Go(func() {
+			for server := range jobs {
+				if race.Err() != nil {
+					return
+				}
+				// Reserve time for later servers even if the first batch is silent.
+				rounds := 1 + (len(jobs)+parallel-1)/parallel
+				attempt, finish := context.WithTimeout(race, time.Until(deadline)/time.Duration(rounds))
+				addr, err := resolveMappingServer(attempt, server)
+				if err != nil {
+					finish()
+					continue
+				}
+				m := probeMapping(attempt, addr)
+				finish()
+				if m == nil {
+					continue
+				}
+				select {
+				case results <- m:
+				case <-race.Done():
+					m.Close()
+				}
+				return
+			}
+		})
+	}
+	go func() { workers.Wait(); close(results) }()
+	m := <-results
+	cancel()
+	workers.Wait()
 	if err := context.Cause(ctx); err != nil {
+		m.Close()
 		return nil, err
 	}
-	return nil, ErrMappingUnavailable
+	if m == nil {
+		return nil, ErrMappingUnavailable
+	}
+	return m, nil
+}
+
+func stunAddress(raw string) string {
+	return strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(raw), "stun://"), "stun:")
+}
+
+func resolveMappingServer(ctx context.Context, server string) (*net.UDPAddr, error) {
+	host, service, err := net.SplitHostPort(server)
+	if err != nil || host == "" {
+		return nil, ErrMappingUnavailable
+	}
+	port, err := net.DefaultResolver.LookupPort(ctx, "udp4", service)
+	if err != nil || port == 0 {
+		return nil, ErrMappingUnavailable
+	}
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
+	if err != nil || len(ips) == 0 {
+		return nil, ErrMappingUnavailable
+	}
+	return &net.UDPAddr{IP: ips[0], Port: port}, nil
+}
+
+func probeMapping(ctx context.Context, server *net.UDPAddr) *Mapping {
+	conn, err := net.ListenUDP("udp4", nil)
+	if err != nil {
+		return nil
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	deadline, _ := ctx.Deadline()
+	ip, port, err := queryBinding(conn, server, time.Until(deadline), 3)
+	observed, parseErr := netip.ParseAddr(ip)
+	if err == nil && parseErr == nil && observed.Is4() && !observed.IsUnspecified() && port > 0 && port <= 65535 && stop() {
+		return &Mapping{Conn: conn, Local: addrPortOf(conn.LocalAddr()), Public: netip.AddrPortFrom(observed, uint16(port))}
+	}
+	stop()
+	_ = conn.Close()
+	return nil
 }
 
 // ParseSTUNServer accepts the forms the manifest and the runtime config use.
 func ParseSTUNServer(raw string) (*net.UDPAddr, error) {
-	s := strings.TrimSpace(raw)
-	s = strings.TrimPrefix(s, "stun://")
-	s = strings.TrimPrefix(s, "stun:")
+	s := stunAddress(raw)
 	if s == "" || strings.Contains(s, "://") {
 		return nil, fmt.Errorf("无效的 STUN 地址 %q", raw)
 	}

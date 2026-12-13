@@ -142,3 +142,67 @@ func TestEpochFromTokenIsSharedAndStable(t *testing.T) {
 		t.Fatal("不同令牌不应得到同一 epoch")
 	}
 }
+func silentServer(t *testing.T) *net.UDPConn {
+	t.Helper()
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+func TestDiscoverMappingRace(t *testing.T) {
+	live, stop := startFakeSTUN(t)
+	defer stop()
+	for _, n := range []int{1, 4} {
+		var servers []string
+		for range n {
+			servers = append(servers, silentServer(t).LocalAddr().String())
+		}
+		start := time.Now()
+		m, err := DiscoverMapping(t.Context(), append(servers, live), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+		t.Logf("%d silent endpoints: %v", n, time.Since(start))
+		if n == 1 && time.Since(start) > 500*time.Millisecond {
+			t.Fatal("blocked on silent endpoint")
+		}
+		addr, _ := ParseSTUNServer(live)
+		if _, port, err := Query(m.Conn, addr, time.Second); err != nil || port != int(m.Public.Port()) {
+			t.Fatal("winner socket lost", err)
+		}
+	}
+}
+func TestDiscoverMappingLoss(t *testing.T) {
+	c := silentServer(t)
+	go func() {
+		var b [512]byte
+		n, first, err := c.ReadFromUDP(b[:])
+		if err != nil {
+			return
+		}
+		reply := BuildBindingResponse(b[:n], first)
+		_, second, err := c.ReadFromUDP(b[:])
+		if err == nil && first.String() == second.String() {
+			c.WriteToUDP(reply, second)
+		}
+	}()
+	m, err := DiscoverMapping(t.Context(), []string{c.LocalAddr().String()}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Close()
+}
+func TestDiscoverMappingCancel(t *testing.T) {
+	c := silentServer(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { var b [512]byte; c.ReadFromUDP(b[:]); cancel() }()
+	start := time.Now()
+	m, err := DiscoverMapping(ctx, []string{c.LocalAddr().String()}, 2*time.Second)
+	if !errors.Is(err, context.Canceled) || m != nil || time.Since(start) > time.Second {
+		t.Fatal(m, err)
+	}
+}
