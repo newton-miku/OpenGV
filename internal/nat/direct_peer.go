@@ -286,6 +286,18 @@ func (p *DirectPeer) ReadControl(ctx context.Context) (DesktopMessage, error) {
 }
 
 func (p *DirectPeer) WriteVideoFrame(ctx context.Context, id uint16, frame []byte) error {
+	return p.WritePacedVideo(ctx, id, frame, 0, 0)
+}
+
+// Split large frames into at most three bursts. The budget includes time
+// already spent encrypting and sending; never carry debt into the next frame.
+func videoSpread(size int, kbps, fps int32) time.Duration {
+	if size < 32*1024 || kbps < 1000 || fps < 30 {
+		return 0
+	}
+	return min(2*time.Millisecond, time.Second/time.Duration(fps)/4, time.Duration(size)*8*time.Millisecond/time.Duration(kbps)/3)
+}
+func (p *DirectPeer) WritePacedVideo(ctx context.Context, id uint16, frame []byte, kbps, fps int32) error {
 	if p.controller || len(frame) == 0 || len(frame) > desktopChunk*desktopMaxChunks {
 		return errDesktopMessage
 	}
@@ -295,6 +307,8 @@ func (p *DirectPeer) WriteVideoFrame(ctx context.Context, id uint16, frame []byt
 		return err
 	}
 	count := (len(frame) + desktopChunk - 1) / desktopChunk
+	spread := videoSpread(len(frame), kbps, fps)
+	start := time.Now()
 	datagram := make([]byte, 11+desktopChunk)
 	datagram[0] = directLinkVideo
 	binary.LittleEndian.PutUint16(datagram[1:], proto.VideoMagic)
@@ -303,6 +317,21 @@ func (p *DirectPeer) WriteVideoFrame(ctx context.Context, id uint16, frame []byt
 	for index := 0; index < count; index++ {
 		if err := context.Cause(ctx); err != nil {
 			return err
+		}
+		if spread >= time.Millisecond && (index == count/3 || index == 2*count/3) {
+			target := spread
+			if index == count/3 {
+				target /= 2
+			}
+			if delay := target - time.Since(start); delay >= 400*time.Microsecond {
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return context.Cause(ctx)
+				}
+			}
 		}
 		part := frame[index*desktopChunk : min(len(frame), (index+1)*desktopChunk)]
 		binary.LittleEndian.PutUint16(datagram[5:], uint16(index))

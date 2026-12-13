@@ -326,7 +326,11 @@ func (l *desktopMediaLink) sendVideo(s *session, nal []byte) bool {
 	}
 	id := s.frameID
 	s.frameID++
-	if err := l.peer.WriteVideoFrame(l.ctx, id, nal); err != nil {
+	var kbps, fps int32
+	if s.h != nil {
+		kbps, fps = s.h.bitrate.Load(), s.h.fps.Load()
+	}
+	if err := nat.WriteProfileVideo(l.peer, l.ctx, id, nal, kbps, fps); err != nil {
 		if errors.Is(err, nat.ErrDesktopBackpressure) {
 			s.requestIDR.Store(true)
 		} else {

@@ -267,3 +267,17 @@ func (s *SwitchLink) Close() {
 }
 
 var _ DesktopLink = (*SwitchLink)(nil)
+
+// WriteProfileVideo leaves ICE congestion control to its own transport.
+func WriteProfileVideo(link DesktopLink, ctx context.Context, id uint16, frame []byte, kbps, fps int32) error {
+	if sw, ok := link.(*SwitchLink); ok {
+		link = sw.current()
+	}
+	if link == nil {
+		return ErrDesktopClosed
+	}
+	if direct, ok := link.(*DirectPeer); ok {
+		return direct.WritePacedVideo(ctx, id, frame, kbps, fps)
+	}
+	return link.WriteVideoFrame(ctx, id, frame)
+}

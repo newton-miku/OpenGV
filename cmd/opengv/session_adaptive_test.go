@@ -84,3 +84,42 @@ func TestVideoQueueFreshKey(t *testing.T) {
 		t.Fatal("stale reference chain or local drops recorded as loss")
 	}
 }
+
+func TestAdaptiveGameLink(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		rtts       []int
+		throughput float64
+		loss       uint32
+		want       uint32
+	}{
+		{"single spike", []int{20, 230, 20, 20, 20, 20}, 30000, 0, 0},
+		{"jitter", []int{20, 70, 20, 70, 20, 70, 20}, 50000, 0, 51000},
+		{"queue growth", []int{20, 90, 100}, 30000, 0, 39000},
+		{"frame loss", []int{20, 20}, 50000, 60, 46000},
+		{"idle", []int{20, 200, 210, 200}, 200, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, _ := autoSessionFixture()
+			q := &p.model.quality
+			p.model.videoReady = true
+			q.automatic, q.autoDone, q.supported, q.settings, q.authorized = true, true, true, true, true
+			q.appliedFPS, q.applied = 144, 60000
+			now := time.Now()
+			for _, rtt := range tc.rtts {
+				now = now.Add(time.Second)
+				p.adaptLocked(now, qualitySample{fresh: true, rtt: time.Duration(rtt) * time.Millisecond, kbps: tc.throughput, loss: tc.loss, fps: 140, ms: 2})
+			}
+			if tc.want == 0 {
+				if q.busy() {
+					t.Fatal("unnecessary rate change")
+				}
+				return
+			}
+			req := takeAutoSettings(t, p)
+			if req.Kbps != tc.want || req.FPS != 144 {
+				t.Fatal(req)
+			}
+		})
+	}
+}

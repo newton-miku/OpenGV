@@ -318,3 +318,33 @@ func TestSwitchLinkMovesSessionOntoReplacement(t *testing.T) {
 		t.Fatal("close did not release the current transport")
 	}
 }
+
+func TestPacedDirectFrame(t *testing.T) {
+	if videoSpread(2500, 60000, 144) != 0 {
+		t.Fatal("small frame delayed")
+	}
+	for _, fps := range []int32{60, 144, 240} {
+		d := videoSpread(65536, 60000, fps)
+		if d <= 0 || d > 2*time.Millisecond || d > time.Second/time.Duration(fps)/4 {
+			t.Fatal(fps, d)
+		}
+	}
+	controller, receiver := openDirectPeerPair(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	frame := bytes.Repeat([]byte{0x6b}, 40000)
+	if err := WriteProfileVideo(receiver, ctx, 9, frame, 60000, 144); err != nil {
+		t.Fatal(err)
+	}
+	var got []byte
+	for len(got) < len(frame) {
+		b, err := controller.ReadVideoFragment(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, b[10:]...)
+	}
+	if !bytes.Equal(frame, got) {
+		t.Fatal("paced payload changed")
+	}
+}
