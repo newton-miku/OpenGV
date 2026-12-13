@@ -66,7 +66,7 @@ bool mfts(const GUID& type, const char* codec, bool encode, bool hardware) {
     return true;
 }
 
-std::string nv12Profile(ID3D11VideoDevice* video, const GUID& profile) {
+std::string decodeProfile(ID3D11VideoDevice* video, const GUID& profile, DXGI_FORMAT format = DXGI_FORMAT_NV12) {
     // Absence in the successfully enumerated profile list means no *for this query*.
     HRESULT firstError = S_OK;
     for (UINT i = 0, n = video->GetVideoDecoderProfileCount(); i < n; ++i) {
@@ -78,7 +78,7 @@ std::string nv12Profile(ID3D11VideoDevice* video, const GUID& profile) {
         }
         if (id == profile) {
             BOOL yes = FALSE;
-            const HRESULT formatHR = video->CheckVideoDecoderFormat(&id, DXGI_FORMAT_NV12, &yes);
+            const HRESULT formatHR = video->CheckVideoDecoderFormat(&id, format, &yes);
             return FAILED(formatHR) ? unknown(formatHR) : (yes ? "yes" : "no");
         }
     }
@@ -97,8 +97,13 @@ void decodeCaps(IDXGIAdapter1* adapter) {
     }
     // DXVA_ModeAV1_VLD_Profile0 from dxva.h (also works with older MinGW headers).
     const GUID av1{0xb8be4ccb, 0xcf53, 0x46ba, {0x8d, 0x59, 0xd6, 0xb8, 0xa6, 0xda, 0x5d, 0x2a}};
+    const GUID hevc{0x5b11d51b,0x2f4c,0x4452,{0xbc,0xc3,0x09,0xf2,0xa1,0x16,0x0c,0xc0}};
+    const GUID main10{0x107af0e0,0xef1a,0x4d19,{0xab,0xa8,0x67,0xa1,0x63,0x07,0x3d,0x13}};
+    std::printf("  D3D11_DECODE_CAPS hevc_nv12=%s hevc_main10_p010=%s av1_profile0_p010=%s\n",
+                decodeProfile(v.Get(), hevc).c_str(), decodeProfile(v.Get(), main10, DXGI_FORMAT_P010).c_str(),
+                decodeProfile(v.Get(), av1, DXGI_FORMAT_P010).c_str());
     std::printf("  D3D11_DECODE_CAPS h264_vld_nofgt_nv12=%s av1_profile0_nv12=%s\n",
-                nv12Profile(v.Get(), D3D11_DECODER_PROFILE_H264_VLD_NOFGT).c_str(), nv12Profile(v.Get(), av1).c_str());
+                decodeProfile(v.Get(), D3D11_DECODER_PROFILE_H264_VLD_NOFGT).c_str(), decodeProfile(v.Get(), av1).c_str());
 }
 
 #ifdef __ID3D12VideoEncoder_INTERFACE_DEFINED__
@@ -160,6 +165,7 @@ extern "C" int ogv_probe_inventory(void) {
     for (const bool encode : {true, false}) {
         for (const bool hw : {true, false}) {
             if (!mfts(MFVideoFormat_H264, "H264", encode, hw)) ok = false;
+            if (!mfts(MFVideoFormat_HEVC, "HEVC", encode, hw)) ok = false;
             if (!mfts(av1, "AV1", encode, hw)) ok = false;
         }
     }

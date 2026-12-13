@@ -66,6 +66,9 @@ int  ogv_nvenc_encode(int forceIdr, unsigned char** out, int* len);
 int  ogv_nvenc_ready(void);
 int  ogv_nvenc_bitrate(unsigned int kbps);
 int  ogv_nvenc_got_idr(void);
+int ogv_nvenc_open_format(unsigned int, unsigned int, int);
+int ogv_decoder_mask(void);
+int ogv_dec_format(unsigned int, unsigned int, unsigned int, int, int);
 const char* ogv_nvenc_err(void);
 void ogv_nvenc_close(void);
 */
@@ -73,6 +76,7 @@ import "C"
 
 import (
 	"fmt"
+	"runtime"
 	"unsafe"
 )
 
@@ -584,6 +588,20 @@ func NvencOpen(fps, kbps int) bool {
 	return C.ogv_nvenc_open(C.uint(fps), C.uint(kbps)) == 1
 }
 
+func NvencOpenFormat(fps, kbps int, codec byte) bool {
+	return C.ogv_nvenc_open_format(C.uint(fps), C.uint(kbps), C.int(codec)) == 1
+}
+func OpenModernDecoder(w, h, fps int, prefer bool, codec byte) (*Decoder, error) {
+	gpu := C.int(0)
+	if prefer {
+		gpu = 1
+	}
+	if (codec != 1 && codec != 2) || C.ogv_dec_format(C.uint(w), C.uint(h), C.uint(fps), gpu, C.int(codec)) == 0 {
+		return nil, fmt.Errorf("decoder %d unavailable", codec)
+	}
+	return &Decoder{}, nil
+}
+
 // NvencReady 报告 NVENC 会话是否可用。
 func NvencReady() bool { return C.ogv_nvenc_ready() == 1 }
 
@@ -624,3 +642,18 @@ func NvencClose() { C.ogv_nvenc_close() }
 
 // Pending 返回解码器里尚未取走的帧数。
 func (d *Decoder) Pending() int { return int(C.ogv_dec_pending()) }
+
+func DesktopDecoderMask() byte {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	end, err := OpenCOM()
+	if err != nil {
+		return 0
+	}
+	defer end()
+	if StartFoundation() != nil {
+		return 0
+	}
+	defer StopFoundation()
+	return byte(C.ogv_decoder_mask())
+}

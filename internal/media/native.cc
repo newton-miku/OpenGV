@@ -220,7 +220,9 @@ struct VideoClock {
 // frequent periodic keyframes. Keeps I-frame overhead at ~1/10 of the 2-second baseline.
 static UINT videoGOP(UINT fps) { return 10 * fps; }
 
+enum class VideoFormat { AVC, HEVC, AV1, HEVC_PQ, AV1_PQ };
 struct NVEnc {
+    VideoFormat format = VideoFormat::AVC;
     HMODULE dll = nullptr;
     NV_ENCODE_API_FUNCTION_LIST fn = {};
     void* session = nullptr;
@@ -280,8 +282,18 @@ struct NVEnc {
     }
 
     bool init(ID3D11Device* dev, ID3D11Texture2D* nv12, unsigned int W, unsigned int H,
-              unsigned int FPS, unsigned int KBPS) {
+              unsigned int FPS, unsigned int KBPS, VideoFormat requested = VideoFormat::AVC) {
         destroy();
+        format = requested;
+        const bool av1 = format == VideoFormat::AV1 || format == VideoFormat::AV1_PQ;
+        const bool pq = format == VideoFormat::AV1_PQ || format == VideoFormat::HEVC_PQ;
+        const GUID codec = av1 ? NV_ENC_CODEC_AV1_GUID : format == VideoFormat::AVC ? NV_ENC_CODEC_H264_GUID : NV_ENC_CODEC_HEVC_GUID;
+        D3D11_TEXTURE2D_DESC desc{};
+        if (!nv12) return false;
+        nv12->GetDesc(&desc);
+        if (desc.Format != (pq ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12) || desc.Width != W || desc.Height != H) {
+            snprintf(err, sizeof(err), "incompatible encoder texture"); return false;
+        }
         w = W; h = H; fps = FPS ? FPS : 60; kbps = KBPS ? KBPS : 20000;
         if (!loadApi()) return false;
 
@@ -301,7 +313,7 @@ struct NVEnc {
         NV_ENC_PRESET_CONFIG pc = {};
         pc.version = NV_ENC_PRESET_CONFIG_VER;
         pc.presetCfg.version = NV_ENC_CONFIG_VER;
-        s = fn.nvEncGetEncodePresetConfigEx(session, NV_ENC_CODEC_H264_GUID,
+        s = fn.nvEncGetEncodePresetConfigEx(session, codec,
                 NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &pc);
         if (s != NV_ENC_SUCCESS) {
             lastStatus = (int)s;
@@ -322,15 +334,44 @@ struct NVEnc {
         cfg.rcParams.vbvInitialDelay = cfg.rcParams.vbvBufferSize;
         cfg.rcParams.zeroReorderDelay = 1;
         cfg.rcParams.enableMinQP = 0;
-        cfg.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
-        cfg.encodeCodecConfig.h264Config.idrPeriod = videoGOP(fps);
-        cfg.encodeCodecConfig.h264Config.outputAUD = 0;
-        cfg.encodeCodecConfig.h264Config.sliceMode = 0;
-        cfg.encodeCodecConfig.h264Config.sliceModeData = 0;
+        const auto depth = pq ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
+        if (av1) {
+            cfg.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
+            auto& c = cfg.encodeCodecConfig.av1Config;
+            c.inputBitDepth = c.outputBitDepth = depth;
+            c.repeatSeqHdr = 1;
+            c.idrPeriod = cfg.gopLength;
+            if (pq) {
+                c.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
+                c.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084;
+                c.matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;
+                c.colorRange = 0;
+            }
+        } else if (format != VideoFormat::AVC) {
+            cfg.profileGUID = pq ? NV_ENC_HEVC_PROFILE_MAIN10_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
+            auto& c = cfg.encodeCodecConfig.hevcConfig;
+            c.inputBitDepth = c.outputBitDepth = depth;
+            c.repeatSPSPPS = 1;
+            c.idrPeriod = cfg.gopLength;
+            if (pq) {
+                auto& v = c.hevcVUIParameters;
+                v.videoSignalTypePresentFlag = v.colourDescriptionPresentFlag = 1;
+                v.videoFullRangeFlag = 0;
+                v.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
+                v.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084;
+                v.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;
+            }
+        } else {
+            cfg.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
+            cfg.encodeCodecConfig.h264Config.idrPeriod = videoGOP(fps);
+            cfg.encodeCodecConfig.h264Config.outputAUD = 0;
+            cfg.encodeCodecConfig.h264Config.sliceMode = 0;
+            cfg.encodeCodecConfig.h264Config.sliceModeData = 0;
+        }
 
         ip = {};
         ip.version = NV_ENC_INITIALIZE_PARAMS_VER;
-        ip.encodeGUID = NV_ENC_CODEC_H264_GUID;
+        ip.encodeGUID = codec;
         ip.presetGUID = NV_ENC_PRESET_P4_GUID;
         ip.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
         ip.encodeWidth = w;
@@ -357,7 +398,7 @@ struct NVEnc {
         rr.pitch = 0;
         rr.subResourceIndex = 0;
         rr.resourceToRegister = (void*)nv12;
-        rr.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+        rr.bufferFormat = pq ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT : NV_ENC_BUFFER_FORMAT_NV12;
         rr.bufferUsage = NV_ENC_INPUT_IMAGE;
         s = fn.nvEncRegisterResource(session, &rr);
         if (s != NV_ENC_SUCCESS) {
@@ -450,7 +491,7 @@ struct NVEnc {
         // 若转成 AVCC 长度前缀，isIDR 找不到起始码、解码器又拿不到 MF_MT_USER_DATA，会全程 decOut=0 黑屏。
         out.assign(raw, raw + n);
         const uint64_t matched = tags.take(lb.outputTimeStamp);
-        if (result && matched && ogv_media::hasPicture(raw, out.size())) *result = matched;
+        if (result && matched && format == VideoFormat::AVC && ogv_media::hasPicture(raw, out.size())) *result = matched;
         fn.nvEncUnlockBitstream(session, bs);
         *data = out.data();
         *len = (int)out.size();
@@ -1351,7 +1392,9 @@ struct Dec {
     unsigned inputsWithoutSurface = 0;
     static constexpr unsigned maxProbeInputs = 32, maxFirstFrameMs = 1500;
 
-    bool open(UINT width, UINT height, UINT rate, bool preferDevice = false) {
+    VideoFormat format = VideoFormat::AVC;
+    bool open(UINT width, UINT height, UINT rate, bool preferDevice = false, VideoFormat requested = VideoFormat::AVC) {
+        format = requested;
         close();
         if (!width || !height || width > 8192 || height > 8192 || ((width | height) & 1) ||
             width * height > 8192u * 4320u) return false;
@@ -1371,14 +1414,33 @@ struct Dec {
     }
 
     HRESULT makeTransform(bool gpu) {
-        HRESULT hr = CoCreateInstance(CLSID_MSH264DecoderMFT, nullptr, CLSCTX_ALL,
-                                      IID_IMFTransform, (void**)&mft);
+        GUID subtype = MFVideoFormat_H264;
+        HRESULT hr;
+        if (format == VideoFormat::AVC) {
+            hr = CoCreateInstance(CLSID_MSH264DecoderMFT, nullptr, CLSCTX_ALL, IID_IMFTransform, (void**)&mft);
+        } else {
+            if (format == VideoFormat::HEVC) subtype = MFVideoFormat_HEVC;
+            else if (format == VideoFormat::AV1) subtype.Data1 = 0x31305641; // AV01
+            else return MF_E_INVALIDMEDIATYPE;
+            MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, subtype};
+            IMFActivate** acts = nullptr;
+            UINT count = 0;
+            hr = MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                           &input, nullptr, &acts, &count);
+            if (FAILED(hr)) return hr;
+            hr = MF_E_TOPO_CODEC_NOT_FOUND;
+            for (UINT i=0; i<count; ++i) {
+                if (!mft) hr = acts[i]->ActivateObject(IID_IMFTransform, (void**)&mft);
+                acts[i]->Release();
+            }
+            CoTaskMemFree(acts);
+        }
         if (FAILED(hr)) { logf("decoder create failed 0x%lx", (unsigned long)hr); return hr; }
         if (gpu && FAILED(hr = hw.attach(mft.get()))) return hr;
         Cm<IMFMediaType> in;
         if (FAILED(hr = MFCreateMediaType(&in))) return hr;
         if (FAILED(hr = in->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video)) ||
-            FAILED(hr = in->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264)) ||
+            FAILED(hr = in->SetGUID(MF_MT_SUBTYPE, subtype)) ||
             FAILED(hr = MFSetAttributeSize(in.get(), MF_MT_FRAME_SIZE, w, h)) ||
             FAILED(hr = MFSetAttributeRatio(in.get(), MF_MT_FRAME_RATE, fps, 1))) return hr;
         hr = mft->SetInputType(0, in.get(), 0);
@@ -2318,13 +2380,29 @@ __declspec(dllexport) void ogv_cap_last_frame(unsigned char** data, int* len, in
 __declspec(dllexport) void ogv_cap_close(void) { releaseCapturePipeline(); }
 
 // ---- NVENC：采集纹理直送编码器（零拷贝，4K120 的关键路径） ----
-__declspec(dllexport) int ogv_nvenc_open(unsigned int fps, unsigned int kbps) {
+__declspec(dllexport) int ogv_nvenc_open_format(unsigned int fps, unsigned int kbps, int codec) {
     gNvenc.destroy();
     if (!gDup.useConv || !gDup.conv.nv12Tex.get()) {
         snprintf(gNvenc.err, sizeof(gNvenc.err), "gpu nv12 texture not ready");
         return 0;
     }
-    return gNvenc.init(gDup.dev.get(), gDup.conv.nv12Tex.get(), gDup.w, gDup.h, fps, kbps) ? 1 : 0;
+    return gNvenc.init(gDup.dev.get(), gDup.conv.nv12Tex.get(), gDup.w, gDup.h, fps, kbps, codec == 2 ? VideoFormat::AV1 : codec == 1 ? VideoFormat::HEVC : VideoFormat::AVC) ? 1 : 0;
+}
+__declspec(dllexport) int ogv_nvenc_open(unsigned int fps, unsigned int kbps) {
+    return ogv_nvenc_open_format(fps,kbps,0);
+}
+// Probe a private transform, never reset the process-wide live decoder.
+__declspec(dllexport) int ogv_decoder_mask() {
+    int mask = 0;
+    for (auto format : {VideoFormat::HEVC, VideoFormat::AV1}) {
+        Dec probe;
+        if (probe.open(1920,1080,60,true,format)) mask |= format == VideoFormat::AV1 ? 2 : 1;
+        probe.close();
+    }
+    return mask;
+}
+__declspec(dllexport) int ogv_dec_format(unsigned int w, unsigned int h, unsigned int fps, int gpu, int codec) {
+    return gDec.open(w,h,fps,gpu != 0,codec == 2 ? VideoFormat::AV1 : VideoFormat::HEVC) ? 1 : 0;
 }
 // 1=出帧 0=需要更多输入 -1=失败
 __declspec(dllexport) int ogv_nvenc_encode_tracked(int forceIdr, uint64_t inputSeq, unsigned char** out, int* len, uint64_t* outputSeq) {

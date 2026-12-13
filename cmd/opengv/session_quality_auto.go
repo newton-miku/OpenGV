@@ -116,7 +116,7 @@ func recommendInitialQuality(e initialQualityEvidence) initialQualityChoice {
 	// a producing hardware encoder. Only recognize the actual host labels.
 	conservative := false
 	switch e.encoder {
-	case "H.264 · NVENC":
+	case "H.264 · NVENC", "H.265 · NVENC", "AV1 · NVENC":
 		encoder = "NVENC"
 	case "H.264 · MF 硬件":
 		encoder, maxFPS = "硬件编码", min(maxFPS, 90)
@@ -163,7 +163,7 @@ func recommendInitialQuality(e initialQualityEvidence) initialQualityChoice {
 		kbps = 8000
 	case pixels <= 3840*2160:
 		kbps = 12000
-		if e.route != qualityLAN || e.encoder != "H.264 · NVENC" {
+		if e.route != qualityLAN || encoder != "NVENC" {
 			maxFPS = min(maxFPS, 60)
 		}
 	default:

@@ -115,7 +115,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 	}
 	reportPath("pending") // An open decoder or a GPU renderer is not output evidence.
 	var recoveryTick <-chan time.Time
-	if preferD3D11 {
+	if preferD3D11 || l.codecMask != 0 {
 		tick := time.NewTicker(liveDisplayIDRInterval)
 		defer tick.Stop()
 		recoveryTick = tick.C // Also recover when only one AU arrived on a static picture.
@@ -159,9 +159,43 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		recoveryIDRPending = false
 		return nil
 	}
+	openModern := l.openModern
+	if openModern == nil {
+		openModern = func(w, h, fps int, prefer bool, codec byte) (liveVideoDecoder, error) {
+			return media.OpenModernDecoder(w, h, fps, prefer, codec)
+		}
+	}
+	var current byte
+	var failed bool
+	var waiting time.Time
+	width, height := int(server.Width), int(server.Height)
+	fallback := func() error {
+		if failed {
+			return nil
+		}
+		failed = true
+		waiting = time.Time{}
+		order.waitIDR = true
+		if err := l.send(proto.CtrlVideoAVC, nil); err != nil {
+			return err
+		}
+		next, err := open(width, height, int(server.FPS), preferD3D11)
+		if err != nil {
+			return err
+		}
+		dec, current = next, 0
+		reportPath("pending")
+		return nil
+	}
 	checkRecovery := func() (bool, error) {
 		// This may rebuild the MFT and clear its queue. Never call with a borrowed frame.
+		if !waiting.IsZero() && time.Since(waiting) > 2*time.Second {
+			return true, fallback()
+		}
 		rebuilt := dec.TakeRecoveryRequest()
+		if current != 0 && (rebuilt || dec.RecoveryError() != nil) {
+			return true, fallback()
+		}
 		if err := dec.RecoveryError(); err != nil {
 			return rebuilt, fmt.Errorf("重建视频解码器：%w", err)
 		}
@@ -183,7 +217,16 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		return rebuilt, nil
 	}
 	decodeUnit := func(u sessionAccessUnit) error {
-		key := sessionHasIDR(u.data)
+		key := false
+		var codec byte
+		if l.codecMask != 0 {
+			codec, key, u.data = proto.UnpackVideo(u.data)
+			if len(u.data) == 0 || codec != 0 && (failed || codec&l.codecMask == 0) {
+				return nil
+			}
+		} else {
+			key = sessionHasIDR(u.data)
+		}
 		if transition != nil && !transition.started {
 			// Do not advance sequence on a P-frame before the first IDR;
 			// completed access units may arrive out of order.
@@ -201,6 +244,31 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		}
 		if key {
 			recoveryIDRPending = false
+		}
+		if current != codec {
+			if !key {
+				order.waitIDR = true
+				return requestKeyframe()
+			}
+			if codec == 0 {
+				next, err := open(width, height, int(server.FPS), preferD3D11)
+				if err != nil {
+					return err
+				}
+				dec = next
+			} else {
+				next, err := openModern(width, height, int(server.FPS), preferD3D11, codec)
+				if err != nil {
+					return fallback()
+				}
+				dec = next
+			}
+			current = codec
+			waiting = time.Time{}
+			reportPath("pending")
+		}
+		if current != 0 && waiting.IsZero() {
+			waiting = time.Now()
 		}
 		dec.Feed(u.data)
 		if rebuilt, err := checkRecovery(); rebuilt || err != nil {
@@ -230,6 +298,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				settle()
 			}
 			path := dec.Path() // Native evidence for validated NV12, never the bitmap backend.
+			waiting = time.Time{}
 			l.decoded.Add(1)
 			l.presenter.frame(w, h, unsafe.Slice((*byte)(ptr), n), committed)
 			dec.Pop()
@@ -294,6 +363,9 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 					return fmt.Errorf("打开切屏后的视频解码器：%w", err)
 				}
 				dec = next
+				current = 0
+				waiting = time.Time{}
+				width, height = int(r.Width), int(r.Height)
 				reportPath("pending")
 				recoveryIDRPending = false
 				from = r.FirstFrame

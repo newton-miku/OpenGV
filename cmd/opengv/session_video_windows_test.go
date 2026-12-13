@@ -50,7 +50,7 @@ func runMyGoVideoLoopback(t *testing.T, switchDisplays, watchOnly, probeInput, b
 	runMyGoPlayback(t, switchDisplays, watchOnly, probeInput, bindMedia, nil)
 }
 
-func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedia bool, apps *appLoopback) {
+func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedia bool, apps *appLoopback, tagged ...[]byte) {
 	t.Helper()
 	exe := os.Getenv("OGV_MYGO_TEST_CLIENT")
 	if exe == "" {
@@ -64,6 +64,9 @@ func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMe
 		t.Fatal(err)
 	}
 	idr := encodeMyGoFixture(t, fixtureWidth, fixtureHeight)
+	if len(tagged) > 0 {
+		idr = tagged[0]
+	}
 	var alternateIDR []byte
 	if switchDisplays {
 		alternateIDR = encodeMyGoFixture(t, fixtureNextWidth, fixtureNextHeight)
@@ -250,7 +253,7 @@ func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMe
 	if err := ctrl.SetDeadline(time.Time{}); err != nil {
 		t.Fatal(err)
 	}
-	t.Log("TCP authorization, UDP media handshake, H.264 decode and NV12 presentation observed")
+	t.Log("TCP authorization, UDP media handshake, video decode and NV12 presentation observed")
 	if probeInput {
 		checkMyGoWindowInput(t, hwnd, cmd.Process.Pid, inputEvents)
 	}
@@ -261,6 +264,10 @@ func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMe
 			t.Fatal("both tab switches must reach the renderer")
 		}
 		t.Log("display tabs switched 640×480 → 1280×720 → 640×480")
+	} else if len(tagged) > 0 {
+		if err := closeSessionWindow(hwnd); err != nil {
+			t.Fatal(err)
+		}
 	} else {
 		probeOutput, err := runMyGoWindowProbe(cmd.Process.Pid, peer, switchDisplays, watchOnly)
 		if err != nil {
@@ -584,5 +591,30 @@ func waitForMyGoPresentationSize(l *mygoFixtureLog, done <-chan struct{}, deadli
 			return fmt.Errorf("MyGo window did not accept the decoded frame")
 		case <-tick.C:
 		}
+	}
+}
+
+func TestMyGoModernLoopback(t *testing.T) {
+	if os.Getenv("OGV_TEST_NV_CODECS") != "1" || os.Getenv("OGV_MYGO_TEST_CLIENT") == "" {
+		t.Skip("requires GPU and built client")
+	}
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "generate.exe")
+	if b, err := exec.Command("g++", "-std=c++17", "-DOGV_LOOPBACK", "-O2", "../../internal/media/codec_fixture.cc", "-o", exe, "-ld3d11", "-ldxgi", "-lmfplat", "-lmfuuid", "-lmfreadwrite", "-lole32", "-loleaut32", "-luuid", "-luser32", "-lgdi32").CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, b)
+	}
+	for name, codec := range map[string]byte{"av1": proto.AV1, "hevc": proto.HEVC} {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.Command(exe, name)
+			cmd.Dir = dir
+			if b, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%v %s", err, b)
+			}
+			au, err := os.ReadFile(filepath.Join(dir, "idr.bin"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			runMyGoPlayback(t, false, false, false, true, nil, proto.PackVideo(codec, true, au))
+		})
 	}
 }

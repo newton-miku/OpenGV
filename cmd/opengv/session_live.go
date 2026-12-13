@@ -15,6 +15,7 @@ import (
 
 	"opengv/internal/desktopui"
 	"opengv/internal/ident"
+	"opengv/internal/media"
 	"opengv/internal/nat"
 	"opengv/internal/power"
 	"opengv/internal/proto"
@@ -39,6 +40,9 @@ func runLiveSession(parent context.Context, addr, password string, watchOnly boo
 	defer stopClose()
 	self := ident.SelfPeer()
 	self.DisplaySwitchV1 = true
+	if !watchOnly {
+		self.DesktopCodecsV1 = media.DesktopDecoderMask()
+	}
 	self.SmartMouseV1 = !watchOnly && input != nil
 	self.MediaBindingV1 = true
 	self.AppWindowsV1 = !watchOnly && p.apps != nil
@@ -64,7 +68,7 @@ func runLiveSession(parent context.Context, addr, password string, watchOnly boo
 	}
 	defer audio.Close()
 
-	link := &liveLink{ctrl: ctrl, presenter: p, input: input, watchOnly: watchOnly}
+	link := &liveLink{codecMask: self.DesktopCodecsV1, ctrl: ctrl, presenter: p, input: input, watchOnly: watchOnly}
 	// A new LAN receiver advertises its permission scope just after codec
 	// negotiation. Never forward a local copy before that first peer report.
 	link.blockClipboard.Store(true)
@@ -215,6 +219,8 @@ func punchSessionMedia(ctx context.Context, video, audio *net.UDPConn, binding p
 }
 
 type liveLink struct {
+	openModern                   func(int, int, int, bool, byte) (liveVideoDecoder, error)
+	codecMask                    byte
 	ctrl                         net.Conn
 	desktop                      nat.DesktopLink
 	desktopCtx                   context.Context

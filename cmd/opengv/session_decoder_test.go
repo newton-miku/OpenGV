@@ -109,7 +109,7 @@ type decodeRig struct {
 	cancel context.CancelFunc
 }
 
-func startDecodeRig(watch, videoOnly, prefer bool, open openLiveDecoder) *decodeRig {
+func startDecodeRig(watch, videoOnly, prefer bool, open openLiveDecoder, setup ...func(*liveLink)) *decodeRig {
 	p := &livePresenter{
 		schedule:        func(f func()) { f() },
 		apply:           func(liveSessionModel, liveFrame) []byte { return nil },
@@ -119,6 +119,9 @@ func startDecodeRig(watch, videoOnly, prefer bool, open openLiveDecoder) *decode
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &decodeRig{wire: &decodeWire{}, units: make(chan sessionAccessUnit, 8), first: make(chan struct{}), done: make(chan error, 1), cancel: cancel}
 	r.link = &liveLink{ctrl: r.wire, presenter: p, watchOnly: watch, videoOnly: videoOnly, displayCount: 2, displayResults: make(chan proto.DisplaySwitchResult, 1)}
+	for _, f := range setup {
+		f(r.link)
+	}
 	go func() {
 		r.done <- r.link.decodeOnWorker(ctx, proto.ServerInfo{Width: 4, Height: 4, FPS: 60}, r.units, r.first, prefer, open)
 	}()
@@ -360,4 +363,43 @@ func TestSessionMediaSampleBeforeFirstAndWhenIdle(t *testing.T) {
 			t.Fatalf("idle observed interval = %+v", s)
 		}
 	})
+}
+
+func TestDesktopCodecFallback(t *testing.T) {
+	for _, mode := range []string{"open", "stall", "success"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				avc := decoderSample(4, 4, "system-memory")
+				modern := decoderSample(4, 4, "d3d11")
+				modern.stall = mode == "stall"
+				r := startDecodeRig(false, false, false, avc.open, func(l *liveLink) {
+					l.codecMask = proto.AV1
+					l.openModern = func(w, h, fps int, gpu bool, codec byte) (liveVideoDecoder, error) {
+						if mode == "open" {
+							return nil, errors.New("unavailable")
+						}
+						return modern, nil
+					}
+				})
+				defer r.cancel()
+				r.units <- sessionAccessUnit{id: 1, data: proto.PackVideo(proto.AV1, true, []byte{42})}
+				synctest.Wait()
+				if mode == "stall" {
+					time.Sleep(3 * time.Second)
+					synctest.Wait()
+				}
+				if mode == "success" {
+					if modern.pops != 1 || len(r.wire.snapshot()) != 0 {
+						t.Fatal("unexpected fallback")
+					}
+				} else if k, err := proto.ReadType(bytes.NewReader(r.wire.snapshot())); err != nil || k != proto.CtrlVideoAVC {
+					t.Fatal(k, err)
+				}
+				r.send(2, true)
+				if avc.pops != 1 {
+					t.Fatal("AVC recovery failed")
+				}
+			})
+		})
+	}
 }

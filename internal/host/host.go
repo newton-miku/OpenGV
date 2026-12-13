@@ -102,43 +102,46 @@ func (h *Host) displayByDevice(name string) (media.Display, bool) {
 }
 
 type session struct {
-	h                *Host
-	c                net.Conn
-	desktop          *desktopMediaLink
-	wmu              sync.Mutex
-	cap              *media.Capture
-	enc              *media.Encoder
-	dispIdx          int
-	devName          string
-	capW             int // encoder/wire dimensions; raw DXGI dimensions live in inviteFrames
-	capH             int
-	inviteFrames     *webInviteFrames
-	inviteTier       proto.InviteVideoTier // fixed before opening the encoder
-	displayRefreshHz uint32                // immutable until the selected capture is reopened
-	vidAddr          *net.UDPAddr
-	audAddr          *net.UDPAddr
-	frameID          uint16
-	seq              uint16
-	stop             atomic.Bool
-	modeCh           chan [3]uint32
-	dispCh           chan proto.DisplaySwitchRequest
-	displays         []media.Display // immutable selection list sent during negotiation
-	displaySwitchV1  bool
-	smartMouse       bool
-	mouseScene       desktopMouseScene // video worker only
-	apps             *appWindowHub
-	watchOnly        bool // fixed by the first control message
-	limitedAssist    bool
-	lanDeviceID      string // display label snapshotted after admission
-	requestIDR       atomic.Bool
-	requestedRate    atomic.Int32
-	videoInput       atomic.Bool  // pulse from the admitted input path
-	pacing           streamPacing // exclusively owned by the pipeline/video worker
-	qualityRequest   atomic.Pointer[qualityCommand]
-	lastRelayLimit   int32        // video worker; zero = proven direct or no server cap
-	reportedProfile  videoProfile // video worker, after session handshake
-	fallbackDirty    bool         // standby MFT failed a bitrate change
-	needsIDR         bool         // video worker only
+	h                      *Host
+	c                      net.Conn
+	desktop                *desktopMediaLink
+	wmu                    sync.Mutex
+	cap                    *media.Capture
+	enc                    *media.Encoder
+	dispIdx                int
+	devName                string
+	capW                   int // encoder/wire dimensions; raw DXGI dimensions live in inviteFrames
+	capH                   int
+	inviteFrames           *webInviteFrames
+	inviteTier             proto.InviteVideoTier // fixed before opening the encoder
+	displayRefreshHz       uint32                // immutable until the selected capture is reopened
+	vidAddr                *net.UDPAddr
+	audAddr                *net.UDPAddr
+	frameID                uint16
+	seq                    uint16
+	stop                   atomic.Bool
+	modeCh                 chan [3]uint32
+	dispCh                 chan proto.DisplaySwitchRequest
+	displays               []media.Display // immutable selection list sent during negotiation
+	displaySwitchV1        bool
+	smartMouse             bool
+	mouseScene             desktopMouseScene // video worker only
+	apps                   *appWindowHub
+	watchOnly              bool // fixed by the first control message
+	limitedAssist          bool
+	lanDeviceID            string // display label snapshotted after admission
+	requestIDR             atomic.Bool
+	codecMask, activeCodec byte
+	codecKey               bool
+	onlyAVC                atomic.Bool
+	requestedRate          atomic.Int32
+	videoInput             atomic.Bool  // pulse from the admitted input path
+	pacing                 streamPacing // exclusively owned by the pipeline/video worker
+	qualityRequest         atomic.Pointer[qualityCommand]
+	lastRelayLimit         int32        // video worker; zero = proven direct or no server cap
+	reportedProfile        videoProfile // video worker, after session handshake
+	fallbackDirty          bool         // standby MFT failed a bitrate change
+	needsIDR               bool         // video worker only
 
 	inputMu        sync.Mutex
 	inputDisplay   media.Display
@@ -686,6 +689,9 @@ func (h *Host) handle(c net.Conn, typ uint32) {
 		heldKey:        make(map[heldKeyID]heldKey),
 		heldBtn:        make(map[int]bool),
 	}
+	if !watchOnly && !h.webInvite {
+		s.codecMask = cliInfo.DesktopCodecsV1 & 3
+	}
 	if s.allowAppWindows(cliInfo.AppWindowsV1) && winapi.WindowCaptureSupported() {
 		s.apps = newAppWindowHub()
 	}
@@ -993,10 +999,19 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 			continue
 		}
 		key := proto.HasAnnexBIDR(nal)
+		if s.nvenc && s.activeCodec != 0 {
+			key = s.codecKey
+			nal = proto.PackVideo(s.activeCodec, key, nal)
+		}
 		if s.needsIDR && !key { // every new decoder boundary begins at a real IDR
 			continue
 		}
 		name := "H.264 · NVENC"
+		if s.activeCodec == proto.AV1 {
+			name = "AV1 · NVENC"
+		} else if s.activeCodec == proto.HEVC {
+			name = "H.265 · NVENC"
+		}
 		if !s.nvenc || !fr.NV12 {
 			name = "H.264 · MF 软件"
 			if s.enc.HardwareMFT() {
@@ -1039,6 +1054,10 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 // encodeVideo returns the capture sequence attributed to this output, never
 // the sequence merely offered on this call. Compatibility paths do not tag.
 func (s *session) encodeVideo(fr media.Frame, forceKey bool) ([]byte, uint64) {
+	if s.nvenc && s.activeCodec != 0 && s.onlyAVC.Load() {
+		media.NvencClose()
+		s.nvenc, s.nvencTried, s.needsIDR, forceKey = false, false, true, true
+	}
 	if s.h != nil && s.h.webInvite {
 		fr = s.inviteFrames.fit(fr)
 		if fr.P == nil {
@@ -1046,7 +1065,19 @@ func (s *session) encodeVideo(fr media.Frame, forceKey bool) ([]byte, uint64) {
 		}
 	} else if fr.NV12 && !s.nvencTried {
 		s.nvencTried = true
-		s.nvenc = media.NvencOpen(int(s.h.fps.Load()), int(s.h.bitrate.Load()))
+		s.activeCodec = 0
+		for _, codec := range []byte{proto.AV1, proto.HEVC, 0} {
+			if codec != 0 && (s.codecMask&codec == 0 || s.onlyAVC.Load()) {
+				continue
+			}
+			if media.NvencOpenFormat(int(s.h.fps.Load()), int(s.h.bitrate.Load()), codec) {
+				s.nvenc, s.activeCodec = true, codec
+				if codec != 0 {
+					s.pacing.disable()
+				}
+				break
+			}
+		}
 		if s.nvenc {
 			log.Printf("Video path: NVENC (registered NV12 texture)")
 		} else {
@@ -1061,7 +1092,7 @@ func (s *session) encodeVideo(fr media.Frame, forceKey bool) ([]byte, uint64) {
 			if s.pacing.enabled {
 				nal, _, status, seq = media.NvencEncodeTracked(forceKey, s.pacing.latest)
 			} else {
-				nal, _, status = media.NvencEncode(forceKey)
+				nal, s.codecKey, status = media.NvencEncode(forceKey)
 			}
 			if status >= 0 {
 				return nal, seq
@@ -1071,6 +1102,7 @@ func (s *session) encodeVideo(fr media.Frame, forceKey bool) ([]byte, uint64) {
 		// New encoder, new reference chain. Never feed a stale NV12 texture
 		// or send MF inter frames against the preceding NVENC stream.
 		media.NvencClose()
+		s.activeCodec = 0
 		s.nvenc, s.needsIDR, forceKey = false, true, true
 		s.pacing.disable()
 		if s.fallbackDirty {
@@ -1388,7 +1420,7 @@ func (s *session) controlLoop() {
 		}
 		if s.limitedAssist && !s.watchOnly && !proto.WatchClientControl(typ) {
 			switch typ {
-			case proto.CtrlInputEvent, proto.CtrlStats, proto.CtrlQualityRequest, proto.CtrlQualitySettings, proto.CtrlAppWindowRequest:
+			case proto.CtrlVideoAVC, proto.CtrlInputEvent, proto.CtrlStats, proto.CtrlQualityRequest, proto.CtrlQualitySettings, proto.CtrlAppWindowRequest:
 			default:
 				return
 			}
@@ -1609,6 +1641,12 @@ func (s *session) controlLoop() {
 			}
 			_ = s.send(proto.CtrlPrivacyOK, pl)
 
+		case proto.CtrlVideoAVC:
+			if s.codecMask == 0 {
+				return
+			}
+			s.onlyAVC.Store(true)
+			s.requestIDR.Store(true)
 		case proto.CtrlKeyframe:
 			s.requestIDR.Store(true)
 
