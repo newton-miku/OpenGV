@@ -30,6 +30,8 @@ type desktopMouse struct {
 // focused desktop canvas can act on it; application windows never receive it.
 func (s *Session) SetMouseScene(supported bool, until time.Time) {
 	m := &s.mouse
+	// A late report can arrive before the UI processes the previous timer.
+	s.expireMouse()
 	m.supported = supported
 	if !supported {
 		until = time.Time{}
@@ -83,6 +85,16 @@ func (s *Session) MouseUnavailable() {
 	s.mouse.flash("当前设备无法捕获相对移动，已恢复桌面指针")
 }
 
+func (s *Session) expireMouse() bool {
+	m := &s.mouse
+	if m.captured && m.policy == mouseSmart && !m.until.IsZero() && time.Until(m.until) <= 0 {
+		s.ResetInput()
+		m.flash("远端状态未更新，已释放鼠标")
+		return true
+	}
+	return false
+}
+
 func (s *Session) updateDesktopMouse(c *ui.Context, canvas ui.Element) {
 	m := &s.mouse
 	if s.OnCaptureMouse == nil {
@@ -91,9 +103,8 @@ func (s *Session) updateDesktopMouse(c *ui.Context, canvas ui.Element) {
 	if m.policy == mouseSmart && !m.until.IsZero() {
 		if left := time.Until(m.until); left > 0 {
 			c.After(left)
-		} else if m.captured {
-			s.ResetInput() // stale link: never reacquire without another click
-			m.flash("远端状态未更新，已释放鼠标")
+		} else {
+			s.expireMouse()
 		}
 	}
 	if !m.game() {

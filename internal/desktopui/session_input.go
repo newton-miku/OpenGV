@@ -112,6 +112,9 @@ func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element, app *AppWindowVi
 	}
 	return canvas.Label("远程画面").Focusable().FocusRing(false).Bind(&s.inputSurface).
 		InputMethod(false).HandleInput(func(ev ui.InputEvent) bool {
+		if app == nil && s.expireMouse() {
+			return true // the event that broke capture must not click through
+		}
 		if s.takeShortcutTail(ev) {
 			return true
 		}

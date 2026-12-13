@@ -54,7 +54,9 @@ func desktopMouseMessage(hwnd, msg, wp, lp, id, callback uintptr) uintptr {
 			if wp&0xffff == 0 {
 				s.ResetInput()
 			}
-		case 0x1f, 0x231, 0x211, fixedMainNCDestroy: // cancel, move/size, menu, destroy
+		case 0x02, 0x08, 0x7e, fixedMainNCDestroy: // destroy, kill focus, display change, NC destroy
+			s.ResetInput()
+		case 0x1f, 0x231, 0x211: // cancel, move/size, menu
 			s.ResetInput()
 		}
 	}

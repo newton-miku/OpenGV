@@ -241,3 +241,34 @@ func TestSmartMousePhysicalDesktopKeyboard(t *testing.T) {
 		}
 	}
 }
+
+func TestSmartMouseLateReportBeforeRedraw(t *testing.T) {
+	for _, nextGame := range []bool{true, false} {
+		f := newMouseFixture()
+		f.scene(true)
+		f.w.ClickAt(480, 340)
+		f.w.CodeDown(0, ui.CodeKeyW)
+		f.mouse.until = time.Now().Add(-time.Second)
+		f.scene(nextGame)
+		f.scene(true)
+		f.RawMouse(12, 3)
+		if f.inputArmed || f.resets != 1 || len(f.events) != 1 || !slices.Equal(f.captures, []bool{true, false}) {
+			t.Fatal(nextGame, f.captures, f.resets, f.events)
+		}
+		f.w.ClickAt(480, 340)
+		if !f.mouse.captured || len(f.events) != 1 {
+			t.Fatal("recovery click reached remote game")
+		}
+	}
+}
+
+func TestSmartMouseExpiredPress(t *testing.T) {
+	f := newMouseFixture()
+	f.scene(true)
+	f.w.ClickAt(480, 340)
+	f.mouse.until = time.Now().Add(-time.Second)
+	f.w.ClickAt(480, 340)
+	if f.inputArmed || f.resets != 1 || len(f.events) != 0 {
+		t.Fatal(f.inputArmed, f.resets, f.events)
+	}
+}
