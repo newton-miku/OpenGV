@@ -42,8 +42,20 @@ func validLANPassword(s string) bool {
 	return true
 }
 
+// lanPeerInfo mirrors the JSON the host reads into ident.PeerInfo. This
+// controller cannot import that package: it is bound for Android, where its
+// Windows-only syscall helpers do not compile.
+type lanPeerInfo struct {
+	DeviceName     string `json:"deviceName"`
+	OS             string `json:"os"`
+	Version        string `json:"version"`
+	MediaBindingV1 bool   `json:"mediaBindingV1"`
+}
+
 // lanIdentity is the label the host shows beside its consent prompt. It never
-// authorizes anything: the password does.
+// authorizes anything: the password does. MediaBindingV1 tells the embedded
+// desktop receiver that this controller registers its UDP media sockets with the
+// per-session binding; that receiver drops any client which does not say so.
 func lanIdentity(name string) []byte {
 	name = strings.TrimSpace(strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
@@ -57,7 +69,7 @@ func lanIdentity(name string) []byte {
 	if name == "" {
 		name = "Android 控制端"
 	}
-	b, _ := json.Marshal(map[string]string{"deviceName": name, "os": "Android", "version": "0.1"})
+	b, _ := json.Marshal(lanPeerInfo{DeviceName: name, OS: "Android", Version: "0.1", MediaBindingV1: true})
 	return b
 }
 

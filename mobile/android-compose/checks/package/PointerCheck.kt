@@ -1,0 +1,91 @@
+import com.opengv.controller.session.HeldKeys
+import com.opengv.controller.session.SaverPolicy
+import com.opengv.controller.session.StreamMeter
+import com.opengv.desktop.bridge.qualityTarget
+import com.opengv.desktop.bridge.QualityTarget
+import com.opengv.controller.session.PhysicalMouse
+import com.opengv.desktop.bridge.Edge
+import com.opengv.desktop.bridge.InputOutbox
+
+fun main() {
+    val edges = mutableListOf<Int>()
+    val keys = HeldKeys { vk, down -> edges += if (down) vk else -vk }
+    keys.press(1, 59, 16)
+    keys.press(1, 59, 16)
+    keys.press(2, 60, 16)
+    keys.press(1, 29, 65)
+    keys.reset(1)
+    check(edges == listOf(16, 65, -65))
+    check(!keys.release(1, 29))
+    keys.press(2, 30, 66)
+    keys.reset()
+    keys.reset()
+    check(edges == listOf(16, 65, -65, 66, -66, -16))
+    println("Keyboard release and device removal checks passed")
+    val cellular = SaverPolicy(1)
+    check(!cellular.decide(false, true, true))
+    check(cellular.decide(true, false, true))
+    check(cellular.decide(false, false, false))
+    check(!cellular.decide(false, false, true))
+    val metered = SaverPolicy(2)
+    check(metered.decide(false, true, true))
+    metered.overrideForSession(false)
+    check(!metered.decide(true, true, true))
+    check(!SaverPolicy(0).decide(true, true, true))
+    val meter = StreamMeter()
+    meter.reset(200)
+    repeat(60) { meter.receive(2500) }
+    repeat(48) { meter.present(12) }
+    check(meter.sample(1199) == null)
+    val sample = checkNotNull(meter.sample(1400))
+    check(sample.receivedFps == 50 && sample.presentedFps == 40 && sample.localMs == 12)
+    check(sample.videoKbps == 1000 && sample.rate == "1.00 Mbps")
+    meter.receive(3000)
+    meter.reset(1700)
+    val idle = checkNotNull(meter.sample(2700))
+    check(idle.presentedFps == 0 && idle.localMs == null && idle.receivedFps == 0)
+    check(idle.totalBytes == 153000L && idle.videoKbps == 0)
+    check(qualityTarget(2, 0, false) == QualityTarget(45000, 144))
+    check(qualityTarget(1, 4, true) == QualityTarget(1000, 15))
+    check(qualityTarget(1, 4, false) == QualityTarget(4000, 60))
+    check(qualityTarget(0, 0, false) == QualityTarget(2000, 30))
+    println("Stream meter and quality checks passed")
+    val seen = mutableListOf<Long>()
+    val mouse = PhysicalMouse { button, down -> seen += if (down) button else -button }
+    mouse.update(1, true)
+    mouse.update(1, true) // duplicate Android button event
+    mouse.update(3, true)
+    mouse.update(2, false)
+    mouse.update(6, true)
+    mouse.reset()
+    mouse.reset()
+    mouse.update(1, false) // stale drag after losing focus
+    mouse.update(8, true) // navigation button, not a host click
+    check(seen == listOf(1L, 2L, -1L, 3L, -2L, -3L))
+    check(mouse.scroll(.5f) == 0L && mouse.scroll(.75f) == 1L)
+    check(mouse.scroll(Float.NaN) == 0L && mouse.scroll(-1.25f) == -1L)
+    check(mouse.scroll(.75f) == 0L)
+    mouse.reset()
+    check(mouse.scroll(.5f) == 0L)
+
+    val q = InputOutbox(4)
+    fun move(x: Long, epoch: Long = 1) = Edge("move", x, x, epoch)
+    val down = Edge("button", 1, 1, 1)
+    val up = down.copy(p2 = 0)
+    repeat(10000) { check(q.offer(move(it.toLong()))) }
+    check(q.offer(down))
+    check(q.offer(move(21)) && q.offer(move(22)) && q.offer(up))
+    check(listOf(q.poll(), q.poll(), q.poll(), q.poll()) == listOf(move(9999), down, move(22), up))
+    check(q.offer(move(1)) && q.offer(move(2, 2)))
+    check(q.poll() == move(1) && q.poll() == move(2, 2))
+    check(q.offer(down))
+    val wheel = Edge("wheel", 120, 0, 1)
+    repeat(3) { check(q.offer(wheel)) }
+    check(!q.offer(move(10)))
+    check(q.offer(up))
+    check(listOf(q.poll(), q.poll(), q.poll(), q.poll()) == listOf(down, wheel, wheel, up))
+    check(q.offer(down))
+    q.clear()
+    check(q.poll() == null)
+    println("Pointer and input queue checks passed")
+}

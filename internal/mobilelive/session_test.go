@@ -84,6 +84,36 @@ func TestRunFragmentedMediaAndDeterministicHeldClose(t *testing.T) {
 	s.Close()
 }
 
+func TestMiddleButtonReleaseOnInputDisable(t *testing.T) {
+	s, l := openScript(t, nil)
+	feed(t, s, 1, join(sps, pps, idr))
+	f := issued(t, s)
+	confirm(t, s, f)
+	if !s.SetInput(f.Epoch, true) {
+		t.Fatal("could not enable input on a confirmed frame")
+	}
+
+	const middle = 3
+	for _, state := range []int64{1, 0, 1} {
+		if !s.Input(f.Epoch, "button", middle, state) {
+			t.Fatalf("middle button state %d was rejected", state)
+		}
+		l.event(t, proto.InputEvent{Type: proto.InMouseBtn, P1: middle, P2: int32(state)})
+	}
+
+	// Switching to view-only while held must send the matching release.
+	if !s.SetInput(f.Epoch, false) {
+		t.Fatal("could not disable input")
+	}
+	l.event(t, proto.InputEvent{Type: proto.InMouseBtn, P1: middle})
+	if s.Input(f.Epoch, "button", middle, 1) {
+		t.Fatal("view-only mode admitted a new press")
+	}
+	if !s.SetInput(f.Epoch, true) || s.Input(f.Epoch, "button", middle, 0) {
+		t.Fatal("middle button was still held after input was re-enabled")
+	}
+}
+
 func TestRejectMalformedHandshakeAndInputFields(t *testing.T) {
 	l := newScript()
 	l.host(proto.CtrlHostInfo, proto.U32(1))

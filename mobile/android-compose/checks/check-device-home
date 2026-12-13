@@ -1,0 +1,34 @@
+"""Offline Android bookmark and pointer checks with a local JDK and Gradle distribution."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--jdk", type=Path, required=True)
+parser.add_argument("--gradle", type=Path, required=True, help="directory of the offline Gradle distribution")
+parser.add_argument("--temp-parent", type=Path, help="an existing writable directory for isolated test bytecode")
+args = parser.parse_args()
+java = args.jdk / "bin" / ("java.exe" if os.name == "nt" else "java")
+lib = args.gradle / "lib"
+stdlib, = lib.glob("kotlin-stdlib-[0-9]*.jar")
+here = Path(__file__).resolve().parent
+data = here.parent / "app/src/main/java/com/opengv/controller/data"
+session = data.parent / "session"
+bridge = data.parents[1] / "desktop/bridge"
+with tempfile.TemporaryDirectory(prefix="opengv-favorite-check-", dir=args.temp_parent) as temp:
+    subprocess.run([str(java), "-cp", str(lib / "*"), "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler",
+                    "-no-stdlib", "-no-reflect", "-classpath", str(stdlib), "-d", temp,
+                    str(data / "Model.kt"), str(data / "FavoriteDirectory.kt"),
+                    str(session / "HeldKeys.kt"), str(session / "ConnectionFeedback.kt"),
+                    str(data / "AccountDirectoryRecords.kt"), str(data / "AccountDirectoryPolicy.kt"),
+                    str(session / "StreamMeter.kt"), str(bridge / "QualityTarget.kt"),
+                    str(session / "PhysicalMouse.kt"), str(bridge / "InputOutbox.kt"),
+                    str(here / "package/PointerCheck.kt")], check=True)
+    subprocess.run([str(java), "-cp", temp + os.pathsep + str(stdlib), "PointerCheckKt"], check=True)
+    subprocess.run([str(java), "-cp", temp + os.pathsep + str(stdlib),
+                    str(here / "package/FavoriteDirectoryCheck.java")], check=True)
+    for test in ("AccountDirectoryCheck.java", "ConnectionFeedbackCheck.java"):
+        subprocess.run([str(java), "-cp", temp + os.pathsep + str(stdlib),
+                        str(here / "package" / test)], check=True)

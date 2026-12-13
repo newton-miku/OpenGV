@@ -1,6 +1,7 @@
 package mobileapi
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -53,6 +54,12 @@ func TestLANConnectRejectsBadAddressOrPassword(t *testing.T) {
 // The label the host shows is a display name only; it never carries the password.
 func TestLANIdentityIsBoundedAndPrintable(t *testing.T) {
 	b := lanIdentity("  Pixel\t9  ")
+	var peer struct {
+		Binding bool `json:"mediaBindingV1"`
+	}
+	if err := json.Unmarshal(b, &peer); err != nil || !peer.Binding {
+		t.Fatal("LAN controller must advertise media binding to the desktop host")
+	}
 	text := string(b)
 	if !strings.Contains(text, "Android") || strings.Contains(text, "\t") {
 		t.Fatalf("identity keeps its printable name: %s", text)

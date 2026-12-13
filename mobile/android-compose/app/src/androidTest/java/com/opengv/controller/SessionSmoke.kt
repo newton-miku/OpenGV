@@ -1,0 +1,74 @@
+package com.opengv.controller
+
+import android.view.KeyEvent
+import com.opengv.controller.session.windowsKey
+import android.app.Activity
+import android.app.Instrumentation
+import android.content.Intent
+import android.os.Bundle
+import android.os.SystemClock
+import com.opengv.controller.session.SessionActivity
+import com.opengv.controller.session.SessionState
+import com.opengv.controller.session.TouchMapper
+
+/** Offline smoke runner: no account, host, network target or test framework needed. */
+class SessionSmoke : Instrumentation() {
+    override fun onCreate(arguments: Bundle?) {
+        super.onCreate(arguments)
+        start()
+    }
+
+    override fun onStart() {
+        val result = Bundle()
+        var home: Activity? = null
+        var demo: SessionActivity? = null
+        val outcome = runCatching {
+            checkNotNull(mobileapi.Mobileapi.newLANClient()).close()
+            check(windowsKey(KeyEvent.KEYCODE_W) == 0x57)
+            check(windowsKey(KeyEvent.KEYCODE_CTRL_RIGHT) == 0x11)
+            check(windowsKey(KeyEvent.KEYCODE_F12) == 0x7B)
+            check(windowsKey(KeyEvent.KEYCODE_NUMPAD_1) == 0x61)
+            check(windowsKey(KeyEvent.KEYCODE_VOLUME_UP) == null)
+            check(windowsKey(KeyEvent.KEYCODE_BACK) == null)
+            val rect = checkNotNull(TouchMapper.contentRect(1080, 2400, 1920, 1080))
+            check(TouchMapper.toAbsolute(rect, 540f, 50f) == null)
+            check(TouchMapper.toAbsolute(rect, 540f, 1200f) == (32768 to 32768))
+            home = startActivitySync(Intent(targetContext, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            check(!checkNotNull(home).isFinishing)
+            val screen = startActivitySync(Intent(targetContext, SessionActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra(SessionActivity.EXTRA_SYNTHETIC, true)) as SessionActivity
+            demo = screen
+            val deadline = SystemClock.elapsedRealtime() + 20000
+            var state = screen.presentationSnapshot()
+            while ((state.presented < 3 || (state.sample?.presentedFps ?: 0) < 1) && SystemClock.elapsedRealtime() < deadline) {
+                SystemClock.sleep(100)
+                state = screen.presentationSnapshot()
+            }
+            check(state.demo && state.state == SessionState.STREAMING && !state.inputOn)
+            check(state.presented >= 3 && state.videoW > 0 && state.videoH > 0) {
+                "Presentation failed: frames=${state.frames}, presented=${state.presented}, ${state.detail}"
+            }
+            val first = checkNotNull(state.sample)
+            val initialFrames = state.presented
+            var windowBytes = first.totalBytes
+            repeat(3) {
+                while ((state.sample?.totalBytes ?: 0) <= windowBytes && SystemClock.elapsedRealtime() < deadline) {
+                    SystemClock.sleep(100)
+                    state = screen.presentationSnapshot()
+                }
+                val next = checkNotNull(state.sample)
+                check(next.totalBytes > windowBytes && !state.inputOn) { "Stream did not advance" }
+                windowBytes = next.totalBytes
+            }
+            check(state.presented > initialFrames)
+            val sample = checkNotNull(state.sample)
+            check(sample.receivedFps > 0 && sample.presentedFps > 0 && sample.localMs != null && sample.totalBytes > 0)
+            result.putString("stream", "PASS: native LAN init, first=$first, sustained=$sample, home, letterbox, ${state.videoW}x${state.videoH}, presented=${state.presented}, input off")
+        }
+        runOnMainSync { demo?.finish(); home?.finish() }
+        outcome.exceptionOrNull()?.let { result.putString("stream", it.stackTraceToString()) }
+        finish(if (outcome.isSuccess) Activity.RESULT_OK else Activity.RESULT_CANCELED, result)
+    }
+}

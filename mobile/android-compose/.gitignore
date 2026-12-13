@@ -1,0 +1,7 @@
+.gradle/
+.kotlin/
+build/
+app/build/
+app/libs/*.aar
+local.properties
+app/build-cross-device/
