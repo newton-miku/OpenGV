@@ -188,6 +188,7 @@ func roundTrip(c config) error {
 	}
 	elapsed := time.Since(start)
 	fmt.Printf("OBSERVED offers=%d nonempty_buffers=%d bytes=%d idr_buffers=%d fed=%d decoded=%d decoded_nv12_bytes_per_picture=%d dark=%t bright_after_dark=%t decoder_errors=%d d3d11_pictures=%d system_memory_pictures=%d rebuilds=%d\n", c.frames, nonempty, bytes, idrs, fed, pictures, decodedBytes, dark, brightAfterDark, dec.ErrCount(), d3dPics, memoryPics, rebuilds)
+	fmt.Printf("THROUGHPUT target_fps=%d decoded_fps=%.2f render=not-tested\n", c.fps, float64(pictures)/elapsed.Seconds())
 	fmt.Printf("TIMING wall_ms=%.2f first_picture_from_start_ms=%.2f call_clock=QPC", ms(elapsed), ms(firstPic))
 	printCallTimes("encode", encCalls, c.frames)
 	printCallTimes("decode_feed", decCalls, fed)

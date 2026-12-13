@@ -26,7 +26,7 @@ int  ogv_cap_next_damage(unsigned char** data, int timeoutMs, int* len, int* nv1
 unsigned int ogv_cap_last_acquire(void);
 void ogv_cap_last_frame(unsigned char** data, int* len, int* nv12);
 void ogv_cap_close(void);
-int  ogv_enc_open(unsigned int w, unsigned int h, unsigned int fps, unsigned int kbps);
+int  ogv_enc_open(unsigned int w, unsigned int h, unsigned int fps, unsigned int kbps, int browser);
 int  ogv_enc_encode(const unsigned char* bgra, unsigned char** out, int* outLen, int* isKey);
 int  ogv_enc_encode_nv12(const unsigned char* nv12, int len, unsigned char** out, int* outLen, int* isKey);
 int  ogv_enc_bitrate(unsigned int kbps);
@@ -275,7 +275,16 @@ type Encoder struct {
 }
 
 func OpenEncoder(w, h, fps, kbps int) (*Encoder, error) {
-	if C.ogv_enc_open(C.uint(w), C.uint(h), C.uint(fps), C.uint(kbps)) == 0 {
+	return openH264(w, h, fps, kbps, 0)
+}
+
+// OpenBrowserEncoder requests Main profile for the bounded WebRTC invite stream.
+func OpenBrowserEncoder(w, h, fps, kbps int) (*Encoder, error) {
+	return openH264(w, h, fps, kbps, 1)
+}
+
+func openH264(w, h, fps, kbps int, browser C.int) (*Encoder, error) {
+	if C.ogv_enc_open(C.uint(w), C.uint(h), C.uint(fps), C.uint(kbps), browser) == 0 {
 		return nil, fmt.Errorf("media: encoder open failed (%dx%d)", w, h)
 	}
 	return &Encoder{w: w, h: h, fps: fps}, nil

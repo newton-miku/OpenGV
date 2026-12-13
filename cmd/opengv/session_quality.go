@@ -175,7 +175,7 @@ func (p *livePresenter) tryInitialQualityLocked() {
 		peerHz = 0
 	}
 	e := initialQualityEvidence{w: p.frameW, h: p.frameH, route: classifyInitialQualityRoute(m.conn),
-		encoder: m.conn.Codec, localHz: q.localHz, peerHz: peerHz, activeKbps: q.applied, activeFPS: q.appliedFPS, relayCap: q.relayPolicy}
+		encoder: m.conn.Codec, peerMaxFPS: q.peerMaxFPS, localHz: q.localHz, peerHz: peerHz, activeKbps: q.applied, activeFPS: q.appliedFPS, relayCap: q.relayPolicy}
 	c := recommendInitialQuality(e)
 	q.autoReason = c.reason
 	if !c.done {

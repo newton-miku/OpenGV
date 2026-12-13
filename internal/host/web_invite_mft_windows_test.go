@@ -65,7 +65,7 @@ func TestWebInviteGeneratedMFT(t *testing.T) {
 			setting := tc.tier.Settings()
 			s.publishProfile(videoProfile{int32(setting.FPS), int32(setting.Kbps)})
 			s.h.maxBitrate.Store(int32(setting.Kbps))
-			if err := s.openProfileEncoder(f.width, f.height, media.OpenEncoder); err != nil {
+			if err := s.openProfileEncoder(f.width, f.height, s.profileOpener()); err != nil {
 				t.Fatal(err)
 			}
 			defer s.closePipeline()

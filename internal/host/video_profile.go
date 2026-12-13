@@ -154,7 +154,7 @@ func (s *session) reopenEncoder(p videoProfile, restore bool, open openVideoEnco
 }
 
 func (s *session) restartAtLimit(p videoProfile) bool {
-	return s.reopenEncoder(p, false, media.OpenEncoder)
+	return s.reopenEncoder(p, false, s.profileOpener())
 }
 
 // Video worker only. NVENC does not support changing GOP structure with
@@ -169,7 +169,7 @@ func (s *session) configureEncoder(p videoProfile) bool {
 		return true
 	}
 	if p.fps != old.fps || p.kbps < old.kbps && s.desktop != nil && s.desktop.relayMaxKbps > 0 {
-		return s.reopenEncoder(p, true, media.OpenEncoder)
+		return s.reopenEncoder(p, true, s.profileOpener())
 	}
 	if !s.nvenc {
 		if s.enc.SetBitrate(int(p.kbps)) {
@@ -177,7 +177,7 @@ func (s *session) configureEncoder(p videoProfile) bool {
 		}
 		// Some transforms expose bitrate only through their media type. Reopen
 		// and verify it rather than claiming a failed live property took effect.
-		return s.reopenEncoder(p, true, media.OpenEncoder)
+		return s.reopenEncoder(p, true, s.profileOpener())
 	}
 	if !media.NvencBitrate(int(p.kbps)) {
 		return false
@@ -205,4 +205,11 @@ func (c *captureCadence) reserve(now time.Time, fps int32) time.Duration {
 	d := c.next.Sub(now)
 	c.next = c.next.Add(time.Second / time.Duration(fps))
 	return d
+}
+
+func (s *session) profileOpener() openVideoEncoder {
+	if s.h.webInvite {
+		return media.OpenBrowserEncoder
+	}
+	return media.OpenEncoder
 }

@@ -839,7 +839,7 @@ func (s *session) openPipeline(device string) error {
 		c.Close()
 		return fmt.Errorf("unsupported display size: %d × %d", w, h)
 	}
-	if err := s.openProfileEncoder(encW, encH, media.OpenEncoder); err != nil {
+	if err := s.openProfileEncoder(encW, encH, s.profileOpener()); err != nil {
 		c.Close()
 		return err
 	}
@@ -1076,7 +1076,7 @@ func (s *session) encodeVideo(fr media.Frame, forceKey bool) ([]byte, uint64) {
 		if s.fallbackDirty {
 			// The standby MFT did not accept the last rate. Never send even one
 			// frame from it at an obsolete profile (especially on TURN).
-			if !s.reopenEncoder(s.activeProfile(), false, media.OpenEncoder) {
+			if !s.reopenEncoder(s.activeProfile(), false, s.profileOpener()) {
 				return nil, 0
 			}
 			s.nvencTried = true // this backend just failed; stay on the MFT

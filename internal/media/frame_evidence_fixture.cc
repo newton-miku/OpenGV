@@ -80,7 +80,11 @@ static int evidence() {
     return 0;
 }
 
+#ifdef OGV_TEST_UHD
+static constexpr UINT W = 3840, H = 2160, Fps = 144;
+#else
 static constexpr UINT W = 320, H = 192, Fps = 30;
+#endif
 // Script only the DXGI frame source. All textures, copy, video conversion,
 // Map and the production cache are real D3D11, independent of a desktop.
 struct TextureSource : FakeRects {
@@ -343,8 +347,47 @@ static int profileEvidence(bool nv) {
 
 #include "decoder_evidence_fixture.h"
 
+#ifdef OGV_TEST_UHD
+// Measure private GPU texture submission and synchronous bitstream output only.
+static int uhdThroughput() {
+    if (!openSyntheticNV()) return 77;
+    std::vector<BYTE> pic(W*H*3/2, 128);
+    for (UINT i = 0; i < W*H; ++i) pic[i] = 16 + ((i/W + i%W) % 220);
+    if (!uploadNV(pic)) return 1;
+    for (UINT fps : {144u, 165u, 240u}) {
+        ogv_nvenc_close();
+        if (!ogv_nvenc_open(fps, fps == 240 ? 100000 : 60000)) {
+            puts(ogv_nvenc_err()); return 77;
+        }
+        LARGE_INTEGER start, end, freq;
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&start);
+        UINT count = 0;
+        for (UINT i = 0; i < 2*fps; ++i) {
+            D3D11_BOX stripe{0, 0, 0, W, 128, 1};
+            gDup.ctx->UpdateSubresource(gDup.conv.nv12Tex.get(), 0, &stripe, pic.data() + W*(i%256), W, 0);
+            unsigned char* au = nullptr; int n = 0; uint64_t seq = 0;
+            if (ogv_nvenc_encode_tracked(i == 0, i+1, &au, &n, &seq) < 0) {
+                puts(ogv_nvenc_err()); return 1;
+            }
+            if (n > 0 && au && seq) ++count;
+        }
+        QueryPerformanceCounter(&end);
+        printf("NVENC 3840x2160 target=%u output=%u throughput=%.1f fps (unpaced, encode only)\n",
+               fps, count, double(count)*freq.QuadPart/(end.QuadPart-start.QuadPart));
+        if (count+2 < 2*fps) return 1;
+    }
+    return 0;
+}
+#endif
+
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
+#ifdef OGV_TEST_UHD
+    if (strcmp(argv[1], "uhd")) return 2;
+    int status = uhdThroughput();
+    ogv_nvenc_close(); ogv_cap_close(); return status;
+#endif
     if (!strcmp(argv[1], "metadata")) return evidence();
     if (!strcmp(argv[1], "capture")) return captureFallback();
     bool nv = !strcmp(argv[1], "nvenc");

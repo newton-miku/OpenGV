@@ -132,7 +132,7 @@ struct DecoderDevice {
             // The UV plane follows ALL texture rows, not just the visible or
             // negotiated coded height. Default system-memory stride is irrelevant.
             layout.stride = map.RowPitch;
-            try { frame = layout.copy(static_cast<const BYTE*>(map.pData)); }
+            try { frame = layout.copy(static_cast<const BYTE*>(map.pData), std::move(frame.pixels)); }
             catch (const std::bad_alloc&) { hr = E_OUTOFMEMORY; }
         } else hr = MF_E_INVALIDMEDIATYPE;
         context->Unmap(staging.get(), 0);

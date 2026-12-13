@@ -25,7 +25,7 @@ func TestLiveAutoQualityRecommendation(t *testing.T) {
 	}{
 		{"both high-refresh LAN", nil, 15000, 144, true},
 		{"viewer 59.94", func(e *initialQualityEvidence) { e.localHz = 59 }, 7500, 60, true},
-		{"peer 119.9", func(e *initialQualityEvidence) { e.peerHz = 119 }, 10000, 90, true},
+		{"peer 119.9", func(e *initialQualityEvidence) { e.peerHz = 119 }, 12500, 120, true},
 		{"peer 143.9", func(e *initialQualityEvidence) { e.peerHz = 143 }, 15000, 144, true},
 		{"known low refresh", func(e *initialQualityEvidence) { e.localHz = 50 }, 5000, 30, true},
 		{"24 Hz no tier", func(e *initialQualityEvidence) { e.peerHz = 24 }, 0, 0, true},
@@ -42,8 +42,17 @@ func TestLiveAutoQualityRecommendation(t *testing.T) {
 		{"MFT hardware", func(e *initialQualityEvidence) { e.encoder = "H.264 · MF 硬件" }, 10000, 90, true},
 		{"MFT software", func(e *initialQualityEvidence) { e.encoder = "H.264 · MF 软件"; e.activeKbps = 3750 }, 3750, 30, true},
 		{"720p", func(e *initialQualityEvidence) { e.w, e.h, e.localHz = 1280, 720, 60 }, 3750, 60, true},
-		{"portrait QHD", func(e *initialQualityEvidence) { e.w, e.h = 1440, 2560 }, 16000, 90, true},
-		{"4K", func(e *initialQualityEvidence) { e.w, e.h = 3840, 2160 }, 18000, 60, true},
+		{"portrait QHD", func(e *initialQualityEvidence) { e.w, e.h = 1440, 2560 }, 24000, 144, true},
+		{"4K", func(e *initialQualityEvidence) { e.w, e.h = 3840, 2160 }, 60480, 144, true},
+		{"UHD legacy", func(e *initialQualityEvidence) { e.w, e.h, e.localHz, e.peerHz = 3840, 2160, 240, 240 }, 60480, 144, true},
+		{"UHD 165", func(e *initialQualityEvidence) {
+			e.w, e.h, e.localHz, e.peerHz, e.peerMaxFPS = 3840, 2160, 164, 240, 240
+		}, 69300, 165, true},
+		{"UHD 240", func(e *initialQualityEvidence) {
+			e.w, e.h, e.localHz, e.peerHz, e.peerMaxFPS = 3840, 2160, 240, 239, 240
+		}, 100000, 240, true},
+		{"UHD limited", func(e *initialQualityEvidence) { e.w, e.h, e.peerMaxFPS = 3840, 2160, 120 }, 50400, 120, true},
+		{"UHD WAN", func(e *initialQualityEvidence) { e.w, e.h, e.route = 3840, 2160, qualityDirect }, 18000, 60, true},
 		{"8K", func(e *initialQualityEvidence) { e.w, e.h = 7680, 4320 }, 16000, 30, true},
 		{"invalid buffer shape", func(e *initialQualityEvidence) { e.w = 17 }, 0, 0, false},
 		{"missing target kbps", func(e *initialQualityEvidence) { e.activeKbps = 0 }, 0, 0, false},

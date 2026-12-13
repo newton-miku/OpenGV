@@ -52,8 +52,14 @@ func qualityRefreshTier(hz uint32) int32 {
 	switch {
 	case hz < 24 || hz > 1000:
 		return -1 // absent or implausible
+	case hz >= 239:
+		return 240
+	case hz >= 164:
+		return 165
 	case hz >= 143:
 		return 144
+	case hz >= 119:
+		return 120
 	case hz >= 89:
 		return 90
 	case hz >= 59:
@@ -70,8 +76,9 @@ type initialQualityEvidence struct {
 	route                 initialQualityRoute
 	encoder               string // producing encoder reported by the peer
 	localHz, peerHz       uint32 // specific window / selected capture output
-	activeKbps, activeFPS int32  // reported encoder targets, never link stats
-	relayCap              int32  // admitted peer policy; meaningful only on TURN
+	peerMaxFPS            int32
+	activeKbps, activeFPS int32 // reported encoder targets, never link stats
+	relayCap              int32 // admitted peer policy; meaningful only on TURN
 }
 
 type initialQualityChoice struct {
@@ -94,7 +101,7 @@ func recommendInitialQuality(e initialQualityEvidence) initialQualityChoice {
 	var maxFPS, maxKbps int32
 	switch e.route {
 	case qualityLAN:
-		path, maxFPS, maxKbps = "局域网直连", 144, 60000
+		path, maxFPS, maxKbps = "局域网直连", 240, 100000
 	case qualityDirect:
 		path, maxFPS, maxKbps = "已确认直连", 90, 20000
 	case qualityRelay:
@@ -118,6 +125,20 @@ func recommendInitialQuality(e initialQualityEvidence) initialQualityChoice {
 	default:
 		return initialQualityChoice{reason: "等待确认实际编码器，沿用被控端"}
 	}
+	// Round reported display modes, never the negotiated protocol ceiling.
+	limit := e.peerMaxFPS
+	if limit <= 0 {
+		limit = legacyQualityFPS
+	}
+	if limit < 30 {
+		return initialQualityChoice{done: true, reason: "对端帧率上限低于 30，沿用被控端"}
+	}
+	for _, tier := range []int32{240, 165, 144, 120, 90, 60, 30} {
+		if tier <= limit && tier <= maxFPS {
+			maxFPS = tier
+			break
+		}
+	}
 	local, peer := qualityRefreshTier(e.localHz), qualityRefreshTier(e.peerHz)
 	if local == 0 || peer == 0 {
 		return initialQualityChoice{done: true, reason: "屏幕刷新率低于 30 Hz，沿用被控端"}
@@ -139,9 +160,12 @@ func recommendInitialQuality(e initialQualityEvidence) initialQualityChoice {
 	case pixels <= 1920*1200:
 		kbps = 5000
 	case pixels <= 2560*1600:
-		kbps, maxFPS = 8000, min(maxFPS, 90)
+		kbps = 8000
 	case pixels <= 3840*2160:
-		kbps, maxFPS = 12000, min(maxFPS, 60)
+		kbps = 12000
+		if e.route != qualityLAN || e.encoder != "H.264 · NVENC" {
+			maxFPS = min(maxFPS, 60)
+		}
 	default:
 		kbps, maxFPS = 16000, min(maxFPS, 30)
 	}
@@ -156,8 +180,18 @@ func recommendInitialQuality(e initialQualityEvidence) initialQualityChoice {
 		kbps = kbps * 3 / 2
 	case 90:
 		kbps *= 2
+	case 120:
+		kbps = kbps * 5 / 2
 	case 144:
 		kbps *= 3
+	case 165:
+		kbps = kbps * 7 / 2
+	case 240:
+		kbps *= 5
+	}
+	if pixels > 2560*1600 && maxFPS >= 120 {
+		// Allocate more bits per picture for high-motion UHD on direct LAN.
+		kbps = maxFPS * 420
 	}
 	return initialQualityChoice{kbps: min(kbps, maxKbps), fps: maxFPS, done: true,
 		reason: fmt.Sprintf("%d×%d · %s · %s · %s", e.w, e.h, path, encoder, hzText)}

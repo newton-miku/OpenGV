@@ -43,7 +43,7 @@ Everything can be self-hosted.
 | **Device ID** | The broker assigns a 9-digit address. On the desktop, enter your partner’s ID, then enter a code or request their approval in a separate window. |
 | **Guest receive** | The host needs no account. Its ID stays visible in gray while receiving is off; a verification code is available only while receiving. The 8-character alphanumeric code ignores case and rotates every 10 minutes. |
 | **LAN mode** | Direct LAN assistance with a temporary code — no account or internet |
-| **High-quality video** | Native sessions: H.264 up to 4K 144 fps / 200 Mbps; browser viewer: up to 1920×1080 60 fps (H.264 Level 4.2 browser limit) |
+| **High-quality video** | Native sessions: H.264 targets up to 4K 240 fps / 200 Mbps (actual throughput depends on both endpoints and network); browser viewer: up to 1920×1080 60 fps (H.264 Level 4.2 browser limit) |
 | **Desktop keyboard settings** | Customize fullscreen, next display, control bar and disconnect under Settings → Keyboard. Saved bindings and local key echo preferences apply to new sessions. |
 | **File transfer** | Bidirectional file transfer with a dedicated window |
 | **Clipboard sync** | Text clipboard forwarded both ways during a session |

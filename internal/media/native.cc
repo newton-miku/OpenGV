@@ -683,6 +683,7 @@ static void mlog(const char* what) {
 }
 
 struct Enc {
+    bool browser = false;
     Cm<IMFTransform> mft;
     UINT w = 0, h = 0, fps = 60;
     // Off the zero-based frame grid: a synthesized zero/rounded clock is not
@@ -747,8 +748,8 @@ struct Enc {
         (*mt)->SetUINT32(MF_MT_AVG_BITRATE, kbps * 1000);
         (*mt)->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         MFSetAttributeRatio(*mt, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-        (*mt)->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
-        (*mt)->SetUINT32(MF_MT_MPEG2_LEVEL, eAVEncH264VLevel4_2);
+        (*mt)->SetUINT32(MF_MT_MPEG2_PROFILE, browser ? eAVEncH264VProfile_Main : eAVEncH264VProfile_High);
+        // Let the MFT negotiate a level for the actual frame size, rate and bitrate.
     }
     void makeInType(IMFMediaType** mt) {
         MFCreateMediaType(mt);
@@ -1310,9 +1311,10 @@ struct NV12Layout {
         return true;
     }
 
-    DecodedNV12 copy(const BYTE* p) const {
+    DecodedNV12 copy(const BYTE* p, std::vector<BYTE> spare = {}) const {
         const size_t ySize = size_t(width) * height;
-        DecodedNV12 frame{width, height, std::vector<BYTE>(ySize + ySize / 2)};
+        spare.resize(ySize + ySize / 2);
+        DecodedNV12 frame{width, height, std::move(spare)};
         BYTE* y = frame.pixels.data();
         if (!left && !top && width == stride && height == codedHeight) {
             memcpy(y, p, frame.pixels.size());
@@ -1340,6 +1342,7 @@ struct Dec {
     NV12Layout layout;
     unsigned long long inCount = 0, outCount = 0, errCount = 0;
     std::deque<DecodedNV12> frames;
+    std::vector<BYTE> spare; // Only recycle after the consumer has released the front picture.
     UINT w = 0, h = 0, fps = 0;
     int path = OGV_DEC_PENDING;
     bool onDevice = false, deviceInputSeen = false, recoveryPending = false;
@@ -1433,7 +1436,7 @@ struct Dec {
             if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return S_OK;
             if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
                 if (++changes > 3 || !selectNativeNV12(0)) return hr;
-                frames.clear(); hw.dropStaging(); path = OGV_DEC_PENDING;
+                frames.clear(); std::vector<BYTE>().swap(spare); hw.dropStaging(); path = OGV_DEC_PENDING;
                 if (!inputsWithoutSurface) { inputsWithoutSurface = 1; waitingSince = GetTickCount64(); }
                 continue;
             }
@@ -1441,6 +1444,7 @@ struct Dec {
             if (!sample || (odb.dwStatus & MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE)) return MF_E_INVALIDMEDIATYPE;
             changes = 0;
             DecodedNV12 frame{};
+            frame.pixels.swap(spare);
             hr = hw.readPicture(mft.get(), sample.get(), frame);
             if (FAILED(hr)) return hr;
             try { frames.emplace_back(std::move(frame)); }
@@ -1493,7 +1497,7 @@ struct Dec {
                         ok = (SUCCEEDED(mft->GetOutputCurrentType(0, &cur)) && layout.read(cur.get(), len)) || selectNativeNV12(len);
                     }
                     if (ok) {
-                        frames.emplace_back(layout.copy(p));
+                        frames.emplace_back(layout.copy(p, std::move(spare)));
                         ++outCount;
                     } else if (++errCount <= 3) {
                         logf("decoder unsupported NV12 output (%lu bytes)", (unsigned long)len);
@@ -1578,7 +1582,7 @@ struct Dec {
                 mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
             }
         }
-        mft.reset(); hw.close(); frames.clear(); stream = {}; layout = {};
+        mft.reset(); hw.close(); frames.clear(); std::vector<BYTE>().swap(spare); stream = {}; layout = {};
         waitingSince = 0; inputsWithoutSurface = 0;
     }
 
@@ -2342,8 +2346,9 @@ __declspec(dllexport) int ogv_nvenc_got_idr(void) { return gNvenc.gotIDR ? 1 : 0
 __declspec(dllexport) const char* ogv_nvenc_err(void) { return gNvenc.err; }
 __declspec(dllexport) void ogv_nvenc_close(void) { gNvenc.destroy(); }
 
-__declspec(dllexport) int ogv_enc_open(unsigned int w, unsigned int h, unsigned int fps, unsigned int kbps) {
+__declspec(dllexport) int ogv_enc_open(unsigned int w, unsigned int h, unsigned int fps, unsigned int kbps, int browser) {
     gEnc.close();
+    gEnc.browser = browser != 0;
     if (gEnc.open(w, h, fps, kbps)) return 1;
     gEnc.close();
     return 0;
@@ -2429,7 +2434,11 @@ __declspec(dllexport) int ogv_dec_next(unsigned char** nv12, int* w, int* h, int
     return 1;
 }
 
-__declspec(dllexport) void ogv_dec_pop(void) { if (!gDec.frames.empty()) gDec.frames.pop_front(); }
+__declspec(dllexport) void ogv_dec_pop(void) {
+    if (gDec.frames.empty()) return;
+    gDec.spare = std::move(gDec.frames.front().pixels);
+    gDec.frames.pop_front();
+}
 __declspec(dllexport) void ogv_dec_close(void) { gDec.close(); }
 __declspec(dllexport) unsigned int ogv_dec_out_count(void) { return (unsigned int)gDec.outCount; }
 __declspec(dllexport) unsigned int ogv_dec_in_count(void) { return (unsigned int)gDec.inCount; }
