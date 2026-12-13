@@ -198,7 +198,7 @@ func (d *accountDesktopController) replaceReceiver(want desktopui.AccountReceive
 	v.Mode, v.Applying = want, !guestChange
 	switch {
 	case guest:
-		g.Status = "正在申请访客设备 ID…"
+		g.Status = "正在开启远程协助…"
 	case guestChange:
 		g.Status = "正在关闭访客接收…"
 	default:

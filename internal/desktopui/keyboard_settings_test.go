@@ -2,7 +2,6 @@ package desktopui
 
 import (
 	"errors"
-	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -50,6 +49,23 @@ func TestKeyboardSettingsSaveAndRetry(t *testing.T) {
 	if len(calls) > 0 {
 		t.Fatalf("unexpected early calls: %d", len(calls))
 	}
+	// The switch reflects the last successful write; it is not an optimistic toggle.
+	fail = true
+	w.Scroll(465, 690, 0, 2200)
+	w.Frame()
+	clickMediaRect(w, mediaSwitch(t, w, "显示按键提示", false, false))
+	w.Frame()
+	mediaSwitch(t, w, "显示按键提示", false, false)
+	if len(calls) != 1 || !calls[0].echo || calls[0].shortcuts != shortcut.Defaults() || a.Settings.KeyEcho || !w.HasText("保存失败") {
+		t.Fatalf("failed echo write: calls=%v echo=%t", calls, a.Settings.KeyEcho)
+	}
+	fail = false
+	clickMediaRect(w, mediaSwitch(t, w, "显示按键提示", false, false))
+	w.Frame()
+	mediaSwitch(t, w, "显示按键提示", true, false)
+	if len(calls) != 2 || !calls[1].echo || a.Settings.Shortcuts != shortcut.Defaults() || a.keyboardSaveError != "" {
+		t.Fatalf("echo retry: calls=%v settings=%+v note=%q", calls, a.Settings, a.keyboardSaveError)
+	}
 }
 
 func TestKeyboardSettingsUnreadable(t *testing.T) {
@@ -72,9 +88,13 @@ func TestKeyboardSettingsUnreadable(t *testing.T) {
 func assertShortcutReadOnly(t *testing.T, w *ui.Tester, b shortcut.Bindings) {
 	t.Helper()
 	for action := shortcut.Action(0); action < shortcut.ActionCount; action++ {
-		if _, editable := w.AccessByRole(ui.RoleTextField, action.Label()+"快捷键"); editable || !w.HasText(b.Get(action)) {
-			t.Fatalf("read-only %s: editable=%t displayed=%t", action.Label(), editable, w.HasText(b.Get(action)))
+		pen := qualityNode(t, w, ui.RoleButton, "设置快捷键："+action.Label())
+		if _, editable := w.AccessByRole(ui.RoleTextField, action.Label()+"快捷键"); editable || !pen.Disabled || pen.Description != "当前快捷键："+displayedBinding(b.Get(action)) {
+			t.Fatalf("read-only %s: editable=%t pencil=%+v", action.Label(), editable, pen)
 		}
+		clickMediaRect(w, pen.Bounds)
+		w.Frame()
+		checkKeyboardClosed(t, w)
 	}
 	if w.HasText("保存快捷键") || w.HasText("恢复默认快捷键") {
 		t.Fatal("write controls visible in read-only keyboard settings")
@@ -90,64 +110,79 @@ func TestKeyboardSettingsUnbound(t *testing.T) {
 }
 
 func TestKeyboardDraftAcrossFramesAndConflict(t *testing.T) {
-	installed := shortcut.Defaults()
-	a := &App{Settings: Settings{Shortcuts: installed}}
-	var persisted []shortcut.Bindings
-	fail := false
+	a := &App{Settings: Settings{KeyEcho: true}} // The zero-valued bindings are first-run defaults.
+	var attempts []shortcut.Bindings
+	fail := true
 	a.OnKeyboardPreferences = func(b shortcut.Bindings, echo bool) error {
-		persisted = append(persisted, b)
-		if fail {
-			return errors.New("写入失败")
+		if !echo {
+			t.Fatal("shortcut editing changed key echo")
 		}
-		return nil
+		attempts = append(attempts, b)
+		if fail {
+			return errors.New("磁盘不可写")
+		}
+		return b.Validate()
 	}
-	w := basicSettingsWindow(a, 960, 800, 1)
-	mediaClick(t, w, "键盘")
-	label := shortcut.Fullscreen.Label() + "快捷键"
-	field := func() ui.AccessInfo { return qualityNode(t, w, ui.RoleTextField, label) }
-	selectField := func() {
-		clickMediaRect(w, field().Bounds)
-		w.Key(ui.Ctrl, ui.KeyA)
-		w.Key(0, ui.KeyBackspace)
-	}
-	selectField()
-	w.Type("Shift+")
+	w := openKeyboardPage(t, a)
+	openKeyboardEditor(t, w, shortcut.Fullscreen)
+	checkKeyboardDraft(t, w, "Ctrl+Alt+F", false)
+	w.KeyRepeat(ui.Ctrl, ui.KeyH)
+	w.CodeDown(ui.Ctrl, ui.CodeControlLeft)
+	w.CodeUp(0, ui.CodeControlLeft)
 	w.Frame()
-	if field().Value != "Shift+" || len(persisted) != 0 || a.Settings.Shortcuts != installed {
-		t.Fatalf("incomplete shortcut lost or saved: value=%q calls=%v", field().Value, persisted)
-	}
-	w.Type("F5")
+	checkKeyboardDraft(t, w, "Ctrl+Alt+F", false)
+	w.Key(0, ui.KeyF6) // A stale valid draft must not slip through after a conflict.
+	w.Key(ui.Ctrl, ui.KeyQ)
 	w.Frame()
-	if field().Value != "Shift+F5" || len(persisted) != 0 {
-		t.Fatalf("typing committed a draft: value=%q calls=%v", field().Value, persisted)
+	if !w.HasText("重复") {
+		t.Fatal("duplicate chord was not explained")
 	}
-	selectField()
-	w.Type("Shift+Ctrl+M") // also the control-bar chord, with reordered modifiers
-	w.Key(0, ui.KeyEnter)
+	tryDisabledSave(t, w)
+	clickQuality(t, w, "录入快捷键")
+	w.Key(0, ui.KeyF11)
 	w.Frame()
-	if len(persisted) != 0 || a.Settings.Shortcuts != installed || !strings.Contains(a.keyboardSaveError, "重复") || !w.HasText(a.keyboardSaveError) || field().Value != "Shift+Ctrl+M" {
-		t.Fatalf("conflict: value=%q persisted=%v error=%q", field().Value, persisted, a.keyboardSaveError)
+	checkKeyboardDraft(t, w, "F11", true)
+	if len(attempts) != 0 || a.Settings.Shortcuts != (shortcut.Bindings{}) {
+		t.Fatal("merely recording a key wrote the zero-valued preferences")
 	}
-	selectField()
-	w.Type("Shift+F5")
-	fail = true
-	w.Key(0, ui.KeyEnter)
-	w.Frame()
-	if len(persisted) != 1 || a.Settings.Shortcuts != installed || field().Value != "Shift+F5" || !w.HasText(a.keyboardSaveError) {
-		t.Fatalf("failed save: value=%q persisted=%v error=%q", field().Value, persisted, a.keyboardSaveError)
+	want := shortcut.Defaults()
+	want.Fullscreen = "F11"
+	clickQuality(t, w, "保存")
+	checkKeyboardDraft(t, w, "F11", true)
+	if len(attempts) != 1 || attempts[0] != want || a.Settings.Shortcuts != (shortcut.Bindings{}) || !w.HasText("保存失败") {
+		t.Fatalf("failed save changed live settings or dropped the error: attempts=%+v settings=%+v", attempts, a.Settings)
 	}
 	fail = false
-	mediaClick(t, w, "保存快捷键")
-	w.Frame()
-	installed.Fullscreen = "Shift+F5"
-	if len(persisted) != 2 || persisted[1] != installed || a.Settings.Shortcuts != installed || a.keyboardSaveError != "" {
-		t.Fatalf("retry: persisted=%v actual=%+v error=%q", persisted, a.Settings.Shortcuts, a.keyboardSaveError)
+	clickQuality(t, w, "保存") // Same draft; no need to record the key again.
+	checkKeyboardClosed(t, w)
+	if len(attempts) != 2 || attempts[1] != want || a.Settings.Shortcuts != want || !w.HasText("F11") || w.HasText("保存失败") {
+		t.Fatalf("retry did not commit the original draft: %+v", attempts)
 	}
-	selectField()
-	w.Type("Ctrl+")
-	mediaClick(t, w, "恢复默认快捷键")
+	clickQuality(t, w, "恢复默认快捷键")
+	if len(attempts) != 3 || a.Settings.Shortcuts != shortcut.Defaults() {
+		t.Fatal("explicit restore-all failed")
+	}
+}
+
+func TestKeyboardFieldDescribesEffectiveLegacyChord(t *testing.T) {
+	old := shortcut.Defaults()
+	old.Fullscreen = " Alt + Ctrl + F "
+	a := &App{Settings: Settings{Shortcuts: old}, OnKeyboardPreferences: func(shortcut.Bindings, bool) error {
+		t.Fatal("displaying a legacy binding must not rewrite preferences")
+		return nil
+	}}
+	w := openKeyboardPage(t, a)
+	n := qualityNode(t, w, ui.RoleButton, "设置快捷键：切换全屏")
+	if n.Description != "当前快捷键：Ctrl+Alt+F" || a.Settings.Shortcuts != old {
+		t.Fatalf("legacy binding: description=%q stored=%q", n.Description, a.Settings.Shortcuts.Fullscreen)
+	}
+	openKeyboardEditor(t, w, shortcut.Fullscreen)
+	w.Key(ui.Ctrl|ui.Alt, ui.KeyF)
 	w.Frame()
-	if len(persisted) != 3 || a.Settings.Shortcuts != shortcut.Defaults() || field().Value != shortcut.Defaults().Fullscreen {
-		t.Fatalf("reset: value=%q persisted=%v", field().Value, persisted)
+	checkKeyboardDraft(t, w, "Ctrl+Alt+F", false)
+	tryDisabledSave(t, w)
+	clickQuality(t, w, "取消")
+	if a.Settings.Shortcuts != old {
+		t.Fatal("opening the editor rewrote noncanonical storage")
 	}
 }

@@ -183,3 +183,81 @@ func TestSessionShortcutPressedBeforeCanvasFocus(t *testing.T) {
 		t.Fatalf("disabled disconnect captured ordinary input: %v", sent)
 	}
 }
+
+func TestSessionClearedShortcutsReachCanvas(t *testing.T) {
+	s := &Session{Shortcuts: shortcut.Defaults()}
+	for action := shortcut.Action(0); action < shortcut.ActionCount; action++ {
+		s.Shortcuts.Set(action, shortcut.Unbound)
+	}
+	local := func() { t.Fatal("cleared shortcut ran a local action") }
+	s.OnFullscreen, s.OnDisconnect, s.OnSwitchDisplay = local, local, local
+	var sent []ui.InputEvent
+	w := shortcutInputWindow(s, &sent)
+	w.ClickAt(480, 340)
+	for a := shortcut.Action(0); a < shortcut.ActionCount; a++ {
+		mods, key, err := shortcut.ParseToMyGo(shortcut.Defaults().Get(a))
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Key(mods, key)
+		if len(sent) != 2 || sent[0].Key != key || sent[1].Key != key || sent[0].Kind != ui.InputKeyDown || sent[1].Kind != ui.InputKeyUp || !s.inputArmed || !s.ControlBarVisible() {
+			t.Fatalf("cleared %s: remote edges=%v armed=%t", a.Label(), sent, s.inputArmed)
+		}
+		sent = nil
+	}
+}
+
+func TestSessionConfiguredShortcutMenu(t *testing.T) {
+	s := sampleSession()
+	s.Shortcuts = shortcut.Bindings{Fullscreen: "F6", NextDisplay: "F7", ControlBar: "F8", Disconnect: "F9"}
+	full := 0
+	s.OnFullscreen = func() { full++ }
+	w := ui.NewTester(s.View, 960, 640)
+	if err := w.Click("控制中心"); err != nil {
+		t.Fatal(err)
+	}
+	w.Frame()
+	for _, hint := range []string{"F6", "F7", "F9"} {
+		if !w.HasText(hint) {
+			t.Errorf("menu missing configured key %s", hint)
+		}
+	}
+	w.Key(0, ui.KeyF6)
+	w.Frame()
+	if full != 1 {
+		t.Fatalf("fullscreen from open menu ran %d times, want once", full)
+	}
+
+	s.Shortcuts.Fullscreen = "F11"
+	w.Frame()
+	w.Key(0, ui.KeyF6)
+	w.Frame()
+	if full != 1 {
+		t.Fatal("updated bindings still claimed the former fullscreen key")
+	}
+	w.Key(0, ui.KeyF11)
+	w.Frame()
+	if full != 2 {
+		t.Fatalf("switching to an updated binding ran fullscreen %d times in total, want 2", full)
+	}
+	if err := w.Click("控制中心"); err != nil {
+		t.Fatal(err)
+	}
+	w.Frame()
+	if !w.HasText("F11") || w.HasText("F6") {
+		t.Fatal("fullscreen menu hint kept the old binding")
+	}
+
+	s.Shortcuts.Set(shortcut.Fullscreen, shortcut.Unbound)
+	w.Frame()
+	if w.HasText("F11") || w.HasText(shortcut.Unbound) || !w.HasText("F7") {
+		t.Fatal("clearing fullscreen left its hint visible or hid another shortcut")
+	}
+	if err := w.Click("全屏"); err != nil {
+		t.Fatal(err)
+	}
+	w.Frame()
+	if full != 3 {
+		t.Fatalf("mouse action with no shortcut: fullscreen count = %d, want 3", full)
+	}
+}

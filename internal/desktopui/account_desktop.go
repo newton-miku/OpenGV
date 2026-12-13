@@ -45,6 +45,8 @@ type AccountDesktopControls struct {
 	idShowTemporary             bool
 	idNewPermanent              string
 	Guest                       GuestDesktopControls
+	GuestLookupPending          bool
+	GuestLookupNotice           string
 	GuestDisplayID              string // Broker-issued, display-only; survives ending a guest lease.
 }
 

@@ -8,10 +8,18 @@ import (
 )
 
 func bindKeyboardPreferences(a *desktopui.App, store mediapref.KeyboardStore, err error) {
-	var v mediapref.KeyboardPreferences
-	if err == nil {
-		v, err = store.Read()
+	v, err := readKeyboardPreferences(store, err)
+	applyKeyboardPreferences(a, store, v, err)
+}
+
+func readKeyboardPreferences(store mediapref.KeyboardStore, err error) (mediapref.KeyboardPreferences, error) {
+	if err != nil {
+		return mediapref.KeyboardPreferences{}, err
 	}
+	return store.Read()
+}
+
+func applyKeyboardPreferences(a *desktopui.App, store mediapref.KeyboardStore, v mediapref.KeyboardPreferences, err error) {
 	// Initialize with defaults on first run or if Shortcuts is zero-valued
 	if v.Shortcuts == (shortcut.Bindings{}) {
 		v.Shortcuts = shortcut.Defaults()

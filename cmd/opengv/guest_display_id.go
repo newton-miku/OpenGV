@@ -12,9 +12,9 @@ import (
 	"opengv/internal/desktopui"
 )
 
-// Without explicit opt-in, the guest label is restored only from local storage.
+// Startup lookup never opens a receiving lease.
 func registerGuestIDLookup(fs *flag.FlagSet) *bool {
-	return fs.Bool("guest-id-lookup", false, "向账户服务查询访客设备号，不开启远程协助接收（默认仅使用本地号码记录）")
+	return fs.Bool("guest-id-lookup", true, "向账户服务查询访客设备号，不开启远程协助接收（设为 false 仅使用本地号码记录）")
 }
 
 func guestIDReservation(api *account.Client, online bool) func(context.Context, *account.ViewKey) (string, error) {
@@ -71,6 +71,7 @@ func (i *guestDisplayIdentity) stop() {
 	if i != nil && i.cancel != nil {
 		i.cancel()
 		i.cancel = nil
+		i.page.Desktop.GuestLookupPending = false
 	}
 }
 
@@ -89,6 +90,8 @@ func (i *guestDisplayIdentity) lookup() {
 	}
 	ctx, cancel := context.WithCancel(i.ctx)
 	i.cancel = cancel
+	i.page.Desktop.GuestLookupPending = true
+	i.page.Desktop.GuestLookupNotice = ""
 	post := func(f func()) {
 		i.post(func() {
 			if ctx.Err() == nil && i.page.Username == "" && !i.page.Desktop.Guest.Enabled {
@@ -100,6 +103,9 @@ func (i *guestDisplayIdentity) lookup() {
 		defer post(i.stop)
 		key, err := i.key()
 		if err != nil || key == nil || ctx.Err() != nil {
+			post(func() {
+				i.page.Desktop.GuestLookupNotice = "无法读取本机设备标识，请检查配置目录权限"
+			})
 			return
 		}
 		pub := key.Public()
@@ -115,14 +121,24 @@ func (i *guestDisplayIdentity) lookup() {
 			}
 		}
 		if i.reserve != nil && ctx.Err() == nil {
-			if id, err := i.reserve(ctx, key); err == nil && desktopDeviceID(id) {
+			id, err := i.reserve(ctx, key)
+			if err != nil || !desktopDeviceID(id) {
 				post(func() {
-					i.page.Desktop.GuestDisplayID = id
-					if id != cached {
-						i.persist(pub, id)
+					if i.page.Desktop.GuestDisplayID == "" {
+						i.page.Desktop.GuestLookupNotice = "设备 ID 查询失败，请检查网络连接"
+						if err == account.ErrDesktopUnavailable {
+							i.page.Desktop.GuestLookupNotice = "服务器未提供独立取号接口，请检查账户服务版本和路由"
+						}
 					}
 				})
+				return
 			}
+			post(func() {
+				i.page.Desktop.GuestDisplayID = id
+				if id != cached {
+					i.persist(pub, id)
+				}
+			})
 		}
 	})
 }

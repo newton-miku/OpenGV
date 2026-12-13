@@ -93,7 +93,7 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
 	if s.OnAppWindows != nil && !s.ViewOnly && !s.Ended && m.Item("独立窗口").Icon(menuWindow).Chosen() {
 		s.OnAppWindows()
 	}
-	next := m.Item("切换下一个屏幕").Icon(menuSwitch).Trailing(bindings.NextDisplay).
+	next := m.Item("切换下一个屏幕").Icon(menuSwitch).Trailing(sessionShortcutLabel(bindings.NextDisplay)).
 		Disabled(s.OnSwitchDisplay == nil || s.Ended || s.DisplayBusy)
 	if s.DisplayBusy {
 		next.Tooltip("正在等待新显示屏的首帧")
@@ -186,7 +186,7 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
 	if s.IsFullscreen != nil && s.IsFullscreen() {
 		full = "退出全屏"
 	}
-	if m.Item(full).ID("fullscreen").Icon(menuFull).Trailing(bindings.Fullscreen).
+	if m.Item(full).ID("fullscreen").Icon(menuFull).Trailing(sessionShortcutLabel(bindings.Fullscreen)).
 		Disabled(s.OnFullscreen == nil).Chosen() && s.OnFullscreen != nil {
 		s.OnFullscreen()
 	}
@@ -194,13 +194,20 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
 	if s.ViewOnly {
 		exit = "退出观看"
 	}
-	if m.Item(exit).ID("exit-session").Icon(menuExit).Trailing(bindings.Disconnect).Danger().Disabled(s.OnDisconnect == nil).Chosen() && s.OnDisconnect != nil {
+	if m.Item(exit).ID("exit-session").Icon(menuExit).Trailing(sessionShortcutLabel(bindings.Disconnect)).Danger().Disabled(s.OnDisconnect == nil).Chosen() && s.OnDisconnect != nil {
 		s.OnDisconnect()
 	}
 }
 
 func (s *Session) openConnectionInfo() {
 	s.menuOpen, s.open = false, true
+}
+
+func sessionShortcutLabel(raw string) string {
+	if raw == shortcut.Unbound {
+		return ""
+	}
+	return displayedBinding(raw)
 }
 
 type sessionChord struct {

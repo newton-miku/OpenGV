@@ -17,13 +17,13 @@ import (
 )
 
 // Drive the same option and reservation policy as the desktop entry point.
-func TestGuestIDLookupIsOptIn(t *testing.T) {
+func TestGuestIDLookupDefaultsOn(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		args []string
 		want int32
 	}{
-		{"default", nil, 0},
+		{"default", nil, 1},
 		{"disabled", []string{"-guest-id-lookup=false"}, 0},
 		{"enabled", []string{"-guest-id-lookup"}, 1},
 	} {
@@ -139,6 +139,9 @@ func TestGuestDisplayBrokerLifecycle(t *testing.T) {
 			c.restoreAccount() // empty vault must not open a lease
 			until("lookup without receiver", func() bool { return c.guestDisplay.cancel == nil })
 			initial := app.DisplayDeviceID()
+			if app.Account.Desktop.GuestLookupPending || (app.Account.Desktop.GuestLookupNotice != "") != legacy {
+				t.Fatal("lookup state inconsistent")
+			}
 			if lookups.Load() != 1 || leases.Load() != 0 || d.receiver != nil || app.CurrentDeviceID() != "" ||
 				(legacy && initial != "") || (!legacy && !desktopDeviceID(initial)) {
 				t.Fatal("startup conflated an address lookup with reception")

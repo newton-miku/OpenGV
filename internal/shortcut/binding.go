@@ -31,6 +31,9 @@ func (a Action) Label() string {
 	return ""
 }
 
+// Unbound is an explicit clear; a missing or empty binding remains invalid.
+const Unbound = "Unbound"
+
 type Bindings struct {
 	Fullscreen  string `json:"fullscreen"`
 	NextDisplay string `json:"next_display"`
@@ -85,6 +88,9 @@ func (b Bindings) Validate() error {
 	seen := make(map[string]bool)
 	for a := Action(0); a < ActionCount; a++ {
 		chord := b.Get(a)
+		if chord == Unbound {
+			continue
+		}
 		if chord == "" {
 			return fmt.Errorf("%s: 快捷键不能为空", a.Label())
 		}
@@ -222,6 +228,11 @@ func Canonical(raw string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return formatChord(mods, key), nil
+}
+
+// Both display and recording use the same modifier order.
+func formatChord(mods ui.Modifiers, key string) string {
 	prefix := ""
 	if mods&ui.Ctrl != 0 {
 		prefix += "Ctrl+"
@@ -232,7 +243,25 @@ func Canonical(raw string) (string, error) {
 	if mods&ui.Shift != 0 {
 		prefix += "Shift+"
 	}
-	return prefix + key, nil
+	return prefix + key
+}
+
+// Derive the recorder vocabulary from the accepted stored key names.
+var keyNames = func() map[ui.Key]string {
+	names := make(map[ui.Key]string, len(supportedKeys))
+	for name, key := range supportedKeys {
+		names[key] = name
+	}
+	return names
+}()
+
+// FromKey returns a canonical chord only for supported keys and modifiers.
+func FromKey(mods ui.Modifiers, key ui.Key) (string, bool) {
+	name, ok := keyNames[key]
+	if !ok || mods &^ (ui.Ctrl|ui.Alt|ui.Shift) != 0 {
+		return "", false
+	}
+	return formatChord(mods, name), true
 }
 
 // ParseToMyGo translates a configured chord into MyGo’s exact shortcut match.

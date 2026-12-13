@@ -21,6 +21,9 @@ func (a *App) selectSettingsTab(tab int) {
 	if a.SettingsTab == settingsSecurityTab {
 		a.hideAssistanceSecrets()
 	}
+	if a.keyEditor.open {
+		a.closeKeyboardEdit()
+	}
 	a.SettingsTab = tab
 	a.FirstUseAdvancedChanged(tab == settingsAdvancedTab)
 }

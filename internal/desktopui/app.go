@@ -190,8 +190,7 @@ type App struct {
 	OnKeyboardPreferences   func(shortcuts shortcut.Bindings, keyEcho bool) error
 	KeyboardPreferenceError string // Host read failure: do not overwrite unreadable preferences.
 	keyboardSaveError       string
-	shortcutDrafts          [shortcut.ActionCount]string
-	shortcutDraftsReady     bool
+	keyEditor               keyboardEditDraft
 
 	// The host resolves effective local media preferences from defaults, overrides or storage
 	// and locks only the preference it overrides. Callbacks run on explicit input.
@@ -215,6 +214,9 @@ func (a *App) HasInboundSession() bool { return a.outboundBlocked() }
 func (a *App) ShowSettings() { a.setNav(navSettings) }
 
 func (a *App) setNav(n int) {
+	if a.keyEditor.open {
+		a.closeKeyboardEdit()
+	}
 	a.firstUseNavChanged(n)
 	a.partnerPassword = ""
 	a.Account.Desktop.idShowTemporary = false
@@ -371,6 +373,7 @@ func (a *App) View(c *ui.Context) {
 	a.deviceInformationDialog(c.Key("device-information-dialog"))
 	a.moreToolsDialog(c.Key("device-tools-dialog"))
 	a.deviceWakeDialog(c.Key("device-wake-dialog"))
+	a.keyboardEditDialog(c.Key("keyboard-edit-dialog"))
 	a.assistanceConsent(c.Key("assistance-consent"))
 }
 
@@ -1455,8 +1458,16 @@ func (a *App) settingsPage(c *ui.Context) {
 			if selected {
 				fg, underline = colBlue, colBlue
 			}
-			ui.ButtonBase(c.Key(name)).Height(38).PaddingX(8).MinWidth(46).Shrink(0).Label(name).Selected(selected).
-				OnClick(func() { a.selectSettingsTab(tab) }).Children(func() {
+			// Selected also paints the system accent. This light tab strip owns its colors.
+			btn := ui.ButtonBase(c.Key(name)).Height(38).PaddingX(8).MinWidth(46).Shrink(0).Label(name).
+				Checked(selected).FocusRingColor(colBlue).OnClick(func() { a.selectSettingsTab(tab) })
+			switch {
+			case btn.Pressed():
+				btn.Background(colSel)
+			case btn.Hovered():
+				btn.Background(colBluePale)
+			}
+			btn.Children(func() {
 				ui.Column(c).FillWidth().FillHeight().AlignItems(ui.Center).Justify(ui.End).Gap(6).PassThrough().Children(func() {
 					ui.Text(c, name).FontSize(13).Bold().TextColor(fg).NoWrap().PassThrough()
 					ui.Box(c).FillWidth().Height(3).Background(underline).PassThrough()

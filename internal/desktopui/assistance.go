@@ -44,6 +44,16 @@ func (a *App) assistancePage(c *ui.Context) {
 	a.firstUseHomeCard(c.Key("first-use-guide"))
 	space(c, 16)
 	a.assistLocalCard(c.Key("assistance-local"))
+	if a.Account.Configured && !a.AssistDemo {
+		d := &a.Account.Desktop
+		status := d.Status
+		if a.Account.Username == "" && d.Guest.OnSet != nil {
+			status = d.Guest.Status
+		}
+		if status != "" {
+			ui.Text(c.Key("receiver-status"), status).FillWidth().Padding(4, 8).FontSize(12).TextColor(colTxt2)
+		}
+	}
 	space(c, 16)
 	a.assistPartnerCard(c.Key("assistance-partner"))
 	if a.assistStatus != "" {
@@ -75,6 +85,9 @@ func (a *App) assistLocalCard(c *ui.Context) {
 		}
 	} else if !receiver.lan {
 		id = "本机暂无号码记录"
+		if a.Account.Desktop.GuestLookupPending {
+			id = "正在获取设备 ID…"
+		}
 	}
 	width, _ := c.Size()
 	var inset float32 = 16
@@ -110,6 +123,9 @@ func (a *App) assistLocalCard(c *ui.Context) {
 				ui.Text(c, "本机设备 ID").FontSize(12).TextColor(colTxt2)
 				ui.Text(c, id).FontSize(22).Bold().TextColor(idColor).SingleLine()
 				switch {
+				case receiver.id == "" && !receiver.lan && a.Account.Desktop.GuestLookupPending:
+				case receiver.id == "" && !receiver.lan && a.Account.Desktop.GuestLookupNotice != "":
+					ui.Text(c, a.Account.Desktop.GuestLookupNotice).FontSize(11).TextColor(colTxt2)
 				case receiver.id == "" && !receiver.lan:
 					ui.Text(c, "可能暂未分配，或旧版未保存号码").FontSize(11).TextColor(colTxt2)
 				case receiver.id != "" && !on:
