@@ -31,6 +31,8 @@ int main(int argc, char** argv) {
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) || FAILED(MFStartup(MF_VERSION))) return 1;
     Dec dec;
     if (!pq && !dec.open(W,H,144,true,fmt)) { puts("decoder open failed"); return 1; }
+    const bool shared = !pq && getenv("OGV_TEST_SHARED");
+    if (shared) dec.hw.share=true;
     bool dark = false, bright = false; NVEnc enc;
     if (!enc.init(dev.get(), tex.get(), W, H, 144, 60000, fmt)) { puts(enc.err); return 1; }
     std::vector<BYTE> nv(W*H*3/2, 128);
@@ -47,7 +49,25 @@ int main(int argc, char** argv) {
         if (!pq) {
             dec.feed(data,n);
             while (!dec.frames.empty()) {
-                int y = dec.frames.front().pixels.at(0); dark |= y < 60; bright |= dark && y > 160;
+                int y = 0;
+                auto& frame=dec.frames.front();
+                if (shared) {
+                    if (!frame.shared || !frame.pixels.empty() || !dec.hw.shared) return 1;
+                    auto& ring=*dec.hw.shared;
+                    auto& slot=ring.slots[(ring.index-1)%4];
+                    D3D11_TEXTURE2D_DESC d{}; slot.tex->GetDesc(&d);
+                    d.Width=d.Height=1; d.MiscFlags=d.BindFlags=0; d.Usage=D3D11_USAGE_STAGING; d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+                    Cm<ID3D11Texture2D> pixel;
+                    if (FAILED(dec.hw.device->CreateTexture2D(&d,nullptr,&pixel)) || slot.lock->AcquireSync(0,1000)!=S_OK) return 1;
+                    D3D11_BOX box{0,0,0,1,1,1};
+                    dec.hw.context->CopySubresourceRegion(pixel.get(),0,0,0,0,slot.tex.get(),0,&box);
+                    slot.lock->ReleaseSync(0);
+                    D3D11_MAPPED_SUBRESOURCE m{};
+                    if (FAILED(dec.hw.context->Map(pixel.get(),0,D3D11_MAP_READ,0,&m))) return 1;
+                    y=static_cast<BYTE*>(m.pData)[1];
+                    dec.hw.context->Unmap(pixel.get(),0);
+                } else y=frame.pixels.at(0);
+                 dark |= y < 60; bright |= dark && y > 160;
                 dec.frames.pop_front();
             }
         }

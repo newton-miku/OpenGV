@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"opengv/internal/desktopui"
@@ -13,6 +14,7 @@ import (
 )
 
 type liveSessionModel struct {
+	ratesAt                       time.Time
 	peerName, displayName, status string
 	conn                          desktopui.SessionConnection
 	stats                         desktopui.SessionStats
@@ -32,15 +34,27 @@ type liveSessionModel struct {
 }
 
 type liveFrame struct {
-	w, h int
-	pix  []byte
+	handle    uintptr
+	textureID uint64
+	w, h      int
+	pix       []byte
 }
 
 // livePresenter separates the main thread from the decoder. There is at most
 // one pending UI callback: a slower renderer consumes the latest frame, not
 // a growing queue of older ones. The presented backing slice is returned by
 // apply only after the bitmap has stopped referring to it.
+func (f liveFrame) release() {
+	if f.handle != 0 {
+		syscall.CloseHandle(syscall.Handle(f.handle))
+	}
+}
+
 type livePresenter struct {
+	presented        atomic.Uint64
+	allowGPU         bool
+	fallbackGPU      atomic.Bool
+	drawn            atomic.Uint64
 	apps             *appWorkspace
 	audioMuted       atomic.Bool // UI sets it; the audio thread owns the renderer.
 	qualityRequests  chan proto.QualityChange
@@ -185,9 +199,15 @@ func (p *livePresenter) frame(w, h int, pix []byte, commit *liveDisplayCommit) {
 	if !ok || n != len(pix) {
 		return
 	}
+	p.deliver(liveFrame{w: w, h: h, pix: pix}, commit)
+}
+func (p *livePresenter) deliver(f liveFrame, commit *liveDisplayCommit) {
+	w, h, pix := f.w, f.h, f.pix
+	n := len(pix)
 	p.mu.Lock()
 	if p.closed || p.model.ended {
 		p.mu.Unlock()
+		f.release()
 		return
 	}
 	first := !p.model.videoReady
@@ -208,8 +228,14 @@ func (p *livePresenter) frame(w, h int, pix []byte, commit *liveDisplayCommit) {
 		p.tryInitialQualityLocked()
 	}
 	buf := p.pending.pix
-	if buf != nil {
+	p.pending.release()
+	if buf != nil || p.pending.handle != 0 {
 		p.coalesced++ // A newer frame replaced an unsent frame in the UI mailbox.
+	}
+	if f.handle != 0 {
+		p.pending = f
+		p.afterChangeLocked()
+		return
 	}
 	if cap(buf) < n {
 		if cap(p.spare) >= n {
@@ -220,7 +246,7 @@ func (p *livePresenter) frame(w, h int, pix []byte, commit *liveDisplayCommit) {
 	}
 	buf = buf[:n]
 	copy(buf, pix)
-	p.pending = liveFrame{w, h, buf}
+	p.pending = liveFrame{w: w, h: h, pix: buf}
 	p.afterChangeLocked()
 }
 
@@ -247,9 +273,9 @@ func (p *livePresenter) flush() {
 	p.mu.Unlock()
 
 	old := p.apply(model, next)
-	if old != nil || (next.pix != nil && !model.ended) {
+	if old != nil || ((next.pix != nil || next.handle != 0) && !model.ended) {
 		p.mu.Lock()
-		if next.pix != nil && !model.ended {
+		if (next.pix != nil || next.handle != 0) && !model.ended {
 			p.submitted++ // Bitmap update only; this is not a monitor scan-out.
 		}
 		if !p.closed && cap(old) > cap(p.spare) {
@@ -270,6 +296,7 @@ func (p *livePresenter) frameCounts() (submitted, coalesced uint64) {
 func (p *livePresenter) close() {
 	p.mu.Lock()
 	p.closed = true
+	p.pending.release()
 	p.pending, p.spare = liveFrame{}, nil
 	p.mu.Unlock()
 }

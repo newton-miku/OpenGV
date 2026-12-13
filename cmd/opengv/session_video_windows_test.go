@@ -265,6 +265,10 @@ func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMe
 		}
 		t.Log("display tabs switched 640×480 → 1280×720 → 640×480")
 	} else if len(tagged) > 0 {
+		if os.Getenv("OGV_TEST_SHARED") == "1" && (!strings.Contains(output.String(), "OpenGV shared D3D11 video") || !strings.Contains(output.String(), "OpenGV DXGI video presented")) {
+			t.Fatal("missing shared texture")
+		}
+
 		if err := closeSessionWindow(hwnd); err != nil {
 			t.Fatal(err)
 		}

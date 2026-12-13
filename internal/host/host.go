@@ -176,12 +176,14 @@ type session struct {
 
 	// 实际发送码率采样：升速前先看画面真的用掉了多少带宽，
 	// 否则静止桌面（DXGI 3fps）会把目标一路顶到上限。
-	encBytes   atomic.Uint64
-	bwMu       sync.Mutex
-	bwPrev     uint64
-	bwPrevAt   time.Time
-	bwKbpsNow  int
-	badSamples int
+	encBytes                  atomic.Uint64
+	bwMu                      sync.Mutex
+	bwPrev                    uint64
+	bwPrevAt                  time.Time
+	bwKbpsNow                 int
+	badSamples                int
+	captureFPS10, encodeFPS10 uint32
+	ratesReady                bool
 }
 
 type heldKey struct {
@@ -280,6 +282,7 @@ func (s *session) reportEncoder(name string) {
 		pi.RelayMaxKbps = s.desktop.relayMaxKbps
 	}
 	pi.Encoder = name
+	pi.VideoRatesV1, pi.CaptureFPS10, pi.EncodeFPS10 = s.ratesReady, s.captureFPS10, s.encodeFPS10
 	pi.QualityControlV1 = !s.watchOnly
 	pi.QualitySettingsV1 = !s.watchOnly
 	pi.DisplaySwitchV1 = s.displaySwitchV1
@@ -901,6 +904,8 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 	s.pacing.enabled = stillPreviewEnabled(mediapref.StillPacing(), s.watchOnly)
 	log.Printf("Video thread started (near-static preview=%t)", s.pacing.enabled)
 	lastStat := time.Now()
+	var prevCapture, prevEncode uint64
+	ratesAt := lastStat
 	lastIDR := time.Now()
 	var requestedIDR bool
 	var cadence captureCadence
@@ -929,7 +934,16 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 		if !s.applyRequestedBitrate(configure, restart) || s.enc == nil {
 			return
 		}
-		if s.lastEncoder != "" && (s.reportedProfile != s.activeProfile() || s.updateMouseScene(time.Now())) {
+		ratesDue := time.Since(ratesAt) >= time.Second && !s.h.webInvite
+		if ratesDue {
+			now := time.Now()
+			dt := now.Sub(ratesAt).Seconds()
+			s.captureFPS10 = uint32(float64(captured-prevCapture)*10/dt + .5)
+			s.encodeFPS10 = uint32(float64(out-prevEncode)*10/dt + .5)
+			prevCapture, prevEncode, ratesAt = captured, out, now
+			s.ratesReady = true
+		}
+		if s.lastEncoder != "" && (s.reportedProfile != s.activeProfile() || s.updateMouseScene(time.Now()) || ratesDue) {
 			s.reportEncoder(s.lastEncoder)
 		}
 		// Charge every acquisition attempt, including buffered inputs and dropped

@@ -37,6 +37,9 @@ type PeerInfo struct {
 	DisplaySwitchV1 bool   `json:"displaySwitchV1,omitempty"`
 	// Optional desktop cursor hint on the existing authenticated peer report.
 	// Zero means a free pointer; positive values are one-based display slots.
+	CaptureFPS10     uint32 `json:"captureFPS10,omitempty"`
+	EncodeFPS10      uint32 `json:"encodeFPS10,omitempty"`
+	VideoRatesV1     bool   `json:"videoRatesV1,omitempty"`
 	DesktopCodecsV1  uint8  `json:"desktopCodecsV1,omitempty"`
 	SmartMouseV1     bool   `json:"smartMouseV1,omitempty"`
 	RelativeDisplay  uint32 `json:"relativeDisplay,omitempty"`

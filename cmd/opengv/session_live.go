@@ -110,7 +110,7 @@ func (l *liveLink) play(parent context.Context, neg sessionNegotiated, conn desk
 		m.conn.DecoderPath = "pending"
 		m.status = "已获授权，等待首帧…"
 	})
-	units := make(chan sessionAccessUnit, 8)
+	units := make(chan sessionAccessUnit, 3)
 	first := make(chan struct{})
 	failed := make(chan error, 1)
 	var workers sync.WaitGroup
@@ -219,6 +219,7 @@ func punchSessionMedia(ctx context.Context, video, audio *net.UDPConn, binding p
 }
 
 type liveLink struct {
+	queueDrops, decodeNS         atomic.Uint64
 	openModern                   func(int, int, int, bool, byte) (liveVideoDecoder, error)
 	codecMask                    byte
 	ctrl                         net.Conn
@@ -356,6 +357,11 @@ func (l *liveLink) applyPeerInfo(b []byte) {
 		return
 	}
 	l.presenter.update(func(m *liveSessionModel) {
+		if pi.VideoRatesV1 {
+			m.ratesAt = time.Now()
+			m.stats.CaptureFPS = fmt.Sprintf("%.1f", float64(pi.CaptureFPS10)/10)
+			m.stats.EncodeFPS = fmt.Sprintf("%.1f fps", float64(pi.EncodeFPS10)/10)
+		}
 		m.displaySwitchV1 = m.displaySwitchV1 || pi.DisplaySwitchV1
 		q := &m.quality
 		controlling := q.authorized && !l.watchOnly && !l.videoOnly
@@ -480,7 +486,7 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 	defer tick.Stop()
 	last := l.started
 	var lastBytes, lastDecoded, lastCompleted, lastLost uint64
-	var lastSubmitted, lastCoalesced uint64
+	var lastSubmitted, lastCoalesced, lastDrawn, lastPresented uint64
 	for {
 		select {
 		case <-ctx.Done():
@@ -503,8 +509,20 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 		kbps := float64(b-lastBytes) * 8 / (1000 * dt)
 		completed, lost := c-lastCompleted, f-lastLost
 		submitted, coalesced := l.presenter.frameCounts()
+		drops, ns, drawn := l.queueDrops.Swap(0), l.decodeNS.Swap(0), l.presenter.drawn.Load()
+		ms := float64(ns) / 1e6 / float64(max(1, d-lastDecoded))
 		stats := desktopui.SessionStats{Duration: liveDuration(now.Sub(l.started))}
 		if d > 0 { // Only measure output rates after the first validated decoded frame.
+			stats.ReceiveFPS = fmt.Sprintf("%.1f fps", float64(completed)/dt)
+			if count := l.presenter.presented.Load(); count > 0 {
+				stats.PresentFPS = fmt.Sprintf("%.1f fps", float64(count-lastPresented)/dt)
+				lastPresented = count
+			}
+			stats.DrawFPS = fmt.Sprintf("%.1f fps", float64(drawn-lastDrawn)/dt)
+			stats.QueueDrops = fmt.Sprintf("%d 帧", drops)
+			if d > lastDecoded {
+				stats.DecodeMS = fmt.Sprintf("%.2f ms", ms)
+			}
 			stats.FPS = fmt.Sprintf("%.1f fps", fps)
 			stats.SubmitFPS = fmt.Sprintf("%.1f fps", float64(submitted-lastSubmitted)/dt)
 			stats.CoalescedFPS = fmt.Sprintf("%.1f 帧/秒", float64(coalesced-lastCoalesced)/dt)
@@ -529,6 +547,9 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 			stats.RTT = fmt.Sprintf("%d ms", rtt.Milliseconds())
 		}
 		l.presenter.update(func(m *liveSessionModel) {
+			if now.Sub(m.ratesAt) < 3*time.Second {
+				stats.CaptureFPS, stats.EncodeFPS = m.stats.CaptureFPS, m.stats.EncodeFPS
+			}
 			stats.Resolution = m.stats.Resolution
 			m.stats = stats
 			routeChanged := false
@@ -538,6 +559,7 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 				routeChanged = previous != classifyInitialQualityRoute(m.conn)
 			}
 			m.quality.expire(now)
+			l.presenter.adaptLocked(now, qualitySample{fps: fps, kbps: kbps, ms: ms, loss: lossPerMille, rtt: rtt, fresh: fresh, drops: drops})
 			if routeChanged || m.quality.deferredManual != nil {
 				l.presenter.tryInitialQualityLocked()
 			}
@@ -547,7 +569,7 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 		})
 		l.presenter.probeQualityWindow() // one admitted, mode-specific read, outside the UI lock
 		last, lastBytes, lastDecoded, lastCompleted, lastLost = now, b, d, c, f
-		lastSubmitted, lastCoalesced = submitted, coalesced
+		lastSubmitted, lastCoalesced, lastDrawn = submitted, coalesced, drawn
 		if l.videoOnly || l.watchOnly || l.desktop != nil {
 			// Keep statistics local on read-only and typed ICE routes.
 			continue

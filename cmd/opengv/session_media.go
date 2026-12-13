@@ -46,6 +46,20 @@ func (l *liveLink) readVideo(ctx context.Context, read sessionPacketReader, unit
 			continue
 		}
 		l.completed.Add(1)
+		// A fresh random access point supersedes the entire queued reference chain.
+		// Never flush newer frames for a reordered keyframe.
+		if len(units) > 0 && u.id == assembler.newest {
+			_, key, _ := proto.UnpackVideo(u.data)
+			if key {
+				for n := len(units); n > 0; n-- {
+					select {
+					case <-units:
+						l.queueDrops.Add(1)
+					default:
+					}
+				}
+			}
+		}
 		select {
 		case units <- u:
 			continue
@@ -55,6 +69,7 @@ func (l *liveLink) readVideo(ctx context.Context, read sessionPacketReader, unit
 		// detects any resulting sequence gap and resynchronizes at an IDR.
 		select {
 		case <-units:
+			l.queueDrops.Add(1)
 		default:
 		}
 		select {
@@ -270,16 +285,31 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		if current != 0 && waiting.IsZero() {
 			waiting = time.Now()
 		}
+		gpu, _ := dec.(*media.Decoder)
+		if gpu != nil && l.presenter.allowGPU {
+			gpu.ShareFrames(shown && !l.presenter.fallbackGPU.Load())
+		}
+		startDecode := time.Now()
 		dec.Feed(u.data)
+		l.decodeNS.Add(uint64(time.Since(startDecode)))
 		if rebuilt, err := checkRecovery(); rebuilt || err != nil {
 			return err
 		}
 		for ctx.Err() == nil {
-			ptr, w, h, n, ok := dec.NextRawSized()
+			var texture liveFrame
+			if gpu != nil && l.presenter.allowGPU {
+				texture.handle, texture.textureID, texture.w, texture.h = gpu.TakeTexture()
+			}
+			var ptr unsafe.Pointer
+			w, h, n, ok := texture.w, texture.h, 0, true
+			if texture.handle == 0 {
+				ptr, w, h, n, ok = dec.NextRawSized()
+			}
 			if !ok {
 				break
 			}
-			if want, valid := sessionNV12Size(w, h); ptr == nil || !valid || n != want {
+			if want, valid := sessionNV12Size(w, h); !valid || texture.handle == 0 && (ptr == nil || n != want) {
+				texture.release()
 				dec.Pop()
 				return fmt.Errorf("视频解码器输出了暂未支持的 NV12 布局：%d × %d，%d 字节", w, h, n)
 			}
@@ -287,6 +317,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			if transition != nil {
 				r := transition.reply
 				if w != int(r.Width) || h != int(r.Height) {
+					texture.release()
 					dec.Pop()
 					return fmt.Errorf("切屏后的画面尺寸与被控端回执不一致：%d × %d", w, h)
 				}
@@ -300,7 +331,11 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			path := dec.Path() // Native evidence for validated NV12, never the bitmap backend.
 			waiting = time.Time{}
 			l.decoded.Add(1)
-			l.presenter.frame(w, h, unsafe.Slice((*byte)(ptr), n), committed)
+			if texture.handle != 0 {
+				l.presenter.deliver(texture, committed)
+			} else {
+				l.presenter.frame(w, h, unsafe.Slice((*byte)(ptr), n), committed)
+			}
 			dec.Pop()
 			reportPath(path)
 			if !shown {

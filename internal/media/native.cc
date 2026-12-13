@@ -21,6 +21,7 @@
 #include <new>
 #include <utility>
 
+#include <memory>
 #include <vector>
 #include <deque>
 #include <cstring>
@@ -1292,9 +1293,12 @@ struct Loop {
 Loop gLoop;
 
 // ---------------- 视频解码（MF H264 -> NV12） ----------------
+struct CloseShared { void operator()(void* p) const { CloseHandle(p); } };
 struct DecodedNV12 {
     UINT width, height;
     std::vector<BYTE> pixels;
+    std::unique_ptr<void,CloseShared> shared;
+    uint64_t id=0;
 };
 
 struct NV12Layout {
@@ -1372,6 +1376,7 @@ struct NV12Layout {
     }
 };
 
+#include "shared_video.h"
 #include "decoder_d3d11.h"
 
 struct Dec {
@@ -2502,6 +2507,12 @@ __declspec(dllexport) unsigned int ogv_dec_recovery_hr(void) { return (unsigned 
 __declspec(dllexport) void ogv_dec_feed(const unsigned char* nal, int len) { gDec.feed(nal, len); }
 
 // 1=取到一帧 0=暂无 -1=错误；nv12 指向内部缓冲（下一次 next 前有效）
+__declspec(dllexport) void ogv_dec_share(int enable) { gDec.hw.share = enable != 0; }
+__declspec(dllexport) uintptr_t ogv_dec_texture(int* w,int* h,uint64_t* id) {
+    if (gDec.frames.empty()) return 0;
+    auto& f=gDec.frames.front(); *w=f.width; *h=f.height; *id=f.id;
+    return reinterpret_cast<uintptr_t>(f.shared.release());
+}
 __declspec(dllexport) int ogv_dec_next(unsigned char** nv12, int* w, int* h, int* len) {
     if (gDec.frames.empty()) { *nv12 = nullptr; *len = 0; return 0; }
     auto& f = gDec.frames.front();

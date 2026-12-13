@@ -40,6 +40,8 @@ int  ogv_aud_read(short* pcm, int frames, int waitMs);
 void ogv_aud_close(void);
 int  ogv_dec_open(unsigned int w, unsigned int h, unsigned int fps);
 void ogv_dec_feed(const unsigned char* nal, int len);
+void ogv_dec_share(int);
+uintptr_t ogv_dec_texture(int*,int*,uint64_t*);
 int  ogv_dec_next(unsigned char** nv12, int* w, int* h, int* len);
 void ogv_dec_pop(void);
 void ogv_dec_close(void);
@@ -656,4 +658,18 @@ func DesktopDecoderMask() byte {
 	}
 	defer StopFoundation()
 	return byte(C.ogv_decoder_mask())
+}
+
+func (d *Decoder) ShareFrames(enable bool) {
+	if enable {
+		C.ogv_dec_share(1)
+	} else {
+		C.ogv_dec_share(0)
+	}
+}
+func (d *Decoder) TakeTexture() (uintptr, uint64, int, int) {
+	var w, h C.int
+	var id C.uint64_t
+	handle := C.ogv_dec_texture(&w, &h, &id)
+	return uintptr(handle), uint64(id), int(w), int(h)
 }

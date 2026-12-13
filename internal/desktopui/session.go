@@ -39,15 +39,16 @@ type SessionConnection struct {
 
 // SessionStats is the live quality readout of a remote session.
 type SessionStats struct {
-	Duration      string
-	FPS           string // Decoder output rate.
-	SubmitFPS     string // MyGo bitmap submissions, not monitor refreshes.
-	CoalescedFPS  string // Pending frames replaced before submission.
-	Bitrate       string
-	RTT           string
-	FrameInterval string
-	Loss          string
-	Resolution    string
+	Duration                                                                     string
+	FPS                                                                          string // Decoder output rate.
+	PresentFPS, CaptureFPS, EncodeFPS, ReceiveFPS, DrawFPS, DecodeMS, QueueDrops string
+	SubmitFPS                                                                    string // MyGo bitmap submissions, not monitor refreshes.
+	CoalescedFPS                                                                 string // Pending frames replaced before submission.
+	Bitrate                                                                      string
+	RTT                                                                          string
+	FrameInterval                                                                string
+	Loss                                                                         string
+	Resolution                                                                   string
 }
 
 // Session renders a remote-desktop session window: its own title bar, the
@@ -418,7 +419,13 @@ func (s *Session) signalPanel(c *ui.Context, anchor ui.Element) {
 					sessSection(c, section)
 					ui.Text(c, "画面提交指位图更新，不代表屏幕刷新率。").FontSize(9).TextColor(colTxt3).NoWrap()
 					stats := s.currentStats()
+					sessInfoRow(c, "采集 / 编码", sessDash(stats.CaptureFPS)+" / "+sessDash(stats.EncodeFPS))
+					sessInfoRow(c, "接收帧率", stats.ReceiveFPS)
 					sessInfoRow(c, "解码帧率", stats.FPS)
+					sessInfoRow(c, "解码耗时", stats.DecodeMS)
+					sessInfoRow(c, "绘制帧率", stats.DrawFPS)
+					sessInfoRow(c, "DXGI 呈现帧率", sessDash(stats.PresentFPS))
+					sessInfoRow(c, "队列丢弃", stats.QueueDrops)
 					sessInfoRow(c, "画面提交帧率", stats.SubmitFPS)
 					sessInfoRow(c, "待提交帧替换", stats.CoalescedFPS)
 					for _, f := range stats.qualityFields() {

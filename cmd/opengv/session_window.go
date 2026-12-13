@@ -2,12 +2,13 @@ package main
 
 import (
 	"context"
-	"image"
+
 	"log"
 	"os"
 	"sync"
 
 	"github.com/egoist/mygo"
+	bridge "github.com/egoist/mygo/opengvbridge"
 	"github.com/egoist/mygo/ui"
 
 	"opengv/internal/desktopui"
@@ -72,6 +73,7 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		var w *mygo.Window
 		var displayed []byte // UI-thread NV12 planes borrowed by Bitmap until the next update.
 		var drewVideo bool
+		var p *livePresenter
 		w = newSessionWindowWithView("OpenGV · "+label, s, func(c *ui.Context) {
 			s.View(c)
 			if reporter.out != nil && s.Frame != nil && !drewVideo {
@@ -93,9 +95,10 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 				})
 			}
 		})
-		bitmap := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1, 1)))
+
+		var pool bridge.Pool
 		var displayedIndex int
-		var p *livePresenter
+		var presented, sharedLogged bool
 		selectDisplay := func(index int) {
 			s.ResetInput()
 			if p.requestDisplay(index) {
@@ -117,7 +120,7 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 				s.QualityBusy = true
 			}
 		}
-		p = &livePresenter{
+		p = &livePresenter{allowGPU: os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1",
 			input:            input,
 			qualityRequests:  make(chan proto.QualityChange, 1),
 			settingsRequests: make(chan proto.QualitySettings, 1),
@@ -163,30 +166,33 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 					s.OnSelectDisplay, s.OnSwitchDisplay = nil, nil
 				}
 				if m.ended {
+					next.release()
 					s.ResetInput()
 					s.Frame, s.FrameWidth, s.FrameHeight = nil, 0, 0
 					return next.pix
 				}
-				if next.pix == nil {
+				if next.pix == nil && next.handle == 0 {
 					return nil
 				}
-				ySize := next.w * next.h
-				matrix := ui.BT709
-				if next.w < 1280 && next.h <= 576 {
-					matrix = ui.BT601
+				var source ui.ImageSource
+
+				if next.handle != 0 {
+					source = pool.New(next.w, next.h, next.handle, next.textureID, &p.drawn, &p.presented, func() { p.fallbackGPU.Store(true) })
+					if !sharedLogged {
+						log.Print("OpenGV shared D3D11 video")
+						sharedLogged = true
+					}
+				} else {
+					source = bridge.NV12(next.w, next.h, next.pix, &p.drawn, &p.presented)
 				}
-				bitmap.UpdateYUV(&ui.YUVImage{
-					Format: ui.NV12, Width: next.w, Height: next.h, Matrix: matrix,
-					Planes:  [3][]byte{next.pix[:ySize:ySize], next.pix[ySize:]},
-					Strides: [3]int{next.w, next.w},
-				})
 				if s.FrameWidth != next.w || s.FrameHeight != next.h {
 					s.ResetInput()
 				}
-				s.Frame, s.FrameWidth, s.FrameHeight = bitmap, next.w, next.h
+				s.Frame, s.FrameWidth, s.FrameHeight = source, next.w, next.h
 				old := displayed
 				displayed = next.pix
-				if old == nil {
+				if !presented {
+					presented = true
 					log.Printf("OpenGV first frame presented: %d × %d", next.w, next.h)
 				} else if displayedIndex != m.displayIndex {
 					log.Printf("OpenGV display %d presented: %d × %d", m.displayIndex+1, next.w, next.h)

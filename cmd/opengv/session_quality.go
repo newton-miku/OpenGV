@@ -14,6 +14,7 @@ import (
 const liveQualityTimeout = 8 * time.Second
 
 type liveQualityState struct {
+	adaptive                 adaptiveQuality
 	authorized               bool // set only after the control-session handshake succeeds
 	supported                bool
 	settings                 bool  // host accepts frame rate and color in one request

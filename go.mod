@@ -15,6 +15,7 @@ require (
 
 require (
 	github.com/ebitengine/purego v0.11.1 // indirect
+	github.com/egoist/mygo/opengvbridge v0.0.0
 	github.com/go-text/typesetting v0.3.5 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/pion/datachannel v1.6.4 // indirect
@@ -36,3 +37,5 @@ require (
 	golang.org/x/text v0.43.0 // indirect
 	golang.org/x/time v0.14.0 // indirect
 )
+
+replace github.com/egoist/mygo/opengvbridge => ./internal/mygobridge

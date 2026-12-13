@@ -2,6 +2,8 @@
 // not the presenter/capture device. Neither a device nor an MFT name proves
 // a decoded picture: readPicture accepts only decoder-owned DXGI samples.
 struct DecoderDevice {
+    bool share=false;
+    std::unique_ptr<SharedVideo> shared;
     Cm<ID3D11Device> device;
     Cm<ID3D11DeviceContext> context;
     Cm<IMFDXGIDeviceManager> manager;
@@ -67,7 +69,7 @@ struct DecoderDevice {
     }
 
     void dropStaging() { staging.reset(); stageWidth = stageHeight = 0; lastSurface = {}; }
-    void close() { dropStaging(); manager.reset(); context.reset(); device.reset(); }
+    void close() { share=false; shared.reset(); dropStaging(); manager.reset(); context.reset(); device.reset(); }
 
     HRESULT prepareStaging(UINT width, UINT height) {
         if (staging && stageWidth == width && stageHeight == height) return S_OK;
@@ -113,6 +115,14 @@ struct DecoderDevice {
         NV12Layout layout;
         if (FAILED(hr = decoder->GetOutputCurrentType(0, &type))) return hr;
         if (!layout.readSurface(type.get(), td.Width, td.Height)) return MF_E_INVALIDMEDIATYPE;
+        if (share) {
+            if (!shared || shared->w!=layout.width || shared->h!=layout.height) {
+                shared.reset(new(std::nothrow) SharedVideo);
+                if (!shared || !shared->init(device.get(),context.get(),layout,td.Width,td.Height)) shared.reset();
+            }
+            if (shared && shared->blit(device.get(),texture.get(),subresource,layout,frame)) return S_OK;
+            share=false; shared.reset();
+        }
         if (FAILED(hr = device->GetDeviceRemovedReason()) ||
             FAILED(hr = prepareStaging(td.Width, td.Height))) return hr;
         // Hold the output sample and texture until the exact array slice has
