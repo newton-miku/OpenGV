@@ -1,5 +1,7 @@
 package mobileapi
 
+import "opengv/internal/desktopcore"
+
 // Frame is immutable and belongs to a single decoder epoch. Times are microseconds.
 // Byte slices returned to JNI are independent; a delta picture normally has no SPS/PPS.
 type Frame struct {
@@ -50,4 +52,28 @@ func (f *Frame) PPS() []byte {
 		return nil
 	}
 	return append([]byte(nil), f.pps...)
+}
+
+// AVCSample returns an independent four-byte big-endian length-prefixed
+// sample (not an avcC configuration record), or nil if no picture is usable.
+func (f *Frame) AVCSample() []byte {
+	if f == nil {
+		return nil
+	}
+	return desktopcore.LengthPrefixedAVC(f.data)
+}
+
+// RawSPS and RawPPS omit the four-byte start codes supplied by AVCGate.
+// Use them only when configuring the decoder on a key frame.
+func (f *Frame) RawSPS() []byte {
+	if f == nil || len(f.sps) <= 4 {
+		return nil
+	}
+	return append([]byte(nil), f.sps[4:]...)
+}
+func (f *Frame) RawPPS() []byte {
+	if f == nil || len(f.pps) <= 4 {
+		return nil
+	}
+	return append([]byte(nil), f.pps[4:]...)
 }

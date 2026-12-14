@@ -1,4 +1,4 @@
-// Package mobileapi is the narrow Android binding for the OpenGV controller.
+// Package mobileapi is the shared native binding for the OpenGV controller.
 // It never enables a desktop receiver, enrols a guest or connects merely on login.
 package mobileapi
 
@@ -30,7 +30,7 @@ type identity struct {
 }
 
 // Client owns one origin, one validated login, and at most one admitted attempt.
-// Network operations run off the Android UI thread; mu never covers network I/O.
+// Network operations run off the native UI thread; mu never covers network I/O.
 type Client struct {
 	mu      sync.Mutex
 	api     *account.Client
@@ -103,7 +103,7 @@ func (c *Client) finishAuth(op *authentication, token string, s account.Snapshot
 	return nil
 }
 
-// Login returns only the validated bearer for origin-bound Android Keystore storage.
+// Login returns only the validated bearer for origin-bound secure storage.
 func (c *Client) Login(username, password, installation, deviceName string) (string, error) {
 	op, err := c.beginAuth("")
 	if err != nil {

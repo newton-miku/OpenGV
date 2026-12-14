@@ -1,6 +1,9 @@
 package desktopcore
 
-import "bytes"
+import (
+	"bytes"
+	"encoding/binary"
+)
 
 const (
 	maxAVCNALs      = 256
@@ -54,13 +57,7 @@ func (g *AVCGate) Feed(au []byte) (*AVCFrame, bool) {
 		if count == maxAVCNALs {
 			return g.reject()
 		}
-		next := bytes.Index(remaining, prefix)
-		end := next
-		if end < 0 {
-			end = len(remaining)
-		}
-		// Zero bytes before the prefix (including the fourth prefix byte) are not part of the NAL.
-		n := bytes.TrimRight(remaining[:end], "\x00")
+		n, rest := splitNAL(remaining, prefix)
 		if len(n) < 2 || n[0]&0x80 != 0 {
 			return g.reject()
 		}
@@ -92,10 +89,10 @@ func (g *AVCGate) Feed(au []byte) (*AVCFrame, bool) {
 		default:
 			return g.reject() // Data partitions, extensions and reserved types are unsupported.
 		}
-		if next < 0 {
+		if rest == nil {
 			break
 		}
-		remaining = remaining[next+len(prefix):]
+		remaining = rest
 	}
 	if selected < 0 {
 		return nil, !g.active
@@ -273,4 +270,56 @@ func avcDimensions(r *avcBits) (id, width, height int) {
 		r.bad = true
 	}
 	return
+}
+
+// splitNAL starts immediately after a start code. A final, empty NAL is
+// distinguishable from end-of-stream by the non-nil zero-length rest.
+func splitNAL(data, prefix []byte) (nal, rest []byte) {
+	if i := bytes.Index(data, prefix); i >= 0 {
+		rest = data[i+len(prefix):]
+		data = data[:i]
+	}
+	return bytes.TrimRight(data, "\x00"), rest
+}
+
+// LengthPrefixedAVC repacks one gate-validated Annex-B access unit for a
+// four-byte-length decoder. Supply the selected parameter sets separately.
+// It never modifies or retains the source, including on malformed input.
+func LengthPrefixedAVC(au []byte) []byte {
+	if len(au) > maxPendingBytes {
+		return nil
+	}
+	prefix := []byte{0, 0, 1}
+	i := bytes.Index(au, prefix)
+	if i < 0 || len(bytes.Trim(au[:i], "\x00")) != 0 {
+		return nil
+	}
+	remaining := au[i+3:]
+	sample := make([]byte, 0, len(au)+maxAVCNALs)
+	picture := false
+	for count := 0; remaining != nil; count++ {
+		if count >= maxAVCNALs {
+			return nil
+		}
+		n, rest := splitNAL(remaining, prefix)
+		remaining = rest
+		if len(n) < 2 || n[0]&0x80 != 0 {
+			return nil
+		}
+		switch n[0] & 31 {
+		case 7, 8:
+			continue
+		case 1, 5:
+			picture = true
+		case 6, 9, 10, 11, 12:
+		default:
+			return nil
+		}
+		sample = binary.BigEndian.AppendUint32(sample, uint32(len(n)))
+		sample = append(sample, n...)
+	}
+	if !picture {
+		return nil
+	}
+	return sample
 }

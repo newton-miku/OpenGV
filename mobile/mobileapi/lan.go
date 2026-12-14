@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"opengv/internal/lanlink"
 	"opengv/internal/mobilelive"
@@ -59,6 +61,21 @@ type lanPeerInfo struct {
 // desktop receiver that this controller registers its UDP media sockets with the
 // per-session binding; that receiver drops any client which does not say so.
 func lanIdentity(name string, watchOnly bool) []byte {
+	return platformIdentity(name, watchOnly, controllerOS)
+}
+
+func platformIdentity(name string, watchOnly bool, goos string) []byte {
+	osName := "OpenGV"
+	switch goos {
+	case "android":
+		osName = "Android"
+	case "darwin":
+		osName = "macOS"
+	case "ios":
+		osName = "iOS"
+	case "ohos":
+		osName = "HarmonyOS"
+	}
 	name = strings.TrimSpace(strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return -1
@@ -66,12 +83,16 @@ func lanIdentity(name string, watchOnly bool) []byte {
 		return r
 	}, name))
 	if len(name) > maxLANNameBytes {
-		name = name[:maxLANNameBytes]
+		end := maxLANNameBytes
+		for end > 0 && !utf8.RuneStart(name[end]) {
+			end--
+		}
+		name = name[:end]
 	}
 	if name == "" {
-		name = "Android 控制端"
+		name = osName + " 控制端"
 	}
-	b, _ := json.Marshal(lanPeerInfo{DeviceName: name, OS: "Android", Version: "0.1", MediaBindingV1: true, SmartMouseV1: !watchOnly, GameLayoutV1: !watchOnly})
+	b, _ := json.Marshal(lanPeerInfo{DeviceName: name, OS: osName, Version: "0.1", MediaBindingV1: true, SmartMouseV1: !watchOnly, GameLayoutV1: !watchOnly})
 	return b
 }
 

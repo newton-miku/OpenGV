@@ -63,13 +63,30 @@ func TestLANIdentityIsBoundedAndPrintable(t *testing.T) {
 		t.Fatal("LAN controller must advertise media binding to the desktop host")
 	}
 	text := string(b)
-	if !strings.Contains(text, "Android") || strings.Contains(text, "\t") {
+	if !strings.Contains(text, "Pixel9") || strings.Contains(text, "\t") {
 		t.Fatalf("identity keeps its printable name: %s", text)
 	}
 	if got := len(lanIdentity(strings.Repeat("名", 200), false)); got > 512 {
 		t.Fatalf("identity grew past its bound: %d", got)
 	}
-	if !strings.Contains(string(lanIdentity("   ", false)), "Android") {
+	if !strings.Contains(string(lanIdentity("   ", false)), "控制端") {
 		t.Fatal("an empty device name must fall back to a label")
+	}
+}
+
+func TestPlatformIdentity(t *testing.T) {
+	for target, label := range map[string]string{"android": "Android", "ios": "iOS", "darwin": "macOS", "ohos": "HarmonyOS", "linux": "OpenGV"} {
+		var info lanPeerInfo
+		if json.Unmarshal(platformIdentity("", true, target), &info) != nil || info.OS != label || info.DeviceName != label+" 控制端" || info.SmartMouseV1 || info.GameLayoutV1 {
+			t.Fatal(target, info)
+		}
+	}
+}
+
+func TestLANNameLimitPreservesCharacters(t *testing.T) {
+	var info lanPeerInfo
+	prefix := strings.Repeat("a", maxLANNameBytes-1)
+	if json.Unmarshal(platformIdentity(prefix+"手机", true, "ios"), &info) != nil || info.DeviceName != prefix {
+		t.Fatal("split UTF-8 device name")
 	}
 }
