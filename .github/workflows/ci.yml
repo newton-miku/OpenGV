@@ -38,6 +38,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test ./cmd/opengv/ -run "^(TestGuestDisplayBrokerLifecycle|TestGuestDisplayRecovery|TestCanceledGuestDisplayLookupRejectsQueuedResults|TestReuseGuestDeviceKeyRetriesStorageFailure|TestKeyboardPreferencesMainAndSession|TestPartnerWindowNativeFactory.*)$"
         shell: powershell
+      - name: go test (mobile streaming and LAN mouse)
+        run: |
+          $env:CGO_ENABLED = "1"
+          $env:CC = "gcc"
+          $env:CXX = "g++"
+          go test -count=1 ./internal/mobilelive/ ./internal/mobiledial/ ./internal/lanlink/ ./mobile/mobileapi/
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -count=1 ./internal/host/ -run "SmartMouse|DesktopInput"
+        shell: powershell
       - name: go test (non-CGO packages)
         run: |
           $env:CGO_ENABLED = "0"

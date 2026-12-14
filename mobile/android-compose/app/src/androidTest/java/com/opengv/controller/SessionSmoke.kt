@@ -93,7 +93,58 @@ class SessionSmoke : Instrumentation() {
             }
             val resumed = screen.presentationSnapshot()
             check(resumed.presented >= 3 && resumed.videoW == state.videoW && resumed.videoH == state.videoH && !resumed.inputOn)
-            result.putString("stream", "PASS: Surface recreation, native LAN init, first=$first, sustained=$sample, home, letterbox, ${state.videoW}x${state.videoH}, presented=${state.presented}, input off")
+            runOnMainSync { screen.finish() }
+            val loopReport = LoopbackStream().use { peer ->
+                val live = startActivitySync(Intent(targetContext, SessionActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .putExtra(SessionActivity.EXTRA_TARGET, peer.address)
+                    .putExtra(SessionActivity.EXTRA_PASSWORD, peer.code)) as SessionActivity
+                demo = live
+                val timeout = SystemClock.elapsedRealtime() + 15000
+                var snapshot = live.presentationSnapshot()
+                while (SystemClock.elapsedRealtime() < timeout && peer.error == null &&
+                    (snapshot.presented < 10 || snapshot.hostRates == null || (snapshot.sample?.presentedFps ?: 0) < 1)) {
+                    SystemClock.sleep(100)
+                    snapshot = live.presentationSnapshot()
+                }
+                peer.error?.let { throw it }
+                check(!snapshot.demo && !snapshot.inputOn && snapshot.presented >= 10 &&
+                    snapshot.hostRates == "29.9 / 28.7 FPS" && (snapshot.sample?.presentedFps ?: 0) > 0) {
+                    "Loopback: ${snapshot.state}, ${snapshot.detail}, ${snapshot.frames} frames, ${snapshot.hostRates}"
+                }
+                val before = snapshot.frames
+                peer.reportRates = false
+                val staleAt = SystemClock.elapsedRealtime() + 6500
+                while (live.presentationSnapshot().hostRates != null && SystemClock.elapsedRealtime() < staleAt) {
+                    SystemClock.sleep(100)
+                }
+                val expired = live.presentationSnapshot()
+                check(expired.hostRates == null && expired.frames > before && !expired.inputOn)
+                peer.skipNext = true
+                peer.reportRates = true
+                val recoveredBy = SystemClock.elapsedRealtime() + 8000
+                do {
+                    SystemClock.sleep(100)
+                    snapshot = live.presentationSnapshot()
+                    peer.error?.let { throw it }
+                } while ((peer.skipNext || snapshot.hostRates == null || snapshot.presented < 8 ||
+                    snapshot.frames < expired.frames + 12) && SystemClock.elapsedRealtime() < recoveredBy)
+                check(!peer.skipNext && snapshot.hostRates == "29.9 / 28.7 FPS" &&
+                    snapshot.presented >= 8 && snapshot.frames >= expired.frames + 12 &&
+                    snapshot.presented < expired.presented && !snapshot.inputOn) {
+                    "Recovery: before=${expired.presented}, after=${snapshot.presented}, state=${snapshot.state}"
+                }
+                "LAN loopback frames=${snapshot.frames}, post-loss shown=${snapshot.presented}, fixture=${snapshot.hostRates}"
+            }
+            val ended = checkNotNull(demo)
+            val endDeadline = SystemClock.elapsedRealtime() + 5000
+            while (ended.presentationSnapshot().state == SessionState.STREAMING && SystemClock.elapsedRealtime() < endDeadline) {
+                SystemClock.sleep(100)
+            }
+            val closed = ended.presentationSnapshot()
+            check(closed.state == SessionState.FAILED || closed.state == SessionState.CLOSED)
+            check(!closed.inputOn && closed.sample == null && closed.hostRates == null && closed.videoW == 0)
+            result.putString("stream", "PASS: $loopReport, Surface recreation, native LAN init, first=$first, sustained=$sample, home, letterbox, ${state.videoW}x${state.videoH}, presented=${state.presented}, input off")
         }
         runOnMainSync { demo?.finish(); home?.finish() }
         outcome.exceptionOrNull()?.let { result.putString("stream", it.stackTraceToString()) }

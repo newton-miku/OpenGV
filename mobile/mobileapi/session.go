@@ -18,6 +18,8 @@ type liveState struct {
 	presented, inputEnabled, switchSupported bool
 	activeDisplay                            int
 	relativeMouse                            bool
+	videoRates                               bool
+	captureFPS10, encodeFPS10                uint32
 	displays                                 []string
 	// The picture profile: what the host can run, what we asked for, what it applied.
 	qualitySupported, qualityPending            bool
@@ -109,6 +111,9 @@ type snapshot struct {
 	InputEnabled    bool         `json:"inputEnabled"`
 	SwitchSupported bool         `json:"switchSupported"`
 	ActiveDisplay   int          `json:"activeDisplay"`
+	VideoRatesV1    bool         `json:"videoRatesV1,omitempty"`
+	CaptureFPS10    uint32       `json:"captureFPS10,omitempty"`
+	EncodeFPS10     uint32       `json:"encodeFPS10,omitempty"`
 	RelativeMouse   bool         `json:"relativeMouse,omitempty"`
 	Displays        []screenInfo `json:"displays"`
 	// Quality fields are additive: an older UI ignores them, a newer one can show
@@ -323,6 +328,9 @@ func (c *Client) Status(id int64) string {
 				}
 				s.Epoch, s.Presented, s.InputEnabled, s.SwitchSupported, s.ActiveDisplay = v.epoch, v.presented, v.inputEnabled, v.switchSupported, v.activeDisplay
 				s.RelativeMouse = v.relativeMouse
+				if v.videoRates && v.presented {
+					s.VideoRatesV1, s.CaptureFPS10, s.EncodeFPS10 = true, v.captureFPS10, v.encodeFPS10
+				}
 				s.QualitySupported, s.QualityPending = v.qualitySupported, v.qualityPending
 				s.PeerMaxFPS, s.PeerHz = v.peerMaxFPS, v.peerHz
 				s.AppliedKbps, s.AppliedFPS, s.AppliedColor = v.appliedKbps, v.appliedFPS, v.appliedColor

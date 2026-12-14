@@ -14,6 +14,8 @@ data class DisplaySnapshot(
     val switchSupported: Boolean,
     val activeDisplay: Int,
     val displays: List<Pair<Int, String>>,
+    val captureFPS10: Int,
+    val encodeFPS10: Int,
 )
 
 /**
@@ -136,6 +138,8 @@ class Client private constructor(
                 switchSupported = o.optBoolean("switchSupported", false),
                 activeDisplay = o.optInt("activeDisplay", -1),
                 displays = screens,
+                captureFPS10 = if (o.optBoolean("videoRatesV1")) o.optInt("captureFPS10", 0) else -1,
+                encodeFPS10 = if (o.optBoolean("videoRatesV1")) o.optInt("encodeFPS10", 0) else -1,
             )
         } catch (_: Throwable) { null }
     }

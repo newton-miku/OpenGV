@@ -42,8 +42,10 @@ type State struct {
 	QualitySupported bool
 	// PeerMaxFPS and PeerHz bound the requested cadence. Zero means the host did not
 	// declare it, so the legacy 144 fps ceiling applies exactly as on the desktop.
-	PeerMaxFPS uint32
-	PeerHz     uint32
+	PeerMaxFPS                uint32
+	PeerHz                    uint32
+	VideoRatesV1              bool
+	CaptureFPS10, EncodeFPS10 uint32
 	// Applied* are the values the host reported as running, never what we asked for.
 	AppliedKbps  uint32
 	AppliedFPS   uint32
@@ -130,6 +132,7 @@ type Session struct {
 	// qualityID is monotonic; a receipt settles only the request it echoes.
 	qualityID      uint32
 	pendingQuality *qualityRequest
+	ratesAt        time.Time
 	deadline       time.Time // receipt or first real presentation; zero only when settled
 	lastKey        time.Time
 	closePong      chan struct{} // only used by graceful release; no other outstanding pings
@@ -232,6 +235,11 @@ func (s *Session) State() State {
 		return State{ActiveDisplay: -1}
 	}
 	v := s.state
+	// Reports normally arrive every second. Do not substitute negotiated FPS
+	// for missing measurements, or keep old samples across a display switch.
+	if !v.Presented || s.pending != nil || time.Since(s.ratesAt) >= 3*time.Second {
+		v.VideoRatesV1, v.CaptureFPS10, v.EncodeFPS10 = false, 0, 0
+	}
 	v.Displays = append([]string(nil), v.Displays...)
 	// Derived from the tracker so no caller can read a stale pending flag.
 	v.QualityPending = s.pendingQuality != nil

@@ -3,6 +3,11 @@ package com.opengv.controller.session
 import java.util.Locale
 import kotlin.math.roundToInt
 
+internal fun hostRateLabel(capture: Int, encode: Int): String? {
+    if (capture !in 0..10000 || encode !in 0..10000) return null
+    return String.format(Locale.US, "%.1f / %.1f FPS", capture / 10.0, encode / 10.0)
+}
+
 data class StreamSample(
     val receivedFps: Int,
     val presentedFps: Int,
@@ -11,6 +16,7 @@ data class StreamSample(
     val localMs: Int?,
     val submittedFps: Int,
     val decodedFps: Int,
+    val p95Ms: Int?,
 ) {
     val rate: String get() = if (videoKbps < 1000) "$videoKbps kbps"
         else String.format(Locale.US, "%.2f Mbps", videoKbps / 1000.0)
@@ -27,6 +33,8 @@ internal class StreamMeter {
     private var decoded = 0
     private var presented = 0
     private var delayMs = 0L
+    // A stalled UI may stretch a window. Keep only the latest 512 latencies.
+    private val delays = IntArray(512)
 
     fun reset(now: Long) {
         start = now
@@ -48,13 +56,20 @@ internal class StreamMeter {
     fun decode() { decoded++ }
 
     fun present(elapsedMs: Long) {
+        val delay = elapsedMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+        delays[presented % delays.size] = delay
         presented++
-        delayMs += elapsedMs.coerceAtLeast(0L)
+        delayMs += delay
     }
 
     fun sample(now: Long): StreamSample? {
         val elapsed = now - start
         if (start < 0 || elapsed < 1000) return null
+        val count = minOf(presented, delays.size)
+        val p95 = if (count >= 20) {
+            delays.sort(0, count)
+            delays[count - count / 20 - 1]
+        } else null
         val result = StreamSample(
             (received * 1000.0 / elapsed).roundToInt(),
             (presented * 1000.0 / elapsed).roundToInt(),
@@ -63,6 +78,7 @@ internal class StreamMeter {
             if (presented > 0) (delayMs.toDouble() / presented).roundToInt() else null,
             (submitted * 1000.0 / elapsed).roundToInt(),
             (decoded * 1000.0 / elapsed).roundToInt(),
+            p95,
         )
         reset(now)
         return result

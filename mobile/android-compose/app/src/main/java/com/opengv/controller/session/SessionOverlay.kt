@@ -57,6 +57,7 @@ data class SessionUi(
     val directory: Boolean = false,
     val demo: Boolean = false,
     val frames: Long = 0L,
+    val hostRates: String? = null,
     val sample: StreamSample? = null,
     val networkLabel: String = "",
     val saver: Boolean = false,
@@ -445,6 +446,7 @@ fun SessionOverlay(
                 onClose = { onOpenPanel(PANEL_NONE) },
             )
             PANEL_INFO -> InfoPanel(
+                hostRates = ui.hostRates,
                 sample = ui.sample,
                 networkLabel = ui.networkLabel,
                 demo = ui.demo,

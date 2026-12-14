@@ -26,7 +26,7 @@ type testStream struct {
 func (s *testStream) Run(ctx context.Context) error { close(s.started); <-ctx.Done(); return ctx.Err() }
 func (s *testStream) Close()                        { s.closed.Store(true) }
 func (s *testStream) state() liveState {
-	return liveState{epoch: 7, presented: s.presented.Load(), activeDisplay: 0, displays: []string{"本机显示器"}}
+	return liveState{epoch: 7, videoRates: true, captureFPS10: 599, encodeFPS10: 300, presented: s.presented.Load(), activeDisplay: 0, displays: []string{"本机显示器"}}
 }
 func (s *testStream) nextFrame() *Frame {
 	if s.closed.Load() {
@@ -157,7 +157,7 @@ func TestAttemptIsolationBeforeGrantAndAcrossReuse(t *testing.T) {
 	live := &testStream{started: make(chan struct{})}
 	second.answer <- live
 	deadline(t, live.started)
-	if s := sessionJSON(t, c, b); s.State != "streaming" || s.Epoch != 7 || s.Presented || s.InputEnabled || len(s.Displays) != 1 {
+	if s := sessionJSON(t, c, b); s.State != "streaming" || s.Epoch != 7 || s.VideoRatesV1 || s.Presented || s.InputEnabled || len(s.Displays) != 1 {
 		t.Fatal("transport admitted but status misrepresented presentation")
 	}
 	if c.RejectFrame(a, 7, 1) || c.Submitted(a, 7, 1) || c.Rendered(a, 7, 1) || c.SetInput(a, 7, true) || c.Input(a, 7, "key", 65, 1) || c.SwitchDisplay(a, 7, 1) || c.NextFrame(a) != nil || live.calls.Load() != 0 {
@@ -167,7 +167,7 @@ func TestAttemptIsolationBeforeGrantAndAcrossReuse(t *testing.T) {
 		t.Fatal("epoch/index guard lost")
 	}
 	live.presented.Store(true)
-	if s := sessionJSON(t, c, b); !s.Presented || s.Message != "当前屏幕已呈现" {
+	if s := sessionJSON(t, c, b); !s.Presented || !s.VideoRatesV1 || s.CaptureFPS10 != 599 || s.EncodeFPS10 != 300 || s.Message != "当前屏幕已呈现" {
 		t.Fatal("rendered screen reported as still pending")
 	}
 	live.presented.Store(false)

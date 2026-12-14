@@ -114,6 +114,7 @@ fun DisplayPanel(
 
 @Composable
 fun InfoPanel(
+    hostRates: String?,
     name: String,
     stateLabel: String,
     videoW: Int,
@@ -133,10 +134,14 @@ fun InfoPanel(
     FactRow("被控电脑", name.ifEmpty { "未命名" })
     FactRow("连接状态", if (demo) "本机演示" else stateLabel)
     FactRow("分辨率", if (videoW > 0) "$videoW × $videoH" else "等待画面")
+    if (!demo) FactRow("主机采集 / 编码", hostRates ?: "暂无实测")
     SheetLabel("手机实测")
     FactRow("接收 / 呈现", sample?.let { "${it.receivedFps} / ${it.presentedFps} FPS" } ?: "采样中")
     FactRow("送解 / 解码", sample?.let { "${it.submittedFps} / ${it.decodedFps} FPS" } ?: "采样中")
-    FactRow("本机处理耗时", sample?.localMs?.let { "$it ms" } ?: "等待呈现")
+    FactRow("本机平均 / P95", sample?.localMs?.let { avg ->
+        "$avg / " + (sample.p95Ms?.toString() ?: "—") + " ms"
+    } ?: "等待呈现")
+    NoteLine("本机耗时从收到视频帧算到呈现回调，不含网络往返。P95 表示 95% 的样本不超过该耗时。")
     if (!demo) {
         FactRow("手机默认网络", networkLabel.ifEmpty { "检测中" })
         FactRow("视频接收速率", sample?.rate ?: "采样中")

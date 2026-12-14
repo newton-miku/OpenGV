@@ -146,3 +146,45 @@ func TestQualityIsRefusedWithoutAdvertisedSupport(t *testing.T) {
 		t.Fatal("out-of-range profile accepted")
 	}
 }
+
+func TestHostVideoRatesAreMeasuredAndExpire(t *testing.T) {
+	s, _ := openScript(t, nil)
+	defer s.Close()
+	const rates = `{"videoRatesV1":true,"captureFPS10":1439,"encodeFPS10":1201}`
+	s.peerInfo(peerAnnounce(rates))
+	if s.State().VideoRatesV1 {
+		t.Fatal("no picture yet")
+	}
+	feed(t, s, 1, join(sps, pps, idr))
+	confirm(t, s, issued(t, s))
+	if v := s.State(); !v.VideoRatesV1 || v.CaptureFPS10 != 1439 || v.EncodeFPS10 != 1201 {
+		t.Fatal(v)
+	}
+	s.mu.Lock()
+	s.ratesAt = time.Now().Add(-4 * time.Second)
+	s.mu.Unlock()
+	if v := s.State(); v.VideoRatesV1 || v.CaptureFPS10 != 0 || v.EncodeFPS10 != 0 {
+		t.Fatal(v)
+	}
+	s.peerInfo(peerAnnounce(`{"videoRatesV1":true}`))
+	if v := s.State(); !v.VideoRatesV1 || v.CaptureFPS10 != 0 || v.EncodeFPS10 != 0 {
+		t.Fatal("zero is measured")
+	}
+	for _, raw := range []string{`{"activeVideoFps":144}`, `{"videoRatesV1":true,"encodeFPS10":4294967295}`} {
+		s.peerInfo(peerAnnounce(raw))
+		if s.State().VideoRatesV1 {
+			t.Fatal(raw)
+		}
+	}
+	s.peerInfo(peerAnnounce(rates))
+	feed(t, s, 2, dep)
+	frame := issued(t, s)
+	if !s.RejectFrame(frame.Epoch, frame.TimeUs) {
+		t.Fatal("reject")
+	}
+	feed(t, s, 3, join(sps, pps, idr))
+	confirm(t, s, issued(t, s))
+	if s.State().VideoRatesV1 {
+		t.Fatal("previous epoch rates leaked")
+	}
+}

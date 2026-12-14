@@ -1,6 +1,7 @@
 import com.opengv.controller.session.HeldKeys
 import com.opengv.controller.session.SaverPolicy
 import com.opengv.controller.session.StreamMeter
+import com.opengv.controller.session.hostRateLabel
 import com.opengv.controller.session.PresentationPolicy
 import com.opengv.desktop.bridge.qualityTarget
 import com.opengv.desktop.bridge.QualityTarget
@@ -34,6 +35,18 @@ fun main() {
     metered.overrideForSession(false)
     check(!metered.decide(true, true, true))
     check(!SaverPolicy(0).decide(true, true, true))
+    check(hostRateLabel(1439, 600) == "143.9 / 60.0 FPS")
+    check(hostRateLabel(0, 0) == "0.0 / 0.0 FPS")
+    check(hostRateLabel(-1, 0) == null && hostRateLabel(10, 10001) == null)
+    val tails = StreamMeter()
+    tails.reset(0)
+    repeat(20) { tails.present((20 - it).toLong()) }
+    check(tails.sample(1000)?.p95Ms == 19)
+    repeat(19) { tails.present(100) }
+    check(tails.sample(2000)?.p95Ms == null)
+    repeat(512) { tails.present(99) }
+    repeat(512) { tails.present(6) }
+    check(tails.sample(3000)?.p95Ms == 6)
     val meter = StreamMeter()
     meter.reset(200)
     repeat(60) { meter.receive(2500) }

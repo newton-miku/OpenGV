@@ -43,6 +43,7 @@ func (v *videoStream) discard() {
 // unlocks. Never use the previous surface as evidence in a new generation.
 func (s *Session) rotateLocked() {
 	s.state.Epoch++
+	s.ratesAt = time.Time{}
 	s.state.Presented, s.state.InputEnabled = false, false
 	s.video.discard()
 	s.video.needKey = true

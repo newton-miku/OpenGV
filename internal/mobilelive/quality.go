@@ -33,6 +33,9 @@ type qualityRequest struct {
 // peerQuality is the subset of ident.PeerInfo this session consumes. Every field is
 // optional: a host built before 4K240 omits them and keeps the legacy 144 fps ceiling.
 type peerQuality struct {
+	VideoRatesV1     bool   `json:"videoRatesV1"`
+	CaptureFPS10     uint32 `json:"captureFPS10"`
+	EncodeFPS10      uint32 `json:"encodeFPS10"`
 	SmartMouse       bool   `json:"smartMouseV1"`
 	RelativeDisplay  uint32 `json:"relativeDisplay"`
 	Switch           bool   `json:"displaySwitchV1"`
@@ -56,6 +59,13 @@ func (s *Session) peerInfo(payload []byte) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ratesAt = time.Time{}
+	// Tolerate short bursts above the negotiated limit, not bogus counters.
+	if peer.VideoRatesV1 && s.pending == nil && peer.CaptureFPS10 <= 10000 && peer.EncodeFPS10 <= 10000 {
+		s.ratesAt = time.Now()
+		s.state.VideoRatesV1 = true
+		s.state.CaptureFPS10, s.state.EncodeFPS10 = peer.CaptureFPS10, peer.EncodeFPS10
+	}
 	s.state.RelativeDisplay = 0
 	if peer.SmartMouse && peer.RelativeDisplay <= uint32(len(s.state.Displays)) {
 		s.state.RelativeDisplay = peer.RelativeDisplay

@@ -172,7 +172,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
     private fun resetSampling() {
         presentationPolicy.reset()
         meter.reset(android.os.SystemClock.elapsedRealtime())
-        ui.value = ui.value.copy(sample = null)
+        ui.value = ui.value.copy(sample = null, hostRates = null)
     }
 
     private val tickRunnable = Runnable { tick() }
@@ -188,12 +188,13 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                 val s = state.toInt()
                 ui.value = ui.value.copy(state = s, detail = detail.orEmpty(), failureReason = reason)
                 if (terminal()) {
+                    resetSampling()
                     resetInput()
                     retainedFrame = null
                     closeDecoder()
                     presentedGen = -1
                     presentedCount = 0L
-                    ui.value = ui.value.copy(inputOn = false, presented = 0, guidePage = -1, panel = PANEL_NONE, overlayOn = true)
+                    ui.value = ui.value.copy(inputOn = false, presented = 0, videoW = 0, videoH = 0, guidePage = -1, panel = PANEL_NONE, overlayOn = true)
                 } else if (s == SessionState.STREAMING) {
                     requestKey()
                     showOverlay()
@@ -1457,7 +1458,12 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         if (quality != s.qualityNote || supported != s.supportsQuality) {
             ui.value = ui.value.copy(qualityNote = quality, supportsQuality = supported)
         }
-        client?.displaySnapshot()?.let(::applyDisplaySnapshot)
+        val snapshot = client?.displaySnapshot()
+        val rates = snapshot?.takeIf {
+            it.epoch == decoderEpoch && it.presented && presentedCount > 0 && displaySwitchTarget == null
+        }?.let { hostRateLabel(it.captureFPS10, it.encodeFPS10) }
+        if (ui.value.hostRates != rates) ui.value = ui.value.copy(hostRates = rates)
+        snapshot?.let(::applyDisplaySnapshot)
         root.postDelayed(tickRunnable, 500L)
     }
 
@@ -1470,7 +1476,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         displaySwitchTarget = index
         displaySwitchEpoch = snapshot.epoch
         displayRestoreInput = ui.value.inputOn
-        ui.value = ui.value.copy(inputOn = false, displaySwitchPending = index, displayError = "")
+        ui.value = ui.value.copy(inputOn = false, hostRates = null, displaySwitchPending = index, displayError = "")
         bumpOverlay()
         link.switchDisplay(index, snapshot.epoch) { accepted ->
             runOnUiThread {
