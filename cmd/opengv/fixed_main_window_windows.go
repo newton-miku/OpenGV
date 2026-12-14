@@ -16,6 +16,8 @@ const (
 )
 
 var (
+	// Only the main UI thread installs, dispatches and clears this callback.
+	mainWake         func()
 	mainComctl32     = windows.NewLazySystemDLL("comctl32.dll")
 	mainSetSubclass  = mainComctl32.NewProc("SetWindowSubclass")
 	mainDelSubclass  = mainComctl32.NewProc("RemoveWindowSubclass")
@@ -39,7 +41,7 @@ func blocksFixedMainCommand(message, command uintptr) bool {
 // still honor a direct system command. Install only on our main window, on
 // the thread that created it. Let move, minimize, restore, close and DPI
 // changes pass through to MyGo, and leave session windows entirely alone.
-func installFixedMainWindow(hwnd uintptr) error {
+func installFixedMainWindow(hwnd uintptr, wake func()) error {
 	var pid uint32
 	thread, err := windows.GetWindowThreadProcessId(windows.HWND(hwnd), &pid)
 	if err != nil {
@@ -56,6 +58,7 @@ func installFixedMainWindow(hwnd uintptr) error {
 	if ok, _, _ := mainSetSubclass.Call(hwnd, mainSubclassProc, fixedMainSubclassID, mainSubclassProc); ok == 0 {
 		return errors.New("SetWindowSubclass failed for the main window")
 	}
+	mainWake = wake
 	return nil
 }
 
@@ -65,10 +68,13 @@ func dispatchFixedMainWindow(hwnd, message, wParam, lParam, subclassID, proc uin
 	}
 	if handleWakeMessage(message) {
 		// A second OpenGV launch sent us this; restore and foreground this window.
-		showSessionWindow(hwnd)
+		if mainWake != nil {
+			mainWake()
+		}
 		return 0
 	}
 	if message == fixedMainNCDestroy {
+		mainWake = nil
 		mainDelSubclass.Call(hwnd, proc, subclassID)
 	}
 	result, _, _ := mainNextSubclass.Call(hwnd, message, wParam, lParam)

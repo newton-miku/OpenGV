@@ -272,7 +272,10 @@ func main() {
 			TitleBarStyle: mygo.TitleBarHidden, HideWindowButtons: true, TitleBarHeight: 48,
 			Content: ui.View(a.View),
 		})
-		if mainWindowErr = installFixedMainWindow(w.NativeHandle()); mainWindowErr != nil {
+		if mainWindowErr = installFixedMainWindow(w.NativeHandle(), func() {
+			// Queue outside the subclass callback, just like other UI updates.
+			w.Update(func() { revealMainWindow(w) })
+		}); mainWindowErr != nil {
 			w.Close()
 			mygo.App.Quit()
 			return

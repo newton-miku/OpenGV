@@ -59,13 +59,7 @@ func attachWebInvite(ctx context.Context, w *mygo.Window, a *desktopui.App, conf
 		run:     hostedinvite.Run,
 		local:   realWebInviteLocal,
 		visible: func() bool { return w.IsVisible() && !w.IsMinimized() },
-		reveal: func() {
-			if w.IsMinimized() {
-				w.Restore()
-			}
-			w.Show()
-			w.Focus()
-		},
+		reveal:  func() { revealMainWindow(w) },
 		write: func(link string) error {
 			return mygo.Clipboard.Write(transfer.TextData(link), mygo.ClipboardOptions{Concealed: true})
 		},

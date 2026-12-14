@@ -25,18 +25,22 @@ type residentTray struct {
 	quitting bool
 }
 
+// Hidden and minimized are independent states. Setting foreground alone
+// cannot bring back a window hidden by the close-to-tray handler.
+func revealMainWindow(w *mygo.Window) {
+	if w.IsMinimized() {
+		w.Restore()
+	}
+	w.Show()
+	w.Focus()
+}
+
 // newResidentTray adds the notification-area icon and turns a window close into
 // a hide. A platform that gives the process no icon returns nil, so a missing
 // tray never leaves the user without a way to close the window.
 func newResidentTray(w *mygo.Window, app *desktopui.App) *residentTray {
 	t := &residentTray{}
-	show := func() {
-		if w.IsMinimized() {
-			w.Restore()
-		}
-		w.Show()
-		w.Focus()
-	}
+	show := func() { revealMainWindow(w) }
 	menu := mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "打开主界面", Click: func(*mygo.MenuItem, *mygo.Window) { show() }},
 		{Label: "远控选项", Click: func(*mygo.MenuItem, *mygo.Window) {

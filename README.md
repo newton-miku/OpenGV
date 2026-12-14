@@ -71,7 +71,9 @@ If fullscreen is unavailable or denied, expand the session to fill the browser w
 
 ## Download
 
-Pre-built Windows x64 desktop packages are on the [Releases](../../releases) page.
+Download Windows x64 builds from [Releases](../../releases). Compare `Get-FileHash .\OpenGV.exe -Algorithm SHA256` with the corresponding entry in SHA256SUMS.txt. A checksum is not a publisher signature. If Windows warns about an unknown publisher or SmartScreen reputation, verify the source and signature; do not disable protection.
+
+**Closing and upgrading:** With a tray icon, × hides the main window. Launching again restores the running instance rather than switching versions. Before upgrading, end remote sessions and choose **退出** (Exit) from the tray menu.
 
 Self-host the browser viewer and account server: see [docs/hosted-web-quickstart.md](docs/hosted-web-quickstart.md).
 
