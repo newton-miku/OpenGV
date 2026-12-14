@@ -124,6 +124,7 @@ type session struct {
 	dispCh                 chan proto.DisplaySwitchRequest
 	displays               []media.Display // immutable selection list sent during negotiation
 	displaySwitchV1        bool
+	gameLayout             atomic.Bool
 	smartMouse             bool
 	mouseScene             desktopMouseScene // video worker only
 	apps                   *appWindowHub
@@ -287,8 +288,12 @@ func (s *session) reportEncoder(name string) {
 	pi.QualitySettingsV1 = !s.watchOnly
 	pi.DisplaySwitchV1 = s.displaySwitchV1
 	pi.SmartMouseV1 = s.smartMouse && !s.watchOnly
+	pi.GameLayoutV1 = pi.SmartMouseV1 && s.desktop != nil
 	if pi.SmartMouseV1 && s.mouseScene.relative {
 		pi.RelativeDisplay = uint32(s.dispIdx + 1)
+		if s.gameLayout.Load() {
+			pi.GameTag = s.mouseScene.tag
+		}
 	}
 	pi.AppWindowsV1 = s.apps != nil
 	pi.LimitedAssist = s.limitedAssist
@@ -692,6 +697,7 @@ func (h *Host) handle(c net.Conn, typ uint32) {
 		heldKey:        make(map[heldKeyID]heldKey),
 		heldBtn:        make(map[int]bool),
 	}
+	s.gameLayout.Store(cliInfo.GameLayoutV1 && cliInfo.SmartMouseV1 && !watchOnly && !h.webInvite)
 	if !watchOnly && !h.webInvite {
 		s.codecMask = cliInfo.DesktopCodecsV1 & 3
 	}

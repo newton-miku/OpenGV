@@ -36,6 +36,8 @@ type State struct {
 	InputEnabled    bool
 	SwitchSupported bool
 	ActiveDisplay   int
+	GameTag         string
+	sceneAt         time.Time
 	RelativeDisplay uint32 // One-based smart mouse hint; zero means absolute.
 	Displays        []string
 	// QualitySupported reports that the host accepts a 16-byte CtrlQualitySettings.
@@ -114,6 +116,8 @@ type audioState struct {
 // wire serializes input/release, epoch changes, and ordered control writes.
 // mu is never held across I/O. Decoder access and snapshots use only mu.
 type Session struct {
+	account, layoutSupported, layoutRequested bool
+
 	link    nat.DesktopLink
 	ctx     context.Context
 	cancel  context.CancelCauseFunc
@@ -166,7 +170,7 @@ func Open(ctx context.Context, link nat.DesktopLink) (*Session, error) {
 		link.Close()
 		return nil, err
 	}
-	return OpenWith(ctx, link, setup)
+	return openMediaSession(ctx, link, setup, true)
 }
 
 // OpenWith starts a session on a link whose handshake has already finished. A
@@ -174,6 +178,10 @@ func Open(ctx context.Context, link nat.DesktopLink) (*Session, error) {
 // NegotiateMedia rejects by design, so the mobile client hands the equivalent
 // MediaSetup here instead of replaying the public-Internet negotiation.
 func OpenWith(ctx context.Context, link nat.DesktopLink, setup desktopcore.MediaSetup) (*Session, error) {
+	return openMediaSession(ctx, link, setup, false)
+}
+
+func openMediaSession(ctx context.Context, link nat.DesktopLink, setup desktopcore.MediaSetup, account bool) (*Session, error) {
 	if link == nil || ctx == nil {
 		return nil, errors.New("缺少已授权的桌面通道")
 	}
@@ -186,7 +194,7 @@ func OpenWith(ctx context.Context, link nat.DesktopLink, setup desktopcore.Media
 		return nil, cause
 	}
 	life, cancel := context.WithCancelCause(ctx)
-	s := &Session{link: link, ctx: life, cancel: cancel, deadline: time.Now().Add(firstTimeout)}
+	s := &Session{account: account, link: link, ctx: life, cancel: cancel, deadline: time.Now().Add(firstTimeout)}
 	s.state = State{Epoch: 1, ActiveDisplay: setup.DisplayIndex, Displays: displayLabels(setup.Displays)}
 	s.video = videoStream{width: int(setup.Server.Width), height: int(setup.Server.Height), since: time.Now(), needKey: true}
 	s.state.ReceivedW, s.state.ReceivedH = int(setup.Server.Width), int(setup.Server.Height)
@@ -235,6 +243,9 @@ func (s *Session) State() State {
 		return State{ActiveDisplay: -1}
 	}
 	v := s.state
+	if !v.RelativeMouse() {
+		v.GameTag = ""
+	}
 	// Reports normally arrive every second. Do not substitute negotiated FPS
 	// for missing measurements, or keep old samples across a display switch.
 	if !v.Presented || s.pending != nil || time.Since(s.ratesAt) >= 3*time.Second {

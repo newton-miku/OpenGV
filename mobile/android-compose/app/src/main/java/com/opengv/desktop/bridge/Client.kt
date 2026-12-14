@@ -37,6 +37,7 @@ class Client private constructor(
     @Volatile private var epoch = 0L
     @Volatile private var presented = false
     @Volatile private var inputEnabled = false
+    @Volatile private var gameTag = ""
     @Volatile private var relativeEpoch = 0L
     private var target = qualityTarget(0, 0, false)
     @Volatile private var qualitySent = false
@@ -301,6 +302,8 @@ class Client private constructor(
         qualityRetryAt = 0L
     }
 
+    fun currentGame(e: Long) = if (gameScene(e)) gameTag else ""
+
     fun gameScene(e: Long) = running && e > 0 && relativeEpoch == e && epoch == e && presented && inputEnabled
 
     fun relativeMove(e: Long, dx: Long, dy: Long) {
@@ -414,6 +417,7 @@ class Client private constructor(
             epoch = o.optLong("epoch", 0L)
             presented = o.optBoolean("presented", false)
             inputEnabled = o.optBoolean("inputEnabled", false)
+            gameTag = o.optString("gameTag", "")
             relativeEpoch = if (o.optBoolean("relativeMouse", false)) epoch else 0L
             qSupported = o.optBoolean("qualitySupported", false)
             qPending = o.optBoolean("qualityPending", false)

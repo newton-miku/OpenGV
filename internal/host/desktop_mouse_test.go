@@ -81,12 +81,13 @@ func TestSmartMouseReportAndConsent(t *testing.T) {
 		}
 		return winapi.HiddenPointer{Window: 17, Confined: true}
 	}
+	wantTag := ""
 	check := func(smart bool, display uint32) {
 		t.Helper()
 		s.reportEncoder("fixture")
 		m := link.messages[len(link.messages)-1]
 		var pi ident.PeerInfo
-		if m.Type != proto.CtrlPeerInfo || json.Unmarshal(m.Payload[4:], &pi) != nil || pi.SmartMouseV1 != smart || pi.RelativeDisplay != display {
+		if m.Type != proto.CtrlPeerInfo || json.Unmarshal(m.Payload[4:], &pi) != nil || pi.SmartMouseV1 != smart || pi.RelativeDisplay != display || pi.GameTag != wantTag {
 			t.Fatalf("peer hint %+v", pi)
 		}
 	}
@@ -109,6 +110,13 @@ func TestSmartMouseReportAndConsent(t *testing.T) {
 		t.Fatal("missing mode edge")
 	}
 	check(true, 2)
+	s.mouseScene.tag = "0123456789abcdef0123456789abcdef"
+	check(true, 2)
+	s.gameLayout.Store(true)
+	s.mouseScene.checked = true
+	wantTag = s.mouseScene.tag
+	check(true, 2)
+	wantTag = ""
 	if s.updateMouseScene(now.Add(200*time.Millisecond)) || !s.updateMouseScene(now.Add(1300*time.Millisecond)) {
 		t.Fatal("bad lease cadence")
 	}
@@ -168,5 +176,14 @@ func TestSmartMouseLimitedLANInput(t *testing.T) {
 	}
 	if !slices.Equal(effects.snapshot(), []string{"point", "turn", "key 87 17 true false", "key 87 17 false false"}) || s.mouseTarget != mouseTarget(0, 32768) || s.mouseRelative {
 		t.Fatal(effects.snapshot(), s.mouseTarget)
+	}
+}
+
+func TestSmartMouseGameTag(t *testing.T) {
+	a, b := make([]byte, 32), make([]byte, 32)
+	b[0] = 1
+	tag := gameTag(a, "A.exe")
+	if len(tag) != 32 || tag != gameTag(a, "a.EXE") || tag == gameTag(b, "A.exe") || tag == gameTag(a, "B.exe") || gameTag(nil, "A.exe") != "" || gameTag(a, "") != "" {
+		t.Fatal("game binding scope")
 	}
 }

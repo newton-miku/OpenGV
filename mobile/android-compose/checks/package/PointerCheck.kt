@@ -11,6 +11,18 @@ import com.opengv.desktop.bridge.Edge
 import com.opengv.desktop.bridge.InputOutbox
 
 fun main() {
+    val directions = mutableListOf<Int>()
+    val stick = com.opengv.controller.session.StickDirections { vk, pressed ->
+        directions += if (pressed) vk else -vk
+    }
+    stick.update(.1f, .1f)
+    check(directions.isEmpty())
+    stick.update(0f, -1f)
+    stick.update(1f, -1f)
+    stick.update(1f, -1f)
+    stick.update(-1f, 1f)
+    stick.update(0f, 0f)
+    check(directions == listOf(87, 68, -87, -68, 65, 83, -65, -83))
     val edges = mutableListOf<Int>()
     val keys = HeldKeys { vk, down -> edges += if (down) vk else -vk }
     keys.press(1, 59, 16)

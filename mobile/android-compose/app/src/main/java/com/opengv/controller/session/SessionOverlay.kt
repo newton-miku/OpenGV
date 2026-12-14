@@ -79,6 +79,9 @@ data class SessionUi(
     val bitrate: Int = 4,
     val ended: Boolean = false,
     val waitSeconds: Int = 0,
+    val pointerLocked: Boolean = false,
+    val gameTag: String = "",
+    val gameKeys: List<VkKey>? = null,
     val vkOn: Boolean = true,
     val vkEditing: Boolean = false,
     val vkKeys: List<VkKey> = emptyList(),
@@ -289,7 +292,9 @@ fun SessionOverlay(
     onBitrate: (Int) -> Unit,
     onVkToggle: (Boolean) -> Unit,
     onVkEdit: (Boolean) -> Unit,
-    onVkAdd: (String, Int, Int) -> Unit,
+    onVkStyle: (VkKey) -> Unit,
+    onVkLook: (Long, Long) -> Unit,
+    onVkAdd: (String, Int, Int, VkKind) -> Unit,
     onVkRemove: (Int) -> Unit,
     onVkMove: (Int, Float, Float) -> Unit,
     onVkPress: (VkKey, Boolean) -> Unit,
@@ -355,6 +360,21 @@ fun SessionOverlay(
                 onActivity = onShowOverlay,
             )
         }
+        val layout = if (ui.vkEditing) ui.vkKeys else ui.gameKeys ?: ui.vkKeys
+        val visibleKeys = remember(layout, ui.vkEditing, ui.pointerLocked, ui.demo) {
+            if (ui.vkEditing || ui.pointerLocked || ui.demo) layout else layout.filterNot { it.kind == VkKind.LOOK }
+        }
+        if (live && !annotating && ui.vkOn && visibleKeys.isNotEmpty() &&
+            ui.guidePage < 0 && ui.panel == PANEL_NONE && (ui.inputOn || ui.vkEditing || ui.demo)) {
+            androidx.compose.runtime.key(ui.gameTag.takeUnless { ui.vkEditing }, ui.pointerLocked && !ui.vkEditing) {
+                VkLayer(visibleKeys, ui.vkEditing, onVkMove, onVkLook, onVkPress)
+            }
+            if (ui.vkEditing) {
+                Box(Modifier.align(Alignment.TopCenter).padding(top = 12.dp)) {
+                    QuickTile("完成布局", Modifier.width(112.dp)) { onVkEdit(false) }
+                }
+            }
+        }
         // 面板（控制中心等）打开时收起状态行：面板底色半透明，状态行会从后面透出来。
         if ((ui.overlayOn || !live) && (ui.panel == PANEL_NONE || ui.panel == PANEL_KEYBOARD)) {
             Row(
@@ -381,15 +401,6 @@ fun SessionOverlay(
                         ),
                     contentAlignment = Alignment.Center,
                 ) { TinyIcon(IconKind.Power, tint = Color(0xFFFC5050), size = 17) }
-            }
-        }
-        if (live && !annotating && ui.vkOn && ui.vkKeys.isNotEmpty() &&
-            ui.guidePage < 0 && ui.panel == PANEL_NONE && (ui.inputOn || ui.vkEditing || ui.demo)) {
-            VkLayer(ui.vkKeys, ui.vkEditing, onVkMove, onVkPress)
-            if (ui.vkEditing) {
-                Box(Modifier.align(Alignment.TopCenter).padding(top = 12.dp)) {
-                    QuickTile("完成布局", Modifier.width(112.dp)) { onVkEdit(false) }
-                }
             }
         }
         if (ui.state == SessionState.FAILED || ui.state == SessionState.CLOSED) {
@@ -510,6 +521,8 @@ fun SessionOverlay(
                 keys = ui.vkKeys,
                 onToggle = onVkToggle,
                 onEdit = onVkEdit,
+                gameTag = ui.gameTag,
+                onStyle = onVkStyle,
                 onAdd = onVkAdd,
                 onRemove = onVkRemove,
                 onShare = onVkShare,

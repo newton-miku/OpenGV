@@ -111,7 +111,13 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
     private var captureAttempt = 0L
     private var activationHeld = false
     private val motion = RelativeMotion { dx, dy -> client?.relativeMove(captureEpoch, dx, dy) }
-    private val mouse = PhysicalMouse { button, down -> client?.mouseButton(button, down) }
+    private val buttons = HeldKeys { button, down -> client?.mouseButton(button.toLong(), down) }
+    private val mouse = PhysicalMouse { button, down -> buttonEdge(1, button, down) }
+
+    private fun buttonEdge(owner: Int, button: Long, down: Boolean) {
+        val code = button.toInt()
+        if (down) buttons.press(owner, code, code) else buttons.release(owner, code)
+    }
     /** 拖拽期间按住的是哪个键：右键操作模式开启期间左键全部换成右键。 */
     private var dragButton = 1L
     /** 单指按下但还没进入拖拽；双指落下会整体撤销。 */
@@ -194,7 +200,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                     closeDecoder()
                     presentedGen = -1
                     presentedCount = 0L
-                    ui.value = ui.value.copy(inputOn = false, presented = 0, videoW = 0, videoH = 0, guidePage = -1, panel = PANEL_NONE, overlayOn = true)
+                    ui.value = ui.value.copy(inputOn = false, pointerLocked = false, gameTag = "", gameKeys = null, presented = 0, videoW = 0, videoH = 0, guidePage = -1, panel = PANEL_NONE, overlayOn = true)
                 } else if (s == SessionState.STREAMING) {
                     requestKey()
                     showOverlay()
@@ -221,7 +227,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                     inputRearm = ui.value.inputOn || displayRestoreInput
                     presentedCount = 0L
                     presentedGen = -1
-                    ui.value = ui.value.copy(inputOn = false, presented = 0, videoW = 0, videoH = 0)
+                    ui.value = ui.value.copy(inputOn = false, pointerLocked = false, gameTag = "", gameKeys = null, presented = 0, videoW = 0, videoH = 0)
                 }
                 meter.receive(au.size)
                 val frame = Offered(source, attemptGen, epoch, pts, key, au, receivedAt)
@@ -337,30 +343,11 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                 OgvTheme {
                     SessionOverlay(
                         ui = ui.value,
-                        onToggleInput = {
-                            bumpOverlay()
-                            val link = client
-                            android.util.Log.i("OgvSession", "toggle link=" + (link != null) + " ready=" + inputReady() + " on=" + ui.value.inputOn)
-                            if (link != null && inputReady()) {
-                                val displayedDecoder = decoder
-                                val enable = !ui.value.inputOn
-                                if (!enable) {
-                                    resetInput()
-                                    ui.value = ui.value.copy(inputOn = false)
-                                }
-                                link.setControl(enable) { accepted ->
-                                    runOnUiThread {
-                                        if (client === link && current(link.generation) && decoder === displayedDecoder) {
-                                            android.util.Log.i("OgvSession", "toggle result accepted=" + accepted + " ready=" + inputReady() + " enable=" + enable)
-                                            ui.value = ui.value.copy(inputOn = enable && accepted && inputReady())
-                                        }
-                                    }
-                                }
-                            }
-                        },
+                        onToggleInput = this@SessionActivity::toggleInput,
                         onOpenPanel = { panel ->
                             resetInput()
                             ui.value = ui.value.copy(panel = panel, ccPage = CC_HUB)
+                            refreshGameLayout(force = true)
                             showOverlay()
                         },
                         onShowOverlay = { showOverlay() },
@@ -388,7 +375,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                         onShowPointer = { on -> ui.value = ui.value.copy(showPointerButtons = on) },
                         onPip = { enterPip() },
                         onMouseButton = { button, down ->
-                            if (inputReady() && ui.value.inputOn) client?.mouseButton(button.toLong(), down)
+                            if (inputReady() && ui.value.inputOn) buttonEdge(0, button.toLong(), down)
                         },
                         onWheel = { step ->
                             if (inputReady() && ui.value.inputOn) client?.wheel(step.toLong())
@@ -465,7 +452,17 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                                 panel = if (on && ui.value.vkKeys.isNotEmpty()) PANEL_NONE else ui.value.panel)
                             showOverlay()
                         },
-                        onVkAdd = add@{ label, vk, mods ->
+                        onVkLook = { dx, dy ->
+                            if (pointerReady() && ui.value.vkOn && !ui.value.demo) {
+                                client?.relativeMove(decoderEpoch, dx, dy)
+                            }
+                        },
+                        onVkStyle = { updated ->
+                            val list = ui.value.vkKeys.map { if (it.id == updated.id) updated else it }
+                            ui.value = ui.value.copy(vkKeys = list)
+                            VkStore.save(this@SessionActivity, list)
+                        },
+                        onVkAdd = add@{ label, vk, mods, kind ->
                             val list = ui.value.vkKeys.toMutableList()
                             val id = (list.maxOfOrNull { it.id } ?: 0) + 1
                             val n = list.size
@@ -473,7 +470,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                                 Toast.makeText(this@SessionActivity, "每套方案最多 32 个按键", Toast.LENGTH_SHORT).show()
                                 return@add
                             }
-                            list.add(VkKey(id, label, vk, mods, 0.10f + 0.105f * (n % 8), 0.35f + 0.16f * (n / 8)))
+                            list.add(VkKey(id, label, vk, mods, 0.10f + 0.105f * (n % 8), 0.35f + 0.16f * (n / 8), kind))
                             VkStore.setEnabled(this@SessionActivity, true)
                             ui.value = ui.value.copy(vkKeys = list, vkEditing = true, vkOn = true)
                             VkStore.save(this@SessionActivity, list)
@@ -490,7 +487,14 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                         },
                         onVkPress = { key, down ->
                             if (!down || (pointerReady() && ui.value.vkOn && !ui.value.demo)) {
-                                heldKeys.mapped(key.id, key.vk, Mods.normalize(key.mods), down)
+                                when (key.kind) {
+                                    VkKind.LEFT -> buttonEdge(-key.id, 1L, down)
+                                    VkKind.RIGHT -> buttonEdge(-key.id, 2L, down)
+                                    VkKind.STICK -> if (down) heldKeys.press(-key.id, key.vk, key.vk)
+                                        else heldKeys.release(-key.id, key.vk)
+                                    VkKind.KEY -> heldKeys.mapped(key.id, key.vk, Mods.normalize(key.mods), down)
+                                    VkKind.LOOK -> Unit
+                                }
                             }
                         },
                         onVkShare = { VkStore.exportCode(ui.value.vkKeys) },
@@ -636,7 +640,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         closeDecoder()
         presentedGen = -1
         presentedCount = 0L
-        ui.value = ui.value.copy(inputOn = false, presented = 0, videoW = 0, videoH = 0, guidePage = -1)
+        ui.value = ui.value.copy(inputOn = false, pointerLocked = false, gameTag = "", gameKeys = null, presented = 0, videoW = 0, videoH = 0, guidePage = -1)
         client?.invalidate(reason)
     }
 
@@ -839,6 +843,9 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
             supportsQuality = false,
             presented = 0,
             inputOn = false,
+            pointerLocked = false,
+            gameKeys = null,
+            gameTag = "",
             panel = PANEL_NONE,
             guidePage = -1,
             overlayOn = true,
@@ -950,6 +957,28 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
     }
 
     /** Input needs a presented picture from the generation currently on screen. */
+    internal fun toggleInput() {
+        bumpOverlay()
+        val link = client
+        android.util.Log.i("OgvSession", "toggle link=" + (link != null) + " ready=" + inputReady() + " on=" + ui.value.inputOn)
+        if (link != null && inputReady()) {
+            val displayedDecoder = decoder
+            val enable = !ui.value.inputOn
+            if (!enable) {
+                resetInput()
+                ui.value = ui.value.copy(inputOn = false, pointerLocked = false, gameTag = "", gameKeys = null)
+            }
+            link.setControl(enable) { accepted ->
+                runOnUiThread {
+                    if (client === link && current(link.generation) && decoder === displayedDecoder) {
+                        android.util.Log.i("OgvSession", "toggle result accepted=" + accepted + " ready=" + inputReady() + " enable=" + enable)
+                        ui.value = ui.value.copy(inputOn = enable && accepted && inputReady())
+                    }
+                }
+            }
+        }
+    }
+
     private fun inputReady(): Boolean {
         val s = ui.value
         return s.state == SessionState.STREAMING &&
@@ -1003,6 +1032,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
 
     private fun resetInput() {
         heldKeys.reset()
+        buttons.reset()
         resetPointers()
     }
 
@@ -1013,7 +1043,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         pendingLeft = false
         twoActive = false
         suppressTap = false
-        if (dragging) client?.mouseButton(dragButton, false)
+        if (dragging) buttonEdge(0, dragButton, false)
         dragging = false
         mouse.reset()
     }
@@ -1189,7 +1219,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                 cancelLongPress(v)
                 pendingLeft = false
                 if (dragging) {
-                    client?.mouseButton(dragButton, false)
+                    buttonEdge(0, dragButton, false)
                     dragging = false
                 } else if (suppressTap) {
                     suppressTap = false
@@ -1198,8 +1228,8 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                     (trackpad || rect.contains(event.x, event.y))) {
                     // UU：单指轻点 = 左键单击；右键操作模式开启期间左键全部换成右键，不自动复位。
                     val button = if (ui.value.rightClick) 2L else 1L
-                    client?.mouseButton(button, true)
-                    client?.mouseButton(button, false)
+                    buttonEdge(0, button, true)
+                    buttonEdge(0, button, false)
                 }
             }
         }
@@ -1225,7 +1255,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         pendingLeft = false
         dragButton = if (ui.value.rightClick) 2L else 1L
         dragging = true
-        client?.mouseButton(dragButton, true)
+        buttonEdge(0, dragButton, true)
     }
 
     /**
@@ -1240,7 +1270,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                 suppressTap = true
                 twoMoved = dragging || moved
                 if (dragging) {
-                    client?.mouseButton(dragButton, false)
+                    buttonEdge(0, dragButton, false)
                     dragging = false
                 }
                 twoActive = true
@@ -1331,8 +1361,8 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                 if (!twoMoved && event.eventTime - twoDownAt < 300L &&
                     hypot(event.getRawX(0) - twoStartX, event.getRawY(0) - twoStartY) <= slop &&
                     hypot(event.getRawX(1) - twoStartX2, event.getRawY(1) - twoStartY2) <= slop) {
-                    client?.mouseButton(2L, true)
-                    client?.mouseButton(2L, false)
+                    buttonEdge(0, 2L, true)
+                    buttonEdge(0, 2L, false)
                 }
                 // 剩下那根手指继续时不当成单击，指针也不跳。
                 suppressTap = true
@@ -1390,7 +1420,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         if (s.panel != PANEL_NONE) return false
         if (s.state != SessionState.STREAMING && s.state != SessionState.INVALIDATED) return false
         return when (s.hideMode) {
-            0 -> s.vkOn && s.vkKeys.isNotEmpty()
+            0 -> s.vkOn && (s.gameKeys ?: s.vkKeys).isNotEmpty()
             1 -> true
             else -> false
         }
@@ -1448,11 +1478,22 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         }
     }
 
+    private fun refreshGameLayout(force: Boolean = false) {
+        val s = ui.value
+        val locked = s.inputOn && inputReady() && client?.gameScene(decoderEpoch) == true
+        val tag = if (locked) client?.currentGame(decoderEpoch).orEmpty() else ""
+        if (!force && tag == s.gameTag && locked == s.pointerLocked) return
+        val keys = if (tag.isEmpty()) null else gameBindings().resolve(tag, keyProfiles())
+        if (!s.vkEditing && s.vkOn && (s.gameKeys != null || keys != null)) resetInput()
+        ui.value = ui.value.copy(pointerLocked = locked, gameTag = tag, gameKeys = keys)
+    }
+
     private fun tick() {
         if (!::root.isInitialized) return
         root.removeCallbacks(tickRunnable)
         val s = ui.value
         if (s.state != SessionState.STREAMING) return
+        refreshGameLayout()
         if (captureEpoch > 0 && !gameReady()) releaseGameMouse()
         if (s.audioOn) {
             val note = audioNote(client?.audioStatus() ?: "")
@@ -1491,7 +1532,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         displaySwitchTarget = index
         displaySwitchEpoch = snapshot.epoch
         displayRestoreInput = ui.value.inputOn
-        ui.value = ui.value.copy(inputOn = false, hostRates = null, displaySwitchPending = index, displayError = "")
+        ui.value = ui.value.copy(inputOn = false, pointerLocked = false, gameTag = "", gameKeys = null, hostRates = null, displaySwitchPending = index, displayError = "")
         bumpOverlay()
         link.switchDisplay(index, snapshot.epoch) { accepted ->
             runOnUiThread {

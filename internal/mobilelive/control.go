@@ -237,7 +237,11 @@ func (s *Session) readControl() error {
 		case proto.CtrlPeerInfo:
 			// Optional peer metadata cannot grant access or identify a user; only its
 			// advertised capability and running profile are consumed.
-			s.peerInfo(m.Payload)
+			if s.peerInfo(m.Payload) && s.account {
+				s.wire.Lock()
+				s.requestGameLayoutLocked()
+				s.wire.Unlock()
+			}
 		case proto.CtrlQualityApplied:
 			// A malformed optional receipt must not break media that is already flowing.
 			if st, err := proto.ParseQualitySettings(m.Payload); err == nil {

@@ -11,6 +11,8 @@ import (
 // or pointer positions are sent to the controller. A fullscreen window or a
 // cursor hidden while typing/watching video is not enough to infer a lock.
 type desktopMouseScene struct {
+	tag                            string
+	checked                        bool
 	window                         uintptr
 	candidate, lastLock, awayUntil time.Time
 	relative                       bool
@@ -88,6 +90,13 @@ func (s *session) updateMouseScene(now time.Time) bool {
 	var display uint32
 	if m.relative {
 		display = uint32(s.dispIdx + 1)
+		if !m.checked && s.gameLayout.Load() {
+			m.checked = true
+			m.tag = windowGameTag(m.window)
+		}
+	} else {
+		m.tag = ""
+		m.checked = false
 	}
 	return display != m.reported || display != 0 && now.Sub(m.sent) >= time.Second
 }

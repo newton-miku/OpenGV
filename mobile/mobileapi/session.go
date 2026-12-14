@@ -17,6 +17,7 @@ type liveState struct {
 	epoch                                    int64
 	presented, inputEnabled, switchSupported bool
 	activeDisplay                            int
+	gameTag                                  string
 	relativeMouse                            bool
 	videoRates                               bool
 	captureFPS10, encodeFPS10                uint32
@@ -114,6 +115,7 @@ type snapshot struct {
 	VideoRatesV1    bool         `json:"videoRatesV1,omitempty"`
 	CaptureFPS10    uint32       `json:"captureFPS10,omitempty"`
 	EncodeFPS10     uint32       `json:"encodeFPS10,omitempty"`
+	GameTag         string       `json:"gameTag,omitempty"`
 	RelativeMouse   bool         `json:"relativeMouse,omitempty"`
 	Displays        []screenInfo `json:"displays"`
 	// Quality fields are additive: an older UI ignores them, a newer one can show
@@ -328,6 +330,9 @@ func (c *Client) Status(id int64) string {
 				}
 				s.Epoch, s.Presented, s.InputEnabled, s.SwitchSupported, s.ActiveDisplay = v.epoch, v.presented, v.inputEnabled, v.switchSupported, v.activeDisplay
 				s.RelativeMouse = v.relativeMouse
+				if v.relativeMouse {
+					s.GameTag = v.gameTag
+				}
 				if v.videoRates && v.presented {
 					s.VideoRatesV1, s.CaptureFPS10, s.EncodeFPS10 = true, v.captureFPS10, v.encodeFPS10
 				}

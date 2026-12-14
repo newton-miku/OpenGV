@@ -2,6 +2,7 @@ package mobilelive
 
 import (
 	"context"
+	"time"
 
 	"opengv/internal/proto"
 )
@@ -45,7 +46,22 @@ func (s *Session) SetInput(epoch int64, enabled bool) bool {
 	}
 	s.state.InputEnabled = enabled
 	s.mu.Unlock()
-	return enabled || s.releaseHeld() == nil
+	if enabled {
+		return s.requestGameLayoutLocked()
+	}
+	return s.releaseHeld() == nil
+}
+
+// Public links select a display before capabilities are known. Reply only
+// after both a new host's advertisement and local input consent, in either order.
+func (s *Session) requestGameLayoutLocked() bool {
+	s.mu.Lock()
+	request := s.layoutSupported && s.state.InputEnabled && !s.layoutRequested && s.aliveLocked()
+	if request {
+		s.layoutRequested = true
+	}
+	s.mu.Unlock()
+	return !request || s.write(proto.CtrlClientInfo, proto.Blob([]byte(`{"gameLayoutV1":true}`))) == nil
 }
 
 // Synchronous writes give each input a definite outcome; callers should
@@ -123,5 +139,5 @@ func (s *Session) releaseHeld() error {
 // RelativeMouse is a scene hint, not a grant. A late hint for a different
 // display must not change how coordinates on the current display are read.
 func (st State) RelativeMouse() bool {
-	return st.Presented && st.InputEnabled && st.ActiveDisplay >= 0 && st.ActiveDisplay < len(st.Displays) && st.RelativeDisplay == uint32(st.ActiveDisplay+1)
+	return st.Presented && st.InputEnabled && time.Since(st.sceneAt) < 3*time.Second && st.ActiveDisplay >= 0 && st.ActiveDisplay < len(st.Displays) && st.RelativeDisplay == uint32(st.ActiveDisplay+1)
 }

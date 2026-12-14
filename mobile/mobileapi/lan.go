@@ -49,6 +49,7 @@ type lanPeerInfo struct {
 	DeviceName     string `json:"deviceName"`
 	OS             string `json:"os"`
 	Version        string `json:"version"`
+	GameLayoutV1   bool   `json:"gameLayoutV1,omitempty"`
 	SmartMouseV1   bool   `json:"smartMouseV1,omitempty"`
 	MediaBindingV1 bool   `json:"mediaBindingV1"`
 }
@@ -70,7 +71,7 @@ func lanIdentity(name string, watchOnly bool) []byte {
 	if name == "" {
 		name = "Android 控制端"
 	}
-	b, _ := json.Marshal(lanPeerInfo{DeviceName: name, OS: "Android", Version: "0.1", MediaBindingV1: true, SmartMouseV1: !watchOnly})
+	b, _ := json.Marshal(lanPeerInfo{DeviceName: name, OS: "Android", Version: "0.1", MediaBindingV1: true, SmartMouseV1: !watchOnly, GameLayoutV1: !watchOnly})
 	return b
 }
 

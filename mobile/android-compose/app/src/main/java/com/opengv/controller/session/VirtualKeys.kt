@@ -3,6 +3,11 @@ package com.opengv.controller.session
 import com.opengv.desktop.bridge.Mods
 import android.content.Context
 import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.zIndex
+import androidx.compose.material3.Slider
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -42,6 +47,10 @@ import com.opengv.controller.ui.OverlayDim
 import com.opengv.controller.ui.OverlayInk
 import kotlin.math.roundToInt
 
+enum class VkKind(val diameter: Int) {
+    KEY(48), LEFT(56), RIGHT(56), STICK(136), LOOK(196)
+}
+
 /** 一枚虚拟按键：位置是画面上的相对坐标（0..1）。 */
 data class VkKey(
     val id: Int,
@@ -50,6 +59,9 @@ data class VkKey(
     val mods: Int,
     val x: Float,
     val y: Float,
+    val kind: VkKind = VkKind.KEY,
+    val scale: Int = 100,
+    val opacity: Int = 100,
 )
 
 /** Saved snapshots are independent of the active, auto-saved workspace. */
@@ -70,6 +82,33 @@ internal class VkProfiles(private val prefs: android.content.SharedPreferences) 
     fun remove(name: String) = prefs.edit().remove(name).apply()
 }
 
+/** Bindings never leave this phone and never replace the manual workspace. */
+internal class GameBindings(private val prefs: android.content.SharedPreferences) {
+    private val valid = Regex("[0-9a-f]{32}")
+
+    fun bind(tag: String, title: String) {
+        if (!valid.matches(tag)) return
+        if (title.isEmpty()) prefs.edit().remove(tag).apply()
+        else prefs.edit().putString(tag, title).apply()
+    }
+
+    fun title(tag: String) = if (valid.matches(tag)) prefs.getString(tag, null) else null
+
+    fun forget(title: String) {
+        val editor = prefs.edit()
+        prefs.all.forEach { (key, value) -> if (value == title) editor.remove(key) }
+        editor.apply()
+    }
+
+    fun resolve(tag: String, profiles: VkProfiles): List<VkKey>? {
+        val name = title(tag) ?: return null
+        return profiles.read()[name]?.let(VkStore::parseCode)
+    }
+}
+
+internal fun Context.gameBindings() = GameBindings(getSharedPreferences("ogv_game_layouts", Context.MODE_PRIVATE))
+internal fun Context.keyProfiles() = VkProfiles(getSharedPreferences("ogv_vk_profiles", Context.MODE_PRIVATE))
+
 /** 虚拟按键方案的本地存储。 */
 object VkStore {
     private const val PREFS = "ogv_vk"
@@ -77,6 +116,7 @@ object VkStore {
     fun load(ctx: Context): List<VkKey> {
         val raw = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("keys", "") ?: ""
         if (raw.isEmpty()) return emptyList()
+        if (raw.startsWith("OGVK")) return parseCode(raw).orEmpty()
         return raw.split(';').mapNotNull { row ->
             val p = row.split('|')
             if (p.size < 6) return@mapNotNull null
@@ -92,9 +132,7 @@ object VkStore {
     }
 
     fun save(ctx: Context, keys: List<VkKey>) {
-        val raw = keys.joinToString(";") {
-            listOf(it.id, it.label, it.vk, it.mods, it.x, it.y).joinToString("|")
-        }
+        val raw = if (keys.isEmpty()) "" else exportCode(keys)
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("keys", raw).apply()
     }
 
@@ -109,10 +147,12 @@ object VkStore {
 
     /** 方案分享码：紧凑文本，粘到另一台设备即可还原这套按键。 */
     fun exportCode(keys: List<VkKey>): String {
+        val extended = keys.any { it.kind != VkKind.KEY || it.scale != 100 || it.opacity != 100 }
         val body = keys.joinToString(",") { k ->
-            listOf(k.label, k.vk, k.mods, (k.x * 1000).toInt(), (k.y * 1000).toInt()).joinToString(".")
+            val base = listOf(k.label, k.vk, k.mods, (k.x * 1000).roundToInt(), (k.y * 1000).roundToInt()).joinToString(".")
+            if (extended) "$base.${k.kind.name}.${k.scale}.${k.opacity}" else base
         }
-        return CODE_PREFIX + body
+        return (if (extended) "OGVK2:" else CODE_PREFIX) + body
     }
 
     /**
@@ -138,20 +178,29 @@ object VkStore {
     fun parseCode(raw: String): List<VkKey>? {
         if (raw.length > 8192) return null
         val text = normalizeCode(raw)
-        if (!text.startsWith(CODE_PREFIX, ignoreCase = true)) return null
+        val extended = text.startsWith("OGVK2:", ignoreCase = true)
+        if (!extended && !text.startsWith(CODE_PREFIX, ignoreCase = true)) return null
         val rows = text.substring(CODE_PREFIX.length).split(',')
         if (rows.size !in 1..32) return null
         return rows.mapIndexed { i, row ->
             val p = row.split('.')
-            if (p.size != 5 || p[0].length !in 1..16 || p[0].any { it == '|' || it == ';' || it.isISOControl() }) return null
-            val vk = p[1].toIntOrNull()?.takeIf { it in 1..255 } ?: return null
+            if (p.size != (if (extended) 8 else 5) || p[0].length !in 1..16 || p[0].any { it == '|' || it == ';' || it.isISOControl() }) return null
+            val kind = if (extended) VkKind.entries.find { it.name == p[5] } ?: return null else VkKind.KEY
+            val scale = if (extended) p[6].toIntOrNull()?.takeIf { it in 75..175 } ?: return null else 100
+            val opacity = if (extended) p[7].toIntOrNull()?.takeIf { it in 10..100 } ?: return null else 100
+            val vk = p[1].toIntOrNull() ?: return null
             val mods = p[2].toIntOrNull()?.takeIf { it in 0..19 || it == 91 || it == 92 } ?: return null
+            if (if (kind == VkKind.KEY) vk !in 1..255 else vk != 0 || mods != 0) return null
             val x = p[3].toIntOrNull()?.takeIf { it in 0..1000 } ?: return null
             val y = p[4].toIntOrNull()?.takeIf { it in 0..1000 } ?: return null
-            VkKey(i + 1, p[0], vk, mods, (x / 1000f).coerceIn(.02f, .98f), (y / 1000f).coerceIn(.04f, .96f))
+            VkKey(i + 1, p[0], vk, mods, (x / 1000f).coerceIn(.02f, .98f), (y / 1000f).coerceIn(.04f, .96f), kind, scale, opacity)
         }
     }
 }
+
+internal const val TOUCH_LAYOUT = "OGVK2:摇杆.0.0.175.660.STICK.100.85,视角.0.0.665.465.LOOK.110.25," +
+    "左键.0.0.885.640.LEFT.125.90,右键.0.0.875.350.RIGHT.100.90,跳跃.32.0.750.825.KEY.120.90," +
+    "Shift.16.0.330.815.KEY.100.85,R.82.0.530.825.KEY.100.85,Esc.27.0.100.155.KEY.100.80"
 
 internal const val GAME_LAYOUT = "OGVK1:W.87.0.190.480,A.65.0.105.660,S.83.0.190.660,D.68.0.275.660,Shift.16.0.105.840,Ctrl.17.0.275.840,Space.32.0.810.800,E.69.0.730.600,R.82.0.830.430,Esc.27.0.110.160"
 internal const val OFFICE_LAYOUT = "OGVK1:复制.67.1.120.800,粘贴.86.1.240.800,撤销.90.1.360.800,保存.83.1.480.800,切换.9.2.650.800,回车.13.0.800.800"
@@ -195,25 +244,36 @@ fun VkLayer(
     keys: List<VkKey>,
     editing: Boolean,
     onMove: (Int, Float, Float) -> Unit,
+    onLook: (Long, Long) -> Unit = { _, _ -> },
     onPress: (VkKey, Boolean) -> Unit,
 ) {
     if (keys.isEmpty()) return
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val w = constraints.maxWidth.toFloat()
         val h = constraints.maxHeight.toFloat()
-        val ball = if (editing) 56.dp else 48.dp
-        val ballPx = with(LocalDensity.current) { ball.toPx() }
         keys.forEach { key ->
+            val look = key.kind == VkKind.LOOK
+            val stick = key.kind == VkKind.STICK
+            val ball = (key.kind.diameter * key.scale / 100f).dp.coerceAtMost(minOf(maxWidth, maxHeight))
+            val ballPx = with(LocalDensity.current) { ball.toPx() }
+            var thumb by remember(key) { mutableStateOf(Offset.Zero) }
             var held by remember(key) { mutableStateOf(false) }
             var dx by remember(key.id) { mutableStateOf(0f) }
             var dy by remember(key.id) { mutableStateOf(0f) }
-            val ox = (key.x * w + dx - ballPx / 2f).coerceIn(0f, (w - ballPx).coerceAtLeast(0f))
-            val oy = (key.y * h + dy - ballPx / 2f).coerceIn(0f, (h - ballPx).coerceAtLeast(0f))
+            val maxX = (w - ballPx).coerceAtLeast(0f)
+            val maxY = (h - ballPx).coerceAtLeast(0f)
+            val baseX = (key.x * w - ballPx / 2f).coerceIn(0f, maxX)
+            val baseY = (key.y * h - ballPx / 2f).coerceIn(0f, maxY)
+            val ox = (baseX + dx).coerceIn(0f, maxX)
+            val oy = (baseY + dy).coerceIn(0f, maxY)
             Box(
                 modifier = Modifier
                     .offset { IntOffset(ox.roundToInt(), oy.roundToInt()) }
                     .size(ball)
-                    .background(if (editing) VkEditFill else if (held) Color(0xCC157AEF) else VkFill, CircleShape)
+                    .zIndex(if (look) -1f else 0f)
+                    .alpha(if (editing) 1f else key.opacity / 100f)
+                    .background(if (editing) VkEditFill else if (held) Color(0x99157AEF) else VkFill,
+                        if (look) RoundedCornerShape(16.dp) else CircleShape)
                     .pointerInput(key, editing, w, h) {
                         if (!editing) return@pointerInput
                         detectDragGestures(
@@ -224,8 +284,8 @@ fun VkLayer(
                             },
                             onDragEnd = {
                                 if (editing && (dx != 0f || dy != 0f)) {
-                                    val nx = ((key.x * w + dx) / w).coerceIn(0.04f, 0.96f)
-                                    val ny = ((key.y * h + dy) / h).coerceIn(0.06f, 0.94f)
+                                    val nx = ((baseX + dx).coerceIn(0f, maxX) + ballPx / 2f) / w
+                                    val ny = ((baseY + dy).coerceIn(0f, maxY) + ballPx / 2f) / h
                                     onMove(key.id, nx, ny)
                                 }
                                 dx = 0f
@@ -237,29 +297,52 @@ fun VkLayer(
                             },
                         )
                     }
-                    .pointerInput(key, editing) {
+                    .pointerInput(key, editing, w, h) {
                         if (editing) return@pointerInput
                         awaitEachGesture {
                             val first = awaitFirstDown()
                             first.consume()
                             held = true
+                            val motion = RelativeMotion(onLook)
+                            val directions = StickDirections { vk, down -> onPress(key.copy(vk = vk), down) }
+                            fun moveStick(position: Offset) {
+                                val delta = position - Offset(ballPx / 2f, ballPx / 2f)
+                                val range = ballPx * .33f
+                                thumb = delta * (range / delta.getDistance().coerceAtLeast(range))
+                                directions.update(delta.x / range, delta.y / range)
+                            }
                             try {
-                                onPress(key, true)
+                                if (stick) moveStick(first.position)
+                                else if (!look) onPress(key, true)
                                 while (true) {
                                     val change = awaitPointerEvent().changes.firstOrNull { it.id == first.id } ?: break
                                     if (change.isConsumed) break
                                     change.consume()
                                     if (!change.pressed) break
+                                    if (stick) moveStick(change.position)
+                                    if (look) {
+                                        val delta = change.position - change.previousPosition
+                                        motion.add(delta.x, delta.y)
+                                    }
                                 }
                             } finally {
                                 held = false
-                                onPress(key, false)
+                                thumb = Offset.Zero
+                                if (stick) directions.update(0f, 0f)
+                                else if (!look) onPress(key, false)
                             }
                         }
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                Text(key.label, color = OverlayInk, fontSize = 12.sp)
+                if (stick) {
+                    Text("W", Modifier.align(Alignment.TopCenter).padding(6.dp), color = OverlayInk)
+                    Text("A", Modifier.align(Alignment.CenterStart).padding(6.dp), color = OverlayInk)
+                    Text("S", Modifier.align(Alignment.BottomCenter).padding(6.dp), color = OverlayInk)
+                    Text("D", Modifier.align(Alignment.CenterEnd).padding(6.dp), color = OverlayInk)
+                    Box(Modifier.offset { IntOffset(thumb.x.roundToInt(), thumb.y.roundToInt()) }
+                        .size(ball * .34f).background(Color(0x99FFFFFF), CircleShape))
+                } else Text(key.label, color = OverlayInk, fontSize = 12.sp)
             }
         }
     }
@@ -273,7 +356,9 @@ fun VkPanel(
     keys: List<VkKey>,
     onToggle: (Boolean) -> Unit,
     onEdit: (Boolean) -> Unit,
-    onAdd: (String, Int, Int) -> Unit,
+    gameTag: String,
+    onStyle: (VkKey) -> Unit,
+    onAdd: (String, Int, Int, VkKind) -> Unit,
     onRemove: (Int) -> Unit,
     onShare: () -> String,
     onImport: (String) -> Boolean,
@@ -285,7 +370,10 @@ fun VkPanel(
     var importCode by remember { mutableStateOf("") }
     var importNote by remember { mutableStateOf("") }
     val context = LocalContext.current
-    val profiles = remember(context) { VkProfiles(context.getSharedPreferences("ogv_vk_profiles", Context.MODE_PRIVATE)) }
+    val profiles = remember(context) { context.keyProfiles() }
+    val bindings = remember(context) { context.gameBindings() }
+    var bound by remember(gameTag) { mutableStateOf(bindings.title(gameTag)) }
+    var styling by remember { mutableStateOf<Int?>(null) }
     var saved by remember(profiles) { mutableStateOf(profiles.read()) }
     var name by remember { mutableStateOf("") }
     var profileNote by remember { mutableStateOf("") }
@@ -310,6 +398,21 @@ fun VkPanel(
             } else confirm = "office"
         }
     }
+    QuickTile(if (confirm == "touch") "确认替换" else "触屏游戏 · 摇杆 + 视角 + 左右键", Modifier.fillMaxWidth()) {
+        if (keys.isEmpty() || confirm == "touch") {
+            onImport(TOUCH_LAYOUT)
+            confirm = ""
+        } else confirm = "touch"
+    }
+    listOf("摇杆" to VkKind.STICK, "视角" to VkKind.LOOK, "左键" to VkKind.LEFT, "右键" to VkKind.RIGHT)
+        .chunked(2).forEach { pair ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                pair.forEach { (label, kind) ->
+                    QuickTile("添加$label", Modifier.weight(1f)) { onAdd(label, 0, 0, kind) }
+                }
+            }
+        }
+    NoteLine("摇杆控制 WASD，视角区仅在主机检测到鼠标锁定时显示并发送相对位移。下方可逐键调整大小和透明度。")
     SheetLabel("我的方案 · ${saved.size}/12")
     CodeField(name, "方案名称，例如：游戏横屏") { name = it.take(16); confirm = ""; profileNote = "" }
     val title = name.trim()
@@ -328,6 +431,8 @@ fun VkPanel(
         }
     }
     if (profileNote.isNotEmpty()) NoteLine(profileNote)
+    if (gameTag.isEmpty()) NoteLine("自动切换：在支持的主机进入锁定鼠标的游戏，开启远程操作后回来绑定。")
+    else NoteLine(if (bound == null) "已识别游戏，选择方案绑定到本机。" else "自动使用「$bound」。下方编辑的是手动布局，退出游戏后恢复。")
     saved.forEach { (label, code) ->
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             QuickTile(if (confirm == "use:$label") "确认使用「$label」" else label, Modifier.weight(2f)) {
@@ -336,8 +441,18 @@ fun VkPanel(
                     confirm = ""
                 } else confirm = "use:$label"
             }
+            if (gameTag.isNotEmpty()) {
+                QuickTile(if (bound == label) "解绑" else "绑定", Modifier.weight(1f)) {
+                    val target = if (bound == label) "" else label
+                    bindings.bind(gameTag, target)
+                    bound = bindings.title(gameTag)
+                    confirm = ""
+                }
+            }
             QuickTile(if (confirm == "remove:$label") "确认删除" else "删除", Modifier.weight(1f)) {
                 if (confirm == "remove:$label") {
+                    bindings.forget(label)
+                    bound = bindings.title(gameTag)
                     profiles.remove(label)
                     saved = profiles.read()
                     profileNote = "已删除「$label」，当前布局未变"
@@ -386,14 +501,14 @@ fun VkPanel(
             Text(shareCode, color = OverlayInk, fontSize = 10.sp)
         }
     }
-    CodeField(importCode, "分享码：在此粘贴 OGVK1: 开头的文本") { importCode = it.take(8192) }
+    CodeField(importCode, "分享码：在此粘贴 OGVK1: 或 OGVK2: 开头的文本") { importCode = it.take(8192) }
     if (importNote.isNotEmpty()) NoteLine(importNote)
     NoteLine("添加后关闭面板即可拖动；点画面上方「完成布局」后开始使用。")
     SheetLabel("添加按键")
     VK_PRESETS.chunked(3).forEach { row ->
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             row.forEach { p ->
-                QuickTile(p.first, Modifier.weight(1f)) { onAdd(p.first, p.second, p.third) }
+                QuickTile(p.first, Modifier.weight(1f)) { onAdd(p.first, p.second, p.third, VkKind.KEY) }
             }
             repeat(3 - row.size) { Box(Modifier.weight(1f)) }
         }
@@ -411,7 +526,7 @@ fun VkPanel(
         more.chunked(4).forEach { row ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 row.forEach { (label, code) ->
-                    QuickTile(label, Modifier.weight(1f)) { onAdd(label, code, 0) }
+                    QuickTile(label, Modifier.weight(1f)) { onAdd(label, code, 0, VkKind.KEY) }
                 }
                 repeat(4 - row.size) { Box(Modifier.weight(1f)) }
             }
@@ -427,8 +542,10 @@ fun VkPanel(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(key.label, color = OverlayInk, fontSize = 12.sp)
-            Text("  VK 0x" + Integer.toHexString(key.vk), color = OverlayDim, fontSize = 10.sp)
+            if (key.kind == VkKind.KEY) Text("  VK 0x" + Integer.toHexString(key.vk), color = OverlayDim, fontSize = 10.sp)
             Box(Modifier.weight(1f))
+            Text("大小 ${key.scale}% · 不透明度 ${key.opacity}%", color = OverlayInk, fontSize = 12.sp,
+                modifier = Modifier.clickable { styling = if (styling == key.id) null else key.id }.padding(10.dp))
             Box(
                 modifier = Modifier
                     .background(TileBg, CircleShape)
@@ -438,6 +555,12 @@ fun VkPanel(
                     ) { onRemove(key.id) }
                     .padding(horizontal = 10.dp, vertical = 4.dp),
             ) { Text("删除", color = OverlayDim, fontSize = 11.sp) }
+        }
+        if (styling == key.id) {
+            NoteLine("大小 · ${key.scale}%")
+            Slider(key.scale.toFloat(), { onStyle(key.copy(scale = it.roundToInt())) }, valueRange = 75f..175f, steps = 19)
+            NoteLine("不透明度 · ${key.opacity}%")
+            Slider(key.opacity.toFloat(), { onStyle(key.copy(opacity = it.roundToInt())) }, valueRange = 10f..100f, steps = 17)
         }
     }
 }

@@ -20,6 +20,8 @@ internal class LoopbackStream : Closeable {
     private val stop = CountDownLatch(1)
     val address = "127.0.0.1:${listener.localPort}"
     val code = (100000 + SecureRandom().nextInt(900000)).toString()
+    @Volatile var game = ""
+    val events = java.util.concurrent.CopyOnWriteArrayList<List<Int>>()
     @Volatile var reportRates = true
     @Volatile var skipNext = false
     @Volatile var error: Throwable? = null
@@ -52,7 +54,7 @@ internal class LoopbackStream : Closeable {
                 send(20, 0)
                 check(read() == 31)
                 val identity = org.json.JSONObject(blob().decodeToString())
-                check(identity.getBoolean("mediaBindingV1") && identity.getBoolean("smartMouseV1"))
+                check(identity.getBoolean("mediaBindingV1") && identity.getBoolean("smartMouseV1") && identity.getBoolean("gameLayoutV1"))
                 text(30, "Loopback")
                 send(8, 1, 0, 0, 0, 1280, 720, 0, 1)
                 output.write(ByteArray(32))
@@ -91,7 +93,19 @@ internal class LoopbackStream : Closeable {
                         try {
                             source.start()
                             while (stop.count > 0) {
-                                if (reportRates) text(32, """{"videoRatesV1":true,"captureFPS10":299,"encodeFPS10":287}""")
+                                if (reportRates) {
+                                    val tag = game
+                                    val slot = if (tag.isEmpty()) 0 else 1
+                                    text(32, """{"videoRatesV1":true,"captureFPS10":299,"encodeFPS10":287,"smartMouseV1":true,"relativeDisplay":$slot,"gameTag":"$tag"}""")
+                                }
+                                while (input.available() >= 4) {
+                                    when (val kind = read()) {
+                                        4 -> events += List(5) { read() }
+                                        5 -> send(6)
+                                        28 -> Unit
+                                        else -> error("Unexpected control $kind")
+                                    }
+                                }
                                 stop.await(500, java.util.concurrent.TimeUnit.MILLISECONDS)
                             }
                         } finally {

@@ -281,7 +281,7 @@ fun GestureGuide(page: Int, mouseMode: Int, onNext: () -> Unit, onDismiss: () ->
                     GuideItem(
                         OgvIcons.icToolbarVkMode24,
                         "控制中心中开启按键映射",
-                        "300+ 专为游戏/软件定制的操作方案，实现手游操作体验",
+                        "选择触屏游戏预设，使用摇杆、滑动视角和鼠标左右键",
                         false,
                     )
                 }

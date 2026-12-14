@@ -57,8 +57,9 @@ func TestLANIdentityIsBoundedAndPrintable(t *testing.T) {
 	var peer struct {
 		Binding bool `json:"mediaBindingV1"`
 		Smart   bool `json:"smartMouseV1"`
+		Layout  bool `json:"gameLayoutV1"`
 	}
-	if err := json.Unmarshal(b, &peer); err != nil || !peer.Binding || !peer.Smart || strings.Contains(string(lanIdentity("viewer", true)), "smartMouseV1") {
+	if err := json.Unmarshal(b, &peer); err != nil || !peer.Binding || !peer.Smart || !peer.Layout || strings.Contains(string(lanIdentity("viewer", true)), "gameLayoutV1") || strings.Contains(string(lanIdentity("viewer", true)), "smartMouseV1") {
 		t.Fatal("LAN controller must advertise media binding to the desktop host")
 	}
 	text := string(b)

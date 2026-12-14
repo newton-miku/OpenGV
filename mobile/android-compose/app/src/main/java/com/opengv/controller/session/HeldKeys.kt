@@ -40,3 +40,24 @@ internal class HeldKeys(private val send: (Int, Boolean) -> Unit) {
         }
     }
 }
+
+/** Eight-way WASD. Break old directions before making new ones. */
+internal class StickDirections(private val emit: (Int, Boolean) -> Unit) {
+    private val codes = intArrayOf(87, 65, 83, 68)
+    private var mask = 0
+
+    fun update(x: Float, y: Float) {
+        var next = 0
+        if (x * x + y * y >= .09f) {
+            val ax = kotlin.math.abs(x)
+            val ay = kotlin.math.abs(y)
+            if (ay > ax * .4142f) next = if (y < 0) 1 else 4
+            if (ax > ay * .4142f) next = next or (if (x < 0) 2 else 8)
+        }
+        if (next == mask) return
+        val old = mask
+        mask = next
+        for (i in codes.indices) if ((old and next.inv()) and (1 shl i) != 0) emit(codes[i], false)
+        for (i in codes.indices) if ((next and old.inv()) and (1 shl i) != 0) emit(codes[i], true)
+    }
+}

@@ -477,10 +477,14 @@ private fun CcHub(
         CcRow(
             OgvIcons.icToolbarSwitchChannel24,
             "按键映射方案",
-            if (ui.vkKeys.isEmpty()) "默认方案" else "当前方案 · " + ui.vkKeys.size + " 枚",
+            when {
+                ui.gameKeys != null && ui.vkOn -> "游戏自动匹配 · ${ui.gameKeys.size} 个控件"
+                ui.vkKeys.isEmpty() -> "选择预设或自定义"
+                else -> "手动布局 · ${ui.vkKeys.size} 个控件"
+            },
         ) { onOpenPanel(PANEL_VK) }
         CcDivider()
-        CcRow(OgvIcons.icKeyboardEdit20, "编辑当前方案") {
+        CcRow(OgvIcons.icKeyboardEdit20, "编辑手动布局") {
             if (ui.vkKeys.isEmpty()) onOpenPanel(PANEL_VK) else onVkEdit(true)
         }
         CcDivider()

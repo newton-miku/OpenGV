@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -177,6 +178,11 @@ func (s *session) desktopControlLoop(ctx context.Context) error {
 		case proto.CtrlPing:
 			if err := s.send(proto.CtrlPong, nil); err != nil {
 				return err
+			}
+		case proto.CtrlClientInfo:
+			// Optional reply to GameLayoutV1 after setup. Never renegotiate identity or access.
+			if !s.watchOnly && bytes.Equal(m.Payload, proto.Blob([]byte(`{"gameLayoutV1":true}`))) {
+				s.gameLayout.Store(true)
 			}
 		case proto.CtrlKeyframe:
 			s.requestIDR.Store(true)

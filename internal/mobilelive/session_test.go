@@ -222,7 +222,7 @@ func TestSmartMouseRequiresCurrentSceneAndGrant(t *testing.T) {
 			t.Fatal(raw)
 		}
 	}
-	const game = `{"smartMouseV1":true,"relativeDisplay":2}`
+	const game = `{"gameLayoutV1":true,"smartMouseV1":true,"relativeDisplay":2,"gameTag":"0123456789abcdef0123456789abcdef"}`
 	scene(game)
 	feed(t, s, 1, join(sps, pps, idr))
 	frame := issued(t, s)
@@ -231,16 +231,29 @@ func TestSmartMouseRequiresCurrentSceneAndGrant(t *testing.T) {
 	if s.Input(e, "relative", 1, -1) || !s.SetInput(e, true) {
 		t.Fatal("grant")
 	}
-	if !s.State().RelativeMouse() || !s.Input(e, "relative", -32767, 32767) {
+	if !bytes.Equal(l.expect(t, proto.CtrlClientInfo), proto.Blob([]byte(`{"gameLayoutV1":true}`))) {
+		t.Fatal("layout negotiation")
+	}
+	if s.State().GameTag != "0123456789abcdef0123456789abcdef" || !s.State().RelativeMouse() || !s.Input(e, "relative", -32767, 32767) {
 		t.Fatal("no relative input")
 	}
 	l.event(t, proto.InputEvent{Type: proto.InMouseRel, P1: -32767, P2: 32767})
 	if s.Input(e, "relative", 0, 0) || s.Input(e, "relative", -32768, 1) || s.Input(e, "relative", 1, 32768) || s.Input(e+1, "relative", 1, 1) {
 		t.Fatal("invalid motion")
 	}
+	s.mu.Lock()
+	s.state.sceneAt = time.Now().Add(-4 * time.Second)
+	s.mu.Unlock()
+	if s.State().GameTag != "" || s.Input(e, "relative", 1, 1) {
+		t.Fatal("stale scene")
+	}
+	scene(`{"smartMouseV1":true,"relativeDisplay":2,"gameTag":"bad"}`)
+	if s.State().GameTag != "" || !s.State().RelativeMouse() {
+		t.Fatal("malformed optional tag")
+	}
 	for _, raw := range []string{`{"smartMouseV1":true,"relativeDisplay":1}`, `{"relativeDisplay":2}`, `{"smartMouseV1":true}`, `{}`} {
 		scene(raw)
-		if s.State().RelativeMouse() || s.Input(e, "relative", 1, 2) {
+		if s.State().GameTag != "" || s.State().RelativeMouse() || s.Input(e, "relative", 1, 2) {
 			t.Fatal(raw)
 		}
 	}
@@ -248,4 +261,29 @@ func TestSmartMouseRequiresCurrentSceneAndGrant(t *testing.T) {
 		t.Fatal("legacy absolute")
 	}
 	l.event(t, proto.InputEvent{Type: proto.InMouseAbs, P1: 1, P2: 2})
+}
+
+func TestGameLayoutLateAdvertisement(t *testing.T) {
+	s, l := openScript(t, nil)
+	defer s.Close()
+	feed(t, s, 1, join(sps, pps, idr))
+	frame := issued(t, s)
+	confirm(t, s, frame)
+	if !s.SetInput(frame.Epoch, true) {
+		t.Fatal("input")
+	}
+	done := startReader(t, s)
+	defer joinReader(t, s, done)
+	report := proto.Blob([]byte(`{"gameLayoutV1":true,"smartMouseV1":true}`))
+	l.host(proto.CtrlPeerInfo, report)
+	if !bytes.Equal(l.expect(t, proto.CtrlClientInfo), proto.Blob([]byte(`{"gameLayoutV1":true}`))) {
+		t.Fatal("capability reply")
+	}
+	l.host(proto.CtrlPeerInfo, report)
+	l.host(proto.CtrlPeerInfo, proto.Blob([]byte(`{"smartMouseV1":true,"relativeDisplay":2}`)))
+	waitFor(t, func() bool { return s.State().RelativeMouse() })
+	if !s.Input(frame.Epoch, "relative", 3, 4) {
+		t.Fatal("missing lock")
+	}
+	l.event(t, proto.InputEvent{Type: proto.InMouseRel, P1: 3, P2: 4})
 }

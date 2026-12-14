@@ -41,7 +41,9 @@ type PeerInfo struct {
 	EncodeFPS10      uint32 `json:"encodeFPS10,omitempty"`
 	VideoRatesV1     bool   `json:"videoRatesV1,omitempty"`
 	DesktopCodecsV1  uint8  `json:"desktopCodecsV1,omitempty"`
+	GameLayoutV1     bool   `json:"gameLayoutV1,omitempty"`
 	SmartMouseV1     bool   `json:"smartMouseV1,omitempty"`
+	GameTag          string `json:"gameTag,omitempty"`
 	RelativeDisplay  uint32 `json:"relativeDisplay,omitempty"`
 	AppWindowsV1     bool   `json:"appWindowsV1,omitempty"`
 	LimitedAssist    bool   `json:"limitedAssist,omitempty"` // LAN receiver: no desktop tools or clipboard

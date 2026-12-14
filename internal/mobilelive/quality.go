@@ -2,6 +2,7 @@ package mobilelive
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"time"
 
@@ -37,6 +38,8 @@ type peerQuality struct {
 	CaptureFPS10     uint32 `json:"captureFPS10"`
 	EncodeFPS10      uint32 `json:"encodeFPS10"`
 	SmartMouse       bool   `json:"smartMouseV1"`
+	GameLayoutV1     bool   `json:"gameLayoutV1"`
+	GameTag          string `json:"gameTag,omitempty"`
 	RelativeDisplay  uint32 `json:"relativeDisplay"`
 	Switch           bool   `json:"displaySwitchV1"`
 	Settings         bool   `json:"qualitySettingsV1"`
@@ -66,9 +69,19 @@ func (s *Session) peerInfo(payload []byte) bool {
 		s.state.VideoRatesV1 = true
 		s.state.CaptureFPS10, s.state.EncodeFPS10 = peer.CaptureFPS10, peer.EncodeFPS10
 	}
+	s.layoutSupported = s.account && peer.GameLayoutV1 && peer.SmartMouse
+	s.state.GameTag = ""
 	s.state.RelativeDisplay = 0
 	if peer.SmartMouse && peer.RelativeDisplay <= uint32(len(s.state.Displays)) {
 		s.state.RelativeDisplay = peer.RelativeDisplay
+		if peer.RelativeDisplay != 0 {
+			s.state.sceneAt = time.Now()
+			if len(peer.GameTag) == 32 {
+				if _, err := hex.DecodeString(peer.GameTag); err == nil {
+					s.state.GameTag = peer.GameTag
+				}
+			}
+		}
 	}
 	if peer.Switch {
 		s.state.SwitchSupported = len(s.state.Displays) > 1
