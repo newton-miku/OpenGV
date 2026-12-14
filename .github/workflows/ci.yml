@@ -8,6 +8,24 @@ on:
     branches: ["master", "main"]
 
 jobs:
+  viewer-portability:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: python3 mobile/native/check.py
+      - run: go test ./internal/desktopcore ./mobile/mobileapi
+      - run: python3 tools/test_hosted_viewer_assets.py
+      - run: node tools/hosted-invite-qa/viewport-check.mjs
+      - run: node --test tools/hosted-invite-ui/*.test.mjs
+        env:
+          OGV_TEST_INVITE_RTC: "1"
+
   test-windows:
     name: Test (Windows)
     runs-on: windows-latest

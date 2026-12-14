@@ -1,7 +1,7 @@
 <div align="center">
   <img src="cmd/opengv/opengv-preview.png" width="96" height="96" alt="OpenGV 标志" />
   <h1>OpenGV</h1>
-  <p>一款面向 Windows 桌面的远程协助工具，协助者只需浏览器——无需安装任何客户端。</p>
+  <p>从 Windows、Android 或浏览器连接 Windows 桌面。支持局域网直连和自建服务。</p>
   <p>
     <a href="docs/hosted-web-quickstart.md">自建部署指南</a> ·
     <a href="docs/desktop-oneclick-share.md">分享与连接</a> ·
@@ -13,9 +13,9 @@
 <div align="center">
 
 [![Platform](https://img.shields.io/badge/被控端-Windows%2010%2F11%20x64-blue?style=flat)](#下载)
-[![Viewer](https://img.shields.io/badge/协助端-任意现代浏览器-2ea44f?style=flat)](#下载)
+[![Viewer](https://img.shields.io/badge/协助端-WebRTC%20%2B%20Android-2ea44f?style=flat)](#下载)
 [![Language](https://img.shields.io/badge/语言-Go-00ADD8?style=flat)](go.mod)
-[![License](https://img.shields.io/badge/许可证-MIT-blue?style=flat)](LICENSE)
+[![License](https://img.shields.io/badge/许可证-MIT-blue?style=flat)](#许可证)
 
 </div>
 
@@ -25,10 +25,21 @@
 
 OpenGV 通过一次性邀请链接或九位设备 ID，将 Windows 桌面与浏览器协助端连接起来。
 被控端使用 Win32、DXGI、Media Foundation 和 WASAPI 进行画面采集、编码和音频处理。
-协助端运行在任意现代浏览器中，无需安装。
+浏览器端无需安装。手机长期使用可选择 [Android 主控预览版](mobile/android-compose/README.md)。
 可选账户服务器负责设备 ID、身份认证和密码找回，全部组件均可自行部署。
 
 ---
+
+## 选择连接方式
+
+| 需求 | 入口 | 操作说明 |
+|---|---|---|
+| 临时协助 | [浏览器](docs/hosted-web-quickstart.md) | 打开邀请链接，确认画面后再开启操作。点侧边「释放键鼠」可交还控制。 |
+| 远程办公 | [Windows 桌面](docs/independent-window-remote.md) | 局域网独立窗口需额外授权；完整桌面默认使用远端输入法。 |
+| 手机控制电脑 | [Android 10+ ARM64](mobile/android-compose/README.md) | 支持同账号与局域网、手势、实体键鼠和按游戏切换触屏布局。 |
+| Mac、iPhone、iPad、鸿蒙 | [原生移植进度](mobile/native/README.md) | 当前可先尝试兼容 WebRTC 的浏览器。原生应用尚未发布，不能作为被控端。 |
+
+浏览器不支持全屏或拒绝全屏时，可在会话工具里选择「铺满窗口」。这不会隐藏浏览器自身的地址栏。画质取决于双方编解码能力和网络；网页端检测 1080p60 能力不代表会话达到该帧率。
 
 ## 功能
 
@@ -60,7 +71,8 @@ OpenGV 通过一次性邀请链接或九位设备 ID，将 Windows 桌面与浏�
 | 组件 | 平台 | 说明 |
 |------|------|------|
 | `OpenGV.exe` | Windows 10/11 x64 | 桌面被控端 + 控制端 |
-| 浏览器协助端 | 任意现代浏览器 | 无需安装，打开邀请链接即可 |
+| Android 主控 | Android 10+ ARM64 | 预览版，见 [构建说明](mobile/android-compose/README.md)，不是手机被控端 |
+| 浏览器协助端 | 支持 WebRTC 和 H.264 的浏览器 | 无需安装，打开邀请链接即可 |
 | `opengv-server` | Linux (amd64 / arm64) | 统一服务端（推荐） |
 | `ogv-accountd` | Linux (amd64) | 账号、设备 ID、密码找回 |
 | `ogv-invitesignal` | Linux (amd64) | WebSocket 信令服务器 |
@@ -81,11 +93,14 @@ go build -o bin/OpenGV.exe        ./cmd/opengv
 go build -o bin/ogv-host.exe      ./cmd/ogv-host
 go build -o bin/ogv-accountd.exe  ./cmd/ogv-accountd
 
-# 浏览器协助端打包
-python tools/build-web-zip.py
+# 通用静态网页包（未配置部署地址）
+python tools/build-hosted-invite.py --viewer-out dist/viewer
 
-# 信令服务器 + 账户服务器打包
-python tools/build-hosted-invite.py
+# 可选：EdgeOne 包。以下仅为示例，实际值从环境或 CI 注入
+OGV_ACCOUNT_URL=https://account.example.org OGV_WEB_SIGNAL_HOST=signal.example.org python tools/build-web-zip.py
+
+# 单独构建 Linux 信令服务
+python tools/build-hosted-invite.py --signal linux-amd64
 ```
 
 运行完整测试：

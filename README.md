@@ -1,7 +1,7 @@
 <div align="center">
   <img src="cmd/opengv/opengv-preview.png" width="96" height="96" alt="OpenGV logo" />
   <h1>OpenGV</h1>
-  <p>A remote assistance tool for Windows desktops with a browser viewer — no install required on the viewer side.</p>
+  <p>Connect to Windows desktops from Windows, Android or a browser. Use a LAN or self-host the services.</p>
   <p>
     <a href="docs/hosted-web-quickstart.md">Self-host guide</a> ·
     <a href="docs/desktop-oneclick-share.md">Share & connect</a> ·
@@ -13,9 +13,9 @@
 <div align="center">
 
 [![Platform](https://img.shields.io/badge/host-Windows%2010%2F11%20x64-blue?style=flat)](#download)
-[![Viewer](https://img.shields.io/badge/viewer-Any%20modern%20browser-2ea44f?style=flat)](#download)
+[![Viewer](https://img.shields.io/badge/viewer-WebRTC%20%2B%20Android-2ea44f?style=flat)](#download)
 [![Language](https://img.shields.io/badge/language-Go-00ADD8?style=flat)](go.mod)
-[![License](https://img.shields.io/badge/license-MIT-blue?style=flat)](LICENSE)
+[![License](https://img.shields.io/badge/license-MIT-blue?style=flat)](#license)
 
 </div>
 
@@ -25,13 +25,24 @@
 
 OpenGV connects a Windows desktop to a browser viewer over a one-time invite link or a 9-digit device ID.
 The host side uses Win32, DXGI, Media Foundation, and WASAPI for capture, codec, and audio.
-The viewer runs in any modern browser with no install.
+The browser viewer requires no installation. A [native Android controller](mobile/android-compose/README.md) is available in preview.
 An optional account server handles device IDs, identity, and password recovery.
 Everything can be self-hosted.
 
 [Features](#features) · [Download](#download) · [Build](#build) · [Quick start](#quick-start) · [Self-hosting](#self-hosting) · [Documentation](#documentation) · [License](#license)
 
 ---
+
+## Choose a client
+
+| Use case | Client | What to expect |
+|---|---|---|
+| One-time help | [Browser](docs/hosted-web-quickstart.md) | Open an invitation and enable input only after seeing the desktop. Use the side tab to release control. |
+| Desktop work | [Windows](docs/independent-window-remote.md) | Separate app windows require additional LAN permission. Full desktop typing uses the remote IME by default. |
+| Phone or tablet | [Android 10+ ARM64](mobile/android-compose/README.md) | LAN and same-account connections, gestures, physical keyboards and per-game touch layouts. |
+| Mac, iPhone, iPad and HarmonyOS | [Porting status](mobile/native/README.md) | Try a compatible WebRTC browser. Native apps have not shipped. No host support. |
+
+If fullscreen is unavailable or denied, expand the session to fill the browser window. Browser chrome may remain visible. A positive 1080p60 capability check is not a guarantee of delivered frame rate.
 
 <a id="features"></a>
 
@@ -67,7 +78,8 @@ Self-host the browser viewer and account server: see [docs/hosted-web-quickstart
 | Component | Platform | Notes |
 |-----------|----------|-------|
 | `OpenGV.exe` | Windows 10/11 x64 | Desktop host + controller |
-| Browser viewer | Any modern browser | No install; open the invite link |
+| Android controller | Android 10+ ARM64 | Preview build, controller only |
+| Browser viewer | WebRTC and H.264 browser | No install; open the invite link |
 | `opengv-server` | Linux (amd64 / arm64) | Unified server (recommended) |
 | `ogv-accountd` | Linux (amd64) | Account, device ID, password recovery |
 | `ogv-invitesignal` | Linux (amd64) | WebSocket signal server |
@@ -90,11 +102,14 @@ go build -o bin/OpenGV.exe        ./cmd/opengv
 go build -o bin/ogv-host.exe      ./cmd/ogv-host
 go build -o bin/ogv-accountd.exe  ./cmd/ogv-accountd
 
-# Browser viewer package
-python tools/build-web-zip.py
+# Unconfigured static viewer
+python tools/build-hosted-invite.py --viewer-out dist/viewer
 
-# Signal server + account server packages
-python tools/build-hosted-invite.py
+# Optional EdgeOne package. Inject real values from the environment or CI.
+OGV_ACCOUNT_URL=https://account.example.org OGV_WEB_SIGNAL_HOST=signal.example.org python tools/build-web-zip.py
+
+# Standalone Linux signal service
+python tools/build-hosted-invite.py --signal linux-amd64
 ```
 
 Run the full test suite:
