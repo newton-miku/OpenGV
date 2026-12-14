@@ -57,6 +57,7 @@ type liveStream interface {
 	Close()
 	state() liveState
 	nextFrame() *Frame
+	RejectFrame(int64, int64) bool
 	Submitted(int64, int64) bool
 	Rendered(int64, int64) bool
 	SetInput(int64, bool) bool
@@ -341,6 +342,13 @@ func (c *Client) NextFrame(id int64) *Frame {
 	}
 	return nil
 }
+
+// RejectFrame requests a fresh decode chain for an unsubmitted frame.
+func (c *Client) RejectFrame(id, epoch, pts int64) bool {
+	l := c.stream(id)
+	return l != nil && l.RejectFrame(epoch, pts)
+}
+
 func (c *Client) Submitted(id, epoch, pts int64) bool {
 	l := c.stream(id)
 	return l != nil && l.Submitted(epoch, pts)

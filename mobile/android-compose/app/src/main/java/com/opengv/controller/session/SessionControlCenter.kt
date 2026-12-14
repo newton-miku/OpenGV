@@ -535,7 +535,7 @@ private fun CcHub(
 private fun CcDisplayPage(ui: SessionUi, onOpenPanel: (Int) -> Unit, onTier: (Int) -> Unit, onSaver: (Boolean) -> Unit, onBack: () -> Unit) {
     CcSection("帧率与画面")
     CcGroup {
-        CcRow(OgvIcons.icToolbarDisplay24, "预设画质", if (ui.saver) "极致省流" else tierLabel(ui.tier)) { onOpenPanel(PANEL_DISPLAY) }
+        CcRow(OgvIcons.icToolbarDisplay24, "预设画质", if (ui.saver) "极致省流" else ui.adaptiveTier?.let { "智能降档 · " + tierLabel(it) } ?: tierLabel(ui.tier)) { onOpenPanel(PANEL_DISPLAY) }
         CcDivider()
         CcSwitchRow(
             OgvIcons.icToolbarDisplay24,

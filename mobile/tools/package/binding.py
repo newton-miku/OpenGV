@@ -12,7 +12,7 @@ API = {
     "Mobileapi": {"newClient": f"({S})Lmobileapi/Client;", "revokeSaved": f"({S * 2})V"},
     "Client": {"login": f"({S * 4}){S}", "restore": f"({S})V", "devices": f"(){S}", "logout": "()V",
                "close": "()V", "connect": f"({S * 3})J", "disconnect": "(J)V", "status": f"(J){S}",
-               "nextFrame": "(J)Lmobileapi/Frame;", "submitted": "(JJJ)Z", "rendered": "(JJJ)Z",
+               "nextFrame": "(J)Lmobileapi/Frame;", "rejectFrame": "(JJJ)Z", "submitted": "(JJJ)Z", "rendered": "(JJJ)Z",
                "setInput": "(JJZ)Z", "input": f"(JJ{S}JJ)Z", "switchDisplay": "(JJJ)Z"},
     "Frame": {"epoch": "()J", "timeUs": "()J", "width": "()J", "height": "()J", "key": "()Z",
               "data": "()[B", "sps": "()[B", "pps": "()[B"},

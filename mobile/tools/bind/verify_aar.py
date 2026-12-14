@@ -12,18 +12,22 @@ from pathlib import Path
 STRING = "Ljava/lang/String;"
 TYPE = "Lmobileapi/"
 EXPECTED = {
-    "Mobileapi": {"newClient": f"({STRING}){TYPE}Client;", "revokeSaved": f"({STRING}{STRING})V"},
+    "Mobileapi": {"newLANClient": f"(){TYPE}Client;", "newClient": f"({STRING}){TYPE}Client;", "revokeSaved": f"({STRING}{STRING})V"},
     "Client": {
+        "connectLAN": f"({STRING * 3}Z)J", "requestQuality": "(JJJJJ)Z",
+        "audioStatus": f"(J){STRING}", "setAudio": "(JJZ)Z", "setAudioMuted": "(JJZ)Z",
+        "nextAudioPCM": "(J)[B", "nextClipboard": f"(J){STRING}", "clipboardStatus": f"(J){STRING}",
+        "sendClipboard": f"(JJ{STRING})Z", "sendText": f"(JJ{STRING})Z", "setClipboardSync": "(JJZ)Z",
         "login": f"({STRING * 4}){STRING}", "restore": f"({STRING})V",
         "devices": f"(){STRING}", "logout": "()V", "close": "()V",
         "connect": f"({STRING * 3})J", "disconnect": "(J)V", "status": f"(J){STRING}",
-        "nextFrame": f"(J){TYPE}Frame;", "submitted": "(JJJ)Z", "rendered": "(JJJ)Z",
+        "nextFrame": f"(J){TYPE}Frame;", "rejectFrame": "(JJJ)Z", "submitted": "(JJJ)Z", "rendered": "(JJJ)Z",
         "setInput": "(JJZ)Z", "input": f"(JJ{STRING}JJ)Z", "switchDisplay": "(JJJ)Z",
     },
     "Frame": {"epoch": "()J", "timeUs": "()J", "width": "()J", "height": "()J",
               "key": "()Z", "data": "()[B", "sps": "()[B", "pps": "()[B"},
 }
-THROWS = {"newClient", "revokeSaved", "login", "restore", "devices", "logout", "connect"}
+THROWS = {"newLANClient", "connectLAN", "newClient", "revokeSaved", "login", "restore", "devices", "logout", "connect"}
 SO = "jni/arm64-v8a/libgojni.so"
 
 def require(condition, message):

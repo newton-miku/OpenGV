@@ -38,6 +38,7 @@ func (s *testStream) admissible(epoch int64) bool {
 	s.calls.Add(1)
 	return !s.closed.Load() && epoch == 7
 }
+func (s *testStream) RejectFrame(epoch, pts int64) bool              { return s.admissible(epoch) && pts == 1 }
 func (s *testStream) Submitted(epoch, pts int64) bool                { return s.admissible(epoch) && pts == 1 }
 func (s *testStream) Rendered(epoch, pts int64) bool                 { return s.admissible(epoch) && pts == 1 }
 func (s *testStream) SetInput(epoch int64, _ bool) bool              { return s.admissible(epoch) }
@@ -159,10 +160,10 @@ func TestAttemptIsolationBeforeGrantAndAcrossReuse(t *testing.T) {
 	if s := sessionJSON(t, c, b); s.State != "streaming" || s.Epoch != 7 || s.Presented || s.InputEnabled || len(s.Displays) != 1 {
 		t.Fatal("transport admitted but status misrepresented presentation")
 	}
-	if c.Submitted(a, 7, 1) || c.Rendered(a, 7, 1) || c.SetInput(a, 7, true) || c.Input(a, 7, "key", 65, 1) || c.SwitchDisplay(a, 7, 1) || c.NextFrame(a) != nil || live.calls.Load() != 0 {
+	if c.RejectFrame(a, 7, 1) || c.Submitted(a, 7, 1) || c.Rendered(a, 7, 1) || c.SetInput(a, 7, true) || c.Input(a, 7, "key", 65, 1) || c.SwitchDisplay(a, 7, 1) || c.NextFrame(a) != nil || live.calls.Load() != 0 {
 		t.Fatal("stale attempt reached newly admitted media")
 	}
-	if c.Submitted(b, 6, 1) || !c.Submitted(b, 7, 1) || c.SwitchDisplay(b, 7, 1<<34) {
+	if c.RejectFrame(b, 6, 1) || !c.RejectFrame(b, 7, 1) || c.Submitted(b, 6, 1) || !c.Submitted(b, 7, 1) || c.SwitchDisplay(b, 7, 1<<34) {
 		t.Fatal("epoch/index guard lost")
 	}
 	live.presented.Store(true)
@@ -188,7 +189,7 @@ func TestAttemptIsolationBeforeGrantAndAcrossReuse(t *testing.T) {
 	}
 	c.Disconnect(b)
 	deadline(t, second.done)
-	if !live.closed.Load() || c.Rendered(b, 7, 1) || c.SetInput(b, 7, true) || sessionJSON(t, c, b).State != "closed" {
+	if !live.closed.Load() || c.RejectFrame(b, 7, 1) || c.Rendered(b, 7, 1) || c.SetInput(b, 7, true) || sessionJSON(t, c, b).State != "closed" {
 		t.Fatal("ended stream still holds authority")
 	}
 }

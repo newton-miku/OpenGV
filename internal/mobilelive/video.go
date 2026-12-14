@@ -193,6 +193,22 @@ func (s *Session) NextFrame() *Frame {
 	return f
 }
 
+// RejectFrame abandons an outstanding AU when a replacement decoder cannot
+// start from a delta. Never fake a submission or invalidate a newer offer.
+// The existing keyframe watchdog coalesces recovery with packet loss.
+func (s *Session) RejectFrame(epoch, pts int64) bool {
+	s.wire.Lock()
+	defer s.wire.Unlock()
+	s.mu.Lock()
+	if !s.aliveLocked() || s.state.Epoch != epoch || pts <= 0 || s.video.offered != pts {
+		s.mu.Unlock()
+		return false
+	}
+	s.lostLocked()
+	s.mu.Unlock()
+	return s.releaseHeld() == nil
+}
+
 // Submitted records successful queueInputBuffer only. It does not enable input.
 func (s *Session) Submitted(epoch, pts int64) bool {
 	s.mu.Lock()

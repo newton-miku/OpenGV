@@ -37,7 +37,11 @@ Android 10（API 29）及以上的 ARM64 手机或平板可通过本客户端连
 
 收到授权不等于桌面已经可见。手机显示真实首帧后才允许打开操作；返回、失效或画面重建时不能沿用旧帧开启控制。拒绝不会暗中重连，局域网验证码需要更新时可明确重新输入。会话「显示 → 多显示屏」使用被控端本次下发的真实列表。切屏只对声明了切换能力的主机开放；切换期间关闭输入闸门，收到目标屏的新帧并实际显示后才恢复先前授权。
 
-当前预览为 `com.opengv.controller` 0.3.3（7），调试签名，`arm64-v8a`、minSdk 29 / targetSdk 36。同一份双架构 mobileapi 绑定可按 ABI 分别打包。旧包若是不同签名，Android 不支持直接覆盖，先核对签名及本地收藏再决定是否迁移。
+0.3.4 需要从同一提交重新生成 mobileapi AAR（新增 rejectFrame；旧 APK 仍可连接，无新增网络报文）。画面重建后遇到依赖帧时，按会话、代次和时间戳撤销该帧，复用原有关键帧恢复路径。统计区分接收、送解、解码输出和 Surface 呈现，均为手机侧数据，不代表网络 RTT 或主机编码帧率。
+
+跟随档位模式下，持续 3 个有效窗口呈现不足接收的 75% 或平均本机耗时达到 85 ms，降低一档；连续 15 个流畅窗口后逐级恢复。切档后跳过两个采样窗口，低于 15 FPS 的静态画面不参与判定。手动码率、极致省流和演示模式不参与自动切档。
+
+当前预览为 `com.opengv.controller` 0.3.4（8），调试签名，`arm64-v8a`、minSdk 29 / targetSdk 36。同一份双架构 mobileapi 绑定可按 ABI 分别打包。旧包若是不同签名，Android 不支持直接覆盖，先核对签名及本地收藏再决定是否迁移。
 
 离线回归：在仓库根目录运行 `python mobile/android-compose/checks/check-device-home --jdk <JDK目录> --gradle <Gradle目录>` 检查本机收藏、实体鼠标和输入队列。模拟器构建 `:app:assembleDebug :app:assembleDebugAndroidTest` 并安装两个测试包后，运行 `adb shell am instrument -w com.opengv.controller.test/com.opengv.controller.SessionSmoke`。该测试只启动首页和本机演示会话，检查黑边、帧呈现及默认关闭输入，不连接真实主机。
 

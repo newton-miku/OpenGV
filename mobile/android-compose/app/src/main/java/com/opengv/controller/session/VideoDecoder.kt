@@ -12,6 +12,7 @@ import java.util.ArrayDeque
  */
 class VideoDecoder(
     private val surface: Surface,
+    private val onDecoded: () -> Unit,
     private val onPresented: () -> Unit,
     private val onVideoSize: (Int, Int) -> Unit,
     private val onFailure: (String) -> Unit,
@@ -24,17 +25,21 @@ class VideoDecoder(
     private var codec: MediaCodec? = null
     private var ptsUs = 0L
     private var started = false
+    var needsKey = true
+        private set
 
     fun start() {
         if (started) return
         started = true
         try {
             val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            codec = c
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 1280, 720)
             c.setCallback(
                 object : MediaCodec.Callback() {
                     override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
                         synchronized(lock) {
+                            if (!started || codec !== mc) return
                             inputs.addLast(index)
                             drainLocked()
                         }
@@ -46,7 +51,10 @@ class VideoDecoder(
                         info: MediaCodec.BufferInfo,
                     ) {
                         try {
-                            mc.releaseOutputBuffer(index, info.size > 0)
+                            val picture = info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0
+                            val render = synchronized(lock) { started && codec === mc && picture }
+                            mc.releaseOutputBuffer(index, render)
+                            if (render) onDecoded()
                         } catch (e: IllegalStateException) {
                             // codec was torn down between callback and release
                         }
@@ -64,7 +72,6 @@ class VideoDecoder(
                 },
                 null,
             )
-            codec = c
             c.configure(format, surface, null, 0)
             c.setOnFrameRenderedListener({ source, stamp, _ ->
                 val accepted = synchronized(lock) {
@@ -74,7 +81,7 @@ class VideoDecoder(
             }, null)
             c.start()
         } catch (e: Exception) {
-            started = false
+            stop()
             onFailure(e.message ?: "解码器启动失败")
         }
     }
@@ -95,7 +102,10 @@ class VideoDecoder(
             try {
                 c.queueInputBuffer(index, 0, au.data.size, ptsUs, 0)
                 // Submitted follows the successful codec call; Rendered waits for this exact output PTS.
-                if (au.queued()) receipts.queued(ptsUs, au.rendered)
+                if (au.queued()) {
+                    needsKey = false
+                    receipts.queued(ptsUs, au.rendered)
+                }
             } catch (e: IllegalStateException) {
                 return
             }
@@ -105,6 +115,7 @@ class VideoDecoder(
     /** Bounded: a slow decoder drops the oldest unit instead of growing forever. */
     fun submit(au: ByteArray, queued: () -> Boolean, rendered: () -> Boolean) {
         synchronized(lock) {
+            if (!started) return
             if (pending.size >= 8) pending.removeFirst()
             pending.addLast(UnitToDecode(au, queued, rendered))
             drainLocked()
@@ -115,6 +126,7 @@ class VideoDecoder(
         val c: MediaCodec?
         synchronized(lock) {
             started = false
+            needsKey = true
             inputs.clear()
             pending.clear()
             receipts.clear()

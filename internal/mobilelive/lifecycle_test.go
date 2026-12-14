@@ -158,3 +158,58 @@ func TestVideoAndSwitchStagingByteBudgets(t *testing.T) {
 		t.Fatal("in-flight switch tail exceeded byte budget")
 	}
 }
+
+func TestReplacementDecoderRejectsOnlyOutstandingFrame(t *testing.T) {
+	s, l := openWith(t, context.Background(), nil)
+	defer s.Close()
+	feed(t, s, 1, join(sps, pps, idr))
+	first := issued(t, s)
+	confirm(t, s, first)
+	if !s.SetInput(first.Epoch, true) || !s.Input(first.Epoch, "key", 65, 1) {
+		t.Fatal("hold")
+	}
+	l.event(t, proto.InputEvent{Type: proto.InKey, P1: 65, P3: 1})
+	feed(t, s, 2, dep)
+	queued := issued(t, s)
+	if !s.Submitted(queued.Epoch, queued.TimeUs) {
+		t.Fatal("submit")
+	}
+	feed(t, s, 3, dep)
+	delta := issued(t, s)
+	if s.RejectFrame(delta.Epoch+1, delta.TimeUs) || s.RejectFrame(delta.Epoch, queued.TimeUs) || s.RejectFrame(delta.Epoch, 0) {
+		t.Fatal("wrong offer accepted")
+	}
+	if !s.RejectFrame(delta.Epoch, delta.TimeUs) {
+		t.Fatal("rejection failed")
+	}
+	l.event(t, proto.InputEvent{Type: proto.InKey, P1: 65})
+	if s.State().Presented || s.State().InputEnabled || s.Rendered(queued.Epoch, queued.TimeUs) || s.Submitted(delta.Epoch, delta.TimeUs) {
+		t.Fatal("old decoder still live")
+	}
+	now := time.Now().Add(keyInterval)
+	if err := s.check(now); err != nil {
+		t.Fatal(err)
+	}
+	l.expect(t, proto.CtrlKeyframe)
+	if err := s.check(now.Add(keyInterval / 2)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-l.sent:
+		t.Fatal("duplicate recovery request inside keyframe interval")
+	default:
+	}
+	feed(t, s, 4, dep)
+	if s.NextFrame() != nil {
+		t.Fatal("orphan delta")
+	}
+	feed(t, s, 5, join(sps, pps, idr))
+	fresh := issued(t, s)
+	if !fresh.Key || fresh.Epoch <= first.Epoch || s.RejectFrame(delta.Epoch, delta.TimeUs) {
+		t.Fatal("new epoch")
+	}
+	confirm(t, s, fresh)
+	if !s.State().Presented || s.State().InputEnabled {
+		t.Fatal("unexpected input restoration")
+	}
+}

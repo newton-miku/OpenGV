@@ -1,6 +1,9 @@
 package com.opengv.controller
 
 import android.view.KeyEvent
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
 import com.opengv.controller.session.windowsKey
 import android.app.Activity
 import android.app.Instrumentation
@@ -65,7 +68,32 @@ class SessionSmoke : Instrumentation() {
             check(state.presented > initialFrames)
             val sample = checkNotNull(state.sample)
             check(sample.receivedFps > 0 && sample.presentedFps > 0 && sample.localMs != null && sample.totalBytes > 0)
-            result.putString("stream", "PASS: native LAN init, first=$first, sustained=$sample, home, letterbox, ${state.videoW}x${state.videoH}, presented=${state.presented}, input off")
+            check(sample.submittedFps > 0 && sample.decodedFps > 0)
+            fun findSurface(view: View): SurfaceView? {
+                if (view is SurfaceView) return view
+                if (view is ViewGroup) for (i in 0 until view.childCount) {
+                    findSurface(view.getChildAt(i))?.let { return it }
+                }
+                return null
+            }
+            lateinit var video: SurfaceView
+            runOnMainSync {
+                video = checkNotNull(findSurface(screen.window.decorView))
+                video.visibility = View.INVISIBLE
+            }
+            val recoveryDeadline = SystemClock.elapsedRealtime() + 10000
+            while (screen.presentationSnapshot().presented != 0L && SystemClock.elapsedRealtime() < recoveryDeadline) {
+                SystemClock.sleep(50)
+            }
+            val hidden = screen.presentationSnapshot()
+            check(hidden.presented == 0L && hidden.videoW == 0 && !hidden.inputOn)
+            runOnMainSync { video.visibility = View.VISIBLE }
+            while (screen.presentationSnapshot().presented < 3 && SystemClock.elapsedRealtime() < recoveryDeadline) {
+                SystemClock.sleep(50)
+            }
+            val resumed = screen.presentationSnapshot()
+            check(resumed.presented >= 3 && resumed.videoW == state.videoW && resumed.videoH == state.videoH && !resumed.inputOn)
+            result.putString("stream", "PASS: Surface recreation, native LAN init, first=$first, sustained=$sample, home, letterbox, ${state.videoW}x${state.videoH}, presented=${state.presented}, input off")
         }
         runOnMainSync { demo?.finish(); home?.finish() }
         outcome.exceptionOrNull()?.let { result.putString("stream", it.stackTraceToString()) }

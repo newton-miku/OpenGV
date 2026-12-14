@@ -95,7 +95,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
     private val store by lazy { Store(this) }
     private val directory get() = intent.hasExtra(EXTRA_DIRECTORY_TICKET)
     private val target get() = normalizeAddress(intent.getStringExtra(EXTRA_TARGET).orEmpty())
-    private data class Offered(val link: Client, val gen: Int, val epoch: Long, val pts: Long, val au: ByteArray, val receivedAt: Long)
+    private data class Offered(val link: Client, val gen: Int, val epoch: Long, val pts: Long, val key: Boolean, val au: ByteArray, val receivedAt: Long)
     private fun current(gen: Int) = !closed && !isFinishing && currentGen == gen
     private fun terminal() = ui.value.state == SessionState.FAILED || ui.value.state == SessionState.CLOSED
     private var synthetic: SyntheticSource? = null
@@ -151,6 +151,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
     /** 空闲后收起工具栏；任何触摸或面板交互都会重新计时。 */
     private val hideRunnable = Runnable { hideOverlay() }
     private var meter = StreamMeter()
+    private val presentationPolicy = PresentationPolicy()
     private var saverPolicy = SaverPolicy(0)
     private var pointerGain = 1f
     private var hardwareKeyboard = false
@@ -164,6 +165,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         }
     }
     private fun resetSampling() {
+        presentationPolicy.reset()
         meter.reset(android.os.SystemClock.elapsedRealtime())
         ui.value = ui.value.copy(sample = null)
     }
@@ -204,8 +206,9 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                 if (client !== source) return@runOnUiThread
                 if (epoch != decoderEpoch) {
                     android.util.Log.i("OgvSession", "frame epoch " + decoderEpoch + " -> " + epoch)
-                    // 丢包或显示器切换都会撤销本代呈现凭据；新画面仍沿用解码器，
-                    // 但绝不能显示旧屏幕尺寸或沿用旧画面的操作授权。
+                    // The first frame of a new live epoch carries fresh SPS/PPS and IDR.
+                    // Drop old Surface callbacks and format state even at identical dimensions.
+                    if (decoderEpoch >= 0) closeDecoder()
                     resetInput()
                     resetSampling()
                     decoderEpoch = epoch
@@ -215,7 +218,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                     ui.value = ui.value.copy(inputOn = false, presented = 0, videoW = 0, videoH = 0)
                 }
                 meter.receive(au.size)
-                val frame = Offered(source, attemptGen, epoch, pts, au, receivedAt)
+                val frame = Offered(source, attemptGen, epoch, pts, key, au, receivedAt)
                 if (!syntheticMode) retainedFrame = frame
                 submitToSurface(frame)
                 ui.value = ui.value.copy(frames = ui.value.frames + 1)
@@ -227,9 +230,15 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         if (!current(f.gen) || terminal() || surface == null || client !== f.link || f.epoch != decoderEpoch) return
         if (decoder == null || decoderGen != f.gen) openDecoder(f.gen)
         val codec = decoder ?: return
+        if (!syntheticMode && codec.needsKey && !f.key) {
+            if (retainedFrame === f) retainedFrame = null
+            f.link.rejectFrame(f.epoch, f.pts)
+            return
+        }
         fun matches() = current(f.gen) && !terminal() && decoder === codec && decoderEpoch == f.epoch && client === f.link
         codec.submit(f.au, queued = {
             val accepted = matches() && f.link.queued(f.epoch, f.pts)
+            if (accepted) meter.submit()
             if (retainedFrame === f && accepted) retainedFrame = null
             accepted
         }, rendered = {
@@ -284,7 +293,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                 surface = holder.surface
                 openDecoder(currentGen)
                 retainedFrame?.let(::submitToSurface)
-                if (syntheticMode) startSynthetic() else requestKey()
+                if (syntheticMode) startSynthetic()
             }
 
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {
@@ -579,6 +588,8 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
     // Losing the surface or explicitly replacing its decoder invalidates the same evidence.
     private fun discardPicture(reason: String) {
         resetSampling()
+        inputRearm = false
+        displayRestoreInput = false
         resetInput()
         android.util.Log.i("OgvSession", "discardPicture " + reason + " video=" + ui.value.videoW + "x" + ui.value.videoH)
         closeDecoder()
@@ -694,7 +705,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
     }
 
     private fun requestKey() {
-        if (syntheticMode) synthetic?.requestKeyFrame() else client?.requestKeyframe()
+        if (syntheticMode) synthetic?.requestKeyFrame()
     }
 
     private fun startSynthetic() {
@@ -782,6 +793,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
             detail = "",
             frames = 0,
             sample = null,
+            adaptiveTier = null,
             qualityNote = "",
             supportsQuality = false,
             presented = 0,
@@ -832,6 +844,9 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         lateinit var d: VideoDecoder
         d = VideoDecoder(
             surface = s,
+            onDecoded = {
+                if (current(gen) && decoder === d && !terminal()) meter.decode()
+            },
             onPresented = {
                 runOnUiThread {
                     if (!current(gen) || decoder !== d || ui.value.state != SessionState.STREAMING) return@runOnUiThread
@@ -880,10 +895,11 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
     private fun rearmInput() {
         val link = client ?: return
         if (!inputRearm) return
+        val displayedDecoder = decoder ?: return
         link.setControl(true) { accepted ->
             runOnUiThread {
                 if (client !== link || !current(link.generation) || terminal()) return@runOnUiThread
-                if (accepted && inputReady()) {
+                if (accepted && inputRearm && decoder === displayedDecoder && inputReady()) {
                     inputRearm = false
                     displayRestoreInput = false
                     ui.value = ui.value.copy(inputOn = true)
@@ -1343,6 +1359,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         meter.sample(android.os.SystemClock.elapsedRealtime())?.let {
             ui.value = ui.value.copy(sample = it)
             refreshNetwork()
+            adaptQuality(it)
         }
         val quality = qualityNote(client?.qualityStatus() ?: "")
         val supported = client?.supportsQuality() == true
@@ -1403,8 +1420,21 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         }
     }
 
-    /** 帧率与码率的现值：只写被控端确认应用的值，被下调时把上限一并写出来。 */
+    private fun adaptQuality(sample: StreamSample) {
+        val link = client ?: return
+        val state = ui.value
+        val active = state.adaptiveTier ?: state.tier
+        val eligible = !state.demo && !state.saver && state.bitrate == 0 &&
+            state.state == SessionState.STREAMING && surface != null && link.qualityReady()
+        val next = presentationPolicy.next(sample, active, state.tier, eligible)
+        if (next == active) return
+        ui.value = state.copy(adaptiveTier = next.takeIf { it < state.tier })
+        link.configureQuality(next.toLong(), 0, false)
+    }
+
     private fun applySessionQuality() {
+        presentationPolicy.reset()
+        ui.value = ui.value.copy(adaptiveTier = null)
         val s = ui.value
         if (s.demo) return
         client?.configureQuality(s.tier.toLong(), s.bitrate, s.saver)

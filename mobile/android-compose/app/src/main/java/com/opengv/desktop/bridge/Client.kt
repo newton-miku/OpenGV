@@ -98,8 +98,15 @@ class Client private constructor(
         listener.onFrame(this, gen ?: generation.toLong(), 0, 0, true, au)
     }
 
-    /** The host answers with a keyframe on its own; nothing to ask for here. */
-    fun requestKeyframe() = Unit
+    // Reject only the exact outstanding offer; release of held input can block.
+    fun rejectFrame(e: Long, pts: Long) {
+        val a = api ?: return
+        try {
+            control.execute { if (running) a.rejectFrame(attempt, e, pts) }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // The session is already closing.
+        }
+    }
 
     /** The surface went away: stop sending input until the screen asks again. */
     fun invalidate(reason: String?) {
@@ -218,6 +225,8 @@ class Client private constructor(
     }
 
     /** 被控端实际应用的画质；空串表示这次会话还没拿到画质事实。 */
+    fun qualityReady() = qSupported && !qPending && qualitySent && qAppliedFps > 0
+
     fun supportsQuality() = qSupported
 
     fun qualityStatus(): String {

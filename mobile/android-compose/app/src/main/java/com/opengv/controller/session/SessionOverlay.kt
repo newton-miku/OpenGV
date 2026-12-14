@@ -90,6 +90,7 @@ data class SessionUi(
     val clipOn: Boolean = false,
     val clipNote: String = "",
     /** 被控端实际生效的帧率与码率（来自状态快照）；空串表示尚未拿到。 */
+    val adaptiveTier: Int? = null,
     val qualityNote: String = "",
     /** 控制中心当前子页：0 = 聚合页，其余见 SessionControlCenter 的 CC_*。 */
     val ccPage: Int = 0,
@@ -452,7 +453,7 @@ fun SessionOverlay(
                 videoH = ui.videoH,
                 frames = ui.frames,
                 presented = ui.presented,
-                tier = ui.tier,
+                tier = ui.adaptiveTier ?: ui.tier,
                 quality = ui.qualityNote,
                 inputOn = ui.inputOn,
                 onClose = { onOpenPanel(PANEL_NONE) },

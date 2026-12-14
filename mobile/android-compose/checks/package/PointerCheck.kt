@@ -1,6 +1,7 @@
 import com.opengv.controller.session.HeldKeys
 import com.opengv.controller.session.SaverPolicy
 import com.opengv.controller.session.StreamMeter
+import com.opengv.controller.session.PresentationPolicy
 import com.opengv.desktop.bridge.qualityTarget
 import com.opengv.desktop.bridge.QualityTarget
 import com.opengv.controller.session.PhysicalMouse
@@ -35,11 +36,31 @@ fun main() {
     val meter = StreamMeter()
     meter.reset(200)
     repeat(60) { meter.receive(2500) }
+    repeat(57) { meter.submit() }
+    repeat(54) { meter.decode() }
     repeat(48) { meter.present(12) }
     check(meter.sample(1199) == null)
     val sample = checkNotNull(meter.sample(1400))
     check(sample.receivedFps == 50 && sample.presentedFps == 40 && sample.localMs == 12)
     check(sample.videoKbps == 1000 && sample.rate == "1.00 Mbps")
+    check(sample.submittedFps == 48 && sample.decodedFps == 45)
+    val policy = PresentationPolicy()
+    val lag = sample.copy(presentedFps = 20)
+    val clear = sample.copy(presentedFps = 50)
+    repeat(2) { check(policy.next(lag, 2, 2, true) == 2) }
+    check(policy.next(clear, 2, 2, true) == 2)
+    repeat(2) { check(policy.next(lag, 2, 2, true) == 2) }
+    check(policy.next(lag, 2, 2, true) == 1)
+    repeat(16) { check(policy.next(clear, 1, 2, true) == 1) }
+    check(policy.next(clear, 1, 2, true) == 2)
+    repeat(30) {
+        check(policy.next(lag.copy(receivedFps = 4, presentedFps = 1), 2, 2, true) == 2)
+        check(policy.next(lag, 2, 2, false) == 2)
+    }
+    repeat(4) { check(policy.next(clear.copy(localMs = 96), 1, 1, true) == 1) }
+    check(policy.next(clear.copy(localMs = 96), 1, 1, true) == 0)
+    repeat(25) { check(policy.next(lag, 0, 1, true) == 0) }
+    repeat(15) { policy.next(clear, 1, 1, true).also { check(it == 1) } }
     meter.receive(3000)
     meter.reset(1700)
     val idle = checkNotNull(meter.sample(2700))

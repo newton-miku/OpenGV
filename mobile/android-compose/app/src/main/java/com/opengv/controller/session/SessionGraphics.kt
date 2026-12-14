@@ -109,7 +109,7 @@ fun DisplayPanel(
         ChoicePill("4 Mbps", bitrate == 4, Modifier.weight(1f)) { onBitrate(4) }
         ChoicePill("8 Mbps", bitrate == 8, Modifier.weight(1f)) { onBitrate(8) }
     }
-    NoteLine("跟随档位使用预设码率。自定义值是请求目标，以主机反馈为准。")
+    NoteLine("跟随档位时，持续卡顿会自动降档，流畅后逐级恢复。自定义码率时不自动切档。")
 }
 
 @Composable
@@ -135,6 +135,7 @@ fun InfoPanel(
     FactRow("分辨率", if (videoW > 0) "$videoW × $videoH" else "等待画面")
     SheetLabel("手机实测")
     FactRow("接收 / 呈现", sample?.let { "${it.receivedFps} / ${it.presentedFps} FPS" } ?: "采样中")
+    FactRow("送解 / 解码", sample?.let { "${it.submittedFps} / ${it.decodedFps} FPS" } ?: "采样中")
     FactRow("本机处理耗时", sample?.localMs?.let { "$it ms" } ?: "等待呈现")
     if (!demo) {
         FactRow("手机默认网络", networkLabel.ifEmpty { "检测中" })
