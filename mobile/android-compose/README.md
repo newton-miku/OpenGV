@@ -41,7 +41,9 @@ Android 10（API 29）及以上的 ARM64 手机或平板可通过本客户端连
 
 跟随档位模式下，持续 3 个有效窗口呈现不足接收的 75% 或平均本机耗时达到 85 ms，降低一档；连续 15 个流畅窗口后逐级恢复。切档后跳过两个采样窗口，低于 15 FPS 的静态画面不参与判定。手动码率、极致省流和演示模式不参与自动切档。
 
-当前预览为 `com.opengv.controller` 0.3.4（8），调试签名，`arm64-v8a`、minSdk 29 / targetSdk 36。同一份双架构 mobileapi 绑定可按 ABI 分别打包。旧包若是不同签名，Android 不支持直接覆盖，先核对签名及本地收藏再决定是否迁移。
+0.3.5 在局域网控制连接中声明 smartMouseV1。仅当主机对当前显示器发送游戏提示、画面已呈现、用户已开启控制且实体鼠标左键点击画面时请求 Android 指针捕获。激活点击不转发，Esc、触屏、失焦或退出游戏场景会释放。旧主机和未提供提示的链路保留绝对定位。可在“指针与鼠标”关闭本次智能游戏鼠标。模拟器可验证事件换算与控制门槛，完整捕获手感仍需实体外设验证。
+
+当前预览为 `com.opengv.controller` 0.3.5（9），调试签名，`arm64-v8a`、minSdk 29 / targetSdk 36。同一份双架构 mobileapi 绑定可按 ABI 分别打包。旧包若是不同签名，Android 不支持直接覆盖，先核对签名及本地收藏再决定是否迁移。
 
 离线回归：在仓库根目录运行 `python mobile/android-compose/checks/check-device-home --jdk <JDK目录> --gradle <Gradle目录>` 检查本机收藏、实体鼠标和输入队列。模拟器构建 `:app:assembleDebug :app:assembleDebugAndroidTest` 并安装两个测试包后，运行 `adb shell am instrument -w com.opengv.controller.test/com.opengv.controller.SessionSmoke`。该测试只启动首页和本机演示会话，检查黑边、帧呈现及默认关闭输入，不连接真实主机。
 

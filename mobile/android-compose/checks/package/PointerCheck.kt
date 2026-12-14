@@ -5,6 +5,7 @@ import com.opengv.controller.session.PresentationPolicy
 import com.opengv.desktop.bridge.qualityTarget
 import com.opengv.desktop.bridge.QualityTarget
 import com.opengv.controller.session.PhysicalMouse
+import com.opengv.controller.session.RelativeMotion
 import com.opengv.desktop.bridge.Edge
 import com.opengv.desktop.bridge.InputOutbox
 
@@ -89,10 +90,26 @@ fun main() {
     mouse.reset()
     check(mouse.scroll(.5f) == 0L)
 
+    val deltas = mutableListOf<Pair<Long, Long>>()
+    val rel = RelativeMotion { x, y -> deltas += x to y }
+    repeat(8) { rel.add(0.25f, -0.25f) }
+    rel.add(Float.NaN, 4f)
+    rel.add(0.75f, 0f)
+    rel.reset()
+    rel.add(0.5f, 0f)
+    check(deltas == listOf(1L to -1L, 1L to -1L))
     val q = InputOutbox(4)
     fun move(x: Long, epoch: Long = 1) = Edge("move", x, x, epoch)
     val down = Edge("button", 1, 1, 1)
     val up = down.copy(p2 = 0)
+    fun delta(x: Long, epoch: Long = 1) = Edge("relative", x, -x, epoch)
+    repeat(10000) { check(q.offer(delta(1))) }
+    check(q.offer(down) && q.offer(delta(-2)) && q.offer(delta(3)) && q.offer(up))
+    check(List(4) { q.poll() } == listOf(delta(10000), down, delta(1), up))
+    check(q.offer(delta(32767)) && q.offer(delta(1)) && q.offer(delta(2, 2)))
+    check(List(3) { q.poll() } == listOf(delta(32767), delta(1), delta(2, 2)))
+    check(q.offer(delta(7)) && q.offer(delta(-7)) && q.offer(up))
+    check(q.poll() == up)
     repeat(10000) { check(q.offer(move(it.toLong()))) }
     check(q.offer(down))
     check(q.offer(move(21)) && q.offer(move(22)) && q.offer(up))

@@ -36,6 +36,7 @@ type State struct {
 	InputEnabled    bool
 	SwitchSupported bool
 	ActiveDisplay   int
+	RelativeDisplay uint32 // One-based smart mouse hint; zero means absolute.
 	Displays        []string
 	// QualitySupported reports that the host accepts a 16-byte CtrlQualitySettings.
 	QualitySupported bool

@@ -107,6 +107,10 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
     private var wheelAccum = 0f
     private var dragging = false
     private var touchActive = false
+    private var captureEpoch = -1L
+    private var captureAttempt = 0L
+    private var activationHeld = false
+    private val motion = RelativeMotion { dx, dy -> client?.relativeMove(captureEpoch, dx, dy) }
     private val mouse = PhysicalMouse { button, down -> client?.mouseButton(button, down) }
     /** 拖拽期间按住的是哪个键：右键操作模式开启期间左键全部换成右键。 */
     private var dragButton = 1L
@@ -161,6 +165,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         override fun onInputDeviceChanged(deviceId: Int) = Unit
         override fun onInputDeviceRemoved(deviceId: Int) {
             heldKeys.reset(deviceId)
+            releaseGameMouse()
             mouse.reset()
         }
     }
@@ -279,7 +284,23 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         goImmersive()
         preferHighestRefreshRate()
 
-        surfaceView = SurfaceView(this)
+        surfaceView = object : SurfaceView(this@SessionActivity) {
+            override fun onPointerCaptureChange(captured: Boolean) {
+                super.onPointerCaptureChange(captured)
+                if (!captured) {
+                    captureEpoch = -1L
+                    activationHeld = false
+                    motion.reset()
+                    mouse.reset()
+                } else if (!gameReady()) {
+                    releaseGameMouse()
+                } else {
+                    Toast.makeText(this@SessionActivity, "游戏鼠标已开启，按 Esc 或触屏释放", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        surfaceView.isFocusableInTouchMode = true
+        surfaceView.setOnCapturedPointerListener { _, event -> capturedMotion(event) }
         surfaceView.setOnTouchListener(this)
         surfaceView.setOnHoverListener(::physicalMotion)
         surfaceView.setOnGenericMotionListener(::physicalMotion)
@@ -353,6 +374,10 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                         },
                         onClip = { on -> setClipSync(on) },
                         onHideMode = { mode -> saveHideMode(mode) },
+                        onGameMouse = { enabled ->
+                            releaseGameMouse()
+                            ui.value = ui.value.copy(gameMouse = enabled)
+                        },
                         onMouseMode = { mode ->
                             cursorX = 0.5f
                             cursorY = 0.5f
@@ -937,6 +962,10 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
     }
 
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.keyCode == android.view.KeyEvent.KEYCODE_ESCAPE && captureEpoch > 0) {
+            releaseGameMouse()
+            return true
+        }
         if (!hardwareKeyboard) return super.dispatchKeyEvent(event)
         val code = event.keyCode
         val device = event.deviceId
@@ -962,6 +991,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
     }
 
     private fun resetPointers() {
+        releaseGameMouse()
         if (::surfaceView.isInitialized) cancelLongPress(surfaceView)
         touchActive = false
         pendingLeft = false
@@ -982,6 +1012,40 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         event.isFromSource(android.view.InputDevice.SOURCE_MOUSE) &&
             event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
 
+    private fun gameReady() = captureEpoch == decoderEpoch && ui.value.gameMouse &&
+        pointerReady() && client?.gameScene(decoderEpoch) == true
+
+    private fun releaseGameMouse() {
+        if (captureEpoch <= 0 && (!::surfaceView.isInitialized || !surfaceView.hasPointerCapture())) return
+        captureEpoch = -1L
+        activationHeld = false
+        mouse.reset()
+        motion.reset()
+        surfaceView.releasePointerCapture()
+    }
+
+    private fun capturedMotion(event: MotionEvent): Boolean {
+        if (!gameReady() || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            releaseGameMouse()
+            return true
+        }
+        if (!event.isFromSource(android.view.InputDevice.SOURCE_MOUSE_RELATIVE)) return false
+        val action = event.actionMasked
+        if (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_HOVER_MOVE) {
+            for (i in 0 until event.historySize) motion.add(event.getHistoricalX(i), event.getHistoricalY(i))
+            motion.add(event.x, event.y)
+        }
+        if (activationHeld) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_BUTTON_RELEASE ||
+                event.buttonState and MotionEvent.BUTTON_PRIMARY == 0) activationHeld = false
+            return true
+        }
+        val down = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_BUTTON_PRESS
+        mouse.update(if (action == MotionEvent.ACTION_UP) 0 else event.buttonState, down)
+        if (action == MotionEvent.ACTION_SCROLL) client?.wheel(mouse.scroll(event.getAxisValue(MotionEvent.AXIS_VSCROLL)))
+        return true
+    }
+
     private fun physicalMotion(v: View, event: MotionEvent): Boolean {
         if (!isMouse(event)) return false
         val action = event.actionMasked
@@ -998,6 +1062,27 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         val s = ui.value
         val pos = TouchMapper.contentRect(v.width, v.height, s.videoW, s.videoH)
             ?.let { TouchMapper.toAbsolute(it, event.x, event.y) }
+        if (captureEpoch > 0) {
+            if (event.buttonState and MotionEvent.BUTTON_PRIMARY == 0) activationHeld = false
+            return true
+        }
+        if (pos != null && down && event.buttonState and MotionEvent.BUTTON_PRIMARY != 0 &&
+            s.gameMouse && client?.gameScene(decoderEpoch) == true && v.requestFocus()) {
+            // Capture is user initiated. The activation click is local, never a remote click.
+            mouse.reset()
+            captureEpoch = decoderEpoch
+            activationHeld = true
+            val token = ++captureAttempt
+            v.requestPointerCapture()
+            v.postDelayed({
+                if (token == captureAttempt && captureEpoch > 0 && !v.hasPointerCapture()) {
+                    releaseGameMouse()
+                    ui.value = ui.value.copy(gameMouse = false)
+                    Toast.makeText(this, "系统未允许鼠标捕获，已恢复桌面定位", Toast.LENGTH_SHORT).show()
+                }
+            }, 900L)
+            return true
+        }
         if (pos != null) movePointer(pos)
         // Release even when the drag ends beyond the video, never click a black bar.
         val mask = if (action == MotionEvent.ACTION_UP) 0 else event.buttonState
@@ -1010,6 +1095,11 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
 
     override fun onTouch(v: View, event: MotionEvent): Boolean {
         if (isMouse(event)) return physicalMotion(v, event)
+        if (captureEpoch > 0 && event.actionMasked == MotionEvent.ACTION_DOWN) {
+            releaseGameMouse()
+            showOverlay()
+            return true
+        }
         if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
             resetPointers()
             return true
@@ -1347,6 +1437,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         root.removeCallbacks(tickRunnable)
         val s = ui.value
         if (s.state != SessionState.STREAMING) return
+        if (captureEpoch > 0 && !gameReady()) releaseGameMouse()
         if (s.audioOn) {
             val note = audioNote(client?.audioStatus() ?: "")
             if (note != s.audioNote) ui.value = ui.value.copy(audioNote = note)

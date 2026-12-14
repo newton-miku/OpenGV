@@ -69,6 +69,7 @@ data class SessionUi(
     /** 「显示鼠标按键」浮层（UU 的 dk.xml）：仅鼠标指针模式可用。 */
     val showPointerButtons: Boolean = false,
     val panel: Int = PANEL_NONE,
+    val gameMouse: Boolean = true,
     val mouseMode: Int = MOUSE_DIRECT,
     val guidePage: Int = -1,
     val showStats: Boolean = true,
@@ -266,6 +267,7 @@ fun SessionOverlay(
     ui: SessionUi,
     onToggleInput: () -> Unit,
     onOpenPanel: (Int) -> Unit,
+    onGameMouse: (Boolean) -> Unit,
     onMouseMode: (Int) -> Unit,
     onRightClick: (Boolean) -> Unit,
     onShowPointer: (Boolean) -> Unit,
@@ -459,6 +461,8 @@ fun SessionOverlay(
                 onClose = { onOpenPanel(PANEL_NONE) },
             )
             PANEL_POINTER -> PointerPanel(
+                gameMouse = ui.gameMouse,
+                onGameMouse = onGameMouse,
                 mouseMode = ui.mouseMode,
                 rightClick = ui.rightClick,
                 onMouseMode = onMouseMode,

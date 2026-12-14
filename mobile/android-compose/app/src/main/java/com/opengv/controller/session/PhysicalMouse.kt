@@ -31,3 +31,25 @@ internal class PhysicalMouse(private val emit: (Long, Boolean) -> Unit) {
         remainder = 0f
     }
 }
+
+/** Preserve sub-pixel mouse motion across Android batched events. */
+internal class RelativeMotion(private val emit: (Long, Long) -> Unit) {
+    private var x = 0f
+    private var y = 0f
+
+    fun add(dx: Float, dy: Float) {
+        if (!dx.isFinite() || !dy.isFinite()) return
+        x += dx.coerceIn(-32767f, 32767f)
+        y += dy.coerceIn(-32767f, 32767f)
+        val ix = x.toLong().coerceIn(-32767L, 32767L)
+        val iy = y.toLong().coerceIn(-32767L, 32767L)
+        x -= ix.toFloat()
+        y -= iy.toFloat()
+        if (ix != 0L || iy != 0L) emit(ix, iy)
+    }
+
+    fun reset() {
+        x = 0f
+        y = 0f
+    }
+}

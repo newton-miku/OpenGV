@@ -49,6 +49,7 @@ type lanPeerInfo struct {
 	DeviceName     string `json:"deviceName"`
 	OS             string `json:"os"`
 	Version        string `json:"version"`
+	SmartMouseV1   bool   `json:"smartMouseV1,omitempty"`
 	MediaBindingV1 bool   `json:"mediaBindingV1"`
 }
 
@@ -56,7 +57,7 @@ type lanPeerInfo struct {
 // authorizes anything: the password does. MediaBindingV1 tells the embedded
 // desktop receiver that this controller registers its UDP media sockets with the
 // per-session binding; that receiver drops any client which does not say so.
-func lanIdentity(name string) []byte {
+func lanIdentity(name string, watchOnly bool) []byte {
 	name = strings.TrimSpace(strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return -1
@@ -69,7 +70,7 @@ func lanIdentity(name string) []byte {
 	if name == "" {
 		name = "Android 控制端"
 	}
-	b, _ := json.Marshal(lanPeerInfo{DeviceName: name, OS: "Android", Version: "0.1", MediaBindingV1: true})
+	b, _ := json.Marshal(lanPeerInfo{DeviceName: name, OS: "Android", Version: "0.1", MediaBindingV1: true, SmartMouseV1: !watchOnly})
 	return b
 }
 
@@ -115,7 +116,7 @@ func (c *Client) ConnectLAN(addr, password, deviceName string, watchOnly bool) (
 func (c *Client) runLAN(a *attempt, endpoint, password, deviceName string, watchOnly bool) {
 	defer a.stop()
 	link, err := lanlink.Dial(a.ctx, lanlink.Options{
-		Addr: endpoint, Password: password, Identity: lanIdentity(deviceName), WatchOnly: watchOnly,
+		Addr: endpoint, Password: password, Identity: lanIdentity(deviceName, watchOnly), WatchOnly: watchOnly,
 		OnWait: func() { c.lanPhase(a, "waiting", "等待被控端确认…") },
 	})
 	if err != nil {

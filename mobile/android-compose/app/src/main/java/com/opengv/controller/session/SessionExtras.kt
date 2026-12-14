@@ -28,6 +28,8 @@ import androidx.compose.ui.unit.dp
 /** 「指针设置」：直接/触摸板、右键模式、指针灵敏度。 */
 @Composable
 fun PointerPanel(
+    gameMouse: Boolean,
+    onGameMouse: (Boolean) -> Unit,
     mouseMode: Int,
     rightClick: Boolean,
     onMouseMode: (Int) -> Unit,
@@ -50,7 +52,8 @@ fun PointerPanel(
     SheetLabel("滚轮")
     FactRow("双指滑动", "上下滚动")
     FactRow("实体鼠标", "自动识别 · 左右键、中键和滚轮")
-    NoteLine("连接蓝牙或 USB 鼠标后，移动即可定位，按住即可拖动，无需切换触控模式。")
+    ToggleRow("智能游戏鼠标", "电脑提示游戏场景时，点击画面捕获实体鼠标并发送相对位移。按 Esc 或触摸屏幕释放。", gameMouse, onGameMouse)
+    NoteLine("未收到游戏提示时，蓝牙或 USB 鼠标按桌面坐标定位。此开关仅影响本次会话。")
 }
 
 internal data class AnnotationStroke(

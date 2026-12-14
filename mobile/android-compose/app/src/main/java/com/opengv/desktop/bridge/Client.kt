@@ -35,6 +35,7 @@ class Client private constructor(
     @Volatile private var epoch = 0L
     @Volatile private var presented = false
     @Volatile private var inputEnabled = false
+    @Volatile private var relativeEpoch = 0L
     private var target = qualityTarget(0, 0, false)
     @Volatile private var qualitySent = false
     @Volatile private var dropped = 0
@@ -296,6 +297,12 @@ class Client private constructor(
         qualityRetryAt = 0L
     }
 
+    fun gameScene(e: Long) = running && e > 0 && relativeEpoch == e && epoch == e && presented && inputEnabled
+
+    fun relativeMove(e: Long, dx: Long, dy: Long) {
+        if (gameScene(e)) offer("relative", dx, dy, e)
+    }
+
     fun mouseMove(x: Long, y: Long) = offer(KIND_MOVE, x, y)
 
     fun mouseButton(button: Long, down: Boolean) =
@@ -349,9 +356,9 @@ class Client private constructor(
         return out
     }
 
-    private fun offer(kind: String, p1: Long, p2: Long) {
+    private fun offer(kind: String, p1: Long, p2: Long, targetEpoch: Long = epoch) {
         if (api == null || !running) return
-        val edge = Edge(kind, p1, p2, epoch)
+        val edge = Edge(kind, p1, p2, targetEpoch)
         if (!outbox.offer(edge)) {
             dropped++
             if (dropped == 1 || dropped % 200 == 0) {
@@ -403,6 +410,7 @@ class Client private constructor(
             epoch = o.optLong("epoch", 0L)
             presented = o.optBoolean("presented", false)
             inputEnabled = o.optBoolean("inputEnabled", false)
+            relativeEpoch = if (o.optBoolean("relativeMouse", false)) epoch else 0L
             qSupported = o.optBoolean("qualitySupported", false)
             qPending = o.optBoolean("qualityPending", false)
             qPeerMaxFps = o.optInt("peerMaxFps", 0)

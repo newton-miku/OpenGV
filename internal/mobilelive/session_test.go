@@ -212,3 +212,40 @@ func TestCodecParametersCannotChangeWithinAnEpoch(t *testing.T) {
 		t.Fatal("accepted frame disagreeing with handshake dimensions")
 	}
 }
+
+func TestSmartMouseRequiresCurrentSceneAndGrant(t *testing.T) {
+	s, l := openScript(t, nil)
+	defer s.Close()
+	scene := func(raw string) {
+		t.Helper()
+		if !s.peerInfo(proto.Blob([]byte(raw))) {
+			t.Fatal(raw)
+		}
+	}
+	const game = `{"smartMouseV1":true,"relativeDisplay":2}`
+	scene(game)
+	feed(t, s, 1, join(sps, pps, idr))
+	frame := issued(t, s)
+	confirm(t, s, frame)
+	e := frame.Epoch
+	if s.Input(e, "relative", 1, -1) || !s.SetInput(e, true) {
+		t.Fatal("grant")
+	}
+	if !s.State().RelativeMouse() || !s.Input(e, "relative", -32767, 32767) {
+		t.Fatal("no relative input")
+	}
+	l.event(t, proto.InputEvent{Type: proto.InMouseRel, P1: -32767, P2: 32767})
+	if s.Input(e, "relative", 0, 0) || s.Input(e, "relative", -32768, 1) || s.Input(e, "relative", 1, 32768) || s.Input(e+1, "relative", 1, 1) {
+		t.Fatal("invalid motion")
+	}
+	for _, raw := range []string{`{"smartMouseV1":true,"relativeDisplay":1}`, `{"relativeDisplay":2}`, `{"smartMouseV1":true}`, `{}`} {
+		scene(raw)
+		if s.State().RelativeMouse() || s.Input(e, "relative", 1, 2) {
+			t.Fatal(raw)
+		}
+	}
+	if !s.Input(e, "move", 1, 2) {
+		t.Fatal("legacy absolute")
+	}
+	l.event(t, proto.InputEvent{Type: proto.InMouseAbs, P1: 1, P2: 2})
+}

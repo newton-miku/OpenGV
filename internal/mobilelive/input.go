@@ -11,6 +11,10 @@ import (
 func inputEvent(kind string, p1, p2 int64) (proto.InputEvent, bool) {
 	bit := p2 == 0 || p2 == 1
 	switch kind {
+	case "relative":
+		if p1 >= -32767 && p1 <= 32767 && p2 >= -32767 && p2 <= 32767 && (p1 != 0 || p2 != 0) {
+			return proto.InputEvent{Type: proto.InMouseRel, P1: int32(p1), P2: int32(p2)}, true
+		}
 	case "move":
 		if p1 >= 0 && p1 <= 65535 && p2 >= 0 && p2 <= 65535 {
 			return proto.InputEvent{Type: proto.InMouseAbs, P1: int32(p1), P2: int32(p2)}, true
@@ -55,6 +59,9 @@ func (s *Session) Input(epoch int64, kind string, p1, p2 int64) bool {
 	defer s.wire.Unlock()
 	s.mu.Lock()
 	ok = s.aliveLocked() && s.state.Epoch == epoch && s.state.Presented && s.state.InputEnabled && s.pending == nil
+	if e.Type == proto.InMouseRel {
+		ok = ok && s.state.RelativeMouse()
+	}
 	s.mu.Unlock()
 	if !ok {
 		return false
@@ -111,4 +118,10 @@ func (s *Session) releaseHeld() error {
 		}
 	}
 	return nil
+}
+
+// RelativeMouse is a scene hint, not a grant. A late hint for a different
+// display must not change how coordinates on the current display are read.
+func (st State) RelativeMouse() bool {
+	return st.Presented && st.InputEnabled && st.ActiveDisplay >= 0 && st.ActiveDisplay < len(st.Displays) && st.RelativeDisplay == uint32(st.ActiveDisplay+1)
 }

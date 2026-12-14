@@ -53,21 +53,22 @@ func TestLANConnectRejectsBadAddressOrPassword(t *testing.T) {
 
 // The label the host shows is a display name only; it never carries the password.
 func TestLANIdentityIsBoundedAndPrintable(t *testing.T) {
-	b := lanIdentity("  Pixel\t9  ")
+	b := lanIdentity("  Pixel\t9  ", false)
 	var peer struct {
 		Binding bool `json:"mediaBindingV1"`
+		Smart   bool `json:"smartMouseV1"`
 	}
-	if err := json.Unmarshal(b, &peer); err != nil || !peer.Binding {
+	if err := json.Unmarshal(b, &peer); err != nil || !peer.Binding || !peer.Smart || strings.Contains(string(lanIdentity("viewer", true)), "smartMouseV1") {
 		t.Fatal("LAN controller must advertise media binding to the desktop host")
 	}
 	text := string(b)
 	if !strings.Contains(text, "Android") || strings.Contains(text, "\t") {
 		t.Fatalf("identity keeps its printable name: %s", text)
 	}
-	if got := len(lanIdentity(strings.Repeat("名", 200))); got > 512 {
+	if got := len(lanIdentity(strings.Repeat("名", 200), false)); got > 512 {
 		t.Fatalf("identity grew past its bound: %d", got)
 	}
-	if !strings.Contains(string(lanIdentity("   ")), "Android") {
+	if !strings.Contains(string(lanIdentity("   ", false)), "Android") {
 		t.Fatal("an empty device name must fall back to a label")
 	}
 }
