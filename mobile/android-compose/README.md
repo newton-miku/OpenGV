@@ -45,7 +45,9 @@ Android 10（API 29）及以上的 ARM64 手机或平板可通过本客户端连
 
 0.3.6 的网络与画面面板读取主机实测采集和编码帧率。未声明 videoRatesV1、切屏中或超过 3 秒未更新时显示“暂无实测”，不以配置帧率代替。手机 P95 仅统计当前窗口最近 512 个实际呈现回调，少于 20 个样本不显示分位数。
 
-当前预览为 `com.opengv.controller` 0.3.6（10），调试签名，`arm64-v8a`、minSdk 29 / targetSdk 36。同一份双架构 mobileapi 绑定可按 ABI 分别打包。旧包若是不同签名，Android 不支持直接覆盖，先核对签名及本地收藏再决定是否迁移。
+0.3.7：操作 → 按键映射方案，可选 WASD 游戏或办公快捷键，添加按键后关闭面板即可拖动，点「完成布局」返回。布局自动保存，可另存 12 套本机快照，支持 OGVK1 分享码。开启远程操作后支持多指长按、组合键和取消释放；演示模式不发送远程输入。
+
+当前预览为 `com.opengv.controller` 0.3.7（11），调试签名，`arm64-v8a`、minSdk 29 / targetSdk 36。同一份双架构 mobileapi 绑定可按 ABI 分别打包。旧包若是不同签名，Android 不支持直接覆盖，先核对签名及本地收藏再决定是否迁移。
 
 离线回归：在仓库根目录运行 `python mobile/android-compose/checks/check-device-home --jdk <JDK目录> --gradle <Gradle目录>` 检查本机收藏、实体鼠标和输入队列。模拟器构建 `:app:assembleDebug :app:assembleDebugAndroidTest` 并安装两个测试包后，运行 `adb shell am instrument -w com.opengv.controller.test/com.opengv.controller.SessionSmoke`。该测试只启动首页和本机演示会话，检查黑边、帧呈现及默认关闭输入，不连接真实主机。
 

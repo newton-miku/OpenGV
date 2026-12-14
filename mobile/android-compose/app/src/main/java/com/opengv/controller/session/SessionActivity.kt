@@ -453,25 +453,34 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                             applySessionQuality()
                         },
                         onVkToggle = { on ->
-                            ui.value = ui.value.copy(vkOn = on)
+                            resetInput()
+                            ui.value = ui.value.copy(vkOn = on, vkEditing = false)
                             VkStore.setEnabled(this@SessionActivity, on)
                             bumpOverlay()
                         },
                         onVkEdit = { on ->
-                            if (on) resetInput()
-                            ui.value = ui.value.copy(vkEditing = on)
+                            resetInput()
+                            if (on) VkStore.setEnabled(this@SessionActivity, true)
+                            ui.value = ui.value.copy(vkEditing = on, vkOn = on || ui.value.vkOn,
+                                panel = if (on && ui.value.vkKeys.isNotEmpty()) PANEL_NONE else ui.value.panel)
+                            showOverlay()
                         },
-                        onVkAdd = { label, vk, mods ->
+                        onVkAdd = add@{ label, vk, mods ->
                             val list = ui.value.vkKeys.toMutableList()
                             val id = (list.maxOfOrNull { it.id } ?: 0) + 1
                             val n = list.size
-                            list.add(VkKey(id, label, vk, mods, 0.10f + 0.08f * (n % 6), 0.58f + 0.09f * (n / 6)))
-                            ui.value = ui.value.copy(vkKeys = list, vkEditing = true)
+                            if (n >= 32) {
+                                Toast.makeText(this@SessionActivity, "每套方案最多 32 个按键", Toast.LENGTH_SHORT).show()
+                                return@add
+                            }
+                            list.add(VkKey(id, label, vk, mods, 0.10f + 0.105f * (n % 8), 0.35f + 0.16f * (n / 8)))
+                            VkStore.setEnabled(this@SessionActivity, true)
+                            ui.value = ui.value.copy(vkKeys = list, vkEditing = true, vkOn = true)
                             VkStore.save(this@SessionActivity, list)
                         },
                         onVkRemove = { id ->
                             val list = ui.value.vkKeys.filter { it.id != id }
-                            ui.value = ui.value.copy(vkKeys = list)
+                            ui.value = ui.value.copy(vkKeys = list, vkEditing = list.isNotEmpty() && ui.value.vkEditing)
                             VkStore.save(this@SessionActivity, list)
                         },
                         onVkMove = { id, x, y ->
@@ -479,12 +488,18 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                             ui.value = ui.value.copy(vkKeys = list)
                             VkStore.save(this@SessionActivity, list)
                         },
-                        onVkPress = { key -> sendKey(key.vk, key.mods) },
+                        onVkPress = { key, down ->
+                            if (!down || (pointerReady() && ui.value.vkOn && !ui.value.demo)) {
+                                heldKeys.mapped(key.id, key.vk, Mods.normalize(key.mods), down)
+                            }
+                        },
                         onVkShare = { VkStore.exportCode(ui.value.vkKeys) },
                         onVkImport = { raw ->
                             val parsed = VkStore.parseCode(raw)
                             if (parsed != null) {
-                                ui.value = ui.value.copy(vkKeys = parsed, vkEditing = false)
+                                resetInput()
+                                VkStore.setEnabled(this@SessionActivity, true)
+                                ui.value = ui.value.copy(vkKeys = parsed, vkEditing = false, vkOn = true)
                                 VkStore.save(this@SessionActivity, parsed)
                             }
                             parsed != null
@@ -1375,7 +1390,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         if (s.panel != PANEL_NONE) return false
         if (s.state != SessionState.STREAMING && s.state != SessionState.INVALIDATED) return false
         return when (s.hideMode) {
-            0 -> s.vkOn
+            0 -> s.vkOn && s.vkKeys.isNotEmpty()
             1 -> true
             else -> false
         }

@@ -292,7 +292,7 @@ fun SessionOverlay(
     onVkAdd: (String, Int, Int) -> Unit,
     onVkRemove: (Int) -> Unit,
     onVkMove: (Int, Float, Float) -> Unit,
-    onVkPress: (VkKey) -> Unit,
+    onVkPress: (VkKey, Boolean) -> Unit,
     onVkShare: () -> String,
     onVkImport: (String) -> Boolean,
     onShowOverlay: () -> Unit,
@@ -316,8 +316,9 @@ fun SessionOverlay(
     // UU 的 screen_toolbar：常驻 60dp，面板永远停在工具条内侧；面板开着时工具条不收起。
     val toolbarOn = live && (ui.overlayOn || ui.panel != PANEL_NONE)
     val barInset = if (toolbarOn) 60.dp else 0.dp
-    BackHandler(enabled = ui.panel != PANEL_NONE || (live && !ui.overlayOn)) {
+    BackHandler(enabled = (live && ui.vkEditing) || ui.panel != PANEL_NONE || (live && !ui.overlayOn)) {
         when {
+            live && ui.vkEditing && ui.panel == PANEL_NONE -> onVkEdit(false)
             ui.panel == PANEL_CONTROL && ui.ccPage != CC_HUB -> onCcPage(CC_HUB)
             ui.panel != PANEL_NONE -> onOpenPanel(PANEL_NONE)
             else -> onShowOverlay()
@@ -382,8 +383,14 @@ fun SessionOverlay(
                 ) { TinyIcon(IconKind.Power, tint = Color(0xFFFC5050), size = 17) }
             }
         }
-        if (!annotating && ui.vkOn && ui.vkKeys.isNotEmpty()) {
+        if (live && !annotating && ui.vkOn && ui.vkKeys.isNotEmpty() &&
+            ui.guidePage < 0 && ui.panel == PANEL_NONE && (ui.inputOn || ui.vkEditing || ui.demo)) {
             VkLayer(ui.vkKeys, ui.vkEditing, onVkMove, onVkPress)
+            if (ui.vkEditing) {
+                Box(Modifier.align(Alignment.TopCenter).padding(top = 12.dp)) {
+                    QuickTile("完成布局", Modifier.width(112.dp)) { onVkEdit(false) }
+                }
+            }
         }
         if (ui.state == SessionState.FAILED || ui.state == SessionState.CLOSED) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

@@ -476,13 +476,12 @@ private fun CcHub(
         CcDivider()
         CcRow(
             OgvIcons.icToolbarSwitchChannel24,
-            "切换操控方案",
+            "按键映射方案",
             if (ui.vkKeys.isEmpty()) "默认方案" else "当前方案 · " + ui.vkKeys.size + " 枚",
         ) { onOpenPanel(PANEL_VK) }
         CcDivider()
         CcRow(OgvIcons.icKeyboardEdit20, "编辑当前方案") {
-            onVkEdit(true)
-            onOpenPanel(PANEL_VK)
+            if (ui.vkKeys.isEmpty()) onOpenPanel(PANEL_VK) else onVkEdit(true)
         }
         CcDivider()
         CcRow(OgvIcons.icToolbarAdvancedOptions, "其他设置") { onCcPage(CC_OTHER) }

@@ -18,6 +18,22 @@ internal class HeldKeys(private val send: (Int, Boolean) -> Unit) {
         return true
     }
 
+    // Negative owners are reserved for overlay buttons. Shared modifiers
+    // stay down while another mapped button or physical keyboard owns them.
+    fun mapped(id: Int, vk: Int, flags: Int, down: Boolean) {
+        if (id <= 0 || vk !in 1..255) return
+        val owner = -id
+        if (!down) {
+            reset(owner)
+            return
+        }
+        if (flags and 1 != 0) press(owner, 1, 0x11)
+        if (flags and 2 != 0) press(owner, 2, 0x12)
+        if (flags and 4 != 0) press(owner, 4, 0x10)
+        if (flags and 8 != 0) press(owner, 8, 0x5B)
+        press(owner, 0, vk)
+    }
+
     fun reset(device: Int? = null) {
         for ((owner, code) in keys.keys.toList().asReversed()) {
             if (device == null || owner == device) release(owner, code)

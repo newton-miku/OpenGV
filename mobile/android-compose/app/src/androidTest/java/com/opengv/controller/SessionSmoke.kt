@@ -1,6 +1,14 @@
 package com.opengv.controller
 
 import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.InputDevice
+import androidx.compose.ui.platform.ComposeView
+import com.opengv.controller.session.GAME_LAYOUT
+import com.opengv.controller.session.OFFICE_LAYOUT
+import com.opengv.controller.session.VkStore
+import com.opengv.controller.session.VkProfiles
+import com.opengv.controller.session.VkLayer
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
@@ -21,6 +29,81 @@ class SessionSmoke : Instrumentation() {
         start()
     }
 
+    private fun checkMapping(home: Activity) {
+        val game = checkNotNull(VkStore.parseCode(GAME_LAYOUT))
+        check(game.size == 10 && VkStore.parseCode(VkStore.exportCode(game)) == game)
+        check(VkStore.parseCode(OFFICE_LAYOUT)?.size == 6)
+        check(VkStore.parseCode("$GAME_LAYOUT,bad") == null)
+        check(VkStore.parseCode("OGVK1:X.88.0.NaN.500") == null)
+        val prefs = targetContext.getSharedPreferences("test_vk_profiles", 0)
+        prefs.edit().clear().apply()
+        try {
+            val profiles = VkProfiles(prefs)
+            check(!profiles.save("", game) && !profiles.save("空", emptyList()))
+            repeat(12) { check(profiles.save("游戏$it", game)) }
+            check(!profiles.save("满", game))
+            check(profiles.save("游戏0", checkNotNull(VkStore.parseCode(OFFICE_LAYOUT))))
+            check(VkProfiles(prefs).read()["游戏0"] == OFFICE_LAYOUT)
+            profiles.remove("游戏0")
+            check(profiles.save("新增", game) && profiles.read().size == 12)
+        } finally {
+            prefs.edit().clear().apply()
+        }
+        val edges = mutableListOf<String>()
+        lateinit var view: ComposeView
+        val keys = listOf(game[0].copy(x = .25f, y = .5f), game[3].copy(x = .75f, y = .5f))
+        runOnMainSync {
+            view = ComposeView(home)
+            home.setContentView(view)
+            view.setContent { VkLayer(keys, false, { _, _, _ -> error("moved") }) { key, down ->
+                edges += key.label + if (down) "+" else "-"
+            } }
+        }
+        waitForIdleSync()
+        val start = SystemClock.uptimeMillis()
+        fun send(action: Int, count: Int, offset: Float = 0f) = runOnMainSync {
+            val properties = Array(count) { i -> MotionEvent.PointerProperties().apply {
+                id = i
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            } }
+            val coords = Array(count) { i -> MotionEvent.PointerCoords().apply {
+                x = (keys[i].x + offset) * view.width
+                y = keys[i].y * view.height
+                pressure = 1f
+                size = 1f
+            } }
+            val ev = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, count, properties,
+                coords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+            try { view.dispatchTouchEvent(ev) } finally { ev.recycle() }
+        }
+        send(MotionEvent.ACTION_DOWN, 1)
+        send(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), 2)
+        SystemClock.sleep(600)
+        runOnMainSync { check(edges == listOf("W+", "D+")) { edges.toString() } }
+        send(MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), 2)
+        send(MotionEvent.ACTION_CANCEL, 1)
+        waitForIdleSync()
+        check(edges == listOf("W+", "D+", "D-", "W-")) { edges.toString() }
+        val editingReady = java.util.concurrent.CountDownLatch(1)
+        var moved = 0f
+        runOnMainSync {
+            view.setContent {
+                androidx.compose.runtime.SideEffect { editingReady.countDown() }
+                VkLayer(keys, true, { id, x, _ -> check(id == keys.first().id); moved = x }) { _, _ ->
+                    error("layout editing sent a key")
+                }
+            }
+        }
+        check(editingReady.await(3, java.util.concurrent.TimeUnit.SECONDS))
+        waitForIdleSync()
+        send(MotionEvent.ACTION_DOWN, 1)
+        send(MotionEvent.ACTION_MOVE, 1, .12f)
+        send(MotionEvent.ACTION_MOVE, 1, .22f)
+        send(MotionEvent.ACTION_UP, 1, .22f)
+        waitForIdleSync()
+        check(moved in 0.35f..0.50f) { "drag failed: $moved, events=$edges" }
+    }
+
     override fun onStart() {
         val result = Bundle()
         var home: Activity? = null
@@ -39,6 +122,7 @@ class SessionSmoke : Instrumentation() {
             home = startActivitySync(Intent(targetContext, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             check(!checkNotNull(home).isFinishing)
+            checkMapping(checkNotNull(home))
             val screen = startActivitySync(Intent(targetContext, SessionActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 .putExtra(SessionActivity.EXTRA_SYNTHETIC, true)) as SessionActivity
@@ -144,7 +228,7 @@ class SessionSmoke : Instrumentation() {
             val closed = ended.presentationSnapshot()
             check(closed.state == SessionState.FAILED || closed.state == SessionState.CLOSED)
             check(!closed.inputOn && closed.sample == null && closed.hostRates == null && closed.videoW == 0)
-            result.putString("stream", "PASS: $loopReport, Surface recreation, native LAN init, first=$first, sustained=$sample, home, letterbox, ${state.videoW}x${state.videoH}, presented=${state.presented}, input off")
+            result.putString("stream", "PASS: $loopReport, WASD multitouch, Surface recreation, native LAN init, first=$first, sustained=$sample, home, letterbox, ${state.videoW}x${state.videoH}, presented=${state.presented}, input off")
         }
         runOnMainSync { demo?.finish(); home?.finish() }
         outcome.exceptionOrNull()?.let { result.putString("stream", it.stackTraceToString()) }
