@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -29,7 +30,10 @@ func TestMainStartupAndTrayRecall(t *testing.T) {
 	}
 	ctx, stop := context.WithTimeout(t.Context(), 20*time.Second)
 	defer stop()
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "首次启动 测试")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	launch := func() *exec.Cmd {
 		c := exec.CommandContext(ctx, exe, "--assist-dev-loopback")
 		c.Dir = dir
@@ -64,6 +68,22 @@ func TestMainStartupAndTrayRecall(t *testing.T) {
 		}
 		t.Log(label, time.Since(since))
 	}
+	// Simulate impatient double-clicks after the first process owns the
+	// profile lock but before it has necessarily created a window.
+	trace := filepath.Join(dir, "OpenGV", "startup.log")
+	var repeats []<-chan error
+	if os.Getenv("OGV_STARTUP_TEST_BURST") == "1" {
+		wait("profile locked", start, func() bool {
+			data, _ := os.ReadFile(trace)
+			return bytes.Contains(data, []byte("ms preferences"))
+		})
+		for i := 0; i < 3; i++ {
+			result := make(chan error, 1)
+			repeats = append(repeats, result)
+			c := launch()
+			go func() { result <- c.Run() }()
+		}
+	}
 	shown := func() bool { ok, _, _ := visible.Call(hwnd); return ok != 0 }
 	wait("first visible window", start, func() bool {
 		hwnd, _, _ = findWindowW.Call(0, uintptr(unsafe.Pointer(title)))
@@ -87,6 +107,28 @@ func TestMainStartupAndTrayRecall(t *testing.T) {
 		return ok != 0
 	}
 	wait("uncloaked and responding", start, responsive)
+	for _, result := range repeats {
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+	}
+	wait("startup trace complete", start, func() bool {
+		data, err := os.ReadFile(trace)
+		if os.IsNotExist(err) {
+			return false
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Count(data, []byte("ms ready")) != 1 || bytes.Count(data, []byte("ms existing-instance")) != len(repeats) {
+			return false
+		}
+		t.Log(string(data))
+		return true
+	})
+	if _, err := os.Stat(filepath.Join(dir, "OpenGV-go-host.log")); err == nil {
+		t.Fatal("empty host log at startup")
+	}
 	for _, step := range []struct {
 		name             string
 		message, command uintptr

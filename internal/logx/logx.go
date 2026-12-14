@@ -11,18 +11,14 @@ import (
 type Logger struct {
 	mu   sync.Mutex
 	file *os.File
+	path string
 	echo bool
 }
 
 func New(path string, echo bool) *Logger {
-	l := &Logger{echo: echo}
-	if path != "" {
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-		if err == nil {
-			l.file = f
-		}
-	}
-	return l
+	// A controller may never host a session. In particular, do not open
+	// the working directory during package initialization.
+	return &Logger{echo: echo, path: path}
 }
 
 func (l *Logger) Printf(format string, args ...any) {
@@ -32,6 +28,10 @@ func (l *Logger) Printf(format string, args ...any) {
 	line := time.Now().Format("15:04:05.000") + " " + fmt.Sprintf(format, args...)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if path := l.path; path != "" {
+		l.path = ""
+		l.file, _ = os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	}
 	if l.echo {
 		fmt.Println(line)
 	}
@@ -41,7 +41,14 @@ func (l *Logger) Printf(format string, args ...any) {
 }
 
 func (l *Logger) Close() {
-	if l != nil && l.file != nil {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.path = ""
+	if l.file != nil {
 		l.file.Close()
+		l.file = nil
 	}
 }

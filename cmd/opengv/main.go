@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -148,16 +149,23 @@ func main() {
 		return
 	}
 
+	startup := beginStartup()
+	defer startup.end()
+	startup.watch(12*time.Second, startupNotice)
+	startup.mark("instance-lock")
 	releaseMain, instanceErr := acquireMainInstance()
 	if mainInstanceBusy(instanceErr) {
+		startup.finish("existing-instance")
 		wakeMainInstance()
 		log.Print("OpenGV 主客户端已在运行，已尝试唤醒主窗口。")
 		return
 	}
 	if instanceErr != nil {
+		startup.fail("profile-lock")
 		log.Fatalf("检查 OpenGV 主客户端状态：%v", instanceErr)
 	}
 	defer releaseMain()
+	startup.mark("preferences")
 
 	var a *desktopui.App
 	var sessions *sessionRegistry
@@ -178,6 +186,7 @@ func main() {
 	} else {
 		sessionClient, err := sessionClientPath(*client)
 		if err != nil {
+			startup.fail("executable")
 			log.Fatal(err)
 		}
 		name, err := os.Hostname()
@@ -258,23 +267,38 @@ func main() {
 			a.OnWakeDevice = func(ip, mac string) error {
 				return withOutboundRole(func() error { return wake.Send(ip, mac) })
 			}
+			startup.mark("first-use")
 			attachFirstUse(a) // before this launch can create account/inbox state
 		}
 	}
 	const mainWidth, mainHeight = 920, 680
 	var tray *residentTray
 	var mainWindowErr error
+	startup.mark("ui-init")
 	mygo.App.WhenReady(func() {
+		startup.mark("create-window")
 		w := mygo.NewWindow(mygo.WindowOptions{
 			Title: "OpenGV 远程", Width: mainWidth, Height: mainHeight, UseContentSize: true,
 			MinWidth: mainWidth, MaxWidth: mainWidth, MinHeight: mainHeight, MaxHeight: mainHeight,
 			DisableResize: true, DisableMaximize: true, DisableFullScreen: true,
 			TitleBarStyle: mygo.TitleBarHidden, HideWindowButtons: true, TitleBarHeight: 48,
+			// NativeHandle otherwise implicitly shows and renders before the
+			// subclass, window callbacks and tray have been installed.
+			Hidden:  true,
 			Content: ui.View(a.View),
 		})
+		startup.mark("bind-window")
+		w.OnReadyToShow(func() { startup.mark("first-frame") })
+		w.OnShow(func() { startup.mark("shown") })
+		// A user may intentionally minimize to tray before the first paint.
+		w.OnHide(func() { startup.finish("hidden") })
 		if mainWindowErr = installFixedMainWindow(w.NativeHandle(), func() {
 			// Queue outside the subclass callback, just like other UI updates.
-			w.Update(func() { revealMainWindow(w) })
+			w.Update(func() {
+				if !w.IsDestroyed() {
+					revealMainWindow(w)
+				}
+			})
 		}); mainWindowErr != nil {
 			w.Close()
 			mygo.App.Quit()
@@ -286,11 +310,7 @@ func main() {
 			invalidateDemo = w.Invalidate
 		}
 		if !demoMode {
-			if shouldRegisterDesktopProtocol(os.Args[1:], desktopProtocolRelease == "1", preview, os.Getenv) {
-				if err := registerDesktopProtocol(); err != nil {
-					log.Print("未能注册网页打开 OpenGV 的入口。仍可手动打开主窗口。")
-				}
-			}
+			startup.mark("tray")
 			tray = newResidentTray(w, a)
 			if out := os.Getenv("OGV_SMOKE_TRAY"); out != "" {
 				go smokeResidentTray(w, tray, out)
@@ -302,13 +322,16 @@ func main() {
 				}
 			}
 			w.OnClosed(cancel)
+			startup.mark("media-settings")
 			attachLocalMedia(ctx, w, a)
 			// Publish only the current broker label to the LAN worker, never
 			// UI state, credentials, or the old locally generated number.
 			var label atomic.Value
 			label.Store("")
 			finished := attachAssistance(ctx, w, a, *assistDevLoopback, func() string { return label.Load().(string) })
+			startup.mark("account")
 			accountDone := attachAccount(ctx, w, a, *accountDevHTTP, *lookupGuestID, ice, iceErr, func() { label.Store(a.CurrentDeviceID()) })
+			startup.mark("inbox")
 			announcementsDone := attachAnnouncements(ctx, w, &a.Inbox, *accountDevHTTP)
 			joinInvite := func() {}
 			if !preview {
@@ -319,10 +342,23 @@ func main() {
 				go discoverDevices(ctx, w, a)
 			}
 		}
+		startup.mark("show-window")
+		w.Show()
+		if !demoMode && shouldRegisterDesktopProtocol(os.Args[1:], desktopProtocolRelease == "1", preview, os.Getenv) {
+			go func() {
+				if err := registerDesktopProtocol(); err != nil {
+					log.Print("未能注册网页打开 OpenGV 的入口。仍可手动打开主窗口。")
+				}
+			}()
+		}
 	})
 	err := mygo.App.Run()
 	if mainWindowErr != nil {
+		startup.fail("window-controls")
 		log.Fatal(mainWindowErr)
+	}
+	if err != nil {
+		startup.fail("ui-backend")
 	}
 	tray.destroy()
 	if stopAssistance != nil {
