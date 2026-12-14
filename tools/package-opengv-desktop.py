@@ -10,6 +10,17 @@ ARCHIVE = "OpenGV-windows-amd64.zip"
 
 def digest(data): return hashlib.sha256(data).hexdigest()
 
+def desktop_profile(viewer, domain):
+    import re
+    from urllib.parse import urlsplit
+    from hosted_viewer_assets import valid_host
+    url = urlsplit(viewer)
+    if (not valid_host(domain) or not valid_host(url.netloc)
+            or viewer != "https://" + url.netloc + url.path
+            or not re.fullmatch(r"[a-zA-Z0-9._~/-]*", url.path)):
+        raise SystemExit("Set OGV_VIEWER_BASE and the selected OGV_WEB_[CDN_]SIGNAL_HOST")
+    return json.dumps({"viewerBase": viewer, "hostSignal": "wss://" + domain + "/v1/host"}).encode()
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--exe", type=Path, default=ROOT/"bin"/EXE, help="already-built Windows x64 OpenGV client")
@@ -32,11 +43,13 @@ def main():
     files = host.notices("./cmd/opengv", env, native=True)
     host.put(files, EXE, exe)
     # Public deployment addresses only. The UI opens no service until its share action.
-    profiles = ROOT/"deploy/hosted-invite/desktop-profiles"
-    for name, domain in (("free-cdn", "ogv.hb.ddxnb.cn"), ("same-domain", "opengv.ddxnb.cn")):
-        raw = (profiles/(name + ".json")).read_bytes()
-        if json.loads(raw) != {"viewerBase": "https://web.opengv.ddxnb.cn/", "hostSignal": "wss://" + domain + "/v1/host"}:
-            raise SystemExit("unexpected public deployment profile or extra fields: " + name)
+    viewer = os.environ.get("OGV_VIEWER_BASE", "")
+    domains = {"free-cdn": os.environ.get("OGV_WEB_CDN_SIGNAL_HOST", ""),
+               "same-domain": os.environ.get("OGV_WEB_SIGNAL_HOST", "")}
+    for name, domain in domains.items():
+        if not domain and name != opt.profile:
+            continue
+        raw = desktop_profile(viewer, domain)
         host.put(files, "profiles/" + name + ".json", raw)
         if name == opt.profile: host.put(files, "opengv-webinvite.json", raw)
     host.put(files, "网页协助.md", ROOT/"docs/desktop-oneclick-share.md")

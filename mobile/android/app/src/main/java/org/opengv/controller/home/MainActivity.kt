@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import mobileapi.Client
+import org.opengv.controller.BuildConfig
 import org.opengv.controller.session.ReconnectRequest
 import org.opengv.controller.session.SessionScreen
 
@@ -105,7 +106,7 @@ class MainActivity : Activity() {
             is AccountPage.Login -> {
                 if (lanPage) { lan(page.note); return }
                 place = Place.LOGIN; notice = ""
-                readDraft = pages.login(AccountPolicy.loginOrigin(originDraft, page.origin), nameDraft, page.note,
+                readDraft = pages.login(AccountPolicy.loginOrigin(originDraft, page.origin, BuildConfig.ACCOUNT_ORIGIN), nameDraft, page.note,
                     { if (can(Place.LOGIN)) lan("") }) { origin, user, passwd ->
                     if (can(Place.LOGIN)) {
                         originDraft = origin; nameDraft = user; readDraft = null; place = Place.WAIT

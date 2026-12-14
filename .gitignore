@@ -83,3 +83,6 @@ reports/
 *.tmp
 *.bak
 *.swp
+
+# Local deployment endpoints
+/config/opengv-webinvite.json

@@ -29,9 +29,8 @@ internal object AccountPolicy {
     }
 
     // A form suggestion only. Restoring a saved login must never try a token against a fallback origin.
-    const val DEFAULT_ORIGIN = "https://opengv.ddxnb.cn"
-    fun loginOrigin(draft: String?, previous: String?): String =
-        draft?.let(::origin) ?: previous?.let(::origin) ?: DEFAULT_ORIGIN
+    fun loginOrigin(draft: String?, previous: String?, configured: String = ""): String =
+        draft?.let(::origin) ?: previous?.let(::origin) ?: origin(configured).orEmpty()
 
     fun username(text: String): String? = text.trim().lowercase(Locale.ROOT).takeIf { usernamePattern.matches(it) }
     fun deviceId(text: String): Boolean = devicePattern.matches(text)

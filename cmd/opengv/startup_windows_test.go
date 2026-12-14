@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -14,9 +17,47 @@ import (
 )
 
 // Opt in on an interactive desktop, with other OpenGV instances closed.
-// Use an unconfigured local build and a disposable profile, never the user's data.
+// Use a disposable profile. Disable ID reservation against real services.
 func TestMainStartupAndTrayRecall(t *testing.T) {
 	exe := os.Getenv("OGV_STARTUP_TEST_CLIENT")
+	slow := os.Getenv("OGV_STARTUP_TEST_SLOW") == "1"
+	pending := make(chan struct{}, 1)
+	releaseID := make(chan struct{})
+	var attempts atomic.Int32
+	if slow {
+		shutdown := make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/desktop/guest-identity" || r.Method != "POST" {
+				http.NotFound(w, r)
+				return
+			}
+			attempt := attempts.Add(1)
+			select {
+			case pending <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+			case <-shutdown:
+			case <-releaseID:
+				// The first lookup straddles first paint and fails. The same
+				// process must recover without another click or opening a lease.
+				if attempt == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"deviceId":"123456789"}`))
+			}
+		}))
+		defer server.Close()
+		defer close(shutdown)
+		exe = filepath.Join(t.TempDir(), "slow-account.exe")
+		build := exec.CommandContext(t.Context(), "go", "build", "-trimpath", "-ldflags", "-H windowsgui -X main.accountServerURL="+server.URL, "-o", exe, ".")
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatal(err, string(out))
+		}
+	}
 	if exe == "" {
 		t.Skip("set OGV_STARTUP_TEST_CLIENT to a local Windows build")
 	}
@@ -35,7 +76,13 @@ func TestMainStartupAndTrayRecall(t *testing.T) {
 		t.Fatal(err)
 	}
 	launch := func() *exec.Cmd {
-		c := exec.CommandContext(ctx, exe, "--assist-dev-loopback")
+		args := []string{"--assist-dev-loopback"}
+		if slow {
+			args = append(args, "--account-dev-http")
+		} else {
+			args = append(args, "--guest-id-lookup=false")
+		}
+		c := exec.CommandContext(ctx, exe, args...)
 		c.Dir = dir
 		c.Env = append(c.Environ(), "APPDATA="+dir, "LOCALAPPDATA="+dir)
 		c.Stderr = os.Stderr
@@ -107,6 +154,24 @@ func TestMainStartupAndTrayRecall(t *testing.T) {
 		return ok != 0
 	}
 	wait("uncloaked and responding", start, responsive)
+	if slow {
+		select {
+		case <-pending:
+		case <-time.After(3 * time.Second):
+			t.Fatal("no guest ID request observed")
+		}
+		if !responsive() {
+			t.Fatal("window blocked during pending account request")
+		}
+		close(releaseID)
+		wait("guest ID saved after first paint", time.Now(), func() bool {
+			ids, _ := filepath.Glob(filepath.Join(dir, "OpenGV", "guest-display", "guest-display-id-*.bin"))
+			return len(ids) == 1
+		})
+		if attempts.Load() != 2 || !responsive() {
+			t.Fatal("startup lookup did not recover cleanly")
+		}
+	}
 	for _, result := range repeats {
 		if err := <-result; err != nil {
 			t.Fatal(err)

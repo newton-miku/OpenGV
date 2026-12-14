@@ -5,7 +5,7 @@ BIN := bin
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS_SERVER := -trimpath -ldflags "-s -w -X main.version=$(VERSION)"
 # Set OGV_ACCOUNT_URL and OGV_DESKTOP_PROTOCOL_RELEASE to embed production values.
-# Example: OGV_ACCOUNT_URL=https://ogv.hb.ddxnb.cn OGV_DESKTOP_PROTOCOL_RELEASE=1 make client
+# Example: OGV_ACCOUNT_URL=https://accounts.example.org OGV_DESKTOP_PROTOCOL_RELEASE=1 make client
 OGV_LDFLAGS_EXTRA :=
 ifneq ($(OGV_ACCOUNT_URL),)
 	OGV_LDFLAGS_EXTRA += -X main.accountServerURL=$(OGV_ACCOUNT_URL)

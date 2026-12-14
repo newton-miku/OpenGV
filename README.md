@@ -94,6 +94,8 @@ Self-host the browser viewer and account server: see [docs/hosted-web-quickstart
 
 ## Build
 
+**Windows preview with live services:** run `go run ./tools/windows-preview` with `OGV_ACCOUNT_URL` (HTTPS origin) and optionally both `OGV_VIEWER_BASE` (HTTPS) and `OGV_HOST_SIGNAL` (WSS, path `/v1/host`). Alternatively, pass `-config` with an external JSON file containing `accountURL`, `viewerBase` and `hostSignal`. The builder validates the public client configuration before replacing `dist/OpenGV-local-windows-amd64.exe`. Endpoints are public in the binary; never supply credentials. This build does not register the desktop protocol.
+
 **Requirements:** Go 1.27.3+, MinGW-w64 GCC (for cgo), Windows 10/11.
 
 ```bash

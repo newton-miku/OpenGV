@@ -21,7 +21,7 @@ func guestIDReservation(api *account.Client, online bool) func(context.Context, 
 	if !online {
 		return nil
 	}
-	return api.ReserveGuestDeviceID
+	return api.StartupGuestDeviceID
 }
 
 // The public label has its own lifecycle. This controller has no ability to

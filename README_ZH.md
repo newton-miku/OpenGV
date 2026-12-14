@@ -83,6 +83,18 @@ Windows x64 桌面端请从 [Releases](../../releases) 下载。发布页提供 
 
 ## 编译
 
+**Windows 联网测试版**：在仓库根目录运行 `go run ./tools/windows-preview`。设置 `OGV_ACCOUNT_URL`（HTTPS 源），可同时设置 `OGV_VIEWER_BASE`（HTTPS）和 `OGV_HOST_SIGNAL`（WSS，路径为 `/v1/host`）。也可以通过 `-config` 显式指定仓库外的 UTF-8 JSON 文件，文件模式不会混用环境变量：
+
+```powershell
+go run ./tools/windows-preview -config "$env:LOCALAPPDATA\OpenGV-Build\windows-preview.json"
+```
+
+```json
+{"accountURL":"https://accounts.example.org","viewerBase":"https://viewer.example.org/","hostSignal":"wss://signal.example.org/v1/host"}
+```
+
+工具使用客户端自身的校验规则读取公开配置，经验证后才替换 `dist/OpenGV-local-windows-amd64.exe`。构建失败时请勿误用上次产物。仅写入允许公开的服务地址，不要填写密码或令牌。测试版不自动注册桌面协议；EXE 旁已有的 `opengv-webinvite.json` 优先于内置网页邀请配置。旧版 Android 客户端也使用编译环境中的 `OGV_ACCOUNT_URL` 作为登录页建议地址，未配置时留空。
+
 **环境要求：** Go 1.27.3+、MinGW-w64 GCC（用于 cgo）、Windows 10/11。
 
 ```bash

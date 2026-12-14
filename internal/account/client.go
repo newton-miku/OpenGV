@@ -156,6 +156,12 @@ func (c *Client) call(ctx context.Context, method, path, token string, input, ou
 }
 
 func (c *Client) callBounded(ctx context.Context, method, path, token string, input, output any, limit int64) error {
+	return c.callWith(ctx, method, path, token, input, output, limit, c.http.Do)
+}
+
+type sendRequest func(*http.Request) (*http.Response, error)
+
+func (c *Client) callWith(ctx context.Context, method, path, token string, input, output any, limit int64, send sendRequest) error {
 	var body io.Reader
 	if input != nil {
 		b, err := json.Marshal(input)
@@ -179,7 +185,7 @@ func (c *Client) callBounded(ctx context.Context, method, path, token string, in
 	if token != "" {
 		r.Header.Set("Authorization", "Bearer "+token)
 	}
-	res, err := c.http.Do(r)
+	res, err := send(r)
 	if err != nil {
 		// Preserve the caller's cancellation without exposing transport details.
 		if ctxErr := ctx.Err(); ctxErr != nil {

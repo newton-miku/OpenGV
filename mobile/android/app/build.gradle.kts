@@ -12,7 +12,14 @@ check(mobileApi.isFile) {
     "MISSING_MOBILEAPI_AAR: build the product gomobile binding at app/libs/mobileapi.aar first"
 }
 
+// Only a public origin is embedded. Never include user info or query parameters.
+val accountOrigin = providers.environmentVariable("OGV_ACCOUNT_URL").orElse("").get()
+require(accountOrigin.isEmpty() || Regex("https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?/?").matches(accountOrigin)) {
+    "OGV_ACCOUNT_URL must be a public HTTPS origin"
+}
+
 android {
+    buildFeatures { buildConfig = true }
     namespace = "org.opengv.controller"
     compileSdk = 35
     buildToolsVersion = "35.0.0"
@@ -21,6 +28,7 @@ android {
         applicationId = "org.opengv.controller"
         minSdk = 29
         targetSdk = 35
+        buildConfigField("String", "ACCOUNT_ORIGIN", "\"$accountOrigin\"")
         versionCode = 1
         versionName = "0.1.0-m1"
         ndk { abiFilters += "arm64-v8a" }

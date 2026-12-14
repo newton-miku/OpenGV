@@ -16,10 +16,12 @@ private fun originsAndIds() {
         "https://accounts.example.test:9443" to "https://accounts.example.test:9443",
         "https://[::1]:8443/" to "https://[::1]:8443", "https://127.0.0.1:8443" to "https://127.0.0.1:8443")
     yes.forEach { (raw, want) -> expect(AccountPolicy.origin(raw) == want && AccountPolicy.origin(want) == want, "canonical origin") }
-    expect(AccountPolicy.loginOrigin(null, null) == "https://opengv.ddxnb.cn", "fresh login suggests the same server as the Windows build")
+    expect(AccountPolicy.loginOrigin(null, null).isEmpty(), "no server without build configuration")
+    expect(AccountPolicy.loginOrigin(null, null, "https://configured.test/") == "https://configured.test", "fresh login suggests the configured server")
+    expect(AccountPolicy.loginOrigin(null, "https://previous.test", "https://configured.test") == "https://previous.test", "saved server wins")
     expect(AccountPolicy.loginOrigin("https://custom.test/", "https://previous.test") == "https://custom.test", "explicit draft wins")
     expect(AccountPolicy.loginOrigin("", "https://previous.test:443/") == "https://previous.test", "preserve a previous custom origin")
-    expect(AccountPolicy.loginOrigin("http://invalid.test", "bad") == AccountPolicy.DEFAULT_ORIGIN, "invalid suggestions are not displayed as a service")
+    expect(AccountPolicy.loginOrigin("http://invalid.test", "bad").isEmpty(), "invalid suggestions are not displayed as a service")
     val no = listOf("", "http://localhost", "accounts.example.test", "https:///", "https://user@accounts.example.test",
         "https://user:pass@accounts.example.test", "https://accounts.example.test/path", "https://accounts.example.test?",
         "https://accounts.example.test#", "https://accounts.example.test/?x", "https://accounts.example.test./",
