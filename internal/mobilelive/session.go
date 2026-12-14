@@ -36,6 +36,7 @@ type State struct {
 	InputEnabled    bool
 	SwitchSupported bool
 	ActiveDisplay   int
+	TextInputV1     bool
 	GameTag         string
 	sceneAt         time.Time
 	RelativeDisplay uint32 // One-based smart mouse hint; zero means absolute.

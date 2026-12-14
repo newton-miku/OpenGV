@@ -288,6 +288,7 @@ func (s *session) reportEncoder(name string) {
 	pi.QualitySettingsV1 = !s.watchOnly
 	pi.DisplaySwitchV1 = s.displaySwitchV1
 	pi.SmartMouseV1 = s.smartMouse && !s.watchOnly
+	pi.TextInputV1 = !s.watchOnly && (s.h == nil || !s.h.webInvite)
 	pi.GameLayoutV1 = pi.SmartMouseV1 && s.desktop != nil
 	if pi.SmartMouseV1 && s.mouseScene.relative {
 		pi.RelativeDisplay = uint32(s.dispIdx + 1)
@@ -1440,7 +1441,7 @@ func (s *session) controlLoop() {
 		}
 		if s.limitedAssist && !s.watchOnly && !proto.WatchClientControl(typ) {
 			switch typ {
-			case proto.CtrlVideoAVC, proto.CtrlInputEvent, proto.CtrlStats, proto.CtrlQualityRequest, proto.CtrlQualitySettings, proto.CtrlAppWindowRequest:
+			case proto.CtrlVideoAVC, proto.CtrlInputEvent, proto.CtrlTextInput, proto.CtrlStats, proto.CtrlQualityRequest, proto.CtrlQualitySettings, proto.CtrlAppWindowRequest:
 			default:
 				return
 			}
@@ -1538,6 +1539,9 @@ func (s *session) controlLoop() {
 			s.applyInput(e)
 
 		case proto.CtrlTextInput:
+			if s.h != nil && s.h.webInvite {
+				return
+			}
 			b, err := proto.ReadBlob(s.c, proto.MaxTextInputBytes)
 			if err != nil {
 				return

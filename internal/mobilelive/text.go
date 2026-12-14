@@ -15,7 +15,8 @@ func (s *Session) SendText(epoch int64, text string) bool {
 	s.wire.Lock()
 	defer s.wire.Unlock()
 	s.mu.Lock()
-	ok := s.aliveLocked() && s.state.Epoch == epoch && s.state.Presented && s.state.InputEnabled
+	// Older restricted LAN hosts close the session on unknown input messages.
+	ok := (s.account || s.state.TextInputV1) && s.pending == nil && s.aliveLocked() && s.state.Epoch == epoch && s.state.Presented && s.state.InputEnabled
 	s.mu.Unlock()
 	if !ok {
 		return false

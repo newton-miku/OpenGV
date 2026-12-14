@@ -37,6 +37,7 @@ class Client private constructor(
     @Volatile private var epoch = 0L
     @Volatile private var presented = false
     @Volatile private var inputEnabled = false
+    @Volatile private var textInput = false
     @Volatile private var gameTag = ""
     @Volatile private var relativeEpoch = 0L
     private var target = qualityTarget(0, 0, false)
@@ -182,21 +183,17 @@ class Client private constructor(
         }
     }
 
-    fun sendText(text: String) {
-        val a = api ?: return
-        if (text.isEmpty()) return
-        val e = epoch
-        if (e <= 0L) return
-        control.execute {
-            val ok = try {
-                a.sendText(attempt, e, text)
-            } catch (t: Throwable) {
-                android.util.Log.w("OgvBridge", "sendText threw: " + t.message)
-                false
-            }
-            android.util.Log.i("OgvBridge", "sendText len=" + text.length + " ok=$ok")
+    // One FIFO for Unicode commits, key releases and subsequent Enter presses.
+    fun sendText(expectedEpoch: Long, text: String, complete: (Boolean) -> Unit) {
+        if (!running || api == null || !inputEnabled || !presented || !textInput ||
+            expectedEpoch <= 0L || expectedEpoch != epoch || text.isEmpty() || text.length > 4096 ||
+            text.toByteArray().size > 4096 || !Charsets.UTF_8.newEncoder().canEncode(text) ||
+            !outbox.offer(Edge("text", 0, 0, expectedEpoch, TextCommit(text, complete)))) {
+            complete(false)
         }
     }
+
+    fun supportsText() = textInput
 
     /** Local playback of the host's 48 kHz stereo stream; off until the user asks. */
     fun setAudio(on: Boolean) {
@@ -382,7 +379,15 @@ class Client private constructor(
             } catch (_: InterruptedException) {
                 null
             } ?: continue
-            if (!running || !inputEnabled || !presented || edge.epoch <= 0L || edge.epoch != epoch) continue
+            val valid = running && inputEnabled && presented && edge.epoch > 0L && edge.epoch == epoch
+            val commit = edge.text
+            if (commit != null) {
+                val ok = try { valid && textInput && a.sendText(attempt, edge.epoch, commit.value) }
+                    catch (_: Exception) { false }
+                commit.complete(ok)
+                continue
+            }
+            if (!valid) continue
             try {
                 a.input(attempt, edge.epoch, edge.kind, edge.p1, edge.p2)
             } catch (_: Throwable) {
@@ -417,6 +422,7 @@ class Client private constructor(
             epoch = o.optLong("epoch", 0L)
             presented = o.optBoolean("presented", false)
             inputEnabled = o.optBoolean("inputEnabled", false)
+            textInput = o.optBoolean("textInputV1", false)
             gameTag = o.optString("gameTag", "")
             relativeEpoch = if (o.optBoolean("relativeMouse", false)) epoch else 0L
             qSupported = o.optBoolean("qualitySupported", false)

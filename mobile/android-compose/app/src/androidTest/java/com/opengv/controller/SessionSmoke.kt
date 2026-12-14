@@ -154,6 +154,46 @@ class SessionSmoke : Instrumentation() {
         send(MotionEvent.ACTION_UP, 1, .22f)
         waitForIdleSync()
         check(moved in 0.35f..0.50f) { "drag failed: $moved, events=$edges" }
+
+        val keyboardReady = java.util.concurrent.CountDownLatch(1)
+        val owners = mutableMapOf<Int, Int>()
+        var scale = 0f
+        runOnMainSync {
+            edges.clear()
+            view.setContent {
+                val config = androidx.compose.ui.platform.LocalConfiguration.current
+                val density = androidx.compose.ui.platform.LocalDensity.current.density
+                androidx.compose.runtime.SideEffect {
+                    scale = minOf(view.width / density / 363f, (config.screenHeightDp * .6f - 48f) / 252f)
+                        .coerceIn(.7f, 1.3f)
+                    keyboardReady.countDown()
+                }
+                com.opengv.controller.session.KeyboardPanel({ _, _ -> error("unexpected text") }, true,
+                    { owner, code, mods ->
+                        check(owners.put(owner, code) == null)
+                        edges += "$code+$mods"
+                    }, { owner, code ->
+                        check(owners.remove(owner) == code)
+                        edges += "$code-"
+                    }, {})
+            }
+        }
+        check(keyboardReady.await(3, java.util.concurrent.TimeUnit.SECONDS))
+        waitForIdleSync()
+        fun keyY(dp: Float) = (48f + dp * scale) * view.resources.displayMetrics.density / view.height
+        // Shift, A, S. Cancel the entire chord, then make sure Shift does not stick.
+        keys = listOf(game[0].copy(x = .06f, y = keyY(174f)),
+            game[1].copy(x = .18f, y = keyY(125f)), game[2].copy(x = .27f, y = keyY(125f)))
+        send(MotionEvent.ACTION_DOWN, 1)
+        for (i in 1..2) send(MotionEvent.ACTION_POINTER_DOWN or (i shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), i+1)
+        send(MotionEvent.ACTION_CANCEL, 3)
+        waitForIdleSync()
+        check(owners.isEmpty() && edges.take(2) == listOf("65+4", "83+4") &&
+            edges.drop(2).sorted() == listOf("65-", "83-")) { "Chord: $edges, owners=$owners" }
+        keys = keys.drop(1)
+        send(MotionEvent.ACTION_DOWN, 1)
+        send(MotionEvent.ACTION_UP, 1)
+        check(edges.takeLast(2) == listOf("65+0", "65-")) { edges.toString() }
     }
 
     private fun checkLiveLayout(live: SessionActivity, peer: LoopbackStream) {
@@ -224,6 +264,26 @@ class SessionSmoke : Instrumentation() {
             }
             touchEvent(MotionEvent.ACTION_CANCEL, 2)
             check(live.presentationSnapshot().vkKeys == manual)
+            val draft = "远程输入 🖥️"
+            val sent = java.util.concurrent.atomic.AtomicBoolean()
+            runOnMainSync {
+                live.openPanel(com.opengv.controller.session.PANEL_KEYBOARD)
+                live.sendDraft(draft) { sent.set(it) }
+                live.sendKeyDown(10001, 13, 0)
+                live.sendKeyUp(10001, 13)
+                live.sendKeyDown(10002, 65, 4)
+                live.sendKeyDown(10003, 66, 4)
+                live.sendKeyUp(10002, 65)
+                // Switching panels must release B, then the shared Shift.
+                live.openPanel(com.opengv.controller.session.PANEL_NONE)
+            }
+            awaitState("Unicode and chords") {
+                sent.get() && draft in peer.sequence && peer.sequence.size >= peer.sequence.indexOf(draft) + 9
+            }
+            val keys = peer.sequence.dropWhile { it != draft }.drop(1).take(8)
+            check(keys.map { it.substringAfter(':') } == listOf(
+                "13:1", "13:0", "16:1", "65:1", "66:1", "65:0", "66:0", "16:0"
+            )) { "Unexpected keyboard sequence: $keys" }
         } finally {
             peer.game = ""
             bindings.forget(name)

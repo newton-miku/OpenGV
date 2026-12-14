@@ -344,12 +344,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                     SessionOverlay(
                         ui = ui.value,
                         onToggleInput = this@SessionActivity::toggleInput,
-                        onOpenPanel = { panel ->
-                            resetInput()
-                            ui.value = ui.value.copy(panel = panel, ccPage = CC_HUB)
-                            refreshGameLayout(force = true)
-                            showOverlay()
-                        },
+                        onOpenPanel = this@SessionActivity::openPanel,
                         onShowOverlay = { showOverlay() },
                         onAudio = { on ->
                             ui.value = ui.value.copy(audioOn = on)
@@ -406,9 +401,9 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                         },
                         onCaptureScreenshot = ::captureRemoteScreenshot,
                         onKey = { code, modifiers -> sendKey(code, modifiers) },
-                    onKeyDown = { code, modifiers -> sendKeyDown(code, modifiers) },
-                    onKeyUp = { code, modifiers -> sendKeyUp(code, modifiers) },
-                        onSendText = { old, next -> sendTextDiff(old, next) },
+                        onKeyDown = this@SessionActivity::sendKeyDown,
+                        onKeyUp = this@SessionActivity::sendKeyUp,
+                        onSendText = this@SessionActivity::sendDraft,
                         onGuideNext = {
                             val page = ui.value.guidePage
                             val next = if (page >= 2) -1 else page + 1
@@ -995,15 +990,35 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         client?.key(code.toLong(), modifiers.toLong(), false)
     }
 
-    /** UU 键盘的按键事件是拆开的：按下只发 down，抬起只发 up（组合键由宿主按顺序展开）。 */
-    private fun sendKeyDown(code: Int, modifiers: Int) {
-        if (!inputReady() || !ui.value.inputOn) return
-        client?.key(code.toLong(), modifiers.toLong(), true)
+    private fun keyboardReady() = inputReady() && ui.value.inputOn && !ui.value.demo &&
+        ui.value.panel == PANEL_KEYBOARD && hasWindowFocus() && !isInPictureInPictureMode
+
+    internal fun openPanel(panel: Int) {
+        resetInput()
+        ui.value = ui.value.copy(panel = panel, ccPage = CC_HUB)
+        refreshGameLayout(force = true)
+        showOverlay()
     }
 
-    private fun sendKeyUp(code: Int, modifiers: Int) {
-        if (!inputReady() || !ui.value.inputOn) return
-        client?.key(code.toLong(), modifiers.toLong(), false)
+    internal fun sendKeyDown(owner: Int, code: Int, modifiers: Int) {
+        if (keyboardReady()) heldKeys.mapped(owner, code, modifiers, true)
+    }
+
+    internal fun sendKeyUp(owner: Int, code: Int) {
+        heldKeys.mapped(owner, code, 0, false)
+    }
+
+    internal fun sendDraft(text: String, complete: (Boolean) -> Unit) {
+        val link = client
+        if (!keyboardReady() || link == null || !link.supportsText()) {
+            Toast.makeText(this, if (link?.supportsText() == false) "请升级电脑端，或使用下方电脑键盘" else "请先开启远程操作",
+                Toast.LENGTH_SHORT).show()
+            complete(false)
+            return
+        }
+        link.sendText(decoderEpoch, text) { ok ->
+            runOnUiThread { complete(ok) }
+        }
     }
 
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
@@ -1686,23 +1701,4 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         }
     }
 
-    private fun sendTextDiff(old: String, new: String) {
-        if (!inputReady() || !ui.value.inputOn) return
-        var prefix = 0
-        val limit = minOf(old.length, new.length)
-        while (prefix < limit && old[prefix] == new[prefix]) prefix++
-        for (i in prefix until old.length) {
-            client?.key(KeyMap.VK_BACK.toLong(), 0L, true)
-            client?.key(KeyMap.VK_BACK.toLong(), 0L, false)
-        }
-        for (i in prefix until new.length) {
-            val ch = new[i]
-            val shifted = KeyMap.needsShift(ch)
-            val base = KeyMap.baseForShifted(ch)
-            val vk = KeyMap.vkFor(base) ?: continue
-            val mods = if (shifted) Mods.SHIFT else 0
-            client?.key(vk.toLong(), mods.toLong(), true)
-            client?.key(vk.toLong(), mods.toLong(), false)
-        }
-    }
 }

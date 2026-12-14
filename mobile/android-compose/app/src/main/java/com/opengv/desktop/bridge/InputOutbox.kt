@@ -4,7 +4,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
-internal data class Edge(val kind: String, val p1: Long, val p2: Long, val epoch: Long)
+internal class TextCommit(val value: String, val complete: (Boolean) -> Unit)
+internal data class Edge(val kind: String, val p1: Long, val p2: Long, val epoch: Long, val text: TextCommit? = null)
 
 /** Adjacent absolute positions replace each other; relative deltas add. A button or wheel
  * event must always follow the location at which it was generated. */
@@ -43,5 +44,10 @@ internal class InputOutbox(private val capacity: Int = 512) {
         pending.removeFirstOrNull()
     }
 
-    fun clear() = lock.withLock { pending.clear() }
+    fun clear() {
+        val cancelled = lock.withLock {
+            pending.mapNotNull { it.text }.also { pending.clear() }
+        }
+        cancelled.forEach { it.complete(false) }
+    }
 }

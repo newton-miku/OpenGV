@@ -167,7 +167,7 @@ func TestAttemptIsolationBeforeGrantAndAcrossReuse(t *testing.T) {
 		t.Fatal("epoch/index guard lost")
 	}
 	live.presented.Store(true)
-	if s := sessionJSON(t, c, b); !s.Presented || !s.VideoRatesV1 || s.CaptureFPS10 != 599 || s.EncodeFPS10 != 300 || s.Message != "当前屏幕已呈现" {
+	if s := sessionJSON(t, c, b); !s.Presented || !s.TextInputV1 || !s.VideoRatesV1 || s.CaptureFPS10 != 599 || s.EncodeFPS10 != 300 || s.Message != "当前屏幕已呈现" {
 		t.Fatal("rendered screen reported as still pending")
 	}
 	live.presented.Store(false)

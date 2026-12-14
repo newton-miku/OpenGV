@@ -78,3 +78,15 @@ func TestSendTextRejectsInvalidAndOversizedPayloads(t *testing.T) {
 		t.Fatalf("rejected text reached the link: %d messages", n)
 	}
 }
+
+func TestLANTextRequiresAdvertisement(t *testing.T) {
+	s, l, e := controlled(t)
+	s.account = false
+	if s.SendText(e, "中文") || len(l.sent) != 0 {
+		t.Fatal("old LAN host received unsupported text")
+	}
+	s.peerInfo(peerAnnounce(`{"textInputV1":true}`))
+	if !s.SendText(e, "中文🙂") || !bytes.Equal(l.expect(t, proto.CtrlTextInput), proto.Blob([]byte("中文🙂"))) {
+		t.Fatal("LAN text")
+	}
+}

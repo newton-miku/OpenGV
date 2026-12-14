@@ -16,7 +16,7 @@ func (s sessionAdapter) state() liveState {
 	v := s.State()
 	return liveState{
 		epoch: v.Epoch, presented: v.Presented, inputEnabled: v.InputEnabled,
-		switchSupported: v.SwitchSupported, activeDisplay: v.ActiveDisplay, gameTag: v.GameTag, relativeMouse: v.RelativeMouse(), displays: v.Displays,
+		switchSupported: v.SwitchSupported, activeDisplay: v.ActiveDisplay, textInputV1: v.TextInputV1, gameTag: v.GameTag, relativeMouse: v.RelativeMouse(), displays: v.Displays,
 		videoRates: v.VideoRatesV1, captureFPS10: v.CaptureFPS10, encodeFPS10: v.EncodeFPS10,
 		qualitySupported: v.QualitySupported, qualityPending: v.QualityPending,
 		peerMaxFPS: v.PeerMaxFPS, peerHz: v.PeerHz,

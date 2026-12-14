@@ -17,6 +17,7 @@ type liveState struct {
 	epoch                                    int64
 	presented, inputEnabled, switchSupported bool
 	activeDisplay                            int
+	textInputV1                              bool
 	gameTag                                  string
 	relativeMouse                            bool
 	videoRates                               bool
@@ -45,7 +46,7 @@ type audioView struct {
 }
 
 // clipView is the clipboard row's evidence: opt-in state, queue depth and
-// counters. Pending is what Android has not yet written to its clipboard.
+// counters. Pending is what the client has not yet written to its clipboard.
 type clipView struct {
 	Enabled  bool  `json:"enabled"`
 	Pending  int   `json:"pending"`
@@ -115,6 +116,7 @@ type snapshot struct {
 	VideoRatesV1    bool         `json:"videoRatesV1,omitempty"`
 	CaptureFPS10    uint32       `json:"captureFPS10,omitempty"`
 	EncodeFPS10     uint32       `json:"encodeFPS10,omitempty"`
+	TextInputV1     bool         `json:"textInputV1,omitempty"`
 	GameTag         string       `json:"gameTag,omitempty"`
 	RelativeMouse   bool         `json:"relativeMouse,omitempty"`
 	Displays        []screenInfo `json:"displays"`
@@ -329,6 +331,8 @@ func (c *Client) Status(id int64) string {
 					s.Message = "当前屏幕已呈现"
 				}
 				s.Epoch, s.Presented, s.InputEnabled, s.SwitchSupported, s.ActiveDisplay = v.epoch, v.presented, v.inputEnabled, v.switchSupported, v.activeDisplay
+				// Account sessions supported Unicode before the optional LAN flag.
+				s.TextInputV1 = !a.lan || v.textInputV1
 				s.RelativeMouse = v.relativeMouse
 				if v.relativeMouse {
 					s.GameTag = v.gameTag

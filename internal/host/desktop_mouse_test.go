@@ -165,6 +165,12 @@ func TestSmartMouseLimitedLANInput(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	s.inputMu.Lock()
+	s.inputOps.text = func(value string) { effects.add(value) }
+	s.inputMu.Unlock()
+	if err := proto.WriteMsg(peer, proto.CtrlTextInput, proto.Blob([]byte("中文🙂"))); err != nil {
+		t.Fatal(err)
+	}
 	// No host clip is needed; restricted LAN still declines this separate control.
 	if err := proto.WriteMsg(peer, proto.CtrlSetMouseMode, nil); err != nil {
 		t.Fatal(err)
@@ -174,7 +180,7 @@ func TestSmartMouseLimitedLANInput(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("unexpected host mode command accepted")
 	}
-	if !slices.Equal(effects.snapshot(), []string{"point", "turn", "key 87 17 true false", "key 87 17 false false"}) || s.mouseTarget != mouseTarget(0, 32768) || s.mouseRelative {
+	if !slices.Equal(effects.snapshot(), []string{"point", "turn", "key 87 17 true false", "key 87 17 false false", "中文🙂"}) || s.mouseTarget != mouseTarget(0, 32768) || s.mouseRelative {
 		t.Fatal(effects.snapshot(), s.mouseTarget)
 	}
 }

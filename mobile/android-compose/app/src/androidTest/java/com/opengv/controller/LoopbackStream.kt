@@ -21,6 +21,7 @@ internal class LoopbackStream : Closeable {
     val address = "127.0.0.1:${listener.localPort}"
     val code = (100000 + SecureRandom().nextInt(900000)).toString()
     @Volatile var game = ""
+    val sequence = java.util.concurrent.CopyOnWriteArrayList<String>()
     val events = java.util.concurrent.CopyOnWriteArrayList<List<Int>>()
     @Volatile var reportRates = true
     @Volatile var skipNext = false
@@ -96,11 +97,16 @@ internal class LoopbackStream : Closeable {
                                 if (reportRates) {
                                     val tag = game
                                     val slot = if (tag.isEmpty()) 0 else 1
-                                    text(32, """{"videoRatesV1":true,"captureFPS10":299,"encodeFPS10":287,"smartMouseV1":true,"relativeDisplay":$slot,"gameTag":"$tag"}""")
+                                    text(32, """{"textInputV1":true,"videoRatesV1":true,"captureFPS10":299,"encodeFPS10":287,"smartMouseV1":true,"relativeDisplay":$slot,"gameTag":"$tag"}""")
                                 }
                                 while (input.available() >= 4) {
                                     when (val kind = read()) {
-                                        4 -> events += List(5) { read() }
+                                        4 -> {
+                                            val event = List(5) { read() }
+                                            events += event
+                                            if (event[0] == 5) sequence += "key:${event[1]}:${event[3]}"
+                                        }
+                                        59 -> sequence += blob().decodeToString()
                                         5 -> send(6)
                                         28 -> Unit
                                         else -> error("Unexpected control $kind")

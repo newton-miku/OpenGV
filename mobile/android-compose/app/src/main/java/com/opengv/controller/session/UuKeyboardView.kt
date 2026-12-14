@@ -86,7 +86,7 @@ private fun keyIconRes(code: Int): Int? = when (code) {
  * 高度由内容决定（自适应），宿主不用给它固定高度。
  *
  * 按键事件按 UU 拆成按下 / 抬起：[onKeyDown] 在手指落下时发，[onKeyUp] 在抬起时发，
- * 第二个参数是「是否上滑超过 48dp」（只有修饰键用它决定锁定）。
+ * 第二个参数是「是否上滑超过 48dp」，取消时为 null（只有修饰键用它决定锁定）。
  */
 @Composable
 internal fun UuKeyboardView(
@@ -95,13 +95,13 @@ internal fun UuKeyboardView(
     capsOn: Boolean,
     activeMods: Set<Int>,
     onKeyDown: (UuKey) -> Unit,
-    onKeyUp: (UuKey, Boolean) -> Unit,
+    onKeyUp: (UuKey, Boolean?) -> Unit,
 ) {
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
         // 横屏时可用宽度远大于设计宽 363dp，只按宽度放大会把键盘顶满整屏；
-        // 因此同时按屏幕高度封顶：键盘区不超过屏高的 60%，再扣掉 44dp 输入区。
+        // 因此同时按屏幕高度封顶：键盘区不超过屏高的 60%，再扣掉 48dp 输入区。
         val screenH = LocalConfiguration.current.screenHeightDp
-        val heightCap = (screenH * 0.6f - 44f) / layout.designHeight()
+        val heightCap = (screenH * 0.6f - 48f) / layout.designHeight()
         val scale = minOf(maxWidth.value / layout.designWidth(), heightCap).coerceIn(0.7f, 1.3f)
         val keyH = (UuStandard.KEY_HEIGHT * scale).dp
         val topU = (UuStandard.TOP_MARGIN * scale).dp
@@ -139,7 +139,7 @@ private fun UuRowView(
     capsOn: Boolean,
     activeMods: Set<Int>,
     onKeyDown: (UuKey) -> Unit,
-    onKeyUp: (UuKey, Boolean) -> Unit,
+    onKeyUp: (UuKey, Boolean?) -> Unit,
 ) {
     Row(
         modifier = Modifier
@@ -174,7 +174,7 @@ private fun UuSideView(
     capsOn: Boolean,
     activeMods: Set<Int>,
     onKeyDown: (UuKey) -> Unit,
-    onKeyUp: (UuKey, Boolean) -> Unit,
+    onKeyUp: (UuKey, Boolean?) -> Unit,
 ) {
     val rows = layout.rows
     val first = rows[side.fromRow]
@@ -212,7 +212,7 @@ private fun UuKeyBox(
     label: String,
     active: Boolean,
     onDown: () -> Unit,
-    onUp: (Boolean) -> Unit,
+    onUp: (Boolean?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val enabled = key.style != UuKeyStyle.DISABLED && key.code != 0
@@ -233,24 +233,30 @@ private fun UuKeyBox(
                 .fillMaxSize()
                 .clip(RoundedCornerShape(UuKeyRadius))
                 .background(background)
-                .pointerInput(key.code, enabled) {
+                .pointerInput(key, enabled, threshold) {
                     if (!enabled) return@pointerInput
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
                         pressed = true
-                        onDown()
-                        var dy = 0f
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                            dy = down.position.y - change.position.y
-                            if (isModifier) bubble = dy >= threshold
-                            change.consume()
-                            if (!change.pressed) break
+                        var result: Boolean? = null
+                        try {
+                            onDown()
+                            while (true) {
+                                val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                                if (change.isConsumed) break
+                                bubble = isModifier && down.position.y - change.position.y >= threshold
+                                change.consume()
+                                if (!change.pressed) {
+                                    result = bubble
+                                    break
+                                }
+                            }
+                        } finally {
+                            pressed = false
+                            bubble = false
+                            onUp(result)
                         }
-                        pressed = false
-                        bubble = false
-                        onUp(isModifier && dy >= threshold)
                     }
                 },
             contentAlignment = Alignment.Center,

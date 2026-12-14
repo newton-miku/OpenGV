@@ -279,9 +279,9 @@ fun SessionOverlay(
     onMouseButton: (Int, Boolean) -> Unit,
     onWheel: (Int) -> Unit,
     onKey: (Int, Int) -> Unit,
-    onKeyDown: (Int, Int) -> Unit,
+    onKeyDown: (Int, Int, Int) -> Unit,
     onKeyUp: (Int, Int) -> Unit,
-    onSendText: (String, String) -> Unit,
+    onSendText: (String, (Boolean) -> Unit) -> Unit,
     onGuideNext: () -> Unit,
     onRetry: () -> Unit,
     onNewCode: (String) -> Unit,
@@ -558,6 +558,7 @@ fun SessionOverlay(
                     ),
             ) {
                 KeyboardPanel(
+                    canType = ui.inputOn && !ui.demo,
                     onSendText = onSendText,
                     onKeyDown = onKeyDown,
                     onKeyUp = onKeyUp,

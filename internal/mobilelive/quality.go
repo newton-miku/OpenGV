@@ -38,6 +38,7 @@ type peerQuality struct {
 	CaptureFPS10     uint32 `json:"captureFPS10"`
 	EncodeFPS10      uint32 `json:"encodeFPS10"`
 	SmartMouse       bool   `json:"smartMouseV1"`
+	TextInputV1      bool   `json:"textInputV1"`
 	GameLayoutV1     bool   `json:"gameLayoutV1"`
 	GameTag          string `json:"gameTag,omitempty"`
 	RelativeDisplay  uint32 `json:"relativeDisplay"`
@@ -69,6 +70,7 @@ func (s *Session) peerInfo(payload []byte) bool {
 		s.state.VideoRatesV1 = true
 		s.state.CaptureFPS10, s.state.EncodeFPS10 = peer.CaptureFPS10, peer.EncodeFPS10
 	}
+	s.state.TextInputV1 = peer.TextInputV1
 	s.layoutSupported = s.account && peer.GameLayoutV1 && peer.SmartMouse
 	s.state.GameTag = ""
 	s.state.RelativeDisplay = 0
