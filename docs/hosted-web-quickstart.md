@@ -2,6 +2,16 @@
 
 网页是**主控端**。协助者只需浏览器，不运行本地网关、不安装插件，也不输入被控电脑的 IP。被控者在 Windows 上使用 OpenGV 桌面端创建并发出一次性邀请；仅打开链接不会开始采集或接受键鼠。公网部署需要两个独立入口：**HTTPS 静态站点**和**WSS 会合服务**。不同网络直连失败时还需要 TURN。
 
+## 构建静态站点
+
+只构建无部署地址的静态包：在仓库根目录执行 `python tools/build-hosted-invite.py --viewer-out dist/viewer`。文件在 `dist/viewer/opengv-hosted-viewer.zip`。
+
+如需 EdgeOne 成品，在构建环境中指定 `OGV_ACCOUNT_URL`（HTTPS 源）和至少一个信令主机名：`OGV_WEB_SIGNAL_HOST`（backend）或 `OGV_WEB_CDN_SIGNAL_HOST`（free-cdn）。主机名使用小写 DNS 名，不带协议、端口或路径。执行 `python tools/build-web-zip.py`，只会为已配置的变体生成 `dist/edgeone/OpenGV-web-<变体>.zip`。同时配置两个变体时请按名称选包，不要混合解压。
+
+构建脚本从 [响应头模板](../deploy/hosted-invite/edgeone.example.json) 和网页源码生成两层一致的连接策略。构建后服务地址对网页用户可见，不要将访问令牌、TURN 密钥或私人配置放入静态包。部署前检查配置和响应头；测试可运行 `python tools/test_hosted_viewer_assets.py`。
+
+手机横屏可用侧边工具切换全屏。浏览器不支持或拒绝全屏时，点「铺满窗口」；「还原窗口」回到原布局。远程输入激活时先点「释放键鼠」，再退出铺满。旋转设备会释放输入，需重新确认开启。
+
 ## 分给谁
 
 | 发布包 | 给谁 | 内容与放置位置 |

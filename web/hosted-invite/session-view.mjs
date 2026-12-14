@@ -80,6 +80,8 @@ export function bindSessionView({ win, doc, release, onStats, onEnd }) {
   let polling = false, endRequested = false, zoom = 1, fullPending = false, fullNote = "", observer, generation = 0;
   const collapseGuide = bindInviteGuide({ win, doc, release, modalOpen: () => asking });
   const active = () => !dead && ["connecting", "waiting", "connected"].includes(phase);
+  const expand = el("expand-view");
+  let expanded = false;
   const canFull = () => typeof root?.requestFullscreen === "function" && typeof doc.exitFullscreen === "function" && doc.fullscreenEnabled !== false;
   const ownsFull = () => !!root && doc.fullscreenElement === root;
   let wasInFull = ownsFull();
@@ -125,7 +127,7 @@ export function bindSessionView({ win, doc, release, onStats, onEnd }) {
     // The cancellation button has one trusted listener. Keep that same node on the entry card until a frame is usable.
     const leaveGroup = usable ? floatingActions : entryActions;
     if (leave && leaveGroup && leave.parentElement !== leaveGroup) leaveGroup.appendChild?.(leave);
-    if (toolsShell) { toolsShell.hidden = false; toolsShell.inert = !usable || asking; }
+    if (toolsShell) { toolsShell.hidden = !usable; toolsShell.inert = !usable || asking; }
     if (stage) stage.tabIndex = usable ? 0 : -1;
     if (root) {
       root.dataset.phase = phase; root.dataset.view = usable ? "session" : "invite";
@@ -136,13 +138,23 @@ export function bindSessionView({ win, doc, release, onStats, onEnd }) {
     text(el("phase-label"), phase === "idle" && detail.startsWith("device") ? "设备 ID" : detail === "noInvite" ? "未打开邀请" : phase === "connected" && !usable ? "准备中" : labels[phase]);
     text(el("stage-placeholder"), placeholders[phase]);
     hide(panel, !open); tools?.setAttribute("aria-expanded", String(open)); disable(tools, !usable || asking);
-    text(el("tools-caption"), detail === "armed" && usable ? "释放鼠标" : "工具");
+    text(el("tools-caption"), detail === "armed" && usable ? "释放键鼠" : open ? "收起工具" : "会话工具");
     hide(network, !watchingStats); stats?.setAttribute("aria-expanded", String(watchingStats)); disable(stats, !open);
     hide(prompt, !asking); disable(cancel, !asking || endRequested); disable(confirm, !asking || endRequested);
     for (const node of background) node.inert = asking;
     disable(minus, !open || !ready || zoom <= 1); disable(plus, !open || !ready || zoom >= 3);
     disable(fit, !open || !ready); text(el("zoom-label"), `${zoom}×`);
     const inFull = ownsFull();
+    if (!usable || inFull) expanded = false;
+    if (root) {
+      if (expanded) root.dataset.expanded = "true";
+      else delete root.dataset.expanded;
+    }
+    const fallback = !inFull && (!canFull() || !!fullNote || expanded);
+    hide(expand, !fallback);
+    disable(expand, !open || !fallback || fullPending);
+    expand?.setAttribute("aria-pressed", String(expanded));
+    text(expand, expanded ? "还原窗口" : "铺满窗口");
     disable(full, !open || fullPending || (!ready && !inFull) || !canFull());
     full?.setAttribute("aria-pressed", String(inFull)); text(full, inFull ? "退出全屏" : "全屏");
     text(el("fullscreen-hint"), !open ? "" : fullNote || (canFull() ? "" : "此浏览器不支持工作台全屏，可继续在窗口内观看。"));
@@ -209,12 +221,7 @@ export function bindSessionView({ win, doc, release, onStats, onEnd }) {
     // Ctrl+Shift+F toggles fullscreen without opening the tools panel first.
     if (e.isTrusted && !e.defaultPrevented && e.ctrlKey && e.shiftKey && (e.key === "F" || e.key === "f") && !asking && canFull() && active() && ready && root) {
       e.preventDefault(); e.stopPropagation();
-      const current = generation; fullNote = ""; fullPending = true; render();
-      Promise.resolve(ownsFull() ? doc.exitFullscreen() : root.requestFullscreen()).catch(() => {
-        if (!dead && current === generation) fullNote = ownsFull() ? "未能退出全屏，请使用浏览器的退出全屏操作。" : "未能进入全屏，仍可在窗口内观看。";
-      }).finally(() => {
-        fullPending = false; if (dead || current !== generation) { leaveFullscreen(); if (!dead) render(); } else render();
-      });
+      if (!e.repeat) toggleFullscreen();
     }
   }, true);
   click(stats, () => { statsOpen = !statsOpen; render(); release(); });
@@ -235,18 +242,29 @@ export function bindSessionView({ win, doc, release, onStats, onEnd }) {
     if (!ownsFull()) return;
     try { Promise.resolve(doc.exitFullscreen()).catch(() => {}); } catch { /* UA controls remain available. */ }
   }
-  click(full, async () => {
+  click(expand, () => {
+    if (!ready || !active() || asking || ownsFull() || fullPending) return;
+    release(); expanded = !expanded; fold(true); render();
+  });
+  listen(doc, "keydown", e => {
+    if (!expanded || asking || toolsOpen || e.defaultPrevented || !e.isTrusted ||
+        e.key !== "Escape" || e.shiftKey || detail === "armed") return;
+    e.preventDefault(); expanded = false; render(); focus(tools);
+  });
+  click(full, toggleFullscreen);
+  async function toggleFullscreen() {
+    if (fullPending) return;
     release(); if (!active() || !ready || asking || !canFull()) return;
     const current = generation; fullNote = ""; fullPending = true; render();
     try {
-      // Enter only from this trusted button; fullscreenElement, not the request, is authoritative.
+      // Enter only from a trusted gesture; fullscreenElement, not the request, is authoritative.
       if (ownsFull()) await doc.exitFullscreen(); else await root.requestFullscreen();
     } catch {
       if (!dead && current === generation) fullNote = ownsFull() ? "未能退出全屏，请使用浏览器的退出全屏操作。" : "未能进入全屏，仍可在窗口内观看。";
     } finally {
       fullPending = false; if (dead || current !== generation) { leaveFullscreen(); if (!dead) render(); } else render();
     }
-  });
+  }
   listen(doc, "fullscreenchange", () => {
     const inFull = ownsFull();
     if (dead || wasInFull === inFull) return;

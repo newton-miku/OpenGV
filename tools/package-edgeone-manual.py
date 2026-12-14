@@ -5,11 +5,10 @@ import io
 import json
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
-from hosted_viewer_assets import ASSETS, for_edgeone
+from hosted_viewer_assets import ASSETS, for_edgeone, profiles
 
 ROOT = Path(__file__).resolve().parents[1]
-WEB = 'web.opengv.ddxnb.cn'
-VARIANTS = {'backend': (WEB, 'opengv.ddxnb.cn'), 'free-cdn': (WEB + '-free-cdn', 'ogv.hb.ddxnb.cn')}
+
 LIMIT = 25_000_000  # Conservative decimal MB, including the single uploaded ZIP.
 
 def sha(data):
@@ -28,7 +27,7 @@ def get_site(source, expected, signal):
         for info in z.infolist():
             must(not info.is_dir() and 0 < info.file_size < LIMIT, 'invalid input member')
             data[info.filename] = z.read(info)
-    headers = (ROOT / "deploy/hosted-invite/edgeone.json").read_text(encoding="utf-8")
+    headers = (ROOT / "deploy/hosted-invite/edgeone.example.json").read_text(encoding="utf-8")
     return for_edgeone(data, headers, signal)
 
 def zip_bytes(data):
@@ -73,14 +72,14 @@ def main():
     p.add_argument('--source', type=Path, default=ROOT/'dist'/'hosted-invite'/'opengv-hosted-viewer.zip')
     p.add_argument('--expected-sha256', required=True)
     p.add_argument('--output', type=Path, default=ROOT/'dist'/'edgeone')
-    p.add_argument('--variant', choices=VARIANTS, required=True)
+    p.add_argument('--variant', choices=profiles(), required=True)
     args = p.parse_args()
-    name, signal = VARIANTS[args.variant]
+    name, signal = 'web-' + args.variant, profiles()[args.variant]
     data = get_site(args.source, args.expected_sha256, signal)
     blob = zip_bytes(data)
     largest = max(data, key=lambda n: len(data[n]))
     disk = publish_local(args.output.resolve(), name, data, blob)
-    print(json.dumps({'name': disk.name, 'bytes': len(blob), 'sha256': sha(blob), 'files': len(data), 'largest': largest, 'largestBytes': len(data[largest]), 'signal': signal, 'uploaded': False}, separators=(',', ':')))
+    print(json.dumps({'name': disk.name, 'bytes': len(blob), 'sha256': sha(blob), 'files': len(data), 'largest': largest, 'largestBytes': len(data[largest]), 'uploaded': False}, separators=(',', ':')))
 
 if __name__ == '__main__':
     main()

@@ -11,7 +11,7 @@ const children = {
   "session-actions": ["join", "disconnect"],
   "tools-shell": ["session-tools", "tools-panel"], "session-tools": ["tools-caption"],
   "floating-actions": ["enable-input", "touch-mode"],
-  "tools-panel": ["floating-actions", "zoom-out", "zoom-label", "zoom-in", "zoom-fit", "fullscreen", "fullscreen-hint", "stats-toggle", "network-panel"],
+  "tools-panel": ["floating-actions", "zoom-out", "zoom-label", "zoom-in", "zoom-fit", "fullscreen", "expand-view", "fullscreen-hint", "stats-toggle", "network-panel"],
   "network-panel": ["metric-route", "metric-resolution", "metric-fps", "metric-bitrate", "metric-rtt", "metric-loss", "metric-buffer", "metric-decode"],
   "metric-bitrate": ["metric-rate"], "end-prompt": ["end-confirm", "end-cancel"],
   "view-shell": ["tools-shell", "stage", "virtual-controls"], stage: ["screen-surface"], "screen-surface": ["screen", "touch-pointer", "stage-placeholder"],
@@ -277,6 +277,36 @@ test("trusted fullscreen enter, browser/user exit; no automatic entry or arming"
   state.armed = true; doc.fullscreenElement = null; doc.fire("fullscreenchange");
   assert.equal(n.fullscreen.textContent, "全屏"); assert.equal(state.armed, false);
   assert.equal(doc.activeElement, n["session-tools"]);
+});
+
+test("window expansion releases control and resets on Escape or video loss", () => {
+  const { nodes: n, doc, state, view, press, open } = fixture({ fullscreen: "missing" });
+  open();
+  assert.equal(n["expand-view"].hidden, false);
+  state.armed = true;
+  press("expand-view");
+  assert.equal(n.workspace.dataset.expanded, "true");
+  assert.equal(state.armed, false);
+  doc.fire("keydown", { key: "Escape", isTrusted: true });
+  assert.equal(n.workspace.dataset.expanded, undefined);
+  press("session-tools"); press("expand-view");
+  assert.equal(n.workspace.dataset.expanded, "true");
+  view.setReady(false);
+  assert.equal(n.workspace.dataset.expanded, undefined);
+});
+
+test("a denied request offers expansion without consuming Escape during control", async () => {
+  const { nodes: n, doc, view, press, open } = fixture({ fullscreen: "reject" });
+  open();
+  assert.equal(n["expand-view"].hidden, true);
+  press("fullscreen"); await tick();
+  assert.equal(n["expand-view"].hidden, false);
+  press("expand-view");
+  view.setPhase("connected", "armed");
+  doc.fire("keydown", { key: "Escape", isTrusted: true });
+  assert.equal(n.workspace.dataset.expanded, "true");
+  view.resetEntry();
+  assert.equal(n.workspace.dataset.expanded, undefined);
 });
 
 test("missing/blocked/rejected fullscreen stays in-window; late fulfillment after close exits our workspace only", async () => {

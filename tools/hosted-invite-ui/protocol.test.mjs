@@ -30,7 +30,7 @@ const asset = name => readFile(new URL("../../web/hosted-invite/" + name, import
   // CSP origins are permissions, not links/resources. Narrowly exempt the observed meta tag only.
   const policies = html.match(/<meta http-equiv="Content-Security-Policy" content="[^"]*">/gi) ?? [];
   assert.equal(policies.length, 1); assert.match(policies[0], /form-action 'none'/);
-  assert.ok(policies[0].includes("connect-src 'self' wss: ws://127.0.0.1:* https://ogv.hb.ddxnb.cn http://127.0.0.1:*;"));
+  assert.ok(policies[0].includes("connect-src 'self' wss: ws://127.0.0.1:* http://127.0.0.1:*;"));
   assert.doesNotMatch(html.replace(policies[0], ""), /https?:/i);
   assert.doesNotMatch(html, /<iframe|\son[a-z]+\s*=|unsafe-inline|<style\b/i);
   assert.deepEqual(html.match(/<form\b[^>]*>/gi), ['<form id="device-form" autocomplete="off" hidden>']);
