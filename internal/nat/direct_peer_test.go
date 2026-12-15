@@ -134,6 +134,45 @@ func TestDirectPeerRejectsWrongDirectionAndOversize(t *testing.T) {
 	}
 }
 
+func TestDirectPeerEmptyControl(t *testing.T) {
+	controller, receiver := openDirectPeerPair(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for _, tt := range []struct {
+		from, to *DirectPeer
+		typ      uint32
+	}{
+		{controller, receiver, proto.CtrlPing},
+		{receiver, controller, proto.CtrlPong},
+		{controller, receiver, proto.CtrlKeyframe},
+	} {
+		if err := tt.to.WriteControl(ctx, tt.typ, nil); err != errDesktopMessage {
+			t.Fatalf("wrong direction for %d: %v", tt.typ, err)
+		}
+		if err := tt.from.WriteControl(ctx, tt.typ, nil); err != nil {
+			t.Fatal(err)
+		}
+		m, err := tt.to.ReadControl(ctx)
+		if err != nil || m.Type != tt.typ || len(m.Payload) != 0 {
+			t.Fatalf("control %d: %+v %v", tt.typ, m, err)
+		}
+	}
+}
+
+func TestDirectPeerOverflowReleasesChannel(t *testing.T) {
+	_, receiver := openDirectPeerPair(t)
+	head := binary.LittleEndian.AppendUint32(nil, proto.CtrlPing)
+	for i := 0; i <= cap(receiver.messages); i++ {
+		receiver.deliver(head, nil)
+	}
+	receiver.Close()
+	select {
+	case <-receiver.ch.done:
+	default:
+		t.Fatal("control overflow left the underlying channel running")
+	}
+}
+
 func TestDirectPeerCarriesVideoFragmentsAndAudio(t *testing.T) {
 	controller, receiver := openDirectPeerPair(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -316,6 +355,34 @@ func TestSwitchLinkMovesSessionOntoReplacement(t *testing.T) {
 	case <-punched.Done():
 	case <-time.After(2 * time.Second):
 		t.Fatal("close did not release the current transport")
+	}
+}
+
+func TestSwitchLinkFailureOwnsCleanup(t *testing.T) {
+	old, next, late := newStubLink(), newStubLink(), newStubLink()
+	link := NewSwitchLink(old, true)
+	defer link.Close()
+	if err := link.Swap(next); err != nil {
+		t.Fatal(err)
+	}
+	link.lost(old)
+	if link.current() != next || link.check() != nil {
+		t.Fatal("retired transport terminated the replacement")
+	}
+	link.lost(next)
+	link.Close()
+	if err := link.WriteControl(t.Context(), proto.CtrlPing, nil); err != ErrDesktopClosed {
+		t.Fatalf("write after loss: %v", err)
+	}
+	if err := link.Swap(late); err != ErrDesktopClosed {
+		t.Fatalf("swap after loss: %v", err)
+	}
+	for _, l := range []*stubLink{next, late} {
+		select {
+		case <-l.Done():
+		default:
+			t.Fatal("underlying transport leaked after pump failure")
+		}
 	}
 }
 

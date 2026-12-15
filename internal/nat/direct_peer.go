@@ -94,10 +94,6 @@ func NewDirectPeer(ch *DirectChannel, controller bool, local, remote netip.AddrP
 	return p
 }
 
-func (p *DirectPeer) fail() {
-	p.closeOnce.Do(func() { close(p.done) })
-}
-
 func (p *DirectPeer) check() error {
 	select {
 	case <-p.done:
@@ -112,7 +108,7 @@ func (p *DirectPeer) read() {
 	for {
 		n, err := p.ch.Receive(buffer)
 		if err != nil {
-			p.fail()
+			p.Close()
 			return
 		}
 		if n < 1 {
@@ -120,7 +116,9 @@ func (p *DirectPeer) read() {
 		}
 		switch buffer[0] {
 		case directLinkControl:
-			if n < 6 {
+			// One kind byte and a uint32 type. Ping, pong and keyframe
+			// requests intentionally have no body.
+			if n < 5 {
 				continue
 			}
 			p.deliver(buffer[1:5], buffer[5:n])
@@ -160,7 +158,7 @@ func (p *DirectPeer) deliver(head []byte, body []byte) {
 	select {
 	case p.messages <- DesktopMessage{Type: typ, Payload: append([]byte(nil), body...)}:
 	default:
-		p.fail()
+		p.Close()
 	}
 }
 
@@ -261,7 +259,7 @@ func (p *DirectPeer) send(frame []byte) error {
 			p.dropped.Add(1)
 			return ErrDesktopBackpressure
 		}
-		p.fail()
+		p.Close()
 		return err
 	}
 	return nil

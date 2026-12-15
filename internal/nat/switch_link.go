@@ -26,7 +26,6 @@ type SwitchLink struct {
 	done      chan struct{}
 	closeOnce sync.Once
 
-	pumpMu     sync.Mutex
 	pumpCancel context.CancelFunc
 	swaps      atomic.Uint64
 }
@@ -40,13 +39,13 @@ func NewSwitchLink(link DesktopLink, controller bool) *SwitchLink {
 		audio:    make(chan []byte, directLinkQueue),
 		done:     make(chan struct{}),
 	}
-	s.pumpMu.Lock()
+	s.mu.Lock()
 	s.start(link)
-	s.pumpMu.Unlock()
+	s.mu.Unlock()
 	return s
 }
 
-// start launches the pumps for one transport. The caller holds pumpMu.
+// start launches the pumps for one transport. The caller holds mu.
 func (s *SwitchLink) start(link DesktopLink) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.pumpCancel = cancel
@@ -103,17 +102,25 @@ func (s *SwitchLink) pumpMedia(ctx context.Context, link DesktopLink, read func(
 
 // lost closes the link only when the failing transport is still the current one.
 func (s *SwitchLink) lost(link DesktopLink) {
-	s.mu.RLock()
-	current := s.cur == link
-	s.mu.RUnlock()
-	if !current {
-		return
-	}
-	s.fail()
+	s.shutdown(link)
 }
 
-func (s *SwitchLink) fail() {
-	s.closeOnce.Do(func() { close(s.done) })
+// Check the failing generation and stop its pumps atomically with respect
+// to Swap. Signal shutdown before closing a potentially blocking transport.
+// A caller of Close also waits for cleanup when a reader got here first.
+func (s *SwitchLink) shutdown(failed DesktopLink) {
+	s.mu.Lock()
+	link := s.cur
+	if failed != nil && failed != link {
+		s.mu.Unlock()
+		return
+	}
+	if s.check() == nil {
+		close(s.done)
+		s.pumpCancel()
+	}
+	s.mu.Unlock()
+	s.closeOnce.Do(link.Close)
 }
 
 func (s *SwitchLink) check() error {
@@ -132,24 +139,23 @@ func (s *SwitchLink) Swap(next DesktopLink) error {
 	if next == nil {
 		return ErrDesktopClosed
 	}
-	s.pumpMu.Lock()
-	defer s.pumpMu.Unlock()
+	s.mu.Lock()
 	if err := s.check(); err != nil {
+		s.mu.Unlock()
 		next.Close()
 		return err
 	}
-	s.mu.Lock()
 	old := s.cur
-	s.cur = next
-	s.mu.Unlock()
-	if s.pumpCancel != nil {
-		s.pumpCancel()
+	if old == next {
+		s.mu.Unlock()
+		return nil
 	}
+	s.pumpCancel()
+	s.cur = next
 	s.start(next)
 	s.swaps.Add(1)
-	if old != nil && old != next {
-		go old.Close()
-	}
+	s.mu.Unlock()
+	go old.Close()
 	return nil
 }
 
@@ -160,6 +166,9 @@ func (s *SwitchLink) Swaps() uint64 { return s.swaps.Load() }
 func (s *SwitchLink) current() DesktopLink {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.check() != nil {
+		return nil
+	}
 	return s.cur
 }
 
@@ -177,7 +186,7 @@ func (s *SwitchLink) ReadControl(ctx context.Context) (DesktopMessage, error) {
 	}
 	select {
 	case m := <-s.messages:
-		return m, nil
+		return m, s.check()
 	case <-ctx.Done():
 		return DesktopMessage{}, ctx.Err()
 	case <-s.done:
@@ -199,7 +208,7 @@ func (s *SwitchLink) ReadVideoFragment(ctx context.Context) ([]byte, error) {
 	}
 	select {
 	case b := <-s.video:
-		return b, nil
+		return b, s.check()
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-s.done:
@@ -221,7 +230,7 @@ func (s *SwitchLink) ReadAudioPacket(ctx context.Context) ([]byte, error) {
 	}
 	select {
 	case b := <-s.audio:
-		return b, nil
+		return b, s.check()
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-s.done:
@@ -253,17 +262,7 @@ func (s *SwitchLink) DirectOnly() bool {
 func (s *SwitchLink) Done() <-chan struct{} { return s.done }
 
 func (s *SwitchLink) Close() {
-	s.closeOnce.Do(func() {
-		close(s.done)
-		s.pumpMu.Lock()
-		if s.pumpCancel != nil {
-			s.pumpCancel()
-		}
-		s.pumpMu.Unlock()
-		if link := s.current(); link != nil {
-			link.Close()
-		}
-	})
+	s.shutdown(nil)
 }
 
 var _ DesktopLink = (*SwitchLink)(nil)
