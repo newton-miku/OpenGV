@@ -24,6 +24,8 @@ go run ./cmd/benchmark-encode -inventory
 go run ./cmd/benchmark-encode -width 320 -height 192 -fps 30 -kbps 900 -frames 60
 go run ./cmd/benchmark-encode -width 1920 -height 1080 -fps 60 -kbps 8000 -frames 120
 go run ./cmd/benchmark-encode -width 1920 -height 1080 -fps 60 -kbps 8000 -frames 120 -prefer-hw-decode
+# 另测 GPU 共享输出；不支持时会明确失败而不是把回退路径计入
+go run ./cmd/benchmark-encode -width 1920 -height 1080 -fps 60 -kbps 8000 -frames 120 -shared-video
 
 # 同一 Go 生产绑定：回环编解码；冻结末次 8×6 像素变化。
 OGV_TEST_MEDIA_CODEC=1 go test -count=1 -v -run '^TestSyntheticH264(RoundTrip|FinalTinyUpdate)$' ./internal/media
@@ -38,7 +40,7 @@ go test -count=1 -v -run '^TestLive(SessionPresenterCoalescesAndOwnsPixels|Displ
 go test -count=1 -v -run '^Test(DrawsVideoAsTheCPURenderer|BitmapUpdateYUV)$' github.com/egoist/mygo/internal/gpu/d3d11 github.com/egoist/mygo/ui
 ```
 
-`-inventory` 只建设备做查询、枚举 MFT 元数据，不激活编解码器。普通 [benchmark](../cmd/benchmark-encode/main.go) 用灰色 NV12（Y 40 → 205，UV 128），等待实际 Annex-B IDR 才喂解码器，验证 `w*h*3/2`、中心 Y 先 <80 后 >165、至少 3 幅图且解码错误为零。看 `SELECTED`、`OBSERVED` 与 `CHECK=PASS` 三行，不把成功打开算成产出。`dedicated_NVENC=not-tested` 等字段只描述**本次 benchmark**；下述隔离测试另行提供证明。单项 `SKIP`（未设开关、后端/证据不可用）不是该项通过，按 `-v` 的子测试结果判断。
+`-inventory` 只建设备做查询、枚举 MFT 元数据，不激活编解码器。普通 [benchmark](../cmd/benchmark-encode/main.go) 用灰色 NV12（Y 40 → 205，UV 128），等待实际 Annex-B IDR 才喂解码器，验证 `w*h*3/2`、中心 Y 先 <80 后 >165、至少 3 幅图且解码错误为零。看 `SELECTED`、`OBSERVED` 与 `CHECK=PASS` 三行；[共享路径](uhd-quality.md)另看 `SHARED` 的纹理数、预热读回数和明暗像素验证，不把成功打开算成产出。`dedicated_NVENC=not-tested` 等字段只描述**本次 benchmark**；下述隔离测试另行提供证明。单项 `SKIP`（未设开关、后端/证据不可用）不是该项通过，按 `-v` 的子测试结果判断。
 
 ## 3. 已实际产出：合成样本，不是网络链路性能
 

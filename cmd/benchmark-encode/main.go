@@ -18,8 +18,8 @@ import (
 )
 
 type config struct {
-	w, h, fps, kbps, frames int
-	preferHWDecode          bool
+	w, h, fps, kbps, frames     int
+	preferHWDecode, sharedVideo bool
 }
 
 func (c config) validate() error {
@@ -40,6 +40,7 @@ func main() {
 	flag.IntVar(&c.kbps, "kbps", 900, "requested H.264 bitrate (kbit/sec)")
 	flag.IntVar(&c.frames, "frames", 60, "paced NV12 input offers, half dark then half bright")
 	flag.BoolVar(&c.preferHWDecode, "prefer-hw-decode", false, "prefer D3D11 for the generated stream and report actual decoder output")
+	flag.BoolVar(&c.sharedVideo, "shared-video", false, "require shared D3D11 BGRA on a second device after an NV12 warm-up (implies -prefer-hw-decode)")
 	inventory := flag.Bool("inventory", false, "list device capabilities and registered MFT candidates only; do not open any codec")
 	flag.Parse()
 	if err := run(c, *inventory); err != nil {
@@ -96,6 +97,14 @@ func roundTrip(c config) error {
 	if enc.HardwareMFT() {
 		backend = "mf-hardware-async"
 	}
+	var shared sharedProbe
+	if c.sharedVideo {
+		c.preferHWDecode = true
+		if err := shared.open(); err != nil {
+			return err
+		}
+		defer shared.close()
+	}
 	dec, err := media.OpenDecoderPreferred(c.w, c.h, c.fps, c.preferHWDecode)
 	if err != nil {
 		return err
@@ -115,12 +124,21 @@ func roundTrip(c config) error {
 	var dark, brightAfterDark bool
 	var firstPic time.Duration
 	encCalls, decCalls := make([]time.Duration, 0, c.frames), make([]time.Duration, 0, c.frames)
+	// Include synchronization with the second device: Feed alone can
+	// merely enqueue GPU work. This still excludes window presentation.
+	var decodedBatches int
+	decodeToOutput := make([]time.Duration, 0, c.frames)
 	freq := qpcFrequency()
 	start := time.Now()
 	next := start
 	for i := range c.frames {
+		// As on the host, account for timer oversleep without banking
+		// missed deadlines. Reset after a stall instead of catching up.
+		if now := time.Now(); now.After(next) {
+			next = now
+		}
 		time.Sleep(time.Until(next))
-		next = time.Now().Add(time.Second / time.Duration(c.fps)) // no catch-up burst
+		next = next.Add(time.Second / time.Duration(c.fps))
 		if i == 0 || i == c.frames/2 {
 			y := byte(40)
 			if i != 0 {
@@ -133,6 +151,7 @@ func roundTrip(c config) error {
 		if needIDR {
 			enc.ForceKeyFrame()
 		}
+		before, requestShared := pictures, c.sharedVideo && dark
 		t := qpcTick()
 		au, _ := enc.EncodeNV12(unsafe.Pointer(&nv[0]), len(nv))
 		encCalls = recordCall(encCalls, t, qpcTick(), freq)
@@ -144,6 +163,9 @@ func roundTrip(c config) error {
 				needIDR = false
 			}
 			if !needIDR {
+				if c.sharedVideo {
+					dec.ShareFrames(requestShared)
+				}
 				t = qpcTick()
 				dec.Feed(au)
 				decCalls = recordCall(decCalls, t, qpcTick(), freq)
@@ -158,9 +180,25 @@ func roundTrip(c config) error {
 			return err
 		}
 		for {
+			if requestShared {
+				got, err := shared.take(dec, c, i >= c.frames/2)
+				if err != nil {
+					return err
+				}
+				if got {
+					d3dPics++
+					pictures++
+					brightAfterDark = shared.bright
+					continue
+				}
+			}
 			p, w, h, n, ok := dec.NextRawSized()
 			if !ok {
 				break
+			}
+			if requestShared {
+				dec.Pop()
+				return errors.New("shared path unavailable: decoder returned NV12 after warm-up")
 			}
 			if p == nil || w != c.w || h != c.h || n != len(nv) {
 				dec.Pop()
@@ -185,6 +223,10 @@ func roundTrip(c config) error {
 				firstPic = time.Since(start)
 			}
 		}
+		if pictures != before {
+			decodedBatches++
+			decodeToOutput = recordCall(decodeToOutput, t, qpcTick(), freq)
+		}
 	}
 	elapsed := time.Since(start)
 	fmt.Printf("OBSERVED offers=%d nonempty_buffers=%d bytes=%d idr_buffers=%d fed=%d decoded=%d decoded_nv12_bytes_per_picture=%d dark=%t bright_after_dark=%t decoder_errors=%d d3d11_pictures=%d system_memory_pictures=%d rebuilds=%d\n", c.frames, nonempty, bytes, idrs, fed, pictures, decodedBytes, dark, brightAfterDark, dec.ErrCount(), d3dPics, memoryPics, rebuilds)
@@ -192,7 +234,14 @@ func roundTrip(c config) error {
 	fmt.Printf("TIMING wall_ms=%.2f first_picture_from_start_ms=%.2f call_clock=QPC", ms(elapsed), ms(firstPic))
 	printCallTimes("encode", encCalls, c.frames)
 	printCallTimes("decode_feed", decCalls, fed)
+	printCallTimes("decode_batch", decodeToOutput, decodedBatches)
 	fmt.Println()
+	if c.sharedVideo {
+		fmt.Printf("SHARED textures=%d warmup_nv12=%d one_pixel_reads=%d dark=%t bright=%t present=not-tested\n", shared.frames, pictures-shared.frames, shared.samples, shared.dark, shared.bright)
+		if err := shared.verify(); err != nil {
+			return err
+		}
+	}
 	if idrs == 0 || pictures < 3 || !dark || !brightAfterDark || dec.ErrCount() != 0 {
 		return errors.New("expected an Annex B IDR, valid NV12 pictures and the dark-to-bright transition with zero decoder errors")
 	}
@@ -202,6 +251,9 @@ func roundTrip(c config) error {
 	}
 	if d3dPics > 0 {
 		rx, hw = "D3D11-NV12-readback", "verified-decoder-surface"
+	}
+	if c.sharedVideo {
+		rx = "D3D11-shared-BGRA"
 	}
 	fmt.Printf("CHECK=PASS tx=H264/%s rx=%s rx_hw_decode=%s dedicated_NVENC=not-tested AV1=not-tested render=not-tested\n", backend, rx, hw)
 	return nil

@@ -58,7 +58,7 @@ If fullscreen is unavailable or denied, expand the session to fill the browser w
 | **Desktop keyboard settings** | Customize fullscreen, next display, title bar and disconnect under Settings → Keyboard. Saved bindings and local key echo preferences apply to new sessions. |
 | **File transfer** | Bidirectional file transfer with a dedicated window |
 | **Clipboard sync** | Text clipboard forwarded both ways during a session |
-| **Desktop Control Center** | Adjust quality, scaling and mouse mode in the title bar. Tools remembers whether to show the click-through network readout. |
+| **Desktop Control Center** | Control quality, scaling and mouse mode from the title bar, without a second floating toolbar. Click the signal icon for latency, FPS and bitrate. The optional readout avoids the pointer and fits into letterbox bars when possible. |
 | **Compact invites** | Optional short invite URLs (46-char fragment) alongside the classic format |
 | **Cast preview** | Read-only LAN screen mirror — no keyboard or mouse access |
 | **Web-ID connection** | Browser enters a device ID and receives a live invite without installing anything |

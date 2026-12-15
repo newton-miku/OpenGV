@@ -19,9 +19,11 @@ jobs:
         with:
           node-version: 24
       - run: python3 mobile/native/check.py
-      - run: go test ./internal/desktopcore ./mobile/mobileapi
+      - run: go test ./internal/desktopcore ./internal/streamhud ./mobile/mobileapi
+      - run: go test -race ./internal/nat -run '^Test(DirectPeer|SwitchLink|PacedDirectFrame)'
       - run: python3 tools/test_hosted_viewer_assets.py
       - run: node tools/hosted-invite-qa/viewport-check.mjs
+      - run: node --test cmd/ogv-webcontroller/web.test.mjs
       - run: node --test tools/hosted-invite-ui/*.test.mjs
         env:
           OGV_TEST_INVITE_RTC: "1"
@@ -56,13 +58,14 @@ jobs:
           $env:CGO_ENABLED = "1"
           $env:CC = "gcc"
           $env:CXX = "g++"
-          go test ./internal/desktopui/ ./internal/desktopcore/ ./internal/streamhud/ ./internal/shortcut/ ./internal/mediapref/ ./tools/windows-preview/ github.com/egoist/mygo/opengvbridge
+          go test ./cmd/benchmark-encode/ ./internal/desktopui/ ./internal/desktopcore/ ./internal/streamhud/ ./internal/shortcut/ ./internal/mediapref/ ./tools/windows-preview/ github.com/egoist/mygo/opengvbridge
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Run the client tests once, without launching native window or peer smoke tests.
           $tests = @(
             'TestPresenter.*', 'TestLiveSessionPresenter.*', 'TestLiveDisplayPresenter.*', 'TestSessionFitBounds.*'
             'TestLiveSessionAssemblerWindowAndWrap', 'TestLiveSessionReceiveCounters', 'TestLiveSessionVideoOrderRecoversAtKeyframe'
             'TestVideoQueueFreshKey', 'TestSessionDecoder.*', 'TestDesktopCodecFallback', 'TestSessionMediaSampleBeforeFirstAndWhenIdle'
+            'TestLiveInputLatency.*', 'TestLiveSignal.*', 'TestAppWindowPixelsOnly', 'TestAppWindowDispatch'
             'TestAdaptive.*', 'TestLiveQuality.*', 'TestLiveAutoQuality.*', 'TestLiveSavedQuality.*'
             'TestLiveSettingsCommitOnlyAppliedValues', 'TestQualityCeilingNotice', 'TestEasyDefaultQualityWireAndClamp'
             'TestMainStreamQuality.*', 'TestUnreadableStreamQuality.*'
@@ -97,7 +100,7 @@ jobs:
           $env:CXX = "g++"
           go test -count=1 ./internal/mobilelive/ ./internal/mobiledial/ ./internal/lanlink/ ./mobile/mobileapi/
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test -count=1 ./internal/host/ -run "SmartMouse|DesktopInput"
+          go test -count=1 ./internal/host/ -run "SmartMouse|DesktopInput|VideoTiming|TestPreview|TestStill|TestPeerReport|TestAdaptiveHost"
         shell: powershell
       - name: go test (non-CGO packages)
         run: |

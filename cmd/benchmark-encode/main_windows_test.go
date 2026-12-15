@@ -45,3 +45,22 @@ func TestNearestRank(t *testing.T) {
 		t.Fatal("unexpected nearest-rank quantile")
 	}
 }
+
+func TestSharedEvidence(t *testing.T) {
+	for _, test := range []struct {
+		dark, bright bool
+		frames       int
+		ok           bool
+	}{
+		{false, false, 100, false},
+		{true, false, 100, false},
+		{false, true, 100, false},
+		{true, true, 1, false},
+		{true, true, 2, true},
+	} {
+		s := sharedProbe{frames: test.frames, dark: test.dark, bright: test.bright}
+		if (s.verify() == nil) != test.ok {
+			t.Fatalf("unexpected verdict %+v", test)
+		}
+	}
+}
