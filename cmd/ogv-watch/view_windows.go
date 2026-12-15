@@ -17,20 +17,20 @@ type viewer struct {
 	video                       bridge.RetainedVideo
 	status                      *ui.Signal[string]
 	visible                     *ui.Signal[bool]
-	rows                        *ui.Signal[[]string]
+	stats                       *ui.Signal[streamhud.Sample]
 	fullscreen, leaveFullscreen func()
 	preview                     chan previewState // demo only, one pending UI snapshot
 }
 
 func newViewer() *viewer {
-	return &viewer{status: ui.NewSignal("正在连接…"), visible: ui.NewSignal(true), rows: ui.NewSignalFunc[[]string](nil, slices.Equal[[]string])}
+	return &viewer{status: ui.NewSignal("正在连接…"), visible: ui.NewSignal(true), stats: ui.NewSignal(streamhud.Sample{})}
 }
 
 func (v *viewer) toggle() { v.visible.Set(!v.visible.Peek()) }
 
 func (v *viewer) end(message string) {
 	v.video.Close()
-	v.rows.Set(nil)
+	v.stats.Set(streamhud.Sample{})
 	v.status.Set(message)
 }
 
@@ -75,25 +75,60 @@ func (v *viewer) view() {
 	})
 }
 
-// Only a change in row count alters HUD geometry. Ticking the clock or
-// updating RTT rebinds the labels, without remounting the texture.
+// A band is just the same passive text laid out across the letterbox.
+// Balance partial rows, e.g. five metrics on a still desktop become 3+2.
+func hudPanel(n int, band bool) (ui.Element, s.Attr) {
+	if !band {
+		panel := ui.Column().Style(s.Right(streamhud.Inset), s.Bottom(streamhud.Inset), s.Width(streamhud.Width),
+			s.Height(2*streamhud.Padding+n*streamhud.RowHeight), s.Padding(streamhud.Padding, streamhud.PadX))
+		return panel, s.Width(s.Fill)
+	}
+	cols, lines := streamhud.BandGrid(n)
+	panel := ui.Row().Style(s.Right(streamhud.BandInset), s.Bottom(1), s.Wrap(true), s.Justify(s.Center),
+		s.Width(cols*streamhud.BandCell), s.Height(lines*streamhud.RowHeight))
+	return panel, s.Of(s.Width(streamhud.BandCell), s.TextAlign(s.Center))
+}
+
 func (v *viewer) hud() {
-	ui.DynamicOn(func() int { return len(v.rows.Get()) }, func(n int) {
-		if n == 0 {
+	size := ui.Current().Size()
+	mode := ui.NewMemo(func() streamhud.Layout {
+		// The decoder enforces one frame size for the lifetime of this view.
+		w, h := v.video.Size()
+		extent := size.Get()
+		return streamhud.Fit(extent.Width, extent.Height, w, h)
+	})
+	rows := ui.NewMemoFunc(func() []string {
+		sample := v.stats.Get()
+		if mode.Get().Compact {
+			// Select by metric, not row index: unavailable measurements are
+			// omitted, but a measured zero and the local pause label matter.
+			sample.Duration, sample.Interval = "", ""
+			if v.preview == nil && !sample.Preview {
+				sample.Transport, sample.Resolution = "", ""
+			}
+		}
+		return sample.Rows()
+	}, slices.Equal[[]string])
+	// A clock or RTT update only rebinds the labels, not the texture.
+	type shape struct {
+		n    int
+		band bool
+	}
+	ui.DynamicOn(func() shape { return shape{len(rows.Get()), mode.Get().Band} }, func(k shape) {
+		if k.n == 0 {
 			return
 		}
-		ui.Column().Label("会话统计").IgnoreInput(true).Style(
-			s.Position(s.Absolute), s.Right(10), s.Bottom(10), s.Width(streamhud.Width),
-			s.Height(2*streamhud.Padding+n*streamhud.RowHeight), s.Padding(streamhud.Padding, 6),
+		panel, cell := hudPanel(k.n, k.band)
+		panel.Label("会话统计").IgnoreInput(true).Style(s.Position(s.Absolute),
 			s.Radius(4), s.Background(s.RGBA(0, 0, 0, streamhud.BackgroundAlpha))).Children(func() {
-			for i := range n {
+			for i := range k.n {
 				ui.Text(func() string {
-					rows := v.rows.Get()
-					if i < len(rows) {
-						return rows[i]
+					values := rows.Get()
+					if i < len(values) {
+						return values[i]
 					}
 					return ""
-				}).Style(s.Width(s.Fill), s.Height(streamhud.RowHeight), s.SingleLine(true),
+				}).Style(cell, s.Height(streamhud.RowHeight), s.SingleLine(true),
 					s.Font(streamhud.Font), s.FontSize(streamhud.FontSize), s.TextColor(s.RGB(255, 255, 255))).TruncateMiddle()
 			}
 		})

@@ -1,0 +1,222 @@
+package desktopui
+
+import (
+	"image"
+	"image/color"
+	"image/draw"
+	"testing"
+
+	"github.com/egoist/mygo/ui"
+)
+
+// A real click and drag in the covered corner must use the original
+// projection, not hit an invisible local button or persist an opt-out.
+func TestSessionStatsAvoidsPointer(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		s := sampleSession()
+		s.IsFullscreen = func() bool { return full }
+		s.ShowStats = true
+		s.OnStatsChanged = func(bool) { t.Fatal("hover changed saved preference") }
+		s.setVideoScale(sessionScaleStretch)
+		img := image.NewRGBA(image.Rect(0, 0, 800, 480))
+		bg := color.RGBA{R: 70, G: 120, B: 180, A: 255}
+		draw.Draw(img, img.Bounds(), image.NewUniform(bg), image.Point{}, draw.Src)
+		s.Frame, s.FrameWidth, s.FrameHeight = ui.NewBitmap(img), 800, 480
+		var downs, ups int
+		s.OnInput = func(in SessionInput) bool {
+			switch in.Event.Kind {
+			case ui.InputPointerDown:
+				downs++
+				if !in.Inside || in.X < 54000 || in.Y < 48000 {
+					t.Fatal(in)
+				}
+			case ui.InputPointerUp:
+				ups++
+			}
+			return true
+		}
+		w := ui.NewTester(s.View, 800, 480)
+		w.SetFocused(true)
+		w.SetWindowActive(true)
+		for _, scale := range []float32{1, 1.25, 1.5, 2} {
+			w.SetScale(scale)
+			w.Move(350, 250)
+			w.Frame()
+			before, ok := w.Find("远程画面")
+			if !ok || !w.HasText("会话统计") {
+				t.Fatalf("canvas or HUD missing: %q", w.Texts())
+			}
+			r, ok := w.Find("会话统计")
+			if !ok {
+				t.Fatal("HUD")
+			}
+			x, y := r.X+r.W/2, r.Y+r.H/2
+			pixel := func() color.RGBA { return w.Image().RGBAAt(int(x*scale), int(y*scale)) }
+			if pixel() == bg {
+				t.Fatal("invisible stats")
+			}
+			w.Move(x, y)
+			if w.HasText("会话统计") || pixel() != bg {
+				t.Fatalf("%v @%.2f blocked at %.1f,%.1f: %+v, %q", full, scale, x, y, pixel(), w.Texts())
+			}
+			n := downs
+			w.Press(x, y)
+			w.Move(x+5, y+17)
+			w.Release(x+5, y+17)
+			if downs != n+1 || ups != downs || !s.inputArmed {
+				t.Fatalf("drag: %d/%d armed=%v", downs, ups, s.inputArmed)
+			}
+			w.Move(350, 250)
+			if after, ok := w.Find("远程画面"); !ok || after != before || !w.HasText("会话统计") || pixel() == bg {
+				t.Fatalf("canvas shifted or HUD didn't return: %v %v", after, before)
+			}
+		}
+	}
+}
+
+func TestSessionSignalQuickStats(t *testing.T) {
+	s := sampleSession()
+	s.Conn.Transport = "UDP P2P"
+	s.Conn.PathEvidence = "IPv4 反射候选直连"
+	s.Stats.Network = SignalElevatedDelay
+	s.Stats.RTT = "95 ms"
+	s.Stats.PresentFPS = "57.2 fps"
+	s.Stats.InputWaitP95, s.Stats.InputWriteP95 = "0.11 ms", "1.23 ms"
+	s.Stats.DecodeMS = "3.19 ms"
+	s.Stats.VideoWriteP95, s.Stats.CaptureWriteP95 = "0.35 ms", "5.60 ms"
+	s.PeerName = "Studio-PC · 演示"
+	s.Frame, s.FrameWidth, s.FrameHeight = sampleWindowFrame(true), 1080, 792
+	var saved []bool
+	s.OnStatsChanged = func(b bool) { saved = append(saved, b) }
+	w := ui.NewTester(s.View, 784, 462)
+	w.SetScale(1.25)
+	w.SetFocused(true)
+	click := func(label string) {
+		t.Helper()
+		if err := w.Click(label); err != nil {
+			t.Fatal(label, err, w.Texts())
+		}
+		w.Frame()
+	}
+	click("连接信息")
+	for _, label := range []string{"往返延迟", "95 ms", "接收码率", "18.4 Mbps", "呈现帧率", "57.2 fps", "延迟偏高", "切换网络状态显示", "设备 ID"} {
+		r, ok := w.Find(label)
+		if !ok || r.X < 0 || r.Y < 0 || r.X+r.W > 785 || r.Y+r.H > 463 || r.W == 0 || r.H == 0 {
+			t.Fatalf("missing or clipped %s %v", label, r)
+		}
+	}
+	workspacePreview(t, "OGV_SIGNAL_PREVIEW", w.Image())
+	click("切换网络状态显示")
+	if !s.open || !s.ShowStats || len(saved) != 1 || !saved[0] {
+		t.Fatal("switch", s.open, saved)
+	}
+	click("切换网络状态显示")
+	s.Stats.InputWaitP95, s.Stats.InputWriteP95 = "", ""
+	s.Stats.Network = SignalLowDelay
+	s.Stats.RTT = "8 ms"
+	w.Frame()
+	if !w.HasText("低延迟") || w.HasText("95 ms") || !w.HasText("1.23 ms") || !w.HasText("0.11 ms") || !w.HasText("5.60 ms") || !w.HasText("0.35 ms") || !w.HasText("采集后至写完 P95") {
+		t.Fatal(w.Texts())
+	}
+	box, _ := w.Find("设备 ID")
+	w.Scroll(box.X+10, box.Y+5, 0, 1800)
+	w.Frame()
+	for _, label := range []string{"排队 P95", "写出 P95", "1.23 ms", "0.11 ms", "切换网络状态显示"} {
+		if r, ok := w.Find(label); !ok || r.Y < 0 || r.Y+r.H > 463 || r.H < 9 {
+			t.Fatalf("not reachable %s: %v", label, r)
+		}
+	}
+	w.Key(0, ui.KeyEscape)
+	click("连接信息")
+	if w.HasText("排队 P95") || w.HasText("写出 P95") {
+		t.Fatal("stale input")
+	}
+	s.Conn.Transport = SessionTransportUnavailable
+	w.Frame()
+	if w.HasText("低延迟") {
+		t.Fatal("unavailable path still marked good")
+	}
+	s.Ended = true
+	w.Frame()
+	if w.HasText("8 ms") || w.HasText("切换网络状态显示") || !w.HasText("已断开") {
+		t.Fatal(w.Texts())
+	}
+}
+
+func TestSessionSignalNeedsEvidence(t *testing.T) {
+	s := sampleSession()
+	for sig, bars := range map[NetworkSignal]int{SignalUnknown: 0, SignalLowDelay: 3, SignalElevatedDelay: 2, SignalHighDelay: 1, SignalFrameLoss: 2, SignalHighFrameLoss: 1} {
+		s.Stats.Network = sig
+		if _, _, got := s.signalStatus(); got != bars {
+			t.Fatal(sig, got)
+		}
+	}
+	s.Stats.Network = SignalLowDelay
+	s.Preview = true
+	if name, _, lit := s.signalStatus(); name != sessionDemoMetrics || lit != 0 {
+		t.Fatal(name, lit)
+	}
+	s.Preview = false
+	s.Conn.Transport = ""
+	if _, _, lit := s.signalStatus(); lit != 0 {
+		t.Fatal(lit)
+	}
+}
+
+func TestSessionHUDKeepsNoticeAccessible(t *testing.T) {
+	f := newMouseFixture()
+	f.DisplayNotice = "被控端未切换显示屏，已保留原画面"
+	f.ShowStats = true
+	f.w.Frame()
+	qualityNode(t, f.w, ui.RoleGroup, "远程画面")
+	qualityNode(t, f.w, ui.RoleText, f.DisplayNotice)
+	f.controlBarHidden = true
+	f.w.Frame()
+	qualityNode(t, f.w, ui.RoleText, f.DisplayNotice)
+}
+
+// The full window is 800x580 with a 40 DIP title. A 16:9 video leaves
+// 45 DIP above and below. Reuse that space without changing projection.
+func TestSessionHUDUsesLetterbox(t *testing.T) {
+	f := newMouseFixture()
+	f.ShowStats = true
+	pic := image.NewRGBA(image.Rect(0, 0, 160, 90))
+	bg := color.RGBA{R: 70, G: 120, B: 180, A: 255}
+	draw.Draw(pic, pic.Bounds(), image.NewUniform(bg), image.Point{}, draw.Src)
+	f.Frame, f.FrameWidth, f.FrameHeight = ui.NewBitmap(pic), 160, 90
+	w := f.w
+	w.SetWindowActive(true)
+	w.SetSize(800, 580)
+	w.Move(300, 220)
+	for _, scale := range []float32{1, 1.25, 1.5, 2} {
+		w.SetScale(scale)
+		f.setVideoScale(sessionScaleFit)
+		w.Frame()
+		r, ok := w.Find("会话统计")
+		if !ok || r.H != 32 || r.Y < 535 || r.Y+r.H > 580 || r.X+r.W > 800 {
+			t.Fatal("overlapping black band", r)
+		}
+		for _, label := range []string{"60 fps", "18.4 Mbps", "12 ms", "0.2% loss", "2K"} {
+			cell, ok := w.Find(label)
+			if !ok || cell.Y < r.Y || cell.Y+cell.H > r.Y+r.H || cell.X < r.X || cell.X+cell.W > r.X+r.W {
+				t.Fatalf("bad cell %q: %v for %v", label, cell, r)
+			}
+		}
+		if got := w.Image().RGBAAt(int(745*scale), int(525*scale)); got != bg {
+			t.Fatal("covered actual video", got)
+		}
+		w.Move(r.X+20, r.Y+4)
+		if w.HasText("会话统计") {
+			t.Fatal("corner did not yield")
+		}
+		w.Move(640, 300)
+		for _, mode := range []sessionScale{sessionScaleStretch, sessionScaleFill} {
+			f.setVideoScale(mode)
+			w.Frame()
+			r, ok = w.Find("会话统计")
+			if !ok || r.W != 96 || r.H != 136 || r.X != 694 || r.Y != 434 {
+				t.Fatalf("wrong corner %v: %v", mode, r)
+			}
+		}
+	}
+}

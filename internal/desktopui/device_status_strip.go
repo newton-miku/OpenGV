@@ -1,12 +1,16 @@
 package desktopui
 
-import "github.com/egoist/mygo/ui"
+import (
+	"strings"
+
+	"github.com/egoist/mygo/ui"
+)
 
 // The disclosure describes only the rendered outgoing session on this client.
 // The directory is not a source for a list of other controllers.
 type detailSessionKey struct {
-	accountID, addr string
-	link            deviceLink
+	accountID, addr, lanID string
+	link                   deviceLink
 }
 
 func (k detailSessionKey) current(a *App) bool {
@@ -17,75 +21,131 @@ func (k detailSessionKey) current(a *App) bool {
 		d, ok := a.accountDevice(k.accountID)
 		return ok && a.renderedAccountLink(d) == k.link
 	}
-	return k.link == deviceLinkControl && a.selected.Addr == k.addr && a.hasControlSession(k.addr)
+	return k.link == deviceLinkControl && a.selected.Addr == k.addr && a.selected.ID == k.lanID && a.hasControlSession(k.addr)
+}
+
+// Keep the endpoint visible even for identical or empty names. Return the
+// unabridged identity for the adjacent buttons' accessible descriptions.
+func (k detailSessionKey) renderTarget(c *ui.Context, state, name string) string {
+	target := "设备 ID · " + k.accountID
+	if k.accountID == "" {
+		target = "局域网 · " + k.addr
+	}
+	name = strings.TrimSpace(name)
+	if name == k.accountID || name == k.addr {
+		name = ""
+	}
+	identity := target
+	if name != "" {
+		identity = name + " · " + target
+	}
+	ui.Row(c).Basis(152).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(8).Children(func() {
+		chromeIcon(c, k.link.icon(), 20, colBlueD)
+		info := ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(2).AlignItems(ui.Stretch)
+		width, _ := c.Size()
+		switcherTooltip(c, info, identity, width-24)
+		info.Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Text(c, state).FontSize(14).Bold().TextColor(colBlueD).Shrink(0).NoWrap()
+				if name != "" {
+					ui.Text(c, name).MinWidth(0).Shrink(1).FontSize(13).TextColor(colTxt).SingleLine().TruncateMiddle()
+				}
+			})
+			ui.Text(c, target).FontSize(11).TextColor(colTxt2).SingleLine().TruncateMiddle()
+		})
+	})
+	return identity
 }
 
 func (a *App) deviceStatusStrip(c *ui.Context, d Device, key detailSessionKey) {
+	if key.accountID == "" {
+		key.lanID = d.ID
+	}
 	if a.openStatus != key {
 		a.openStatus = detailSessionKey{}
 	}
 	opened := a.openStatus == key
-	state, detail, kind, stop := "被控中", "本机正在控制此电脑", "远程控制", "断开所有远控"
+	state, kind, stop, hint := "控制中", "远程控制", "断开本次远控", "仅断开本机发起的这次远控"
 	if key.link == deviceLinkWatch {
-		state, detail, kind, stop = "观看中", "本机仅观看此电脑的画面", "只读观看", "结束观看"
+		state, kind, stop, hint = "观看中", "只读观看", "结束观看", "仅观看画面，不能操作对方电脑"
 	}
-	// Capture the cancel callback for THIS window, not a future one at the same ID.
+
+	line := ui.RGB(0xC8, 0xE4, 0xFF)
+	ui.Column(c).FillWidth().Shrink(0).Background(colBluePale).Border(1, line).Radius(6).Children(func() {
+		// MyGo delivers clicks on a rebuilt view. A new target or mode must
+		// not inherit the old buttons' focus or an in-flight press.
+		header := ui.Row(c.Key(key)).FillWidth().Wrap().Padding(7, 10).Gap(6).Justify(ui.End).AlignItems(ui.Center)
+		header.Children(func() {
+			identity := key.renderTarget(c, state, d.Name)
+			// Keep the two hit targets together, below the identity if necessary.
+			ui.Row(c).Gap(8).Shrink(0).AlignItems(ui.Center).Children(func() {
+				a.detailStopButton(c, header, key, stop, kind+" · "+identity)
+				label, caret := "展开连接详情", iconChevronDown
+				if opened {
+					label, caret = "收起连接详情", iconChevronUp
+				}
+				iconButton(c.Key("toggle"), label, caret, 30, 30, 17, opened, func() {
+					if !key.current(a) {
+						return
+					}
+					if opened {
+						a.openStatus = detailSessionKey{}
+					} else {
+						a.openStatus = key
+					}
+				}).Expanded(opened).Description(identity)
+			})
+		})
+		if opened {
+			ui.Box(c).FillWidth().Height(1).Background(line)
+			ui.Row(c).FillWidth().Wrap().Padding(8, 10).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "本机会话："+kind).FontSize(12).TextColor(colTxt).NoWrap()
+				ui.Text(c, hint).FontSize(12).TextColor(colTxt2)
+			})
+		}
+	})
+}
+
+func (a *App) detailStopButton(c *ui.Context, header ui.Element, key detailSessionKey, label, description string) {
 	var end func()
 	if key.accountID != "" {
 		end = a.Account.Desktop.OnCancel
 	} else if a.OnDisconnectSession != nil {
 		end = func() { a.disconnectSession(key.addr) }
 	}
-	var stopClick func()
-	if end != nil {
-		stopClick = func() {
-			if key.current(a) {
-				end()
+	// Changing the button's identity also cancels a held press when the
+	// window deactivates without losing keyboard focus.
+	enabled := end != nil && c.WindowActive() && !c.WindowHidden()
+	b := ui.ButtonBase(c.Key(enabled)).Size(96, 30).Shrink(0).Radius(5).Background(colWhite).
+		Border(1, colLine).Label(label).Description(description).Disabled(!enabled).Center()
+	if enabled {
+		// OnCancel belongs to one window. Do not pick up its replacement,
+		// even at the same account ID, between press and release.
+		bound := ui.Local(b, "action", func() func() { return end })
+		if _, held := b.PressedButton(); held || b.Pressed() {
+			if !b.Focused() {
+				*bound = nil // Tabbing back must not rearm the same press.
 			}
+		} else if !b.Clicked() {
+			*bound = end
+		}
+		b.HandleInput(func(ev ui.InputEvent) bool {
+			return ev.Kind == ui.InputKeyDown && ev.Key == ui.KeyEnter && ev.Repeat
+		}).OnClick(func() {
+			if *bound == nil || !b.Focused() || !key.current(a) {
+				return
+			}
+			// A keyboard user may have scrolled away. Reveal the target
+			// as well as the button and require a fresh activation.
+			if !header.InViewAmount(.95) {
+				header.ScrollIntoView()
+				return
+			}
+			(*bound)()
+		})
+		if b.Hovered() || b.Focused() {
+			b.Background(colField).BorderColor(colBlue)
 		}
 	}
-	tint := ui.RGB(0xDE, 0xEF, 0xFF)
-	line := ui.RGB(0xC8, 0xE4, 0xFF)
-	ui.Column(c).FillWidth().Shrink(0).Background(tint).Border(1, line).Radius(5).Children(func() {
-		ui.Row(c).FillWidth().Height(54).PaddingX(12).AlignItems(ui.Center).Gap(9).Children(func() {
-			chromeIcon(c, key.link.icon(), 21, colBlueD)
-			ui.Text(c, state).FontSize(15).Bold().TextColor(colBlueD).NoWrap()
-			ui.Box(c).Size(1, 16).Shrink(0).Background(line)
-			ui.Text(c, detail).FontSize(13).TextColor(colBlueD).MinWidth(0).Shrink(1).SingleLine()
-			ui.Spacer(c)
-			ui.ButtonBase(c.Key("stop")).Size(96, 24).Shrink(0).Radius(4).Background(colWhite).Border(1, colLine).Label(stop).Disabled(stopClick == nil).OnClick(stopClick).Center().Children(func() { ui.Text(c, stop).FontSize(12).TextColor(colTxt).NoWrap().PassThrough() })
-			label, caret := "展开连接详情", iconChevronDown
-			if opened {
-				label, caret = "收起连接详情", iconChevronUp
-			}
-			toggle := ui.ButtonBase(c.Key("toggle")).Size(24, 30).Shrink(0).Radius(4).Center().Label(label).Tooltip(label).OnClick(func() {
-				if !key.current(a) {
-					return
-				}
-				if opened {
-					a.openStatus = detailSessionKey{}
-				} else {
-					a.openStatus = key
-				}
-			})
-			if toggle.Hovered() {
-				toggle.Background(line)
-			}
-			toggle.Children(func() { chromeIcon(c, caret, 17, colBlueD) })
-		})
-		if opened {
-			name := d.Name
-			if name == "" {
-				name = key.accountID
-				if name == "" {
-					name = key.addr
-				}
-			}
-			ui.Box(c).FillWidth().Height(1).Background(line)
-			ui.Row(c).FillWidth().Height(40).PaddingX(16).Gap(16).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "本机会话："+kind).FontSize(12).TextColor(colTxt).NoWrap()
-				ui.Text(c, "目标设备："+name).MinWidth(0).Shrink(1).SingleLine().FontSize(12).TextColor(colTxt2)
-			})
-		}
-	})
+	b.Children(func() { ui.Text(c, label).FontSize(12).TextColor(colTxt).NoWrap().PassThrough() })
 }

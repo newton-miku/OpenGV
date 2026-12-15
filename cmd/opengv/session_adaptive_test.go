@@ -208,3 +208,95 @@ func TestAdaptivePathBudget(t *testing.T) {
 		t.Fatal(req)
 	}
 }
+
+func TestAdaptiveStartsOnRelay(t *testing.T) {
+	for _, tc := range []struct {
+		encoder   string
+		local     uint32
+		fps, rate int32
+	}{
+		{"H.264 · NVENC", 144, 90, 10000},
+		{"H.264 · MF 硬件", 60, 60, 7500},
+		{"H.264 · MF 软件", 144, 30, 5000},
+		{"H.264 · NVENC", 0, 30, 5000},
+	} {
+		p, _, _ := autoSessionFixture()
+		p.model.videoReady = true
+		p.model.conn.Codec, p.model.conn.Transport, p.model.conn.ICEPair = tc.encoder, "UDP relay", "relay / host"
+		p.frameW, p.frameH = 1920, 1080
+		q := &p.model.quality
+		q.negWidth, q.negHeight = p.frameW, p.frameH
+		q.automatic, q.supported, q.settings, q.probeReady = true, true, true, true
+		q.localHz, q.peerHz, q.relayPolicy = tc.local, 144, 5000
+		q.appliedFPS, q.applied = 30, 5000
+		p.tryInitialQualityLocked()
+		if !q.autoDone || q.busy() || !q.adaptive.initialRelay {
+			t.Fatalf("bad starting tier for %s", tc.encoder)
+		}
+		now := time.Now()
+		step := func() {
+			now = now.Add(time.Second)
+			p.adaptLocked(now, qualitySample{fps: float64(q.appliedFPS), kbps: float64(q.applied) * .9, fresh: true, rtt: 10 * time.Millisecond, ms: 1})
+		}
+		for range 15 {
+			step()
+		}
+		if q.busy() {
+			t.Fatal("relay budget exceeded")
+		}
+		p.model.conn.Transport, p.model.conn.ICEPair = "UDP P2P", "srflx / host"
+		for range 7 {
+			step()
+		}
+		if q.busy() {
+			t.Fatal("recovery before stability window")
+		}
+		for range 95 {
+			step()
+			if q.busy() {
+				req := takeAutoSettings(t, p)
+				if int32(req.Kbps) > tc.rate || int32(req.FPS) > tc.fps {
+					t.Fatalf("exceeded direct ceiling for %+v: %+v", tc, req)
+				}
+				q.acceptSettings(req)
+			}
+		}
+		if q.applied != tc.rate || q.appliedFPS != tc.fps {
+			t.Fatalf("%+v got %d/%d", tc, q.appliedFPS, q.applied)
+		}
+	}
+}
+
+func TestAdaptiveSparseEvidence(t *testing.T) {
+	p, _, _ := autoSessionFixture()
+	q := &p.model.quality
+	p.model.videoReady = true
+	q.automatic, q.autoDone, q.supported, q.settings, q.authorized = true, true, true, true, true
+	q.appliedFPS, q.applied = 30, 10000
+	now := time.Now()
+	step := func(s qualitySample) { now = now.Add(time.Second); p.adaptLocked(now, s) }
+	var loss liveFrameLoss
+	for range 4 {
+		r, n := loss.observe(now, 9, 1)
+		step(qualitySample{fps: 9, kbps: 7000, loss: r, lossPending: n == 0, fresh: true, rtt: 10 * time.Millisecond})
+	}
+	req := takeAutoSettings(t, p)
+	if req.Kbps >= 10000 {
+		t.Fatal("sparse loss incorrectly treated as healthy", req)
+	}
+	q.acceptSettings(req)
+	for range 16 {
+		step(qualitySample{fps: 30, kbps: 7000, lossPending: true, fresh: true, rtt: 10 * time.Millisecond})
+	}
+	if q.busy() {
+		t.Fatal("incomplete loss observations drove recovery")
+	}
+	step(qualitySample{loss: 100})
+	for range 5 {
+		step(qualitySample{lossPending: true})
+	}
+	step(qualitySample{loss: 100})
+	if q.busy() {
+		t.Fatal("old pressure survived idle window")
+	}
+}

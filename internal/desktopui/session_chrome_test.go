@@ -302,6 +302,7 @@ func TestSessionCenterPreview(t *testing.T) {
 	s.Stats.Duration = "00:05:12"
 	s.Stats.Bitrate = "639.4 Kbps"
 	s.Stats.RTT = "27 ms"
+	s.Stats.Network = SignalLowDelay
 	s.Stats.Loss = "0.0%"
 	s.Stats.FrameInterval = "31 ms"
 	s.Stats.PresentFPS = "2 fps"

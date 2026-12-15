@@ -210,8 +210,8 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
 		full = "退出全屏"
 	}
 	if m.Item(full).ID("fullscreen").Icon(menuFull).Tooltip("全屏时将指针停在屏幕顶部中央可临时查看标题栏").Trailing(sessionShortcutLabel(bindings.Fullscreen)).
-		Disabled(s.OnFullscreen == nil).Chosen() && s.OnFullscreen != nil {
-		s.OnFullscreen()
+		Disabled(s.OnFullscreen == nil).Chosen() {
+		s.toggleFullscreen()
 	}
 	exit := "退出远控"
 	if s.ViewOnly {
@@ -223,7 +223,10 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
 }
 
 func (s *Session) openConnectionInfo() {
-	s.menuOpen, s.open = false, true
+	// Opening the panel disarms and clears the sender queue. Keep the
+	// pre-open aggregate readable until this instance of the panel closes.
+	s.panelInputWait, s.panelInputWrite = s.Stats.InputWaitP95, s.Stats.InputWriteP95
+	s.menuOpen, s.displayMenu, s.open = false, false, true
 }
 
 func sessionShortcutLabel(raw string) string {
@@ -247,18 +250,24 @@ func (s *Session) controlShortcuts(c *ui.Context) (active [shortcut.ActionCount]
 			return
 		}
 		mods, key, err := shortcut.ParseToMyGo(bindings.Get(action))
-		if err != nil || s.mouse.captured && mods == ui.Shift && key == ui.KeyEscape {
+		if err != nil {
 			return
 		}
 		active[action] = sessionChord{mods, key}
 		if !c.Shortcut(mods, key) || c.ShortcutRepeated() {
 			return
 		}
+		// The canvas can acquire the mouse later in the frame that
+		// registered this shortcut. Resolve the conflict on delivery.
+		if s.mouse.captured && mods == ui.Shift && key == ui.KeyEscape {
+			s.ResetInput()
+			return
+		}
 		s.menuOpen, s.open, s.displayMenu = false, false, false
 		s.ResetInput()
 		run()
 	}
-	dispatch(shortcut.Fullscreen, s.OnFullscreen)
+	dispatch(shortcut.Fullscreen, s.fullscreenAction())
 	if !s.Ended && !s.DisplayBusy {
 		dispatch(shortcut.NextDisplay, s.OnSwitchDisplay)
 	}

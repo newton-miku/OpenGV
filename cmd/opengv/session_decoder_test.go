@@ -100,6 +100,12 @@ func (w *decodeWire) keyframesOnly(t *testing.T, want int) {
 	}
 }
 
+func (s *liveDecodeStats) count() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.total
+}
+
 type decodeRig struct {
 	link   *liveLink
 	wire   *decodeWire
@@ -137,6 +143,27 @@ func (r *decodeRig) send(id uint16, idr bool) {
 		nal = 0x65
 	}
 	r.units <- sessionAccessUnit{id: id, data: []byte{0, 0, 1, nal}}
+	synctest.Wait()
+}
+
+func (r *decodeRig) receive(t *testing.T, packets ...[]byte) {
+	t.Helper()
+	err := r.link.readVideo(context.Background(), func(context.Context) ([]byte, error) {
+		if len(packets) == 0 {
+			return nil, io.EOF
+		}
+		p := packets[0]
+		packets = packets[1:]
+		return p, nil
+	}, r.units)
+	if !errors.Is(err, io.EOF) {
+		t.Fatal(err)
+	}
+	synctest.Wait()
+}
+
+func decoderTicks(n int) {
+	time.Sleep(time.Duration(n) * liveDisplayIDRInterval)
 	synctest.Wait()
 }
 
@@ -193,7 +220,7 @@ func TestSessionDecoderIdleRecoveryByPermission(t *testing.T) {
 				r.send(9, true)
 				r.checkPath(t, "system-memory", true)
 				r.wire.keyframesOnly(t, mode.requests)
-				if d.feeds != 2 || d.pops != 1 || r.link.decoded.Load() != 1 || r.link.input != input || r.link.watchOnly != mode.watch || r.link.videoOnly != mode.view {
+				if d.feeds != 2 || d.pops != 1 || r.link.decodeStats.count() != 1 || r.link.input != input || r.link.watchOnly != mode.watch || r.link.videoOnly != mode.view {
 					t.Fatal("fallback changed input permissions or counted an unvalidated frame")
 				}
 			})
@@ -221,8 +248,8 @@ func TestSessionDecoderRetriesThrottledIDRWithoutMoreInput(t *testing.T) {
 		r.wire.keyframesOnly(t, 2) // No unsolicited control loop.
 		r.send(5, true)
 		r.checkPath(t, "system-memory", true)
-		if r.link.decoded.Load() != 2 {
-			t.Fatalf("stale output survived rebuild: decoded=%d", r.link.decoded.Load())
+		if r.link.decodeStats.count() != 2 {
+			t.Fatalf("stale output survived rebuild: decoded=%d", r.link.decodeStats.count())
 		}
 	})
 }
@@ -321,8 +348,8 @@ func TestSessionDecoderInvalidOutputAndRecoveryError(t *testing.T) {
 				tc.setup(d)
 				r.send(1, true)
 				err := <-r.done
-				if err == nil || !strings.Contains(err.Error(), tc.match) || d.pops != tc.pops || d.closes != 1 || r.link.decoded.Load() != 0 {
-					t.Fatalf("err=%v pops=%d closes=%d decoded=%d", err, d.pops, d.closes, r.link.decoded.Load())
+				if err == nil || !strings.Contains(err.Error(), tc.match) || d.pops != tc.pops || d.closes != 1 || r.link.decodeStats.count() != 0 {
+					t.Fatalf("err=%v pops=%d closes=%d decoded=%d", err, d.pops, d.closes, r.link.decodeStats.count())
 				}
 				r.checkPath(t, "pending", false)
 				r.wire.keyframesOnly(t, 0)
@@ -350,7 +377,7 @@ func TestSessionMediaSampleBeforeFirstAndWhenIdle(t *testing.T) {
 		l.bytes.Add(125000)
 		l.completed.Add(4)
 		l.lost.Add(1)
-		l.decoded.Add(4)
+		l.decodeStats.add(4, 8*time.Millisecond)
 		p.mu.Lock()
 		p.submitted, p.coalesced = 3, 1
 		p.mu.Unlock()
@@ -409,6 +436,92 @@ func TestDesktopCodecFallback(t *testing.T) {
 	}
 }
 
+func TestSessionDecoderIdlePFrameRefresh(t *testing.T) {
+	for _, mode := range []struct {
+		name        string
+		watch, view bool
+		requests    int
+	}{{"control", false, false, 3}, {"LAN watch", true, false, 3}, {"video only", true, true, 0}} {
+		t.Run(mode.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := decoderSample(4, 4, "system-memory")
+				r := startDecodeRig(mode.watch, mode.view, true, d.open)
+				defer r.cancel()
+				r.receive(t, liveTestFragment(65534, 0, 1, []byte{0, 0, 1, 0x65}))
+				r.checkPath(t, "system-memory", true)
+
+				// Both P pictures arrive intact across wrap. No gap, missing
+				// fragment, decoder rebuild or further packet can trigger recovery.
+				time.Sleep(liveDisplayIDRInterval / 2)
+				d.stall = true
+				p := []byte{0, 0, 1, 0x41}
+				r.receive(t, liveTestFragment(65535, 0, 1, p), liveTestFragment(0, 0, 1, p))
+				decoderTicks(1) // First tick is only half an interval after the tail.
+				r.wire.keyframesOnly(t, 0)
+				decoderTicks(1)
+				r.wire.keyframesOnly(t, min(1, mode.requests))
+				decoderTicks(10)
+				r.wire.keyframesOnly(t, mode.requests)
+				if d.feeds != 3 || d.pops != 1 || r.link.completed.Load() != 3 || r.link.decodeStats.count() != 1 || r.link.queueDrops.Load() != 0 {
+					t.Fatal("idle refresh lost, replayed or counted a buffered picture")
+				}
+
+				// Another buffered P must not refill the exhausted budget.
+				r.send(1, false)
+				decoderTicks(6)
+				r.wire.keyframesOnly(t, mode.requests)
+				// A request is not a loss: the next dependent picture is valid.
+				d.stall = false
+				r.send(2, false)
+				if d.pops != 2 || r.link.decodeStats.count() != 2 {
+					t.Fatal("idle refresh broke the reference chain")
+				}
+				decoderTicks(6)
+				r.wire.keyframesOnly(t, mode.requests)
+			})
+		})
+	}
+}
+
+func TestSessionDecoderPFrameProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := decoderSample(4, 4, "system-memory")
+		r := startDecodeRig(false, false, false, d.open, func(l *liveLink) {
+			l.codecMask = proto.AV1 // AVC remains Annex B on a codec-negotiating link.
+		})
+		defer r.cancel()
+		r.send(1, true)
+		for id := uint16(2); id <= 20; id++ {
+			// The decoder buffers several inputs across tick boundaries.
+			time.Sleep(2 * liveDisplayIDRInterval / 5)
+			d.stall = id%5 != 0
+			r.send(id, false)
+		}
+		decoderTicks(6) // Last P produced pixels; a healthy still picture is quiet.
+		r.wire.keyframesOnly(t, 0)
+		if d.feeds != 20 || d.pops != 5 {
+			t.Fatalf("stream feeds=%d pops=%d, want 20/5", d.feeds, d.pops)
+		}
+		d.stall = true
+		r.send(21, false)
+		decoderTicks(2)
+		r.wire.keyframesOnly(t, 1)
+		d.stall = false
+		r.send(22, false)
+		decoderTicks(6) // Real output cancels the remaining retries.
+		r.wire.keyframesOnly(t, 1)
+
+		d.stall = true
+		aud := []byte{0, 0, 0, 1, 0x09, 0xf0}
+		r.receive(t, liveTestFragment(23, 0, 1, aud))
+		decoderTicks(6) // An access unit delimiter alone has no pixels to recover.
+		r.wire.keyframesOnly(t, 1)
+		r.receive(t, liveTestFragment(24, 0, 1, append(aud, 0, 0, 0, 1, 0x41)))
+		decoderTicks(6)
+		r.wire.keyframesOnly(t, 4) // A later stalled picture has a fresh budget.
+	})
+}
+
 func TestSessionDecoderStillPictureRefresh(t *testing.T) {
 	for _, mode := range []string{
 		"startup", "LAN watch", "video only", "incomplete tail", "late tail", "buffered", "fallback",
@@ -420,21 +533,9 @@ func TestSessionDecoderStillPictureRefresh(t *testing.T) {
 				videoOnly := mode == "video only"
 				r := startDecodeRig(mode == "LAN watch" || videoOnly, videoOnly, false, d.open)
 				defer r.cancel()
-				advance := func(n int) { time.Sleep(time.Duration(n) * liveDisplayIDRInterval); synctest.Wait() }
+				advance := decoderTicks
 				receive := func(id, index, count uint16) {
-					data := liveTestFragment(id, index, count, []byte{0, 0, 1, 0x65})
-					run := r.link.readVideo(context.Background(), func(context.Context) ([]byte, error) {
-						if data == nil {
-							return nil, io.EOF
-						}
-						packet := data
-						data = nil
-						return packet, nil
-					}, r.units)
-					if !errors.Is(run, io.EOF) {
-						t.Fatal(run)
-					}
-					synctest.Wait()
+					r.receive(t, liveTestFragment(id, index, count, []byte{0, 0, 1, 0x65}))
 				}
 				want := 3
 				switch mode {

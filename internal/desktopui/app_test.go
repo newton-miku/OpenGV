@@ -309,7 +309,7 @@ func TestDeviceCardReflectsEstablishedSession(t *testing.T) {
 	}
 	idle := func() {
 		t.Helper()
-		if !w.HasText("进入桌面") || w.HasText("已建立远程连接") || w.HasText("被控中") || w.HasText("显示远控窗口") {
+		if !w.HasText("进入桌面") || w.HasText("已建立远程连接") || w.HasText("控制中") || w.HasText("显示远控窗口") {
 			t.Fatal("inactive device shows a connected session")
 		}
 	}
@@ -321,7 +321,7 @@ func TestDeviceCardReflectsEstablishedSession(t *testing.T) {
 	}
 	connected[first.Addr] = true
 	w.Frame()
-	if !w.HasText("已建立远程连接") || !w.HasText("被控中") || w.HasText("进入桌面") {
+	if !w.HasText("已建立远程连接") || !w.HasText("控制中") || w.HasText("进入桌面") {
 		t.Fatal("established control session does not replace idle UI")
 	}
 	click("显示远控窗口")
@@ -338,7 +338,7 @@ func TestDeviceCardReflectsEstablishedSession(t *testing.T) {
 	if len(shown) != 2 || shown[1] != first.Addr {
 		t.Fatalf("shows = %v", shown)
 	}
-	click("断开所有远控")
+	click("断开本次远控")
 	if len(disconnected) != 1 || disconnected[0] != first.Addr {
 		t.Fatalf("disconnects = %v", disconnected)
 	}

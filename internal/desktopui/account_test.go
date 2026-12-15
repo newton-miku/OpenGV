@@ -169,7 +169,7 @@ func TestAccountDeviceDetailConnectedState(t *testing.T) {
 		return showErr
 	}
 	w := ui.NewTester(a.View, 920, 680)
-	if !w.HasText("等待远端画面…") || !w.HasText("暂无桌面预览") || w.HasText("被控中") || w.HasText("已建立远程连接") {
+	if !w.HasText("等待远端画面…") || !w.HasText("暂无桌面预览") || w.HasText("控制中") || w.HasText("已建立远程连接") {
 		t.Fatal("starting a window must not imply video or a desktop preview")
 	}
 	a.enterDesktop()
@@ -178,7 +178,7 @@ func TestAccountDeviceDetailConnectedState(t *testing.T) {
 	}
 	a.Account.Desktop.OutgoingPhase = DesktopStreaming
 	w.Frame()
-	for _, label := range []string{"被控中", "显示远控窗口", "已建立远程连接", "文件传输", "观看模式"} {
+	for _, label := range []string{"控制中", "显示远控窗口", "已建立远程连接", "文件传输", "观看模式"} {
 		if !w.HasText(label) {
 			t.Fatalf("connected account detail missing %q", label)
 		}
@@ -193,13 +193,13 @@ func TestAccountDeviceDetailConnectedState(t *testing.T) {
 	if shown != 2 || launched != 0 || a.Account.Desktop.ShowError != "" {
 		t.Fatal("retry did not show the existing window")
 	}
-	accountClick(t, w, "断开所有远控")
+	accountClick(t, w, "断开本次远控")
 	if cancelled != 1 {
 		t.Fatal("account detail disconnect did not cancel the public session")
 	}
 	a.Account.Desktop.OutgoingPhase = DesktopEnded
 	w.Frame()
-	if !w.HasText("会话已结束") || w.HasText("已建立远程连接") || w.HasText("被控中") {
+	if !w.HasText("会话已结束") || w.HasText("已建立远程连接") || w.HasText("控制中") {
 		t.Fatal("an ended session window must not keep the connection badge")
 	}
 	a.enterDesktop()

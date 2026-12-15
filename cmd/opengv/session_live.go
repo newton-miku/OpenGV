@@ -222,7 +222,8 @@ func punchSessionMedia(ctx context.Context, video, audio *net.UDPConn, binding p
 
 type liveLink struct {
 	receiver                     desktopcore.Receiver
-	queueDrops, decodeNS         atomic.Uint64
+	queueDrops                   atomic.Uint64
+	decodeStats                  liveDecodeStats
 	openModern                   func(int, int, int, bool, byte) (liveVideoDecoder, error)
 	codecMask                    byte
 	ctrl                         net.Conn
@@ -240,11 +241,13 @@ type liveLink struct {
 	clipMu                       sync.Mutex
 	clipText                     string
 	// punch is the controller half of -desktop-punch; nil keeps ICE only.
-	punch                           *desktopPunch
-	pingMu                          sync.Mutex
-	pendingPing, lastPong           time.Time
-	rtt                             time.Duration
-	bytes, completed, lost, decoded atomic.Uint64
+	punch                  *desktopPunch
+	pingMu                 sync.Mutex
+	pendingPing, lastPong  time.Time
+	rttUsed                bool // one response is evidence once, even while the HUD still shows it
+	discardPong            bool // a heartbeat straddled a path change; still enforce its timeout
+	rtt                    time.Duration
+	bytes, completed, lost atomic.Uint64
 }
 
 func (l *liveLink) send(typ uint32, data []byte) error {
@@ -256,6 +259,13 @@ func (l *liveLink) send(typ uint32, data []byte) error {
 	}
 	l.writeMu.Lock()
 	defer l.writeMu.Unlock()
+	if typ == proto.CtrlPing {
+		// Exclude time spent queued behind clipboard and other local writes.
+		// Do not hold pingMu during I/O: replies can race the write return.
+		l.pingMu.Lock()
+		l.pendingPing = time.Now()
+		l.pingMu.Unlock()
+	}
 	if l.desktop != nil {
 		return l.desktop.WriteControl(l.desktopCtx, typ, data)
 	}
@@ -354,17 +364,43 @@ func (l *liveLink) readControl() error {
 	}
 }
 
+// The peer report is advisory. Keep old versions, outliers and expired
+// readings out of the diagnostic panel and out of adaptation decisions.
+func (m *liveSessionModel) updateHostReadings(pi ident.PeerInfo, now time.Time) {
+	m.ratesAt = time.Time{}
+	m.stats.CaptureFPS, m.stats.EncodeFPS = "", ""
+	m.stats.VideoWriteP95, m.stats.CaptureWriteP95 = "", ""
+	if !pi.VideoRatesV1 || pi.CaptureFPS10 > 10000 || pi.EncodeFPS10 > 10000 {
+		return
+	}
+	m.ratesAt = now
+	m.stats.CaptureFPS = fmt.Sprintf("%.1f", float64(pi.CaptureFPS10)/10)
+	m.stats.EncodeFPS = fmt.Sprintf("%.1f fps", float64(pi.EncodeFPS10)/10)
+	if now.Before(m.hostTimingAfter) {
+		return // the host's rolling window can still include the previous path
+	}
+	if us := pi.VideoWriteP95US; us != 0 && us <= 10_000_000 {
+		m.stats.VideoWriteP95 = liveLatency(time.Duration(us) * time.Microsecond)
+		if total := pi.CaptureWriteP95US; total != 0 && total <= 10_000_000 {
+			m.stats.CaptureWriteP95 = liveLatency(time.Duration(total) * time.Microsecond)
+		}
+	}
+}
+
+func (m *liveSessionModel) copyHostReadings(stats *desktopui.SessionStats, now time.Time) {
+	if !m.ratesAt.IsZero() && now.Sub(m.ratesAt) < 3*time.Second {
+		stats.CaptureFPS, stats.EncodeFPS = m.stats.CaptureFPS, m.stats.EncodeFPS
+		stats.VideoWriteP95, stats.CaptureWriteP95 = m.stats.VideoWriteP95, m.stats.CaptureWriteP95
+	}
+}
+
 func (l *liveLink) applyPeerInfo(b []byte) {
 	var pi ident.PeerInfo
 	if json.Unmarshal(b, &pi) != nil {
 		return
 	}
 	l.presenter.update(func(m *liveSessionModel) {
-		if pi.VideoRatesV1 {
-			m.ratesAt = time.Now()
-			m.stats.CaptureFPS = fmt.Sprintf("%.1f", float64(pi.CaptureFPS10)/10)
-			m.stats.EncodeFPS = fmt.Sprintf("%.1f fps", float64(pi.EncodeFPS10)/10)
-		}
+		m.updateHostReadings(pi, time.Now())
 		m.displaySwitchV1 = m.displaySwitchV1 || pi.DisplaySwitchV1
 		q := &m.quality
 		controlling := q.authorized && !l.watchOnly && !l.videoOnly
@@ -394,6 +430,9 @@ func (l *liveLink) applyPeerInfo(b []byte) {
 			q.appliedFPS = int32(pi.ActiveVideoFPS)
 		}
 		q.peerHz = pi.DisplayRefreshHz // selected physical mode or zero, never infer it from FPS
+		if qualityRefreshTier(q.peerHz) < 0 {
+			q.peerHz = 0
+		}
 		// A peer that never declared a ceiling keeps the legacy 144 FPS limit.
 		if pi.MaxQualityFPS != 0 && proto.ValidQualityFPS(pi.MaxQualityFPS) {
 			q.peerMaxFPS = int32(pi.MaxQualityFPS)
@@ -458,36 +497,109 @@ func (l *liveLink) pong(now time.Time) {
 	if l.pendingPing.IsZero() {
 		return
 	}
-	if elapsed := now.Sub(l.pendingPing); elapsed >= 0 && elapsed <= liveRTTFreshness {
-		l.rtt, l.lastPong = elapsed, now
+	if elapsed := now.Sub(l.pendingPing); !l.discardPong && elapsed >= 0 && elapsed <= liveRTTFreshness {
+		l.rtt, l.lastPong, l.rttUsed = elapsed, now, false
 	}
-	l.pendingPing = time.Time{}
+	l.pendingPing, l.discardPong = time.Time{}, false
 }
 
-func (l *liveLink) measureRTT(now time.Time) (time.Duration, bool, error) {
+// Pings carry no request ID. Keep the single outstanding ping (and its
+// original disconnect deadline) until its pong arrives, but do not use the
+// round trip to rate a different route. Called by the sampler under p.mu.
+func (l *liveLink) refreshDesktopPath(m *liveSessionModel, route nat.ProbeResult, sample *qualitySample) bool {
+	previous := m.conn
+	setAccountDesktopRoute(&m.conn, route)
+	changed := previous.Transport != m.conn.Transport || previous.ICEPair != m.conn.ICEPair || previous.IPVersion != m.conn.IPVersion
+	if changed || m.conn.Transport == desktopui.SessionTransportUnavailable {
+		l.pingMu.Lock()
+		l.lastPong, l.rtt = time.Time{}, 0
+		l.discardPong = !l.pendingPing.IsZero()
+		l.pingMu.Unlock()
+		m.stats.Network, m.stats.RTT, m.stats.Loss = desktopui.SignalUnknown, "", ""
+		m.stats.VideoWriteP95, m.stats.CaptureWriteP95 = "", ""
+		m.hostTimingAfter = time.Now().Add(3 * time.Second)
+		*sample = qualitySample{}
+		if changed {
+			m.stats.Bitrate = ""
+			// Even a direct-to-direct switch can change the latency floor.
+			m.quality.adaptive.changePath(classifyInitialQualityRoute(m.conn))
+		}
+	}
+	return changed
+}
+
+func (l *liveLink) measureRTT(now time.Time) (time.Duration, bool, bool, error) {
 	l.pingMu.Lock()
 	if !l.pendingPing.IsZero() && now.Sub(l.pendingPing) > 15*time.Second {
 		l.pingMu.Unlock()
-		return 0, false, fmt.Errorf("对方长时间未响应，控制连接已中断")
+		return 0, false, false, fmt.Errorf("对方长时间未响应，控制连接已中断")
 	}
 	send := l.pendingPing.IsZero()
-	if send {
-		l.pendingPing = now
-	}
-	rtt, fresh := l.rtt, !l.lastPong.IsZero() && now.Sub(l.lastPong) <= liveRTTFreshness
 	l.pingMu.Unlock()
 	if send {
 		if err := l.send(proto.CtrlPing, nil); err != nil {
-			return 0, false, fmt.Errorf("发送心跳：%w", err)
+			return 0, false, false, fmt.Errorf("发送心跳：%w", err)
 		}
+		now = time.Now()
 	}
-	return rtt, fresh, nil
+	l.pingMu.Lock()
+	defer l.pingMu.Unlock()
+	valid := !l.lastPong.IsZero() && now.Sub(l.lastPong) <= liveRTTFreshness
+	fresh := valid && !l.rttUsed
+	l.rttUsed = true
+	return l.rtt, valid, fresh, nil
+}
+
+// Accumulate sparse windows for at most three seconds. A single lost cursor
+// update must not look like sustained congestion and trigger a bitrate cut.
+type liveFrameLoss struct {
+	started         time.Time
+	frames, missing uint64
+}
+
+func (w *liveFrameLoss) observe(now time.Time, completed, missing uint64) (uint32, uint64) {
+	if w.started.IsZero() || now.Sub(w.started) >= 3*time.Second {
+		*w = liveFrameLoss{started: now}
+	}
+	w.frames += completed + missing
+	w.missing += missing
+	if w.frames < 20 {
+		return 0, 0
+	}
+	loss, n := uint32(1000*w.missing/w.frames), w.frames
+	*w = liveFrameLoss{}
+	return loss, n
+}
+
+// Commit a decoder submission and all of its validated outputs together.
+// The sampler must never take a feed duration from one interval and count
+// its frames in the next. No decoder or UI work runs under this lock.
+type liveDecodeStats struct {
+	mu      sync.Mutex
+	total   uint64
+	elapsed time.Duration
+}
+
+func (s *liveDecodeStats) add(outputs uint64, feed time.Duration) {
+	s.mu.Lock()
+	s.total += outputs
+	s.elapsed += feed
+	s.mu.Unlock()
+}
+
+func (s *liveDecodeStats) sample() (uint64, time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	elapsed := s.elapsed
+	s.elapsed = 0
+	return s.total, elapsed
 }
 
 func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) error {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	last := l.started
+	var losses liveFrameLoss
 	var lastBytes, lastDecoded, lastCompleted, lastLost uint64
 	var lastSubmitted, lastCoalesced, lastDrawn, lastPresented uint64
 	for {
@@ -496,24 +608,30 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 			return nil
 		case <-tick.C:
 		}
-		now := time.Now()
-		dt := now.Sub(last).Seconds()
 		var rtt time.Duration
-		var fresh bool
+		var valid, fresh bool
 		if !l.videoOnly {
 			var err error
-			rtt, fresh, err = l.measureRTT(now)
+			rtt, valid, fresh, err = l.measureRTT(time.Now())
 			if err != nil {
 				return err
 			}
 		}
-		b, d, c, f := l.bytes.Load(), l.decoded.Load(), l.completed.Load(), l.lost.Load()
+		// The heartbeat may block on the control writer. Take both the
+		// timestamp and counters afterwards, not on opposite sides of it.
+		now := time.Now()
+		dt := now.Sub(last).Seconds()
+		if dt <= 0 {
+			continue
+		}
+		b, c, f := l.bytes.Load(), l.completed.Load(), l.lost.Load()
+		d, decodeTime := l.decodeStats.sample()
 		fps := float64(d-lastDecoded) / dt
 		kbps := float64(b-lastBytes) * 8 / (1000 * dt)
 		completed, lost := c-lastCompleted, f-lastLost
 		submitted, coalesced := l.presenter.frameCounts()
-		drops, ns, drawn := l.queueDrops.Swap(0), l.decodeNS.Swap(0), l.presenter.drawn.Load()
-		ms := float64(ns) / 1e6 / float64(max(1, d-lastDecoded))
+		drops, drawn := l.queueDrops.Swap(0), l.presenter.drawn.Load()
+		ms := float64(decodeTime) / float64(time.Millisecond) / float64(max(1, d-lastDecoded))
 		stats := desktopui.SessionStats{Duration: liveDuration(now.Sub(l.started))}
 		if d > 0 { // Only measure output rates after the first validated decoded frame.
 			stats.ReceiveFPS = fmt.Sprintf("%.1f fps", float64(completed)/dt)
@@ -536,33 +654,37 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 		if fps > 0 {
 			stats.FrameInterval = fmt.Sprintf("%.1f ms", 1000/fps)
 		}
-		var lossPerMille uint32
+		lossPerMille, lossFrames := losses.observe(now, completed, lost)
 		if total := completed + lost; total != 0 {
 			loss := float64(lost) / float64(total)
-			lossPerMille = uint32(loss * 1000)
 			stats.Loss = fmt.Sprintf("%.1f%%", loss*100)
 		}
 		var route nat.ProbeResult
 		if l.desktop != nil {
 			route = desktopRouteSnapshot(l.desktop)
 		}
-		if fresh {
+		if valid {
 			stats.RTT = fmt.Sprintf("%d ms", rtt.Milliseconds())
 		}
+		sample := qualitySample{fps: fps, kbps: kbps, ms: ms, loss: lossPerMille, lossPending: lossFrames == 0, rtt: rtt, fresh: valid, drops: drops}
+		stats.Network = sample.signal(lossFrames)
+		sample.fresh = fresh
+		if !l.watchOnly && !l.videoOnly {
+			stats.InputWaitP95, stats.InputWriteP95 = liveInputReadings(l.input.latencyP95(now))
+		}
 		l.presenter.update(func(m *liveSessionModel) {
-			if now.Sub(m.ratesAt) < 3*time.Second {
-				stats.CaptureFPS, stats.EncodeFPS = m.stats.CaptureFPS, m.stats.EncodeFPS
-			}
+			m.copyHostReadings(&stats, now)
 			stats.Resolution = m.stats.Resolution
 			m.stats = stats
 			routeChanged := false
 			if l.desktop != nil {
-				previous := classifyInitialQualityRoute(m.conn)
-				setAccountDesktopRoute(&m.conn, route)
-				routeChanged = previous != classifyInitialQualityRoute(m.conn)
+				routeChanged = l.refreshDesktopPath(m, route, &sample)
+				if routeChanged || m.conn.Transport == desktopui.SessionTransportUnavailable {
+					losses = liveFrameLoss{}
+				}
 			}
 			m.quality.expire(now)
-			l.presenter.adaptLocked(now, qualitySample{fps: fps, kbps: kbps, ms: ms, loss: lossPerMille, rtt: rtt, fresh: fresh, drops: drops})
+			l.presenter.adaptLocked(now, sample)
 			if routeChanged || m.quality.deferredManual != nil {
 				l.presenter.tryInitialQualityLocked()
 			}
@@ -573,8 +695,10 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 		l.presenter.probeQualityWindow() // one admitted, mode-specific read, outside the UI lock
 		last, lastBytes, lastDecoded, lastCompleted, lastLost = now, b, d, c, f
 		lastSubmitted, lastCoalesced, lastDrawn = submitted, coalesced, drawn
-		if l.videoOnly || l.watchOnly || l.desktop != nil {
+		if l.videoOnly || l.watchOnly || l.desktop != nil || lossFrames == 0 {
 			// Keep statistics local on read-only and typed ICE routes.
+			// The legacy stats packet cannot distinguish unknown from zero
+			// loss. Wait for actual evidence rather than signalling recovery.
 			continue
 		}
 		st := proto.StatsReport{
@@ -584,12 +708,45 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 			FPSx10:           uint32(fps*10 + .5),
 		}
 		if fresh {
-			st.RTTMs = uint32(rtt.Milliseconds())
+			st.RTTMs = uint32(max(1, rtt.Milliseconds())) // zero represents no new measurement
 		}
 		if err := l.send(proto.CtrlStats, st.Marshal()); err != nil {
 			return fmt.Errorf("发送会话统计：%w", err)
 		}
 	}
+}
+
+// Use the same RTT and loss thresholds as automatic quality. A single
+// incomplete cursor update on an otherwise idle desktop is not a trend.
+func (s qualitySample) signal(frames uint64) desktopui.NetworkSignal {
+	switch {
+	case frames >= 20 && s.loss >= qualityLossHigh:
+		return desktopui.SignalHighFrameLoss
+	case s.fresh && s.rtt >= qualityRTTHigh:
+		return desktopui.SignalHighDelay
+	case frames >= 20 && s.loss >= qualityLossElevated:
+		return desktopui.SignalFrameLoss
+	case s.fresh && s.rtt >= qualityRTTElevated:
+		return desktopui.SignalElevatedDelay
+	case s.fresh && s.rtt >= 0:
+		return desktopui.SignalLowDelay
+	default:
+		return desktopui.SignalUnknown
+	}
+}
+
+func liveInputReadings(wait, write time.Duration, samples int) (string, string) {
+	if samples < 20 {
+		return "", ""
+	}
+	return liveLatency(wait), liveLatency(write)
+}
+
+func liveLatency(d time.Duration) string {
+	if d < 10*time.Microsecond {
+		return "<0.01 ms"
+	}
+	return fmt.Sprintf("%.2f ms", float64(d)/float64(time.Millisecond))
 }
 
 func liveDuration(d time.Duration) string {

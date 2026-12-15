@@ -39,6 +39,9 @@ type SessionConnection struct {
 // SessionStats is the live quality readout of a remote session.
 type SessionStats struct {
 	Duration                                                                     string
+	Network                                                                      NetworkSignal
+	InputWaitP95, InputWriteP95                                                  string
+	VideoWriteP95, CaptureWriteP95                                               string
 	FPS                                                                          string // Decoder output rate.
 	PresentFPS, CaptureFPS, EncodeFPS, ReceiveFPS, DrawFPS, DecodeMS, QueueDrops string
 	SubmitFPS                                                                    string // MyGo bitmap submissions, not monitor refreshes.
@@ -146,17 +149,20 @@ type Session struct {
 	KeymapRules []string
 
 	// These are UI-thread state, retained across view rebuilds.
-	open, menuOpen, dismissed     bool
-	controlBarHidden, displayMenu bool
-	peekTitle                     bool
-	peekSince                     time.Time
-	videoScale                    sessionScale
-	mouse                         desktopMouse
-	inputSurface                  ui.Handle
-	inputArmed                    bool
-	appKeys                       appWindowKeys
-	localShortcutKeys             map[shortcutKeyID]bool
-	qualityOpen                   bool
+	open, menuOpen, dismissed       bool
+	controlBarHidden, displayMenu   bool
+	refocusAfterMenu                bool
+	panelInputWait, panelInputWrite string // frozen at panel open, not live while disarmed
+	peekTitle                       bool
+	peekSince                       time.Time
+	videoScale                      sessionScale
+	mouse                           desktopMouse
+	inputSurface                    ui.Handle
+	inputServices                   ui.Services // weak window handle for canceling a video gesture on reset
+	inputArmed                      bool
+	appKeys                         appWindowKeys
+	localShortcutKeys               map[shortcutKeyID]bool
+	qualityOpen                     bool
 	// powerOpen gates the confirm dialog; powerAction is the pending request so
 	// the dialog can name it after a rebuild.
 	powerOpen   bool
@@ -187,14 +193,38 @@ var (
 	colMenuShade  = ui.RGBA(0x00, 0x00, 0x00, 0.28)
 )
 
+// Deactivate is for window transitions, not opening a local menu. A stale
+// highlight (in particular Disconnect) must not survive switching apps.
+func (s *Session) Deactivate() {
+	if s.open || s.menuOpen || s.displayMenu {
+		s.refocusAfterMenu = true
+	}
+	s.ResetInput()
+	s.peekTitle, s.peekSince = false, time.Time{}
+	s.open, s.menuOpen, s.displayMenu = false, false, false
+	s.panelInputWait, s.panelInputWrite = "", ""
+}
+
+func (s *Session) fullscreenAction() func() {
+	if s.OnFullscreen == nil {
+		return nil
+	}
+	return s.toggleFullscreen
+}
+
+func (s *Session) toggleFullscreen() {
+	if s.OnFullscreen != nil {
+		s.Deactivate()
+		s.OnFullscreen()
+	}
+}
+
 // ToggleControlBar hides or shows the session control bar, the title bar that
 // carries the window buttons and the control center. Its configured shortcut
 // stays active while the bar is hidden; fullscreen hides it regardless.
 func (s *Session) ToggleControlBar() {
-	s.ResetInput()
-	s.peekTitle, s.peekSince = false, time.Time{}
+	s.Deactivate()
 	s.controlBarHidden = !s.controlBarHidden
-	s.open, s.menuOpen, s.displayMenu = false, false, false
 }
 
 // ControlBarVisible reports whether the title bar reserves space above
@@ -218,9 +248,18 @@ func (s *Session) View(c *ui.Context) {
 
 	// Keep the root in the focus chain even before the first picture click.
 	// It observes shortcut edges without arming input or adding a Tab stop.
-	ui.Column(c).Fill().AlignItems(ui.Stretch).Background(colSessCanvas).
+	root := ui.Column(c).Fill().AlignItems(ui.Stretch).Background(colSessCanvas).
 		TabStop(false).FocusRing(false).AutoFocus().
-		ObserveInput(func(ev ui.InputEvent) { s.observeShortcutPress(active, ev) }).Children(func() {
+		ObserveInput(func(ev ui.InputEvent) { s.observeShortcutPress(active, ev) })
+	if s.refocusAfterMenu {
+		// Menu dismissal normally restores focus to its trigger. On an
+		// external deactivation Enter should not reopen that menu either.
+		s.refocusAfterMenu = false
+		if !s.modalOpen() {
+			root.Focus()
+		}
+	}
+	root.Children(func() {
 		if docked {
 			s.titleBar(c)
 		}
@@ -231,8 +270,17 @@ func (s *Session) View(c *ui.Context) {
 func (s *Session) titleBar(c *ui.Context) {
 	var signal ui.Element
 
-	ui.Row(c).FillWidth().Height(SessionTitleBarHeight).Shrink(0).Padding(0, 0, 0, 14).
-		AlignItems(ui.Center).Background(colSessBar).Cache().DragWindow().Children(func() {
+	full := s.IsFullscreen != nil && s.IsFullscreen()
+	bar := ui.Row(c).FillWidth().Height(SessionTitleBarHeight).Shrink(0).Padding(0, 0, 0, 14).
+		AlignItems(ui.Center).Background(colSessBar).Cache()
+	if full {
+		// A recalled full-screen header is not a draggable window. Its
+		// blank area still belongs to the local UI, never to the desktop.
+		bar.OnClick(s.ResetInput)
+	} else {
+		bar.DragWindow()
+	}
+	bar.Children(func() {
 		ui.Row(c).Height(SessionTitleBarHeight).Shrink(1).MinWidth(0).Gap(8).
 			AlignItems(ui.Center).Children(func() {
 			brandMark(c, 22)
@@ -266,13 +314,7 @@ func (s *Session) titleBar(c *ui.Context) {
 			}
 			signal = s.titleButton(c, "连接信息", 24, 28, s.open, s.toggleSignal, func() {
 				ui.Row(c).AlignItems(ui.End).Gap(2).Children(func() {
-					color := colSessFaint
-					if !s.Ended && strings.TrimSpace(s.Conn.Transport) != "" && s.Conn.Transport != SessionTransportUnavailable {
-						color = ui.RGB(0x00, 0x87, 0x68)
-					}
-					for _, height := range [...]float32{4, 7, 10} {
-						ui.Box(c).Size(2, height).Radius(1).Background(color)
-					}
+					s.signalBars(c)
 				})
 			})
 			ui.Text(c, sessDash(s.Stats.Duration)).MinWidth(48).Shrink(0).FontSize(12).TextColor(colSessTime).SingleLine()
@@ -282,11 +324,13 @@ func (s *Session) titleBar(c *ui.Context) {
 			s.controlCenterButton(c)
 			ui.Box(c).Width(8).Shrink(0)
 			s.windowButton(c, "最小化", iconMin, s.Window.Minimize, false)
-			label, icon := "最大化", iconMax
-			if s.Window.IsMaximized != nil && s.Window.IsMaximized() {
+			label, icon, action := "最大化", iconMax, s.Window.ToggleMaximize
+			if full {
+				label, icon, action = "退出全屏", iconExitFull, s.fullscreenAction()
+			} else if s.Window.IsMaximized != nil && s.Window.IsMaximized() {
 				label, icon = "还原", iconRestore
 			}
-			s.windowButton(c, label, icon, s.Window.ToggleMaximize, false)
+			s.windowButton(c, label, icon, action, false)
 			s.windowButton(c, "关闭", iconClose, s.Window.Close, true)
 		})
 	})
@@ -337,14 +381,22 @@ func (s *Session) stage(c *ui.Context, docked bool) {
 		canvas = canvas.OnClick(s.OnSurfaceClick)
 	}
 	canvas = s.inputCanvas(c, canvas, nil)
+	var overTop bool
 	canvas.Children(func() {
 		s.videoLayer(c)
-		s.overlayLayer(c)
+		s.overlayLayer(c, canvas, docked)
+		if !docked && !s.mouse.captured && !s.modalOpen() {
+			// A passive child: hover transitions rebuild the view, moves
+			// elsewhere do not. Its parent still handles all input.
+			width, _ := c.Size()
+			overTop = ui.Box(c.Key("title-edge")).Absolute().Top(0).Left(width/2-90).
+				Size(180, s.titleEdge()).Hovered()
+		}
 	})
 
 	// A sibling, not a child of the input surface. Reuse the exact same
 	// title bar, including display tabs, window controls and menu anchors.
-	if s.revealTitle(c, canvas, docked) {
+	if s.revealTitle(c, canvas, docked, overTop) {
 		ui.Column(c.Key("recalled-title")).Absolute().Top(0).Left(0).Right(0).
 			Height(SessionTitleBarHeight).Children(func() { s.titleBar(c) })
 	}
@@ -352,30 +404,34 @@ func (s *Session) stage(c *ui.Context, docked bool) {
 
 const titleDwell = 420 * time.Millisecond
 
-// The hidden title has no hit target. A brief pass over the top, a remote
-// drag or a captured game mouse must never open controls or eat a click.
-func (s *Session) revealTitle(c *ui.Context, canvas ui.Element, docked bool) bool {
+// Windows owns the first few DIPs of the resize border. Leave a reachable
+// strip below it, while keeping the trigger small for fullscreen games.
+func (s *Session) titleEdge() float32 {
+	if (s.IsFullscreen == nil || !s.IsFullscreen()) && (s.Window.IsMaximized == nil || !s.Window.IsMaximized()) {
+		return 18
+	}
+	return 5
+}
+
+// The hidden title has no interactive hit target. A brief pass over the top,
+// a remote drag or a captured game mouse must never open controls or eat a click.
+func (s *Session) revealTitle(c *ui.Context, canvas ui.Element, docked, overTop bool) bool {
 	if docked || s.mouse.captured || s.modalOpen() {
 		s.peekTitle, s.peekSince = false, time.Time{}
 		return false
 	}
-	x, y, over := canvas.PointerPosition()
-	width, _ := c.Size()
 	_, held := canvas.PressedButton()
-	inside := over && c.WindowActive() && !held && y >= 0
-	// On a resizable frameless window the OS owns the first few DIPs
-	// for resizing. Leave a reachable strip below that non-client edge.
-	// Fullscreen has no resize border: keep its trigger small for games.
-	edge := float32(5)
-	if (s.IsFullscreen == nil || !s.IsFullscreen()) && (s.Window.IsMaximized == nil || !s.Window.IsMaximized()) {
-		edge = 18
+	// Once revealed, the sibling title itself covers the hover strip.
+	if s.peekTitle && c.WindowActive() && !held {
+		_, y, over := canvas.PointerPosition()
+		if over && y >= 0 && y < SessionTitleBarHeight {
+			return true
+		}
 	}
 	switch {
 	case s.menuOpen || s.displayMenu || s.open:
 		s.peekTitle = true // keep the anchor until the popover closes
-	case s.peekTitle && inside && y < SessionTitleBarHeight:
-		return true
-	case inside && y < edge && x >= width/2-90 && x <= width/2+90:
+	case overTop && c.WindowActive() && !held:
 		if s.peekSince.IsZero() {
 			s.peekSince = c.Now()
 		}
@@ -408,7 +464,7 @@ func (s *Session) videoLayer(c *ui.Context) {
 	}
 }
 
-func (s *Session) overlayLayer(c *ui.Context) {
+func (s *Session) overlayLayer(c *ui.Context, canvas ui.Element, docked bool) {
 	if s.Frame != nil && s.DisplayNotice != "" {
 		ui.Row(c).Absolute().Left(12).Top(12).Padding(6, 10).Radius(5).
 			Background(colStatLayer).PassThrough().Children(func() {
@@ -416,7 +472,7 @@ func (s *Session) overlayLayer(c *ui.Context) {
 		})
 	}
 	if s.ShowStats && !s.mouse.captured {
-		s.statsLayer(c)
+		s.statsLayer(c, canvas, docked)
 	}
 	s.keyEchoLayer(c)
 	s.desktopMouseHint(c)
@@ -437,63 +493,55 @@ func (s *Session) setStatsVisible(show bool) {
 
 // statsLayer is the translucent readout in the bottom-right corner. The layer
 // and every child pass clicks through to the canvas underneath.
-func (s *Session) statsLayer(c *ui.Context) {
-	rows := s.statFields()
+func (s *Session) statsLayer(c *ui.Context, canvas ui.Element, docked bool) {
+	width, height := c.Size()
+	if docked {
+		height -= SessionTitleBarHeight
+	}
+	sx, sy := s.videoScales(width, height)
+	layout := streamhud.Placed(width, height, sx*float32(s.FrameWidth), sy*float32(s.FrameHeight))
+	rows := s.statsRows(layout.Compact && !s.Preview && !s.Ended)
 	if len(rows) == 0 {
 		return
 	}
-	ui.Column(c).Absolute().Right(10).Bottom(10).Size(sessionStatsWidth, float32(2*streamhud.Padding+streamhud.RowHeight*len(rows))).
-		Padding(streamhud.Padding, 6).Radius(4).Background(ui.RGBA(0, 0, 0, streamhud.BackgroundAlpha)).
+	right, bottom := float32(streamhud.Inset), float32(streamhud.Inset)
+	w, h := float32(sessionStatsWidth), float32(2*streamhud.Padding+streamhud.RowHeight*len(rows))
+	if layout.Band {
+		cols, lines := streamhud.BandGrid(len(rows))
+		right, bottom = float32(streamhud.BandInset), 1
+		w, h = float32(cols*streamhud.BandCell), float32(lines*streamhud.RowHeight)
+	}
+	// Observe only the corner, not every mouse move on the desktop.
+	// This unpainted child has no click handler or focus: events travel
+	// to the canvas underneath. During a drag hover is frozen by MyGo.
+	if s.Frame != nil && !s.modalOpen() && !s.menuOpen && !s.open && !s.displayMenu {
+		zone := ui.Box(c.Key("stats-corner")).Absolute().Bottom(0).Right(0).Size(w+right+4, h+bottom+4)
+		over := zone.Hovered()
+		if _, held := canvas.PressedButton(); held {
+			_, _, over = zone.PointerPosition()
+		}
+		if over && c.WindowActive() {
+			return
+		}
+	}
+	var panel ui.Element
+	if layout.Band {
+		panel = ui.Row(c).Wrap().Justify(ui.Center)
+	} else {
+		panel = ui.Column(c).Padding(streamhud.Padding, streamhud.PadX)
+	}
+	panel.Absolute().Right(right).Bottom(bottom).Size(w, h).Radius(4).Background(ui.RGBA(0, 0, 0, streamhud.BackgroundAlpha)).
 		Label("会话统计").Cache().PassThrough().Children(func() {
 		for _, value := range rows {
-			ui.Text(c, value).FillWidth().Height(streamhud.RowHeight).Font(streamhud.Font).FontSize(streamhud.FontSize).TextColor(colWhite).
+			text := ui.Text(c, value).Height(streamhud.RowHeight).Font(streamhud.Font).FontSize(streamhud.FontSize).TextColor(colWhite).
 				SingleLine().TruncateMiddle().PassThrough()
+			if layout.Band {
+				text.Width(streamhud.BandCell).TextAlign(ui.Center)
+			} else {
+				text.FillWidth()
+			}
 		}
 	})
-}
-
-func (s *Session) signalPanel(c *ui.Context, anchor ui.Element) {
-	panel := ui.PopoverBase(c, anchor, &s.open, func(p ui.Element) {
-		p.Width(300).Height(380).Radius(10).Background(colWhite).Border(1, colLine).
-			Shadow(0, 12, 30, -10, colMenuShade).Children(func() {
-			ui.Column(c).Fill().Padding(14).AlignItems(ui.Stretch).Children(func() {
-				ui.Text(c, "连接信息").FontSize(11).Bold().TextColor(colTxt).NoWrap()
-				caption, section := "本次会话的协商参数与实时统计", "实时统计"
-				if s.Preview {
-					caption, section = sessionDemoMetrics, "演示统计"
-				} else if s.Ended {
-					section = "统计已停止"
-				}
-				ui.Text(c, caption).FontSize(9).TextColor(colTxt3).NoWrap()
-				ui.Box(c).FillWidth().Height(8).Shrink(0)
-				ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
-					sessSection(c, "连接")
-					for _, f := range s.connectionFields() {
-						sessInfoRow(c, f[0], f[1])
-					}
-					ui.Box(c).FillWidth().Height(8).Shrink(0)
-					sessSection(c, section)
-					ui.Text(c, "画面提交指位图更新，不代表屏幕刷新率。").FontSize(9).TextColor(colTxt3).NoWrap()
-					stats := s.currentStats()
-					sessInfoRow(c, "采集 / 编码", sessDash(stats.CaptureFPS)+" / "+sessDash(stats.EncodeFPS))
-					sessInfoRow(c, "接收帧率", stats.ReceiveFPS)
-					sessInfoRow(c, "解码帧率", stats.FPS)
-					sessInfoRow(c, "解码耗时", stats.DecodeMS)
-					sessInfoRow(c, "绘制帧率", stats.DrawFPS)
-					sessInfoRow(c, "DXGI 呈现帧率", sessDash(stats.PresentFPS))
-					sessInfoRow(c, "队列丢弃", stats.QueueDrops)
-					sessInfoRow(c, "画面提交帧率", stats.SubmitFPS)
-					sessInfoRow(c, "待提交帧替换", stats.CoalescedFPS)
-					for _, f := range stats.qualityFields() {
-						sessInfoRow(c, f[0], f[1])
-					}
-				})
-			})
-		})
-	})
-	if panel.Valid() && panel.Dismissed() {
-		s.dismissed = true
-	}
 }
 
 // Keep the negotiated device and policy visible in the retained error window,
@@ -571,10 +619,11 @@ func (s *Session) toggleSignal() {
 		s.dismissed = false
 		return
 	}
-	s.open = !s.open
 	if s.open {
-		s.menuOpen, s.displayMenu = false, false
+		s.open = false
+		return
 	}
+	s.openConnectionInfo()
 }
 
 // Do not pass the last sampled rates off as current in a retained error window.
@@ -592,7 +641,9 @@ type sessionStatsCache struct {
 	rows []string
 }
 
-func (s *Session) statFields() []string {
+func (s *Session) statFields() []string { return s.statsRows(false) }
+
+func (s *Session) statsRows(compact bool) []string {
 	stats := s.currentStats()
 	fps := stats.PresentFPS
 	if fps == "" {
@@ -601,6 +652,9 @@ func (s *Session) statFields() []string {
 	key := streamhud.Sample{Duration: stats.Duration, Transport: s.currentConnection().Transport,
 		FPS: fps, Bitrate: stats.Bitrate, RTT: stats.RTT, Interval: stats.FrameInterval, Loss: stats.Loss,
 		Resolution: stats.Resolution, Preview: s.Preview}
+	if compact {
+		key.Duration, key.Transport, key.Interval, key.Resolution = "", "", "", ""
+	}
 	if cached := &s.statsCache; cached.rows == nil || key != cached.key {
 		*cached = sessionStatsCache{key: key, rows: key.Rows()}
 	}
@@ -609,8 +663,6 @@ func (s *Session) statFields() []string {
 
 func (stats SessionStats) qualityFields() [][2]string {
 	return [][2]string{
-		{"码率", stats.Bitrate},
-		{"往返延迟", stats.RTT},
 		{"帧间隔", stats.FrameInterval},
 		{"组帧丢失率", stats.Loss},
 		{"分辨率", stats.Resolution},
@@ -644,8 +696,8 @@ func sessSection(c *ui.Context, title string) {
 }
 
 func sessInfoRow(c *ui.Context, label, value string) {
-	ui.Row(c).FillWidth().Height(22).Gap(8).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, label).Width(70).Shrink(0).FontSize(10).TextColor(colTxt2).SingleLine()
+	ui.Row(c).FillWidth().Height(22).Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, label).Width(92).Shrink(0).FontSize(10).TextColor(colTxt2).SingleLine()
 		ui.Text(c, sessDash(value)).Grow(1).MinWidth(0).TextAlign(ui.End).FontSize(10).TextColor(colTxt).
 			SingleLine().TruncateMiddle().Tooltip(sessDash(value))
 	})

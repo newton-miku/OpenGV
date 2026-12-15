@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -19,6 +20,7 @@ const liveInputLimit = 128
 type liveInputItem struct {
 	event, position proto.InputEvent
 	repeat          bool
+	queued          time.Duration // Monotonic offset from the queue's start.
 }
 
 type liveInputQueue struct {
@@ -29,6 +31,8 @@ type liveInputQueue struct {
 	resetAck         chan struct{}
 	wake, done       chan struct{}
 	wheelDIPs        float64
+	started          time.Time
+	latency          liveInputLatency
 	// km is the live key mapping. The panel rewrites it on the UI thread and the
 	// sender reads it there too, but the mutex keeps the reader honest.
 	kmMu sync.Mutex
@@ -36,7 +40,10 @@ type liveInputQueue struct {
 }
 
 func newLiveInputQueue(wheelDIPs float64) *liveInputQueue {
-	return &liveInputQueue{wake: make(chan struct{}, 1), done: make(chan struct{}), wheelDIPs: wheelDIPs}
+	return &liveInputQueue{
+		wake: make(chan struct{}, 1), done: make(chan struct{}),
+		wheelDIPs: wheelDIPs, started: time.Now(),
+	}
 }
 
 // setKeymap installs the mapping the sender applies from now on. An empty
@@ -93,11 +100,12 @@ func (q *liveInputQueue) handle(in desktopui.SessionInput) bool {
 	switch item.event.Type {
 	case proto.InMouseAbs:
 		if q.count > 0 && q.items[q.count-1].event.Type == proto.InMouseAbs {
+			item.queued = time.Since(q.started) // Only the latest position survives.
 			q.items[q.count-1] = item
 			return true
 		}
 	case proto.InMouseRel:
-		// Relative motion is additive: a newer delta never replaces an older one.
+		// Relative motion is additive: keep the oldest contributing timestamp.
 		if q.count > 0 && q.items[q.count-1].event.Type == proto.InMouseRel {
 			last := &q.items[q.count-1].event
 			x, y := last.P1+item.event.P1, last.P2+item.event.P2
@@ -119,6 +127,7 @@ func (q *liveInputQueue) handle(in desktopui.SessionInput) bool {
 		}
 		return true
 	}
+	item.queued = time.Since(q.started)
 	q.items[q.count] = item
 	q.count++
 	q.notify()
@@ -133,6 +142,7 @@ func (q *liveInputQueue) requestReset() <-chan struct{} {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.count = 0
+	q.latency.reset()
 	if q.closed {
 		return nil
 	}
@@ -243,6 +253,9 @@ func (q *liveInputQueue) run(ctx context.Context, link *liveLink) error {
 			}
 			buttons[e.P1] = e.P2 != 0
 		}
+		// A position and its action are one item. Count only complete writes,
+		// never filtered edges or the synthetic releases above.
+		start := time.Since(q.started)
 		if item.position.Type != 0 {
 			if err := send(item.position); err != nil {
 				return err
@@ -251,6 +264,7 @@ func (q *liveInputQueue) run(ctx context.Context, link *liveLink) error {
 		if err := send(e); err != nil {
 			return err
 		}
+		q.recordLatency(item.queued, start, time.Since(q.started))
 	}
 	return nil
 }

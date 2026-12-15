@@ -46,6 +46,7 @@ var (
 	iconRestore     = lineIcon(`<path d="M8 7V4h12v12h-3"/><rect x="4" y="8" width="12" height="12" rx="1"/>`)
 	iconClose       = lineIcon(`<path d="m4 4 16 16M20 4 4 20"/>`)
 	iconCheck       = lineIcon(`<path d="m5 12 4.5 4.5L19 7"/>`)
+	iconExitFull    = lineIcon(`<path d="M4 9h5V4m6 0v5h5M4 15h5v5m6 0v-5h5"/>`)
 	iconFullScreen  = lineIcon(`<path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/>`)
 	iconStats       = lineIcon(`<path d="M4 19h16M6 15v-3m4 3V8m4 7v-5m4 5V5"/>`)
 	iconDisconnect  = lineIcon(`<path d="M12.5 4H5.5A1.5 1.5 0 0 0 4 5.5v13A1.5 1.5 0 0 0 5.5 20h7m-3-8H21m-4.5-4.5L21 12l-4.5 4.5"/>`)

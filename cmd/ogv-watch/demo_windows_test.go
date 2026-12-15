@@ -11,6 +11,7 @@ import (
 
 	bridge "github.com/egoist/mygo/opengvbridge"
 	"github.com/egoist/mygo/ui"
+	"opengv/internal/streamhud"
 )
 
 func TestDemoWindowHiddenPreservesPause(t *testing.T) {
@@ -54,7 +55,7 @@ func TestDemoParksClocksAndBoundsPendingFrames(t *testing.T) {
 		var ready, reports int
 		var rows []string
 		f := &feed{video: new(bridge.RetainedVideo), ready: func() { ready++ },
-			report: func(next []string) { reports++; rows = next }}
+			report: func(next streamhud.Sample) { reports++; rows = next.Rows() }}
 		defer f.video.Close()
 		done := make(chan struct{})
 		go func() { defer close(done); f.preview(ctx, changes) }()

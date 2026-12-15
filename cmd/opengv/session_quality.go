@@ -182,6 +182,12 @@ func (q *liveQualityState) observeDisplay(index, w, h int) {
 	}
 }
 
+func (p *livePresenter) initialEvidence() initialQualityEvidence {
+	m, q := &p.model, &p.model.quality
+	return initialQualityEvidence{w: p.frameW, h: p.frameH, route: classifyInitialQualityRoute(m.conn),
+		encoder: m.conn.Codec, peerMaxFPS: q.peerMaxFPS, localHz: q.localHz, peerHz: q.peerHz, activeKbps: q.applied, activeFPS: q.appliedFPS, relayCap: q.relayPolicy}
+}
+
 // Called on first pixels, capability/route changes and settlement. A startup
 // request is consumed once, never re-armed by an ACK, timeout or stats tick.
 func (p *livePresenter) tryInitialQualityLocked() {
@@ -216,13 +222,13 @@ func (p *livePresenter) tryInitialQualityLocked() {
 		q.autoReason = "正在确认会话窗口所在屏幕"
 		return
 	}
-	e := initialQualityEvidence{w: p.frameW, h: p.frameH, route: classifyInitialQualityRoute(m.conn),
-		encoder: m.conn.Codec, peerMaxFPS: q.peerMaxFPS, localHz: q.localHz, peerHz: q.peerHz, activeKbps: q.applied, activeFPS: q.appliedFPS, relayCap: q.relayPolicy}
+	e := p.initialEvidence()
 	c := recommendInitialQuality(e)
 	q.autoReason = c.reason
 	if !c.done {
 		return // missing evidence: a later capability or route can complete it
 	}
+	q.adaptive.initialRelay = e.route == qualityRelay && c.kbps != 0
 	if c.kbps == 0 || c.kbps == q.applied && c.fps == q.appliedFPS {
 		// No change required. Keep the confirmed selection and avoid reopening the encoder.
 		q.autoDone = true

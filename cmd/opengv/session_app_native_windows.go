@@ -70,6 +70,7 @@ func (a *appWorkspace) pull(p *appProxy) {
 				w, h := p.window.ContentSize()
 				if w >= 160 && w <= 8192 && h >= 100 && h <= 8192 {
 					p.view.Surface.ResetInput()
+					p.window.Invalidate()
 					q.Width, q.Height = uint16(w), uint16(h)
 					p.size.lastSent = time.Now()
 				}

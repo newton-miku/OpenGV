@@ -17,6 +17,7 @@ import (
 	"opengv/internal/lanlink"
 	"opengv/internal/nat"
 	"opengv/internal/proto"
+	"opengv/internal/streamhud"
 )
 
 // Like a socket already inside Read/Write, these calls only unblock on
@@ -102,7 +103,7 @@ func TestWatchShutdownInterruptsBlockedIO(t *testing.T) {
 						return ctx.Err()
 					}
 				}
-				f := &feed{video: new(bridge.RetainedVideo), report: func([]string) { t.Error("late HUD update") }}
+				f := &feed{video: new(bridge.RetainedVideo), report: func(streamhud.Sample) { t.Error("late HUD update") }}
 				done := make(chan error, 1)
 				go func() { done <- f.play(ctx, link, proto.ServerInfo{}, decode) }()
 				synctest.Wait()
@@ -153,7 +154,7 @@ func TestWatchHeartbeatDeadlines(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ctx, cancel := context.WithTimeoutCause(t.Context(), runFor, finished)
 			defer cancel()
-			f := &feed{video: new(bridge.RetainedVideo), ready: func() {}, report: func([]string) {}}
+			f := &feed{video: new(bridge.RetainedVideo), ready: func() {}, report: func(streamhud.Sample) {}}
 			defer f.video.Close()
 			if tc.picture {
 				f.publish(f.pool.NV12(2, 2, make([]byte, 6), &f.drawn, &f.presented))
@@ -245,7 +246,7 @@ func TestWatchRefreshOnStillDesktop(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				f := &feed{video: new(bridge.RetainedVideo), ready: func() {}, report: func([]string) {}}
+				f := &feed{video: new(bridge.RetainedVideo), ready: func() {}, report: func(streamhud.Sample) {}}
 				defer f.video.Close()
 				dec := new(stillWatchCodec)
 				link := &stillWatchLink{stalledWatchLink: stalledWatchLink{

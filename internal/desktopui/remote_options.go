@@ -118,17 +118,17 @@ func (s *Session) optionsPanel(c *ui.Context) {
 	// dismissal stay local even when the title bar is temporarily recalled.
 	ui.DialogBase(c.Key("options-dialog"), &s.qualityOpen, func(back, panel ui.Element) {
 		back.Background(ui.RGBA(0, 0, 0, .32))
-		panel.Label("远控选项").Width(492).MaxWidthPercent(96).MaxHeightPercent(96).Radius(8).
+		panel.Label("远控选项").Width(520).MaxWidthPercent(96).MaxHeightPercent(96).Radius(8).
 			Background(colWhite).Border(1, colLine).Clip()
 		// Disclosure belongs to this dialog instance; reopening starts simple without writing a preference.
 		advanced := ui.Local(panel, "advanced", func() bool { return false })
 		if *advanced {
-			panel.Height(614)
+			panel.Height(640)
 		} else {
 			panel.Height(284)
 		}
 		ui.Column(c).Fill().Padding(14).Gap(8).Children(func() {
-			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).FillWidth().Shrink(0).Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "远控选项").FontSize(16).Bold().TextColor(colTxt)
 				ui.Spacer(c)
 				label := "高级设置"
@@ -138,18 +138,24 @@ func (s *Session) optionsPanel(c *ui.Context) {
 				settingsAction(c.Key("options-disclosure"), label, func() { *advanced = !*advanced })
 			})
 			if !*advanced {
-				ui.Scroll(c.Key("simple-options")).FillWidth().Grow(1).MinHeight(0).Children(func() { s.basicOptionsSummary(c) })
-				ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
+				s.basicOptionsSummary(c)
+				ui.Row(c).FillWidth().Shrink(0).Justify(ui.End).Children(func() {
 					settingsAction(c.Key("close-options"), "关闭选项", s.closeOptionsPanel)
 				})
 				return
 			}
 			hint := "画质在应用后由被控端确认；窗口缩放等本机选项立即生效。"
-			if s.QualityAutomatic && !s.ViewOnly {
+			switch {
+			case s.Ended:
+				hint = "会话已结束，画质控件已停用。"
+			case s.ViewOnly:
+				hint = "观看模式不发送画质请求。可调整本机显示。"
+			case s.QualityAutomatic:
 				hint = "应用手动画质会退出自动推荐。调整本机选项不影响自动推荐。"
 			}
-			ui.Text(c, hint).FontSize(11).TextColor(colTxt2).FillWidth()
-			ui.Scroll(c.Key("advanced-options")).FillWidth().Grow(1).MinHeight(0).PaddingRight(12).Children(func() {
+			ui.Text(c, hint).FontSize(11).TextColor(colTxt2).FillWidth().Shrink(0)
+			body := ui.Scroll(c.Key("advanced-options")).FillWidth().Grow(1).MinHeight(0).KeepScrollbars(true)
+			body.PaddingRight(12).Gap(4).Children(func() {
 				s.optionsQualitySection(c)
 				s.optionsDisplaySection(c)
 				s.optionsInputSection(c)
@@ -168,12 +174,22 @@ func (s *Session) optionsPanel(c *ui.Context) {
 
 func (s *Session) basicOptionsSummary(c *ui.Context) {
 	mode, current, note := s.qualitySummary()
-	ui.Column(c).FillWidth().MinWidth(0).Padding(12).Gap(6).Radius(6).Background(colField).AlignItems(ui.Stretch).Children(func() {
-		ui.Text(c, "画质模式："+mode).FontSize(14).Bold().TextColor(colTxt)
-		ui.Text(c, note).FontSize(12).TextColor(colTxt2)
-		settingsDivider(c)
-		ui.Text(c, "当前画质").FontSize(13).Bold().TextColor(colTxt)
-		ui.Text(c, current).FontSize(13).TextColor(colTxt)
+	// Keep the reading in sight even when the explanation or a peer notice is long.
+	ui.Column(c).FillWidth().Shrink(0).Padding(8, 12).Gap(5).Radius(6).Background(colField).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "当前画质").FontSize(13).TextColor(colTxt2)
+			ui.Spacer(c)
+			ui.Text(c, "画质模式："+mode).FontSize(13).Bold().TextColor(colTxt).
+				Padding(2, 8).Radius(4).Background(colBluePale)
+		})
+		ui.Text(c, current).FontSize(16).Bold().TextColor(colTxt).MaxLines(2)
+	})
+	body := ui.Scroll(c.Key("simple-options")).FillWidth().Grow(1).MinHeight(0).KeepScrollbars(true)
+	body.PaddingX(12).Gap(6).Children(func() {
+		if s.QualityAutomatic && !s.Ended && !s.ViewOnly && s.QualityAutoReason != "" {
+			ui.Text(c, "根据设备和网络自动选择画质，通常无需手动调整。").FontSize(13).TextColor(colTxt)
+		}
+		ui.Text(c, note).FontSize(13).TextColor(colTxt2).FillWidth()
 		if !s.ViewOnly && !s.Ended && s.OnCaptureMouse != nil {
 			ui.Text(c, "鼠标："+mousePolicies[s.mouse.policy]+"  ·  输入法：远端").FontSize(12).TextColor(colTxt2)
 		}
@@ -181,7 +197,7 @@ func (s *Session) basicOptionsSummary(c *ui.Context) {
 			ui.Text(c, "正在等待对方确认。").FontSize(12).TextColor(colTxt2)
 		}
 		if !s.Ended && s.QualityNotice != "" {
-			ui.Text(c, s.QualityNotice).FontSize(12).TextColor(colTxt2)
+			ui.Text(c, s.QualityNotice).FontSize(12).TextColor(colTxt).FillWidth()
 		}
 	})
 }
@@ -192,13 +208,13 @@ func sessOptionsHeader(c *ui.Context, title, note string) {
 		ui.Text(c, title).FontSize(12).Bold().TextColor(colTxt).Shrink(0)
 		ui.Spacer(c)
 		if note != "" {
-			ui.Text(c, note).FontSize(10).TextColor(colTxt3).NoWrap()
+			ui.Text(c, note).FontSize(11).TextColor(colTxt2).NoWrap()
 		}
 	})
 }
 
 func sessOptionsNote(c *ui.Context, text string) {
-	ui.Text(c, text).FontSize(10).TextColor(colTxt3).FillWidth()
+	ui.Text(c, text).FontSize(11).TextColor(colTxt2).FillWidth()
 }
 
 func sessOptionsSwitch(c *ui.Context, label string, on *bool, disabled bool, applied func()) {
@@ -216,28 +232,34 @@ func (s *Session) optionsQualitySection(c *ui.Context) {
 	enabled := s.canEditQuality()
 	extended := s.hasExtendedQuality()
 	ui.Column(c.Key("picture")).FillWidth().Padding(0, 0, 8, 0).Gap(5).AlignItems(ui.Stretch).Children(func() {
-		sessOptionsHeader(c, "画质", "需被控端确认")
+		note := "需被控端确认"
+		if s.Ended || s.ViewOnly {
+			note = "只读"
+		}
+		sessOptionsHeader(c, "画质", note)
 		requested, target, received, relay := s.qualityReadings()
 		ui.Column(c.Key("telemetry")).FillWidth().Padding(6, 9).Gap(3).Radius(6).Background(colField).AlignItems(ui.Stretch).Children(func() {
 			if s.Preview {
 				ui.Text(c, "演示读数（合成）").FontSize(10).Bold().TextColor(colTxt2)
 			}
-			ui.Text(c, "期望设置："+requested).FontSize(11).TextColor(colTxt2)
-			ui.Text(c, "编码目标："+target).FontSize(11).TextColor(colTxt)
-			ui.Text(c, "实测接收："+received).FontSize(11).TextColor(colTxt2)
-			if relay != "" {
-				ui.Text(c, relayCapLabel+"："+relay).FontSize(11).TextColor(colBlueD)
-			}
+			ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+				reading := func(text string, color ui.Color) {
+					ui.Text(c, text).MinWidth(220).Grow(1).FontSize(12).TextColor(color)
+				}
+				reading("期望设置："+requested, colTxt2)
+				reading("编码目标："+target, colTxt)
+				reading("实测接收："+received, colTxt)
+				if relay != "" {
+					reading(relayCapLabel+"："+relay, colBlueD)
+				}
+			})
 		})
-		switch {
-		case s.Ended:
-			sessOptionsNote(c, "会话已结束，画质控件已停用。")
-		case s.ViewOnly:
-			sessOptionsNote(c, "观看模式不发送画质请求。")
-		case !s.QualityControl || (!extended && s.OnQuality == nil):
-			sessOptionsNote(c, "当前会话未协商远端画质调节。")
-		case !extended:
-			sessOptionsNote(c, "旧版被控端仅支持码率；应用时不发送帧率或色彩。")
+		if !s.Ended && !s.ViewOnly && !extended {
+			if !s.QualityControl || s.OnQuality == nil {
+				sessOptionsNote(c, "当前会话未协商远端画质调节。")
+			} else {
+				sessOptionsNote(c, "旧版被控端仅支持码率；应用时不发送帧率或色彩。")
+			}
 		}
 		if s.QualitySettings {
 			sel := s.qualityDraftMode()
@@ -246,11 +268,14 @@ func (s *Session) optionsQualitySection(c *ui.Context) {
 				label += " · 自定义组合"
 			}
 			ui.Text(c, label).FontSize(11).TextColor(colTxt2)
-			ui.Grid(c).Columns(4).Gap(5).Children(func() {
+			// Let the longest two-line tier (4K144) keep its full caption at high zoom.
+			ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
 				for i, mode := range sessionQualityModes {
-					qualityTierChip(c, mode.label, mode.chipDetail(), sel == i, enabled && extended && s.modeSupported(mode), func() {
-						s.qualityMbps, s.qualityDraftFPS, s.qualityDraftColor = sessionMbpsText(mode.kbps), mode.fps, mode.color
-						s.qualityDraftEdited = true
+					ui.Column(c.Key(mode.label)).MinWidth(97).Grow(1).Children(func() {
+						qualityTierChip(c, mode.label, mode.chipDetail(), sel == i, enabled && extended && s.modeSupported(mode), func() {
+							s.qualityMbps, s.qualityDraftFPS, s.qualityDraftColor = sessionMbpsText(mode.kbps), mode.fps, mode.color
+							s.qualityDraftEdited = true
+						})
 					})
 				}
 			})
@@ -258,22 +283,20 @@ func (s *Session) optionsQualitySection(c *ui.Context) {
 				sessOptionsNote(c, note)
 			}
 		}
-		ui.Text(c, "码率").FontSize(11).TextColor(colTxt2)
 		draftKbps, valid := sessionQualityKbps(s.qualityMbps)
-		ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
+		ui.Row(c).FillWidth().Wrap().Gap(5).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "码率").FontSize(11).TextColor(colTxt2).NoWrap()
 			for _, p := range sessionQualityPresets {
 				qualityChip(c, p.label+" "+p.detail, valid && draftKbps == p.kbps, enabled, func() { s.qualityMbps, s.qualityDraftEdited = sessionMbpsText(p.kbps), true })
 			}
-		})
-		ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "自定义码率").FontSize(11).TextColor(colTxt2).NoWrap()
-			if qualityMbpsInput(c, &s.qualityMbps, enabled).Changed() && enabled {
-				s.qualityDraftEdited = true
-			}
-			ui.Text(c, "Mbps").FontSize(11).TextColor(colTxt2).NoWrap()
+			ui.Row(c).Shrink(0).Gap(5).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "自定义").FontSize(11).TextColor(colTxt2).NoWrap()
+				s.optionsMbpsField(c, enabled)
+				ui.Text(c, "Mbps").FontSize(11).TextColor(colTxt2).NoWrap()
+			})
 		})
 		if enabled && !valid {
-			ui.Text(c, qualityInputError).FontSize(10).TextColor(colQualityError)
+			ui.Text(c, qualityInputError).FontSize(11).TextColor(colQualityError)
 		} else {
 			sessOptionsNote(c, qualityInputHint)
 		}
@@ -303,6 +326,22 @@ func (s *Session) optionsQualitySection(c *ui.Context) {
 	})
 }
 
+func (s *Session) optionsMbpsField(c *ui.Context, enabled bool) {
+	field := qualityMbpsInput(c, &s.qualityMbps, enabled)
+	if field.Changed() && enabled {
+		s.qualityDraftEdited = true
+	}
+	// Reflow can move an active editor below the fold. Reveal it on resize
+	// only if it was visible; don't fight a user scrolling to other options.
+	w, h := c.Size()
+	size := [2]float32{w, h}
+	last := ui.Local(field, "viewport", func() [2]float32 { return size })
+	if *last != size && field.Focused() && field.InView() {
+		field.ScrollIntoView()
+	}
+	*last = size
+}
+
 func (s *Session) optionsDisplaySection(c *ui.Context) {
 	sessOptionsHeader(c, "画面", "立即生效 · 仅本机")
 	ui.Text(c, "画面缩放").FontSize(11).TextColor(colTxt2)
@@ -327,20 +366,48 @@ func (s *Session) optionsDisplaySection(c *ui.Context) {
 	})
 }
 
-func (s *Session) optionsInputSection(c *ui.Context) {
-	sessOptionsHeader(c, "交互", "完整桌面 · 由远端处理输入法")
+func (s *Session) optionsMouseModes(c *ui.Context) {
 	ui.Text(c, "鼠标模式").FontSize(11).TextColor(colTxt2)
-	mouseDisabled := s.OnCaptureMouse == nil || s.ViewOnly || s.Ended
+	disabled := s.OnCaptureMouse == nil || s.ViewOnly || s.Ended
+	// Segmented.Changed misses a click on the checked mode. Keep the same
+	// radio group and layout, but handle activation on each segment.
 	sel := int(s.mouse.policy)
-	seg := ui.Segmented(c, &sel, mousePolicies...).FillEqually().Disabled(mouseDisabled)
-	if seg.Changed() && !mouseDisabled {
-		s.setMousePolicy(mousePolicy(sel))
+	modes := ui.SegmentedBase(c, &sel, len(mousePolicies))
+	theme := c.Theme()
+	inset, active := theme.Space(.5), theme.Background
+	if theme.Dark {
+		active = theme.SurfacePressed
 	}
+	var selected ui.Element
+	track := modes.Track.Label("鼠标模式").Disabled(disabled).AlignItems(ui.Stretch).Padding(inset).Gap(inset).
+		Radius(theme.Radius).Background(theme.Surface).Border(1, theme.Border)
+	track.Children(func() {
+		for i, label := range mousePolicies {
+			mode := modes.Segment(i).Padding(theme.Space(1), theme.Space(3)).
+				Radius(max(0, theme.Radius-inset)).TextColor(theme.Text)
+			switch {
+			case i == sel:
+				selected = mode.Background(active).Shadow(0, 1, 2, 0, ui.RGBA(0, 0, 0, .12))
+			case mode.Pressed():
+				mode.Background(theme.SurfacePressed)
+			case mode.Hovered():
+				mode.Background(theme.SurfaceHover)
+			}
+			mode.Children(func() { ui.Text(c, label).SingleLine() })
+			if !disabled && mode.Clicked() {
+				s.setMousePolicy(mousePolicy(i))
+			}
+		}
+	}).FillEqually()
 	switch {
-	case mouseDisabled:
+	case disabled:
 		sessOptionsNote(c, "当前会话不可控制鼠标")
 	case s.mouse.policy == mouseDesktop:
 		sessOptionsNote(c, "始终使用桌面指针，适合办公和需要点击定位的游戏。")
+	case s.mouse.fallback:
+		hint := "鼠标捕获失败，已恢复桌面指针。重选「" + mousePolicies[s.mouse.policy] + "」并关闭选项，再单击画面重试。"
+		selected.Description(hint)
+		sessOptionsNote(c, hint)
 	case s.mouse.policy == mouseGame:
 		sessOptionsNote(c, "单击画面捕获相对移动，按 Shift + Esc 释放鼠标。")
 	case !s.mouse.supported:
@@ -348,6 +415,11 @@ func (s *Session) optionsInputSection(c *ui.Context) {
 	default:
 		sessOptionsNote(c, "跟随远端锁定与释放指针。游戏中按 Shift + Esc 可临时释放。")
 	}
+}
+
+func (s *Session) optionsInputSection(c *ui.Context) {
+	sessOptionsHeader(c, "交互", "完整桌面 · 由远端处理输入法")
+	s.optionsMouseModes(c)
 	clip := s.ClipboardSyncOn
 	sessOptionsSwitch(c, "剪贴板同步", &clip, s.OnClipboardSync == nil || s.ViewOnly || s.Ended, func() {
 		s.ClipboardSyncOn = clip
@@ -428,7 +500,7 @@ func (s *Session) optionsSessionSection(c *ui.Context) {
 }
 
 func (s *Session) optionsFooter(c *ui.Context) {
-	ui.Row(c).FillWidth().Height(32).Gap(8).Justify(ui.End).Children(func() {
+	ui.Row(c).FillWidth().Height(32).Shrink(0).Gap(8).Justify(ui.End).Children(func() {
 		cancel := ui.ButtonBase(c.Key("options-cancel")).Width(84).Height(32).Radius(4).
 			Background(colWhite).Border(1, colLine).Center().Label("取消").OnClick(s.closeOptionsPanel)
 		cancel.Children(func() { ui.Text(c, "取消").FontSize(13).TextColor(colTxt).PassThrough() })

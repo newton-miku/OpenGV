@@ -98,6 +98,9 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 				if post, ok := any(c.Services()).(videoPoster); ok {
 					p.mu.Lock()
 					p.scheduleVideo = post.PostVideo
+					if app, ok := any(c.Services()).(interface{ PostApp(func()) }); ok {
+						p.postApp = app.PostApp
+					}
 					p.mu.Unlock()
 				}
 			}
@@ -273,8 +276,6 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		}
 		if input != nil {
 			bindDesktopMouse(w, s)
-			w.OnBlur(s.ResetInput)
-			w.OnMinimize(s.ResetInput)
 		}
 		stopParentClose := context.AfterFunc(parent, func() { w.Update(w.Close) })
 
@@ -383,8 +384,14 @@ func newSessionWindowWithView(title string, s *desktopui.Session, view func(*ui.
 	s.OnDisconnect = w.Close
 	s.OnFullscreen, s.IsFullscreen = w.ToggleFullScreen, w.IsFullScreen
 	s.SetAlwaysOnTop, s.IsAlwaysOnTop = w.SetAlwaysOnTop, w.IsAlwaysOnTop
-	w.OnEnterFullScreen(w.Invalidate)
-	w.OnLeaveFullScreen(w.Invalidate)
+	deactivate := func() {
+		s.Deactivate()
+		w.Invalidate()
+	}
+	w.OnBlur(deactivate)
+	w.OnMinimize(deactivate)
+	w.OnEnterFullScreen(deactivate)
+	w.OnLeaveFullScreen(deactivate)
 	w.OnMaximize(w.Invalidate)
 	w.OnUnmaximize(w.Invalidate)
 	w.Invalidate()

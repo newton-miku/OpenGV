@@ -119,9 +119,9 @@ func (f *feed) preview(ctx context.Context, changes <-chan previewState) {
 				frames.Reset(framePeriod)
 				stats.Reset(time.Second)
 			}
-			f.report(sample.Rows())
+			f.report(sample)
 		case <-stats.C:
-			f.report(m.sample(f, time.Now(), true, 0).Rows())
+			f.report(m.sample(f, time.Now(), true, 0))
 		case <-frames.C:
 			// No need to clone another 1.38 MB while the previous frame
 			// is still waiting for its first paint.

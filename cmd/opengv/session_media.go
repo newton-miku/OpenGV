@@ -67,6 +67,17 @@ type liveVideoDecoder interface {
 
 type openLiveDecoder func(w, h, fps int, preferD3D11 bool) (liveVideoDecoder, error)
 
+// Check only empty AVC drains: an Annex B delimiter or parameter set alone
+// has no picture to wait for. Ordinary non-IDR slices use NAL type 1.
+func sessionHasNonIDRSlice(au []byte) bool {
+	for i := 0; i+3 < len(au); i++ {
+		if au[i] == 0 && au[i+1] == 0 && au[i+2] == 1 && au[i+3]&31 == 1 {
+			return true
+		}
+	}
+	return false
+}
+
 func (l *liveLink) decodeVideo(ctx context.Context, server proto.ServerInfo, units <-chan sessionAccessUnit, first chan<- struct{}) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -134,6 +145,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 	var recoveryIDRPending bool
 	var refresh desktopcore.IdleRefresh
 	var waitingForPicture, fallbackSeen bool
+	var bufferedP time.Time
 	requestKeyframe := func() error {
 		if l.videoOnly {
 			return nil // Recover at the sender’s next periodic IDR.
@@ -199,6 +211,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			// The rebuilt decoder owns the outstanding request, including
 			// any throttled gap that occurred before the rebuild.
 			waitingForPicture = false
+			bufferedP = time.Time{}
 			recoveryIDRPending = !l.videoOnly
 		}
 		if recoveryIDRPending {
@@ -239,6 +252,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		}
 		if key {
 			recoveryIDRPending = false
+			bufferedP = time.Time{}
 		}
 		if current != codec {
 			if !key {
@@ -272,7 +286,9 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		}
 		startDecode := time.Now()
 		dec.Feed(u.data)
-		l.decodeNS.Add(uint64(time.Since(startDecode)))
+		feedTime := time.Since(startDecode)
+		var outputs uint64
+		defer func() { l.decodeStats.add(outputs, feedTime) }()
 		if rebuilt, err := checkRecovery(); rebuilt || err != nil {
 			return err
 		}
@@ -316,7 +332,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			}
 			path := dec.Path() // Native evidence for validated NV12, never the bitmap backend.
 			waiting = time.Time{}
-			l.decoded.Add(1)
+			outputs++
 			waitingForPicture = false
 			refresh = desktopcore.IdleRefresh{}
 			if texture.handle == 0 && l.presenter.fallbackGPU.Load() {
@@ -334,6 +350,13 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				close(first)
 				log.Printf("OpenGV first decoded frame: %d × %d", w, h)
 			}
+		}
+		if outputs != 0 {
+			bufferedP = time.Time{}
+		} else if current == 0 && !waitingForPicture && !l.videoOnly && sessionHasNonIDRSlice(u.data) {
+			// A dependent picture may legitimately be buffered until the next
+			// input. Restart the quiet interval, not the idle retry budget.
+			bufferedP = time.Now()
 		}
 		return nil
 	}
@@ -394,6 +417,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				width, height = int(r.Width), int(r.Height)
 				reportPath("pending")
 				recoveryIDRPending, waitingForPicture = false, false
+				bufferedP = time.Time{}
 				refresh = desktopcore.IdleRefresh{}
 				from = r.FirstFrame
 				order.BeginAt(from)
@@ -411,7 +435,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				return fmt.Errorf("未收到切屏结果，会话已结束，请重新连接")
 			}
 			return fmt.Errorf("等待切屏后的首帧超时，会话已结束，请重新连接")
-		case <-recoveryTick:
+		case now := <-recoveryTick:
 			rebuilt, err := checkRecovery()
 			if err != nil {
 				return err
@@ -424,8 +448,10 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			if !fallbackSeen && l.presenter.fallbackGPU.Load() {
 				fallbackSeen, waitingForPicture = true, true
 			}
+			// Leave queued successors and the decoder's reference chain intact.
+			idleP := !bufferedP.IsZero() && len(units) == 0 && now.Sub(bufferedP) >= liveDisplayIDRInterval
 			// A tick just inside the send throttle must not consume a retry.
-			if time.Since(requested) >= liveDisplayIDRInterval && refresh.Due(&l.receiver, !shown || waitingForPicture) {
+			if time.Since(requested) >= liveDisplayIDRInterval && refresh.Due(&l.receiver, !shown || waitingForPicture || idleP) {
 				if err := requestKeyframe(); err != nil {
 					return err
 				}

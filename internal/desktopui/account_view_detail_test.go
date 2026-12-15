@@ -54,7 +54,7 @@ func TestAccountViewDetailRoutes(t *testing.T) {
 	}
 	v.OutgoingPhase = DesktopStreaming
 	w = ui.NewTester(a.View, 920, 680)
-	if !w.HasText("观看中") || w.HasText("被控中") {
+	if !w.HasText("观看中") || w.HasText("控制中") {
 		t.Fatal("watch stream is not visibly distinguished from control")
 	}
 	accountClick(t, w, "显示观看窗口")

@@ -18,37 +18,22 @@ type AppWindowView struct {
 
 func (v *AppWindowView) View(c *ui.Context) {
 	s := &v.Surface
-	width, height := c.Size()
-	root := ui.Box(c).Fill().Background(colSessCanvas)
-	x, y, over := root.PointerPosition()
-	root.Children(func() {
+	ui.Box(c).Fill().Background(colSessCanvas).Children(func() {
 		canvas := ui.Box(c.Key("surface")).Fill().Center()
-		// Do not cover an application's own menus, caption buttons or tabs
-		// unless the pointer deliberately enters the top-center hot area.
-		barWidth := min(float32(406), width-16)
-		hot := min(float32(96), width/5)
-		if v.barVisible {
-			hot = barWidth/2 + 8
-		}
-		near := over && x >= width/2-hot && x <= width/2+hot && y >= 0 && (y <= 18 || v.barVisible && y < 52)
-		v.barVisible = s.Frame == nil || s.menuOpen || near && !canvas.Pressed()
 		canvas = s.inputCanvas(c, canvas, v)
+		_, held := canvas.PressedButton()
 		var box, caret ui.Rect
-		if s.inputArmed {
-			if _, _, inside := s.inputPosition(width, height, x, y); over && inside && !v.InputBlocked {
-				canvas.Cursor(s.appKeys.shape)
-			}
-			if v.localIME() {
-				box, caret = s.compositionBounds(c)
-				canvas.InputMethod(true).TextCaret(caret)
-			}
+		if s.inputArmed && v.localIME() {
+			box, caret = s.compositionBounds(c)
+			canvas.InputMethod(true).TextCaret(caret)
 		}
+		var edge ui.Element
 		canvas.Children(func() {
 			if s.Frame == nil {
 				ui.Text(c, s.Status).FontSize(13).TextColor(colSessInk).PassThrough()
 				return
 			}
-			ui.Image(c, s.Frame).Fill().Fit(s.videoFit()).PassThrough()
+			edge = v.video(c, canvas, held)
 			if s.appKeys.preedit != "" && v.localIME() {
 				s.appKeys.drawComposition(c, box, caret)
 			}
@@ -62,19 +47,73 @@ func (v *AppWindowView) View(c *ui.Context) {
 				})
 			}
 		})
-		if v.barVisible {
-			v.capsule(c.Key("app-controls"), width, barWidth)
-		}
+		v.capsule(c.Key("app-controls"), edge, held)
 	})
+}
+
+// video returns the passive strip under the local controls. The canvas owns
+// all input; its children only supply hover transitions and the cursor.
+func (v *AppWindowView) video(c *ui.Context, canvas ui.Element, held bool) ui.Element {
+	s := &v.Surface
+	frame := ui.Image(c, s.Frame).Fill().Fit(s.videoFit())
+	edge := ui.Box(c.Key("app-edge")).Absolute().Top(0)
+	if !s.inputArmed || v.InputBlocked || s.appKeys.shape == ui.CursorDefault {
+		frame.PassThrough()
+		return edge
+	}
+
+	// Project once per layout, not a second time for every forwarded move.
+	// The image and strip both use window coordinates in HitTest.
+	width, height := c.Size()
+	sx, sy := s.videoScales(width, height)
+	w, h := float32(s.FrameWidth)*sx, float32(s.FrameHeight)*sy
+	video := ui.Rect{X: (width - w) / 2, Y: (height - h) / 2, W: w, H: h}
+	if held {
+		// MyGo freezes hover during capture. Only a drag needs live
+		// coordinates to drop the remote cursor in the letterbox.
+		frame.PassThrough()
+		x, y, over := canvas.PointerPosition()
+		if over && video.Contains(x, y) {
+			canvas.Cursor(s.appKeys.shape)
+		}
+		return edge
+	}
+	// No letterbox: the canvas cursor applies to the entire strip too.
+	if w >= width && h >= height {
+		frame.PassThrough()
+		canvas.Cursor(s.appKeys.shape)
+		return edge
+	}
+	inside := func(x, y float32, _ ui.Rect) bool { return video.Contains(x, y) }
+	frame.Cursor(s.appKeys.shape).HitTest(inside)
+	edge.Children(func() { ui.Box(c).Fill().Cursor(s.appKeys.shape).HitTest(inside) })
+	return edge
 }
 
 var appGripIcon = lineIcon(`<path d="M8 5h.1M16 5h.1M8 12h.1M16 12h.1M8 19h.1M16 19h.1" stroke-width="3"/>`)
 
-func (v *AppWindowView) capsule(c *ui.Context, width, barWidth float32) {
+func (v *AppWindowView) capsule(c *ui.Context, edge ui.Element, held bool) {
+	const stripHeight, barHeight = 14, 34
 	s := &v.Surface
-	// Cache only the small local overlay: video updates can reuse the shadow,
-	// icons and text without copying the full-size frame into another layer.
-	ui.Row(c).Cache().Absolute().Top(8).Left((width-barWidth)/2).Width(barWidth).Height(34).PaddingX(5).Gap(2).
+	width, _ := c.Size()
+	bar := ui.Row(c).Absolute()
+	// The passive edge belongs to the canvas; the local controls do not.
+	// Watch both hover transitions, including when the bar covers the edge.
+	near, over := edge.Hovered(), bar.Hovered()
+	v.barVisible = s.Frame == nil || s.menuOpen || c.WindowActive() && !held && (near || over)
+	if !v.barVisible {
+		// Leave most remote tabs and menus alone, but stay reachable just
+		// below the native window's resize border.
+		hot := min(float32(96), width/5)
+		edge.Left((width-hot)/2).Size(hot, stripHeight)
+		bar.Hidden(true)
+		return
+	}
+	barWidth := min(float32(406), width-16)
+	edge.Left((width-barWidth)/2-8).Size(barWidth+16, stripHeight+barHeight+4)
+	// Open below the trigger, never putting a button under the pointer
+	// that revealed it. Cache the small local overlay, not the video.
+	bar.Cache().Top(stripHeight).Left((width-barWidth)/2).Width(barWidth).Height(barHeight).PaddingX(5).Gap(2).
 		AlignItems(ui.Center).Radius(17).Background(ui.RGBA(24, 31, 43, 0.94)).Border(1, ui.RGBA(255, 255, 255, 0.18)).
 		Shadow(0, 4, 14, -3, colMenuShade).DragWindow().Children(func() {
 		hint := "远程 · " + s.PeerName

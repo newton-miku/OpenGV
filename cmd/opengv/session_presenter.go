@@ -14,7 +14,7 @@ import (
 )
 
 type liveSessionModel struct {
-	ratesAt                       time.Time
+	ratesAt, hostTimingAfter      time.Time
 	peerName, displayName, status string
 	conn                          desktopui.SessionConnection
 	stats                         desktopui.SessionStats
@@ -70,6 +70,7 @@ type livePresenter struct {
 	frameW, frameH   int
 	spare            [2][]byte // retired UI frame and superseded pending frame
 	schedule         func(func())
+	postApp          func(func())      // Optional UI dispatch without refreshing the parent desktop.
 	scheduleVideo    func(func() bool) // Optional UI-thread paint-only mailbox; see build-video.ps1.
 	apply            func(liveSessionModel, liveFrame) []byte
 	// control forwards interaction switches to the live transport once it exists.

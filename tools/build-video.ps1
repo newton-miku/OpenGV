@@ -34,6 +34,7 @@ go mod edit "-modfile=$mod" "-replace=github.com/egoist/mygo=$copy"
 if ($LASTEXITCODE) {throw 'Cannot configure temporary module'}
 $files=@{}
 if (!$RetainedViewer) {
+ $files[[IO.Path]::GetFullPath("$module/ui/opengv_pointer_probe.go")]=[IO.Path]::GetFullPath("$PSScriptRoot/mygo/pointer_probe.go.txt")
  $files[[IO.Path]::GetFullPath("$module/ui/opengv_video.go")]=[IO.Path]::GetFullPath("$PSScriptRoot/mygo/video_repaint.go.txt")
 }
 function Add-VideoOverlay([string]$file,[string]$before,[string]$after) {
@@ -43,6 +44,25 @@ function Add-VideoOverlay([string]$file,[string]$before,[string]$after) {
  if (!$text.Contains($before)) {throw "Incompatible renderer in $file"}
  [IO.File]::WriteAllText($target,$text.Replace($before,$after))
  $files[$source]=$target
+}
+if (!$RetainedViewer) {
+ # The stable runtime records every pointer event as input. Discharge only
+ # a plain move on a video surface if it requested no view change. Real
+ # input, hover changes and updates already queued keep their invalidation.
+ Add-VideoOverlay "$module/ui/runtime.go" 'type engine struct {' 'type engine struct { videoSurface bool; videoPress videoPress;'
+ $event='func (rt *engine) event(ev platform.SurfaceEvent) (taken bool) {'
+ Add-VideoOverlay "$module/ui/input.go" $event ($event+' passiveVideoMove := rt.passiveVideoMove(ev);')
+ # Mouse capture is opt-in for a single remote canvas. Menu and native
+ # controls retain the original MyGo press semantics.
+ Add-VideoOverlay "$module/ui/input.go" 'chain := rt.hitChain(x, y)' 'chain := rt.hitChain(x, y); if rt.videoPressOutside(chain) { return }'
+ # A declined video press (black bars, disarmed secondary click) must not
+ # become a MyGo button press and steal capture from another mouse button.
+ $default='if button == 0 && clicks == 1 && target != nil && target.passClick {'
+ Add-VideoOverlay "$module/ui/input.go" $default ('if h != nil && h.id == rt.videoPress.id && rt.pointerType == PointerMouse {rt.requestFrame(); return}; '+$default)
+ $pressed='rt.pressed, rt.pressButton, rt.pressClicks = h, button, clicks'
+ Add-VideoOverlay "$module/ui/input.go" $pressed ('rt.videoPressDown(h,button); '+$pressed)
+ Add-VideoOverlay "$module/ui/input.go" 'if button == rt.pressButton {' 'if rt.videoPressUp(button,canceled) { return }; if button == rt.pressButton {'
+ Add-VideoOverlay "$module/ui/input.go" 'rt.updateTextInput()' 'rt.updateTextInput(); if passiveVideoMove && !rt.buildAsked { rt.input = false }'
 }
 $d=Join-Path $module 'internal/gpu/d3d11'
 Add-VideoOverlay "$module/internal/scene/scene.go" 'type Image struct {' 'type Image struct { VideoPresent func(bool);'
@@ -61,6 +81,10 @@ if ($RetainedViewer) { $check+=$targetPackage }
 $buildArgs=@("-modfile=$mod","-overlay=$overlay","-tags=$tags",'-mod=readonly')
 go test @buildArgs -count=1 @check
 if ($LASTEXITCODE) {throw 'MyGo video bridge verification failed'}
+if (!$RetainedViewer) {
+ go test "-modfile=$mod" "-overlay=$overlay" "-tags=$tags,opengv_input_test" -mod=readonly -count=1 -run '^Test(SessionPassivePointer|SessionDeactivate|SessionHUD|SessionFullscreenTransitions|SmartMouse)' ./internal/desktopui
+ if ($LASTEXITCODE) { throw 'Session pointer invalidation check failed' }
+}
 go build @buildArgs -trimpath -ldflags $LinkFlags -o $Output $targetPackage
 if ($LASTEXITCODE) {throw 'OpenGV build failed'}
 } finally {

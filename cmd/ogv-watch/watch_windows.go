@@ -190,7 +190,7 @@ func (f *feed) heartbeat(ctx context.Context, pongs <-chan time.Time, ping func(
 				}
 			}
 			if ctx.Err() == nil {
-				f.report(m.sample(f, now, false, rtt).Rows())
+				f.report(m.sample(f, now, false, rtt))
 			}
 			rtt = 0
 		}

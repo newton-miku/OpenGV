@@ -7,21 +7,37 @@ import (
 	"opengv/internal/desktopcore"
 )
 
+const (
+	qualityRTTElevated  = 80 * time.Millisecond
+	qualityRTTHigh      = 140 * time.Millisecond
+	qualityLossElevated = 15 // incomplete frames per thousand
+	qualityLossHigh     = 50
+)
+
 type qualitySample struct {
 	fps, kbps, ms float64
 	loss          uint32
+	lossPending   bool
 	rtt           time.Duration
 	fresh         bool
 	drops         uint64
 }
 type adaptiveQuality struct {
 	topFPS, topRate       int32
+	initialRelay          bool
 	bad, good             int
 	next                  time.Time
 	route                 initialQualityRoute
 	lastRTT, jitter, base time.Duration
 	throughput            float64
 	severe                int
+	lastPressure          time.Time
+}
+
+// Forget path-specific measurements, not the negotiated ceiling. A
+// temporary relay cap must not become the new direct target.
+func (a *adaptiveQuality) changePath(route initialQualityRoute) {
+	*a = adaptiveQuality{topFPS: a.topFPS, topRate: a.topRate, route: route, initialRelay: a.initialRelay}
 }
 
 func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
@@ -38,11 +54,17 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 		return
 	}
 	if route != a.route && a.topFPS != 0 {
-		// Forget path-specific measurements, not the negotiated ceiling.
-		// A temporary relay cap must not become the new direct target.
-		*a = adaptiveQuality{topFPS: a.topFPS, topRate: a.topRate, route: route}
+		a.changePath(route)
 	} else if a.topFPS == 0 {
-		*a = adaptiveQuality{topFPS: q.appliedFPS, topRate: q.applied, route: route}
+		*a = adaptiveQuality{topFPS: q.appliedFPS, topRate: q.applied, route: route, initialRelay: a.initialRelay}
+	}
+	// A session that started on TURN has never seen an uncapped target.
+	// Derive one from the same screen/encoder evidence used at startup,
+	// not the relay budget. Recovery still requires sustained good samples.
+	if route == qualityDirect && a.initialRelay {
+		if c := recommendInitialQuality(p.initialEvidence()); c.done && c.kbps != 0 {
+			a.topFPS, a.topRate, a.initialRelay = c.fps, c.kbps, false
+		}
 	}
 	previous := a.lastRTT
 	a.observe(s)
@@ -78,14 +100,24 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 	loaded := s.fps >= 10 && a.throughput >= float64(rate)*.35
 	queued := s.fresh && s.rtt-a.base >= 35*time.Millisecond
 	unstable := a.jitter >= 18*time.Millisecond && (s.rtt-previous).Abs() >= 12*time.Millisecond
-	network := s.loss >= 15 || loaded && s.fresh && (s.rtt >= 140*time.Millisecond || unstable || queued)
-	if s.loss >= 50 || network && queued && s.rtt >= a.base+45*time.Millisecond && a.throughput < float64(rate)*.7 {
+	network := s.loss >= qualityLossElevated || loaded && s.fresh && (s.rtt >= qualityRTTHigh || unstable || queued)
+	// A short interval can be part of a larger loss sample. It is not
+	// proof of recovery; it must not erase the previous loss observation.
+	if s.lossPending && !busy && !network {
+		a.good = 0
+		if now.Sub(a.lastPressure) > 3500*time.Millisecond {
+			a.bad, a.severe = 0, 0
+		}
+		return
+	}
+	if s.loss >= qualityLossHigh || network && queued && s.rtt >= a.base+45*time.Millisecond && a.throughput < float64(rate)*.7 {
 		a.severe++
 	} else {
 		a.severe = 0
 	}
 	switch {
 	case busy || network:
+		a.lastPressure = now
 		a.good = 0
 		a.bad++
 		if a.bad < 3 && a.severe < 2 {
@@ -110,7 +142,7 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 		} else {
 			rate = max(1000, rate*85/100)
 		}
-	case !queued && a.jitter < 8*time.Millisecond && s.fresh && s.rtt < 80*time.Millisecond && s.loss < 3 && s.fps >= float64(fps)*.65 && s.ms*float64(fps) < 650 && s.kbps >= float64(rate)*.45:
+	case !queued && a.jitter < 8*time.Millisecond && s.fresh && s.rtt < qualityRTTElevated && s.loss < 3 && s.fps >= float64(fps)*.65 && s.ms*float64(fps) < 650 && s.kbps >= float64(rate)*.45:
 		a.bad = 0
 		a.good++
 		if a.good < 8 {
@@ -148,7 +180,7 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 			q.autoReason = "解码或队列持续繁忙，降低画质"
 		case network && q.policy == policyQuality && fps < q.appliedFPS:
 			q.autoReason = "网络持续承压，降低帧率以保留每帧细节"
-		case network && s.loss >= 15:
+		case network && s.loss >= qualityLossElevated:
 			q.autoReason = "持续丢帧，降低码率"
 		case network && queued:
 			q.autoReason = "链路排队延迟升高，降低码率"

@@ -24,6 +24,9 @@ type SessionInput struct {
 // ResetInput lets go of all forwarded inputs and disarms the canvas until
 // the user clicks the video again. It is called only on the UI thread.
 func (s *Session) ResetInput() {
+	if target, ok := any(s.inputServices).(interface{ CancelVideoGesture() }); ok {
+		target.CancelVideoGesture()
+	}
 	s.releaseMouse()
 	s.mouse.swallowClick, s.mouse.gameButtons = false, 0
 	if !s.inputArmed {
@@ -73,13 +76,17 @@ func (s *Session) observeShortcutPress(active [shortcut.ActionCount]sessionChord
 	}
 	for _, chord := range active {
 		if chord.key == ev.Key && chord.mods == ev.Mods {
-			if s.localShortcutKeys == nil {
-				s.localShortcutKeys = make(map[shortcutKeyID]bool)
-			}
-			s.localShortcutKeys[id] = true
+			s.markLocalShortcut(id)
 			return
 		}
 	}
+}
+
+func (s *Session) markLocalShortcut(id shortcutKeyID) {
+	if s.localShortcutKeys == nil {
+		s.localShortcutKeys = make(map[shortcutKeyID]bool)
+	}
+	s.localShortcutKeys[id] = true
 }
 
 func (s *Session) takeShortcutTail(ev ui.InputEvent) bool {
@@ -105,9 +112,18 @@ func (s *Session) acceptsInput() bool {
 }
 
 func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element, app *AppWindowView) ui.Element {
+	// PressedButton can make a focusable canvas a leaf button. Keep
+	// notices in the accessibility tree even when input is disabled.
+	canvas = canvas.Role(ui.RoleGroup).Label("远程画面")
 	if !s.acceptsInput() {
 		s.ResetInput()
 		return canvas
+	}
+	s.inputServices = c.Services()
+	// The pinned Windows video build can retain this particular canvas
+	// through overlapping mouse presses. Never opt regular buttons in.
+	if target, ok := any(canvas).(interface{ TrackVideoButtons() }); ok {
+		target.TrackVideoButtons()
 	}
 	if canvas.FocusLeft() || (s.inputArmed && !s.inputSurface.Focused(c)) {
 		s.ResetInput()
@@ -115,7 +131,7 @@ func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element, app *AppWindowVi
 	if app == nil {
 		s.updateDesktopMouse(c, canvas)
 	}
-	return canvas.Label("远程画面").Focusable().FocusRing(false).Bind(&s.inputSurface).
+	return canvas.Focusable().FocusRing(false).Bind(&s.inputSurface).
 		InputMethod(false).HandleInput(func(ev ui.InputEvent) bool {
 		if app == nil && s.expireMouse() {
 			return true // the event that broke capture must not click through
@@ -141,11 +157,6 @@ func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element, app *AppWindowVi
 			}
 			if ev.Pointer == ui.PointerMouse && ev.Button == 0 {
 				s.inputArmed = true
-				if app == nil && s.OnCaptureMouse != nil && !s.mouse.captured && s.mouse.game() {
-					s.startMouse()
-					s.mouse.swallowClick = s.mouse.captured
-					return true
-				}
 				if app != nil {
 					s.appKeys.x, s.appKeys.y = ev.X, ev.Y
 					s.appKeys.rejected = false
@@ -156,6 +167,7 @@ func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element, app *AppWindowVi
 			return false
 		}
 		relative := s.mouse.captured
+		requestCapture := false
 		if app != nil {
 			switch ev.Kind {
 			case ui.InputKeyDown, ui.InputKeyUp, ui.InputText, ui.InputCompose, ui.InputCommand:
@@ -166,27 +178,49 @@ func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element, app *AppWindowVi
 			case ui.InputText, ui.InputCompose, ui.InputCommand:
 				// The complete desktop always uses the remote layout and IME.
 				return true
-			case ui.InputPointerDown:
-				if relative && ev.Button >= 0 && ev.Pointer == ui.PointerMouse {
-					s.mouse.gameButtons |= 1 << ev.Button
-				}
-			case ui.InputPointerUp:
-				if ev.Button >= 0 && ev.Pointer == ui.PointerMouse && s.mouse.gameButtons&(1<<ev.Button) != 0 {
-					s.mouse.gameButtons &^= 1 << ev.Button
-					relative = true
-				}
-				if s.mouse.swallowClick && ev.Pointer == ui.PointerMouse && ev.Button == 0 {
-					s.mouse.swallowClick = false
-					return true
-				}
 			case ui.InputKeyDown:
 				if s.mouse.captured && ev.Mods == ui.Shift && (ev.Key == ui.KeyEscape || ev.Code == ui.CodeEscape) {
+					// The canvas can be rearmed before Esc comes up.
+					s.markLocalShortcut(keyID(ev))
 					s.ResetInput()
 					return true
 				}
-			case ui.InputPointerMove:
-				if s.mouse.captured {
-					return true // only WM_INPUT supplies motion while captured
+			case ui.InputPointerMove, ui.InputPointerDown, ui.InputPointerUp, ui.InputScroll:
+				if ev.Kind != ui.InputScroll && ev.Pointer != ui.PointerMouse {
+					break
+				}
+				// MyGo can deliver a move and a button/wheel before the next
+				// frame. Neither may reposition the peer on entry, or while
+				// a press from game mode is still down after leaving it.
+				m := &s.mouse
+				requestCapture = inside && !m.captured && s.OnCaptureMouse != nil && m.game()
+				relative = relative || requestCapture || m.gameButtons != 0 || m.swallowClick
+				if ev.Kind == ui.InputPointerMove && relative {
+					// Only raw input moves the game. On reentry request a
+					// frame so updateDesktopMouse can confirm canvas hover.
+					return requestCapture
+				}
+				if requestCapture && (ev.Kind == ui.InputPointerDown || ev.Kind == ui.InputScroll) {
+					// The canvas already won this hit test. Acquire before
+					// sending anything: a failed attempt must not click through.
+					s.startMouse()
+					if !m.captured {
+						return true
+					}
+					if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
+						m.swallowClick = true
+						return true
+					}
+				}
+				if ev.Kind == ui.InputPointerDown && relative && ev.Button >= 0 {
+					m.gameButtons |= 1 << ev.Button
+				}
+				if ev.Kind == ui.InputPointerUp && ev.Button >= 0 {
+					m.gameButtons &^= 1 << ev.Button
+					if m.swallowClick && ev.Button == 0 {
+						m.swallowClick = false
+						return true
+					}
 				}
 			}
 		}
@@ -194,7 +228,14 @@ func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element, app *AppWindowVi
 		if accepted {
 			s.echoKey(ev)
 		}
-		return accepted
+		// MyGo builds the entire view after each consumed input. Ordinary
+		// mouse moves were already sent; only hover transitions in the
+		// title/HUD, not every raw position, need to update local controls.
+		// Keep consuming drags so the canvas retains the press and release.
+		if ev.Kind == ui.InputPointerMove && ev.Pointer == ui.PointerMouse && ev.Button < 0 {
+			return false
+		}
+		return accepted || requestCapture
 	})
 }
 

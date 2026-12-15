@@ -19,7 +19,7 @@ type feed struct {
 	video                     *bridge.RetainedVideo
 	pool                      bridge.Pool
 	ready                     func()
-	report                    func([]string)
+	report                    func(streamhud.Sample)
 	drawn, presented, decoded atomic.Uint64
 	bytes, completed, evicted atomic.Uint64
 	receiver                  desktopcore.Receiver

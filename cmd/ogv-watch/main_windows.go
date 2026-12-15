@@ -21,6 +21,7 @@ import (
 
 	"opengv/internal/lanlink"
 	"opengv/internal/proto"
+	"opengv/internal/streamhud"
 )
 
 const watchInputTimeout = 5 * time.Second
@@ -137,7 +138,7 @@ func main() {
 				})
 			}
 			f := &feed{video: &v.video, ready: func() { post(func() { v.status.Set("") }) },
-				report: func(rows []string) { post(func() { v.rows.Set(rows) }) }}
+				report: func(sample streamhud.Sample) { post(func() { v.stats.Set(sample) }) }}
 			if opts.Addr == "" {
 				f.preview(ctx, v.preview)
 				return

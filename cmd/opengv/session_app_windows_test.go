@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
+
 	"opengv/internal/desktopui"
 	"opengv/internal/proto"
 )
@@ -186,5 +188,58 @@ func TestAppWindowWakeCoalescesPolls(t *testing.T) {
 	a.pollAppNow(p)
 	if len(a.requests) != 0 {
 		t.Fatal("stale wake restarted polling")
+	}
+}
+
+func TestAppWindowPixelsOnly(t *testing.T) {
+	pic := image.NewRGBA(image.Rect(0, 0, 120, 90))
+	proxy := appProxy{bitmap: ui.NewBitmap(pic), presented: true, repaint: func(bool) {}}
+	s := &proxy.view.Surface
+	s.Frame, s.FrameWidth, s.FrameHeight = proxy.bitmap, 120, 90
+	frame := proto.AppWindowFrame{Status: proto.WindowImage}
+	if !proxy.pixelsOnly(frame, pic) || !proxy.pixelsOnly(proto.AppWindowFrame{Status: proto.WindowIdle}, nil) {
+		t.Fatal("unnecessary layout for idle or same-sized bitmap")
+	}
+	for _, status := range []byte{proto.WindowResizing, proto.WindowUnavailable, proto.WindowGone, proto.WindowMinimized, proto.WindowBusy} {
+		if proxy.pixelsOnly(proto.AppWindowFrame{Status: status}, nil) {
+			t.Fatal("hidden status", status)
+		}
+	}
+	for _, status := range []byte{proto.WindowIdle, proto.WindowImage} {
+		if proxy.pixelsOnly(proto.AppWindowFrame{Status: status, InputBlocked: true}, pic) ||
+			proxy.pixelsOnly(proto.AppWindowFrame{Status: status, Native: &proto.NativeWindowInfo{}}, pic) {
+			t.Fatal("input or caret change missed", status)
+		}
+	}
+	if proxy.pixelsOnly(frame, image.NewRGBA(image.Rect(0, 0, 120, 88))) || proxy.pixelsOnly(frame, nil) {
+		t.Fatal("invalid image dimensions")
+	}
+	for _, change := range []func(*appProxy){
+		func(p *appProxy) { p.view.Surface.DisplayBusy = true },
+		func(p *appProxy) { p.view.Surface.Ended = true },
+		func(p *appProxy) { p.view.Surface.Frame = nil },
+		func(p *appProxy) { p.bitmap = nil },
+		func(p *appProxy) { p.presented = false },
+		func(p *appProxy) { p.repaint = nil },
+	} {
+		current := proxy
+		change(&current)
+		if current.pixelsOnly(frame, pic) {
+			t.Fatal("lost UI invalidation")
+		}
+	}
+}
+
+func TestAppWindowDispatch(t *testing.T) {
+	callbacks, builds, posted := 0, 0, 0
+	p := &livePresenter{schedule: func(f func()) { builds++; f() }}
+	do := func() { p.mu.Lock(); callbacks++; p.mu.Unlock() }
+	p.dispatchApp(do)
+	p.postApp = func(f func()) { posted++; f() }
+	for range 60 {
+		p.dispatchApp(do)
+	}
+	if callbacks != 61 || posted != 60 || builds != 1 {
+		t.Fatalf("callbacks %d, app posts %d, parent invalidations %d", callbacks, posted, builds)
 	}
 }

@@ -43,6 +43,8 @@ type appProxy struct {
 	window            *mygo.Window
 	view              desktopui.AppWindowView
 	bitmap            *ui.Bitmap
+	post              func(func())
+	repaint           func(bool)
 	timer             *time.Timer
 	native, presented bool
 	size              proxySize
@@ -54,6 +56,18 @@ func newAppWorkspace(parent *mygo.Window, s *desktopui.Session, input *liveInput
 	a.view = desktopui.AppWindowPicker{Refresh: a.refresh, Open: a.open, Desktop: a.showDesktop,
 		Activate: a.activatePreview, Close: a.closePreview, ToggleLayout: a.toggleLayout}
 	return a
+}
+
+// Rebuilding a minimized desktop for each JPEG/poll can starve the active
+// window. A plain go build without the overlay keeps its original scheduler.
+func (p *livePresenter) dispatchApp(fn func()) {
+	p.mu.Lock()
+	post := p.postApp
+	p.mu.Unlock()
+	if post == nil {
+		post = p.schedule
+	}
+	post(fn)
 }
 
 // One ordered worker for the optional window channel. Validate both the reply
@@ -92,7 +106,7 @@ func (l *liveLink) runAppWindows(ctx context.Context) error {
 				for i := range list.Windows {
 					list.Windows[i].Title = livePeerText(list.Windows[i].Title, 200)
 				}
-				l.presenter.schedule(func() { a.receiveList(list) })
+				l.presenter.dispatchApp(func() { a.receiveList(list) })
 				continue
 			}
 			f, err := proto.ParseAppWindowFrame(reply.body)
@@ -111,7 +125,7 @@ func (l *liveLink) runAppWindows(ctx context.Context) error {
 					f.Status = proto.WindowUnavailable
 				}
 			}
-			l.presenter.schedule(func() { a.present(f, pic) })
+			l.presenter.dispatchApp(func() { a.present(f, pic) })
 		}
 	}
 }
@@ -229,6 +243,9 @@ func (a *appWorkspace) receiveList(list proto.AppWindowList) {
 		a.textInput = list.TextInput
 		for _, p := range a.windows {
 			a.configureAppText(p)
+			if p.window != nil {
+				p.window.Invalidate()
+			}
 		}
 	}
 	for _, item := range list.Windows {
@@ -307,7 +324,15 @@ func (a *appWorkspace) open(item proto.AppWindow) {
 	b := proxyBounds(area, center.Add(image.Pt(offset, offset)), image.Pt(item.Width, item.Height))
 	p.window = mygo.NewWindow(mygo.WindowOptions{Title: a.title(item.Title), UseContentSize: true, Hidden: true,
 		Width: b.Width, Height: b.Height, MinWidth: 260, MinHeight: 150,
-		TitleBarStyle: mygo.TitleBarHidden, HideWindowButtons: true, Content: ui.View(v.View)})
+		TitleBarStyle: mygo.TitleBarHidden, HideWindowButtons: true, Content: ui.View(func(c *ui.Context) {
+			if post, ok := any(c.Services()).(interface {
+				PostApp(func())
+				VideoChanged(bool)
+			}); ok && p.post == nil {
+				p.post, p.repaint = post.PostApp, post.VideoChanged
+			}
+			v.View(c)
+		})})
 	p.window.SetContentBounds(b)
 	s.Window = desktopui.WindowControls{Minimize: p.window.Minimize, ToggleMaximize: p.window.ToggleMaximize, IsMaximized: p.window.IsMaximized, Close: p.window.Close}
 	p.window.OnMaximize(p.window.Invalidate)
@@ -317,8 +342,12 @@ func (a *appWorkspace) open(item proto.AppWindow) {
 	}
 	winapi.SetProxyTaskbarGroup(p.window.NativeHandle(), p.Stream)
 	p.window.OnClose(func(*mygo.CloseEvent) { winapi.SetProxyTaskbarGroup(p.window.NativeHandle(), 0) })
-	p.window.OnBlur(s.ResetInput)
-	p.window.OnMinimize(s.ResetInput)
+	deactivate := func() {
+		s.Deactivate()
+		p.window.Invalidate()
+	}
+	p.window.OnBlur(deactivate)
+	p.window.OnMinimize(deactivate)
 	wake := func() { a.pollAppNow(p) }
 	p.window.OnRestore(wake)
 	p.window.OnFocus(wake)
@@ -351,6 +380,7 @@ func (a *appWorkspace) present(f proto.AppWindowFrame, pic *image.RGBA) {
 		return
 	}
 	p.cancelPoll()
+	paintOnly := p.pixelsOnly(f, pic)
 	if f.InputBlocked && !p.view.InputBlocked {
 		s.ResetInput()
 	}
@@ -434,7 +464,13 @@ func (a *appWorkspace) present(f proto.AppWindowFrame, pic *image.RGBA) {
 			a.invalidatePicker()
 		}
 	}
-	p.window.Invalidate()
+	if paintOnly {
+		if f.Status == proto.WindowImage {
+			p.repaint(true)
+		}
+	} else {
+		p.window.Invalidate()
+	}
 	if s.Ended {
 		a.send(proto.AppWindowRequest{WindowStream: p.WindowStream, Op: proto.WindowClose})
 		return
@@ -442,9 +478,13 @@ func (a *appWorkspace) present(f proto.AppWindowFrame, pic *image.RGBA) {
 	if p.window.IsMinimized() {
 		delay = time.Second
 	}
+	post := p.post
+	if post == nil {
+		post = p.window.Update
+	}
 	var next *time.Timer
 	next = time.AfterFunc(delay, func() {
-		p.window.Update(func() {
+		post(func() {
 			// A callback already posted when the user restored this window
 			// must not consume the timer belonging to a newer frame.
 			if p.timer == next {
@@ -453,6 +493,18 @@ func (a *appWorkspace) present(f proto.AppWindowFrame, pic *image.RGBA) {
 		})
 	})
 	p.timer = next
+}
+
+// WindowIdle can still carry a cursor, caret, native resize or input
+// state change. Only an unchanged idle reply can skip painting altogether.
+func (p *appProxy) pixelsOnly(f proto.AppWindowFrame, pic *image.RGBA) bool {
+	s := &p.view.Surface
+	if p.repaint == nil || !p.presented || p.bitmap == nil || s.Frame != p.bitmap || s.Ended || s.DisplayBusy ||
+		p.view.InputBlocked != f.InputBlocked || f.Native != nil {
+		return false
+	}
+	return f.Status == proto.WindowIdle || f.Status == proto.WindowImage && pic != nil &&
+		pic.Rect.Dx() == s.FrameWidth && pic.Rect.Dy() == s.FrameHeight
 }
 
 func (p *appProxy) cancelPoll() {

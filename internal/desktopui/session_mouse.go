@@ -44,7 +44,8 @@ func (s *Session) SetMouseScene(supported bool, until time.Time) {
 }
 
 func (s *Session) setMousePolicy(policy mousePolicy) {
-	if s.mouse.policy != policy {
+	// An explicit re-selection can retry a failed device on the next click.
+	if s.mouse.policy != policy || s.mouse.fallback {
 		s.ResetInput()
 		s.mouse.policy = policy
 		s.mouse.fallback = false
@@ -53,7 +54,8 @@ func (s *Session) setMousePolicy(policy mousePolicy) {
 }
 
 func (m *desktopMouse) game() bool {
-	return !m.fallback && (m.policy == mouseGame || m.policy == mouseSmart && time.Now().Before(m.until))
+	return !m.fallback && (m.policy == mouseGame ||
+		m.policy == mouseSmart && !m.until.IsZero() && time.Now().Before(m.until))
 }
 
 func (m *desktopMouse) flash(text string) {
@@ -65,6 +67,9 @@ func (s *Session) releaseMouse() {
 		s.mouse.captured = false
 		s.OnCaptureMouse(false)
 		s.mouse.notice = ""
+		// A native WM_INPUT failure can bypass the UI event loop. Restore
+		// the pointer and overlays without waiting for another full build.
+		s.inputServices.Invalidate()
 	}
 }
 
