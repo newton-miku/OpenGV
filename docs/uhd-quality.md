@@ -27,3 +27,35 @@ g++ -DOGV_TEST_UHD -std=c++17 -O2 internal/media/frame_evidence_fixture.cc -o "$
 自动调节保留首次采样时的目标上限，切换线路后重新计算抖动和吞吐量。已确认的公网直连不超过 90 fps / 20 Mbps（4K 为 60 fps）；中转为 30 fps 和 12 Mbps 或更低的服务端限额。中转策略未知时暂停自动请求。线路恢复后需连续健康采样，并检查下一档解码耗时预算，避免在 30/60 fps 间来回切换。手动模式不参与。
 
 NVENC 初始化与动态调码率统一使用一帧的 VBV 预算（最低 16000 bit）。这是码控参数，不是实际延迟。2026-12-15 在 RTX 5080 上用上方第二项合成测试复核，4K 144、165、240 档分别输出 288、330、480 帧，未限速吞吐量 238.0、238.0、239.3 fps。最后一档未达到持续 240 fps；未测试双机网络、复杂运动画质或最终显示。
+
+## MyGo 视频与界面分层
+
+- 一个窗口仍由 MyGo 合成，视频与控件不是两个原生窗口，也没有独立的第二条交换链。视频不放入 Cache；标题栏、统计卡、悬浮控制栏与独立窗口工具栏分别使用小范围 Cache。命中只代表可以复用绘制结果，并不免除构建整棵 View 的成本。
+- 首帧、分辨率变化、同尺寸切屏及状态变化统一投递；普通视频帧仅替换图像。UI 忙碌时只保留最新帧，不能丢失已经排队的控件更新。NV12 在状态锁外复制，已显示、待提交和复制中的平面不共享可写存储。共享纹理按 NativeID 复用，DXGI 回调属于每个图像而不是纹理。
+- Windows 联网预览、CI 产物和发布构建都使用 build-video.ps1。预览构建需要 PowerShell 7。右下角统计卡最多八行（时长、链路、帧率、码率、RTT、解码帧间隔、组帧丢失、分辨率），缺失项隐藏。帧率优先使用 DXGI 呈现值，没有呈现数据时显示解码帧率，详细分项在「连接信息」。同一帧因悬浮栏重绘而重复提交只计一次，不表示物理屏幕扫描次数。
+
+离线回归（仓库根目录）：
+
+```powershell
+go test -race ./cmd/opengv ./internal/desktopui github.com/egoist/mygo/opengvbridge -run 'TestPresenter|TestSessionLayer|TestAppWindowSurface|TestPoolShared'
+go test ./internal/desktopui -run '^$' -bench BenchmarkSessionStatFields -benchmem
+```
+
+统计格式化基准只比较字段变化和字段未变时的开销，不代表端到端帧率。实际渲染需用按上文构建的 EXE 和合成回环，分别检查 GPU 共享与 OGV_DISABLE_SHARED_VIDEO=1 下的 NV12 路径。
+
+### MyGo 1.0 兼容性试验
+
+Windows 客户端使用 v0.11.1。上游 [v1.0.0-beta.13 迁移说明](https://github.com/egoist/mygo/blob/v1.0.0-beta.13/docs/ui/migration.md) 将每帧执行的 View 改成一次挂载、信号驱动的视图。旧版 ui.Handle、ui.Cursor 和 ui.RGB 等接口不兼容。不能只改根模块版本，否则会影响输入焦点、菜单和会话生命周期。
+
+```powershell
+cd internal/mygobridge
+go test -mod=readonly "-modfile=beta13.mod" -tags mygo_retained -race -count=5
+```
+
+隔离测试使用 OpenGV 的 NV12 图像桥和 MyGo 无窗口测试器。初始黑帧后更新 144 次，检查最终白帧、视图只挂载一次、文字绑定和布局测量次数不增加；再单独更新延迟文字。它不测真实显示吞吐量，也未将 beta 引入正式客户端。下一步优先迁移只读观看窗口，再验证失焦、全屏、DPI、切屏、鼠标锁定和退出回收。
+
+窗口回环测试使用 PowerShell 7，限定测试进程的 UI Automation。设置 OGV_MYGO_TEST_CLIENT 为本机构建的 EXE 后，运行：
+
+```powershell
+go test -count=1 ./cmd/opengv -run '^TestMyGo(Video|DisplaySwitch|Watch)Loopback$'
+```

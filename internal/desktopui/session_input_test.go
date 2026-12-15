@@ -50,7 +50,7 @@ func TestSessionInputRequiresPictureClickAndFocus(t *testing.T) {
 	}
 
 	// The statistics overlay sits here, above the video. It must not capture input.
-	w.ClickAt(850, 580)
+	w.ClickAt(864, 580)
 	if len(events) < 2 || events[0].Event.Kind != ui.InputPointerDown || !events[0].Inside || !s.inputArmed {
 		t.Fatalf("video click through statistics did not enable input: %+v, armed=%v", events, s.inputArmed)
 	}

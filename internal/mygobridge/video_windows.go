@@ -31,26 +31,25 @@ func (v *Video) Frame(any, func()) *scene.Image {
 type Pool struct{ cached [4]*scene.Surface }
 
 func (pool *Pool) New(w, h int, handle uintptr, id uint64, drawn, presented *atomic.Uint64, fallback func()) *Video {
-	slot := id % 4
-	owner := pool.cached[slot]
-	if owner == nil || owner.NativeID != id {
-		owner = &scene.Surface{NativeID: id, Native: handle}
-		pool.cached[slot] = owner
-		runtime.AddCleanup(owner, func(h uintptr) { syscall.CloseHandle(syscall.Handle(h)) }, handle)
+	slot := id % uint64(len(pool.cached))
+	// Only the immutable texture descriptor is shared. Each image holds it
+	// alive across eviction and keeps its own frame identity and Restore.
+	s := pool.cached[slot]
+	if s == nil || s.NativeID != id {
+		s = &scene.Surface{Format: scene.SurfaceBGRA, NativeID: id, Native: handle}
+		pool.cached[slot] = s
+		runtime.AddCleanup(s, func(h uintptr) { syscall.CloseHandle(syscall.Handle(h)) }, handle)
 	} else {
 		syscall.CloseHandle(syscall.Handle(handle))
 	}
-	handle = owner.Native
-	s := &scene.Surface{Format: scene.SurfaceBGRA, Native: handle, NativeID: id}
-	runtime.AddCleanup(s, func(o *scene.Surface) { runtime.KeepAlive(o) }, owner)
 	img := scene.NewImageRGBA(w, h, nil)
 	img.Surface = s
-	attach(s, presented, fallback)
+	attach(img, presented, fallback)
 	img.Restore = func() []byte { fallback(); return make([]byte, w*h*4) }
 	return &Video{img: img, drawn: drawn}
 }
 
-func attach(s *scene.Surface, presented *atomic.Uint64, fallback func()) {
+func attach(img *scene.Image, presented *atomic.Uint64, fallback func()) {
 	var once atomic.Bool
 	callback := func(ok bool) {
 		if !ok {
@@ -73,9 +72,9 @@ func NV12(w, h int, pix []byte, drawn, presented *atomic.Uint64) *Video {
 	}
 	y := w * h
 	s := &scene.Surface{Format: scene.SurfaceNV12, Matrix: matrix, Planes: [2]scene.Plane{{Pix: pix[:y:y], Stride: w}, {Pix: pix[y:], Stride: w}}}
-	attach(s, presented, func() {})
 	img := scene.NewImageRGBA(w, h, nil)
 	img.Surface = s
+	attach(img, presented, func() {})
 	img.Restore = func() []byte { return s.RGBA(nil, w, h) }
 	return &Video{img: img, drawn: drawn}
 }

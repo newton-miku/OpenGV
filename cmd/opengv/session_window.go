@@ -171,6 +171,9 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 					s.Frame, s.FrameWidth, s.FrameHeight = nil, 0, 0
 					return next.pix
 				}
+				return p.applyVideo(next, m.displayIndex)
+			},
+			applyVideo: func(next liveFrame, index int) []byte {
 				if next.pix == nil && next.handle == 0 {
 					return nil
 				}
@@ -194,10 +197,10 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 				if !presented {
 					presented = true
 					log.Printf("OpenGV first frame presented: %d × %d", next.w, next.h)
-				} else if displayedIndex != m.displayIndex {
-					log.Printf("OpenGV display %d presented: %d × %d", m.displayIndex+1, next.w, next.h)
+				} else if displayedIndex != index {
+					log.Printf("OpenGV display %d presented: %d × %d", index+1, next.w, next.h)
 				}
-				displayedIndex = m.displayIndex
+				displayedIndex = index
 				return old
 			},
 		}

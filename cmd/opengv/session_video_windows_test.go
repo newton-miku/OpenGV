@@ -560,7 +560,7 @@ func runMyGoScopedWindowProbe(parent context.Context, pid int, args ...string) (
 	}
 	ctx, cancel := context.WithTimeout(parent, 45*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
+	cmd := exec.CommandContext(ctx, "pwsh", "-NoProfile", "-NonInteractive",
 		"-File", script, "-SessionProcessId", strconv.Itoa(pid))
 	cmd.Args = append(cmd.Args, args...)
 	cmd.WaitDelay = 2 * time.Second

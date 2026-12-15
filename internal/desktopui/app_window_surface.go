@@ -70,7 +70,9 @@ var appGripIcon = lineIcon(`<path d="M8 5h.1M16 5h.1M8 12h.1M16 12h.1M8 19h.1M16
 
 func (v *AppWindowView) capsule(c *ui.Context, width, barWidth float32) {
 	s := &v.Surface
-	ui.Row(c).Absolute().Top(8).Left((width-barWidth)/2).Width(barWidth).Height(34).PaddingX(5).Gap(2).
+	// Cache only the small local overlay: video updates can reuse the shadow,
+	// icons and text without copying the full-size frame into another layer.
+	ui.Row(c).Cache().Absolute().Top(8).Left((width-barWidth)/2).Width(barWidth).Height(34).PaddingX(5).Gap(2).
 		AlignItems(ui.Center).Radius(17).Background(ui.RGBA(24, 31, 43, 0.94)).Border(1, ui.RGBA(255, 255, 255, 0.18)).
 		Shadow(0, 4, 14, -3, colMenuShade).DragWindow().Children(func() {
 		hint := "远程 · " + s.PeerName

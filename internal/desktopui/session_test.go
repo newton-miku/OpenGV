@@ -61,7 +61,7 @@ func TestSessionShowsHeaderAndStats(t *testing.T) {
 		}
 	}
 
-	for _, want := range []string{"00:12:36", "UDP", "解码帧率", "60 fps", "画面提交帧率", "58 fps", "18.4 Mbps", "12 ms", "17 ms frm.", "0.2% loss", "2K"} {
+	for _, want := range []string{"00:12:36", "UDP", "60 fps", "18.4 Mbps", "12 ms", "17 ms frm.", "0.2% loss", "2K"} {
 		if !w.HasText(want) {
 			t.Fatalf("stats layer missing value %q, got %q", want, w.Texts())
 		}
@@ -83,11 +83,8 @@ func TestSessionStatsReferenceFormatting(t *testing.T) {
 	s.Stats.FrameInterval = "16.6 ms"
 	s.Stats.Loss = "0.04%"
 	s.Stats.Resolution = "2560 × 1440"
-	var values []string
-	for _, f := range s.statFields() {
-		values = append(values, f[1])
-	}
-	want := "01:31:26|UDP P2P|1 fps|58 fps|523.5 Kbps|16 ms|17 ms frm.|0.0% loss|2K|路径未确认|未检测"
+	values := s.statFields()
+	want := "01:31:26|UDP P2P|1 fps|523.5 Kbps|16 ms|17 ms frm.|0.0% loss|2K"
 	if got := strings.Join(values, "|"); got != want {
 		t.Fatalf("official statistics formatting = %q, want %q", got, want)
 	}
@@ -96,7 +93,7 @@ func TestSessionStatsReferenceFormatting(t *testing.T) {
 func TestSessionStatsHiddenByDefault(t *testing.T) {
 	s := sampleSession()
 	w := ui.NewTester(s.View, 960, 640)
-	if w.HasText("组帧丢失率") {
+	if w.HasText("0.2% loss") {
 		t.Fatalf("stats layer rendered while ShowStats is false")
 	}
 	pixels := w.Image()
@@ -188,7 +185,7 @@ func TestSessionConnectionUsesCurrentRoute(t *testing.T) {
 	if !w.HasText("设备 ID") || !w.HasText("链路暂不可用") || w.HasText("ICE 候选") || w.HasText("IP 版本") || w.HasText("UDP P2P") || w.HasText("路径证据") {
 		t.Fatalf("open connection panel retained the previous path: %q", w.Texts())
 	}
-	if got := s.statFields()[1][1]; got != "链路暂不可用" {
+	if got := s.statFields()[1]; got != "链路暂不可用" {
 		t.Fatalf("statistics kept an old route: %q", got)
 	}
 	if got := copyRoute(); !strings.Contains(got, "传输方式：链路暂不可用") || !strings.Contains(got, "设备 ID：DEV-42") || strings.Contains(got, "ICE 候选") || strings.Contains(got, "IP 版本") || strings.Contains(got, "路径证据") {
@@ -236,7 +233,7 @@ func TestSessionConnectionAfterDisconnect(t *testing.T) {
 			t.Fatalf("disconnected panel or stats retained %q: %q", stale, w.Texts())
 		}
 	}
-	if s.statFields()[1][1] != "链路已断开" || s.Conn != before {
+	if s.statFields()[1] != "链路已断开" || s.Conn != before {
 		t.Fatalf("bad disconnect projection: stats=%v underlying=%+v", s.statFields(), s.Conn)
 	}
 	click("控制中心")

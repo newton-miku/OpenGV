@@ -40,8 +40,8 @@ jobs:
           if ($env:OGV_PROTO_RELEASE) { $ldflags += " -X main.desktopProtocolRelease=$env:OGV_PROTO_RELEASE" }
           if ($env:OGV_VIEWER_BASE)   { $ldflags += " -X `"main.webInviteViewerBase=$env:OGV_VIEWER_BASE`"" }
           if ($env:OGV_HOST_SIGNAL)   { $ldflags += " -X `"main.webInviteHostSignal=$env:OGV_HOST_SIGNAL`"" }
-          go build -trimpath -ldflags $ldflags -o OpenGV.exe ./cmd/opengv/
-        shell: powershell
+          ./tools/build-video.ps1 -LinkFlags $ldflags
+        shell: pwsh
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

@@ -3,7 +3,7 @@ module opengv
 go 1.27.3
 
 require (
-	github.com/egoist/mygo v0.10.0
+	github.com/egoist/mygo v0.11.1
 	github.com/huin/goupnp v1.3.0
 	github.com/pion/ice/v4 v4.4.9
 	github.com/pion/logging v0.2.4

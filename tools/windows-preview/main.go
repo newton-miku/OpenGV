@@ -96,8 +96,9 @@ func build(path string) error {
 	const name = "OpenGV-local-windows-amd64.exe"
 	exe := filepath.Join(tmp, name)
 	ld := "-s -w -H windowsgui -X " + strings.Join(values, " -X ")
-	cmd := exec.Command("go", "build", "-trimpath", "-ldflags", ld, "-o", exe, "./cmd/opengv")
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=1", "GOOS=windows", "GOARCH=amd64", "CGO_LDFLAGS=-Wl,-Bstatic -l:libstdc++.a -l:libwinpthread.a -l:libgcc_eh.a -l:libgcc.a -Wl,-Bdynamic")
+	// Use the same per-frame DXGI presentation hooks as Windows CI.
+	cmd := exec.Command("pwsh", "-NoProfile", "-NonInteractive", "-Command", "./tools/build-video.ps1 -Output $env:OGV_PREVIEW_OUT -LinkFlags $env:OGV_PREVIEW_FLAGS")
+	cmd.Env = append(os.Environ(), "OGV_PREVIEW_OUT="+exe, "OGV_PREVIEW_FLAGS="+ld, "CGO_ENABLED=1", "GOOS=windows", "GOARCH=amd64", "CGO_LDFLAGS=-Wl,-Bstatic -l:libstdc++.a -l:libwinpthread.a -l:libgcc_eh.a -l:libgcc.a -Wl,-Bdynamic")
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		return err

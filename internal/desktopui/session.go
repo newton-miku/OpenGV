@@ -15,7 +15,7 @@ import (
 // SessionTitleBarHeight is the height, in DIPs, of the session window's title bar.
 const SessionTitleBarHeight = 40
 
-const sessionStatsWidth = 176
+const sessionStatsWidth = 100
 const sessionDemoMetrics = "演示数据 · 非实测"
 
 // SessionTransportUnavailable labels a missing live route on an ongoing session.
@@ -64,6 +64,7 @@ type Session struct {
 	Conn                    SessionConnection
 	Stats                   SessionStats
 	ShowStats               bool
+	statsCache              sessionStatsCache
 	Preview                 bool // Static sample values, not measurements from a live session.
 	ViewOnly                bool // Watching never enables the remote-input surface.
 	ShowMicrophone          bool
@@ -226,7 +227,7 @@ func (s *Session) titleBar(c *ui.Context) {
 	var signal ui.Element
 
 	ui.Row(c).FillWidth().Height(SessionTitleBarHeight).Shrink(0).Padding(0, 0, 0, 14).
-		AlignItems(ui.Center).Background(colSessBar).DragWindow().Children(func() {
+		AlignItems(ui.Center).Background(colSessBar).Cache().DragWindow().Children(func() {
 		ui.Row(c).Height(SessionTitleBarHeight).Shrink(1).MinWidth(0).Gap(8).
 			AlignItems(ui.Center).Children(func() {
 			brandMark(c, 22)
@@ -346,52 +347,59 @@ func (s *Session) stage(c *ui.Context) {
 	}
 	canvas = s.inputCanvas(c, canvas, nil)
 	canvas.Children(func() {
-		if s.Frame != nil {
-			ui.Image(c, s.Frame).Fill().Fit(s.videoFit()).PassThrough()
-			if s.DisplayNotice != "" {
-				ui.Row(c).Absolute().Left(12).Top(12).Padding(6, 10).Radius(5).
-					Background(colStatLayer).PassThrough().Children(func() {
-					ui.Text(c, s.DisplayNotice).FontSize(11).TextColor(colWhite).SingleLine().PassThrough()
-				})
-			}
-		} else {
-			ui.Column(c).Fill().AlignItems(ui.Center).Justify(ui.Center).Gap(8).Children(func() {
-				chromeIcon(c, iconMonitor, 32, colSessFaint)
-				ui.Text(c, s.statusLabel()).FontSize(11).TextColor(colSessInk).NoWrap()
-				hint := "等待远端画面"
-				if s.Ended {
-					hint = "请关闭会话窗口后，从首页重试"
-				}
-				ui.Text(c, hint).FontSize(9).TextColor(colSessFaint).NoWrap()
-			})
-		}
-		if s.ShowStats && !s.mouse.captured {
-			s.statsLayer(c)
-		}
-		s.keyEchoLayer(c)
-		s.desktopMouseHint(c)
-		s.floatingBar(c)
-		s.optionsPanel(c)
-		s.powerDialog(c)
-		s.keymapDialog(c)
+		s.videoLayer(c)
+		s.overlayLayer(c)
 	})
+}
+
+// The video image is never cached as part of the control layers.
+func (s *Session) videoLayer(c *ui.Context) {
+	if s.Frame != nil {
+		ui.Image(c, s.Frame).Fill().Fit(s.videoFit()).PassThrough()
+	} else {
+		ui.Column(c).Fill().AlignItems(ui.Center).Justify(ui.Center).Gap(8).Children(func() {
+			chromeIcon(c, iconMonitor, 32, colSessFaint)
+			ui.Text(c, s.statusLabel()).FontSize(11).TextColor(colSessInk).NoWrap()
+			hint := "等待远端画面"
+			if s.Ended {
+				hint = "请关闭会话窗口后，从首页重试"
+			}
+			ui.Text(c, hint).FontSize(9).TextColor(colSessFaint).NoWrap()
+		})
+	}
+}
+
+func (s *Session) overlayLayer(c *ui.Context) {
+	if s.Frame != nil && s.DisplayNotice != "" {
+		ui.Row(c).Absolute().Left(12).Top(12).Padding(6, 10).Radius(5).
+			Background(colStatLayer).PassThrough().Children(func() {
+			ui.Text(c, s.DisplayNotice).FontSize(11).TextColor(colWhite).SingleLine().PassThrough()
+		})
+	}
+	if s.ShowStats && !s.mouse.captured {
+		s.statsLayer(c)
+	}
+	s.keyEchoLayer(c)
+	s.desktopMouseHint(c)
+	s.floatingBar(c)
+	s.optionsPanel(c)
+	s.powerDialog(c)
+	s.keymapDialog(c)
 }
 
 // statsLayer is the translucent readout in the bottom-right corner. The layer
 // and every child pass clicks through to the canvas underneath.
 func (s *Session) statsLayer(c *ui.Context) {
 	rows := s.statFields()
-	ui.Column(c).Absolute().Right(12).Bottom(12).Size(sessionStatsWidth, float32(8+16*len(rows))).
-		Padding(4, 6).Gap(2).Radius(3).Background(colStatLayer).
-		Label("会话统计").PassThrough().Children(func() {
-		for _, row := range rows {
-			ui.Row(c).FillWidth().Height(14).Gap(4).AlignItems(ui.Center).PassThrough().Children(func() {
-				if row[0] != "" {
-					ui.Text(c, row[0]).Width(64).Shrink(0).SingleLine().FontSize(10).TextColor(colSessInk).PassThrough()
-				}
-				ui.Text(c, row[1]).Grow(1).MinWidth(0).FontSize(10).TextColor(colWhite).
-					SingleLine().TruncateMiddle().PassThrough()
-			})
+	if len(rows) == 0 {
+		return
+	}
+	ui.Column(c).Absolute().Right(10).Bottom(10).Size(sessionStatsWidth, float32(8+16*len(rows))).
+		Padding(4, 6).Radius(4).Background(ui.RGBA(0, 0, 0, 0.48)).
+		Label("会话统计").Cache().PassThrough().Children(func() {
+		for _, value := range rows {
+			ui.Text(c, value).FillWidth().Height(16).FontSize(11).TextColor(colWhite).
+				SingleLine().TruncateMiddle().PassThrough()
 		}
 	})
 }
@@ -453,7 +461,7 @@ func (s *Session) currentConnection() SessionConnection {
 	return conn
 }
 
-// Only these sender reports identify the backend that actually produced H.264.
+// Only these sender reports identify the backend that produced the stream.
 // A negotiated codec / generic Media Foundation announcement proves no backend.
 func (s *Session) mediaPathFields() [2][2]string {
 	encoder, decoder := "未上报", "未检测"
@@ -464,7 +472,7 @@ func (s *Session) mediaPathFields() [2][2]string {
 		encoder, decoder = "未测量", "未测量"
 	default:
 		switch report := s.Conn.Codec; report {
-		case "H.264 · NVENC", "H.264 · MF 硬件", "H.264 · MF 软件":
+		case "H.264 · NVENC", "H.265 · NVENC", "AV1 · NVENC", "H.264 · MF 硬件", "H.264 · MF 软件":
 			encoder = report
 		case "":
 		default:
@@ -529,23 +537,44 @@ func (s *Session) currentStats() SessionStats {
 	return s.Stats
 }
 
-func (s *Session) statFields() [][2]string {
-	stats, paths := s.currentStats(), s.mediaPathFields()
-	rows := [][2]string{
-		{"会话时长", sessDash(stats.Duration)},
-		{"传输方式", sessDash(s.currentConnection().Transport)},
-		{"解码帧率", compactStatNumber(stats.FPS, "fps")},
-		{"画面提交帧率", compactStatNumber(stats.SubmitFPS, "fps")},
-		{"码率", compactStatBitrate(stats.Bitrate)},
-		{"往返延迟", compactStatNumber(stats.RTT, "ms")},
-		{"帧间隔", compactStatNumber(stats.FrameInterval, "ms frm.")},
-		{"组帧丢失", compactStatLoss(stats.Loss)},
-		{"分辨率", compactStatResolution(stats.Resolution)},
-		paths[0], paths[1],
+// Keep the overlay independent of the detailed connection panel. Changes
+// to codec diagnostics or decode timings do not invalidate this snapshot.
+type sessionStatsKey struct {
+	duration, transport, fps, bitrate, rtt, interval, loss, resolution string
+	preview                                                            bool
+}
+
+type sessionStatsCache struct {
+	key  sessionStatsKey
+	rows []string
+}
+
+func (s *Session) statFields() []string {
+	stats := s.currentStats()
+	fps := stats.PresentFPS
+	if fps == "" {
+		fps = stats.FPS
+	}
+	key := sessionStatsKey{stats.Duration, s.currentConnection().Transport, fps, stats.Bitrate,
+		stats.RTT, stats.FrameInterval, stats.Loss, stats.Resolution, s.Preview}
+	if cached := &s.statsCache; cached.rows != nil && key == cached.key {
+		return cached.rows
+	}
+	rows := make([]string, 0, 9)
+	for _, value := range [...]string{
+		key.duration, key.transport, compactStatNumber(fps, "fps"),
+		compactStatBitrate(key.bitrate), compactStatNumber(key.rtt, "ms"),
+		compactStatNumber(key.interval, "ms frm."), compactStatLoss(key.loss),
+		compactStatResolution(key.resolution),
+	} {
+		if value != "" && value != "—" {
+			rows = append(rows, value)
+		}
 	}
 	if s.Preview {
-		rows = append(rows, [2]string{"", sessionDemoMetrics})
+		rows = append(rows, sessionDemoMetrics)
 	}
+	s.statsCache = sessionStatsCache{key: key, rows: rows}
 	return rows
 }
 

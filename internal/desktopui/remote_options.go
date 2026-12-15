@@ -443,7 +443,7 @@ func (s *Session) floatingBar(c *ui.Context) {
 	ui.Row(c).Absolute().Left(0).Right(0).Bottom(10).Height(40).
 		AlignItems(ui.Center).Justify(ui.Center).PassThrough().Children(func() {
 		ui.Row(c).Height(36).Shrink(0).PaddingX(6).Gap(2).Radius(18).Background(colWhite).
-			Border(1, colLine).Shadow(0, 8, 24, -6, colMenuShade).AlignItems(ui.Center).Children(func() {
+			Border(1, colLine).Shadow(0, 8, 24, -6, colMenuShade).Cache().AlignItems(ui.Center).Children(func() {
 			info = s.barButton(c, "连接信息", iconInfo, s.toggleSignal, false)
 			if full && s.canChooseDisplay() {
 				s.displayPickerButton(c.Key("full-display"), true)

@@ -63,10 +63,12 @@ type livePresenter struct {
 	readWindowHz     func() uint32 // immutable, captures this window’s HWND; queried only on automatic control
 	mu               sync.Mutex
 	closed, queued   bool
+	modelDirty       bool // Sticky until the UI takes both the model and latest pixels.
+	applyVideo       func(liveFrame, int) []byte
 	model            liveSessionModel
 	pending          liveFrame
 	frameW, frameH   int
-	spare            []byte
+	spare            [2][]byte // retired UI frame and superseded pending frame
 	schedule         func(func())
 	apply            func(liveSessionModel, liveFrame) []byte
 	// control forwards interaction switches to the live transport once it exists.
@@ -199,11 +201,28 @@ func (p *livePresenter) frame(w, h int, pix []byte, commit *liveDisplayCommit) {
 	if !ok || n != len(pix) {
 		return
 	}
-	p.deliver(liveFrame{w: w, h: h, pix: pix}, commit)
+	// One decoder produces frames. Reserve only a retired buffer under the
+	// model lock, then copy outside it. The UI may still consume pending
+	// pixels and process controls while a 4K frame is being copied.
+	p.mu.Lock()
+	if p.closed || p.model.ended {
+		p.mu.Unlock()
+		return
+	}
+	buf := p.spare[0]
+	p.spare[0], p.spare[1] = p.spare[1], nil
+	p.mu.Unlock()
+	if cap(buf) < n {
+		buf = make([]byte, n)
+	}
+	buf = buf[:n]
+	copy(buf, pix)
+	p.deliver(liveFrame{w: w, h: h, pix: buf}, commit)
 }
+
+// deliver takes ownership of either a copied NV12 frame or a shared handle.
 func (p *livePresenter) deliver(f liveFrame, commit *liveDisplayCommit) {
-	w, h, pix := f.w, f.h, f.pix
-	n := len(pix)
+	w, h := f.w, f.h
 	p.mu.Lock()
 	if p.closed || p.model.ended {
 		p.mu.Unlock()
@@ -226,33 +245,25 @@ func (p *livePresenter) deliver(f liveFrame, commit *liveDisplayCommit) {
 	}
 	if first || resized || commit != nil {
 		p.tryInitialQualityLocked()
+		p.modelDirty = true
 	}
-	buf := p.pending.pix
-	p.pending.release()
-	if buf != nil || p.pending.handle != 0 {
-		p.coalesced++ // A newer frame replaced an unsent frame in the UI mailbox.
+	if p.pending.pix != nil || p.pending.handle != 0 {
+		p.coalesced++
+		p.pending.release()
+		p.recycleLocked(p.pending.pix)
 	}
-	if f.handle != 0 {
-		p.pending = f
-		p.afterChangeLocked()
-		return
-	}
-	if cap(buf) < n {
-		if cap(p.spare) >= n {
-			buf, p.spare = p.spare, buf
-		} else {
-			buf = make([]byte, n)
-		}
-	}
-	buf = buf[:n]
-	copy(buf, pix)
-	p.pending = liveFrame{w: w, h: h, pix: buf}
-	p.afterChangeLocked()
+	p.pending = f
+	p.postLocked()
 }
 
 // afterChangeLocked unlocks before posting. A test scheduler may run the
 // callback synchronously; production uses Window.Update on the UI thread.
 func (p *livePresenter) afterChangeLocked() {
+	p.modelDirty = true
+	p.postLocked()
+}
+
+func (p *livePresenter) postLocked() {
 	post := !p.queued
 	p.queued = true
 	p.mu.Unlock()
@@ -267,21 +278,43 @@ func (p *livePresenter) flush() {
 		p.mu.Unlock()
 		return
 	}
-	model, next := p.model, p.pending
+	next, index := p.pending, p.model.displayIndex
+	videoOnly := !p.modelDirty && !p.model.ended && p.applyVideo != nil && (next.pix != nil || next.handle != 0)
+	var model liveSessionModel
+	if !videoOnly {
+		model = p.model
+	}
 	p.pending = liveFrame{}
-	p.queued = false
+	p.queued, p.modelDirty = false, false
 	p.mu.Unlock()
 
-	old := p.apply(model, next)
+	var old []byte
+	if videoOnly {
+		old = p.applyVideo(next, index)
+	} else {
+		old = p.apply(model, next)
+	}
 	if old != nil || ((next.pix != nil || next.handle != 0) && !model.ended) {
 		p.mu.Lock()
 		if (next.pix != nil || next.handle != 0) && !model.ended {
 			p.submitted++ // Bitmap update only; this is not a monitor scan-out.
 		}
-		if !p.closed && cap(old) > cap(p.spare) {
-			p.spare = old[:0]
-		}
+		p.recycleLocked(old)
 		p.mu.Unlock()
+	}
+}
+
+func (p *livePresenter) recycleLocked(buf []byte) {
+	if p.closed || cap(buf) == 0 {
+		return
+	}
+	// Alternating between one and two frames per UI tick can retire
+	// two buffers before the next Pop. Keep both without growing a queue.
+	if cap(buf) > cap(p.spare[0]) {
+		buf, p.spare[0] = p.spare[0], buf[:0]
+	}
+	if cap(buf) > cap(p.spare[1]) {
+		p.spare[1] = buf[:0]
 	}
 }
 
@@ -297,6 +330,6 @@ func (p *livePresenter) close() {
 	p.mu.Lock()
 	p.closed = true
 	p.pending.release()
-	p.pending, p.spare = liveFrame{}, nil
+	p.pending, p.spare = liveFrame{}, [2][]byte{}
 	p.mu.Unlock()
 }

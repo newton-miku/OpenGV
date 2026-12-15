@@ -52,10 +52,14 @@ jobs:
           $env:CGO_ENABLED = "1"
           $env:CC = "gcc"
           $env:CXX = "g++"
-          go test ./internal/desktopui/ ./internal/shortcut/ ./internal/mediapref/
+          go test ./internal/desktopui/ ./internal/shortcut/ ./internal/mediapref/ ./tools/windows-preview/ github.com/egoist/mygo/opengvbridge
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test ./cmd/opengv/ -run "^(TestGuestDisplayBrokerLifecycle|TestGuestDisplayRecovery|TestCanceledGuestDisplayLookupRejectsQueuedResults|TestReuseGuestDeviceKeyRetriesStorageFailure|TestKeyboardPreferencesMainAndSession|TestPartnerWindowNativeFactory.*)$"
+          go test ./cmd/opengv/ -run "^(TestPresenter.*|TestLiveSessionPresenter.*|TestLiveDisplayPresenter.*|TestGuestDisplayBrokerLifecycle|TestGuestDisplayRecovery|TestCanceledGuestDisplayLookupRejectsQueuedResults|TestReuseGuestDeviceKeyRetriesStorageFailure|TestKeyboardPreferencesMainAndSession|TestPartnerWindowNativeFactory.*)$"
         shell: powershell
+      - name: MyGo retained video compatibility (isolated beta)
+        working-directory: internal/mygobridge
+        shell: pwsh
+        run: go test -mod=readonly "-modfile=beta13.mod" -tags mygo_retained -count=1 ./...
       - name: go test (mobile streaming and LAN mouse)
         run: |
           $env:CGO_ENABLED = "1"
