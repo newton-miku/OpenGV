@@ -45,6 +45,104 @@ func TestPreviewSoftwareMFTUsesLegacyCadence(t *testing.T) {
 	}
 }
 
+func TestPreviewDefaultTailEligibility(t *testing.T) {
+	var p streamPacing
+	p.start(false, true, false)
+	if p.tracking() {
+		t.Fatal("watch-only stream opted into tracking")
+	}
+	p.start(false, false, true)
+	if p.tracking() {
+		t.Fatal("browser invitation opted into tracking")
+	}
+	p.start(false, false, false)
+	at := time.Unix(1, 0)
+	if p.enabled || p.choose(at, true, false, tinyFixture, true, false, false) != offerFrame || !p.pending {
+		t.Fatal("default stream must track, not coalesce, the first capture")
+	}
+	soft, nv, unknown := p, p, p
+	nv.useNVENC(true)
+	if !soft.useLegacyMFT(false) || soft.tracking() || soft.pending || nv.tracking() || nv.pending {
+		t.Fatal("software MFT or default NVENC retained a tail")
+	}
+	if unknown.written(0) || unknown.tracking() || unknown.pending {
+		t.Fatal("unattributed output kept default tracking active")
+	}
+	if p.useLegacyMFT(true) || !p.tracking() {
+		t.Fatal("hardware MFT lost its tail")
+	}
+	for i := 1; i <= maxTailRetries; i++ {
+		at = at.Add(stillPoll)
+		if p.choose(at, false, true, [4]int32{}, false, false, false) != replayFrame {
+			t.Fatal("empty output lost the tail")
+		}
+	}
+	if p.choose(at.Add(stillPoll), false, true, [4]int32{}, false, false, false) != recoverFrame || p.tracking() || p.pending {
+		t.Fatal("unconfirmed default tail did not return to legacy cadence")
+	}
+	p.start(true, false, false)
+	p.useNVENC(true)
+	if !p.enabled {
+		t.Fatal("opt-in AVC NVENC lost coalescing")
+	}
+	p.useNVENC(false)
+	if p.tracking() {
+		t.Fatal("non-AVC NVENC cannot attribute output")
+	}
+}
+
+func TestPreviewRecoveryWaitIsBounded(t *testing.T) {
+	var p streamPacing
+	p.start(false, false, false)
+	at := time.Unix(1, 0)
+	if p.captureWaitMS(true) != 200 {
+		t.Fatal("polled before the first capture")
+	}
+	p.choose(at, true, false, tinyFixture, false, false, false)
+	p.written(p.latest)
+	if p.captureWaitMS(false) != 200 || p.captureWaitMS(true) != 32 {
+		t.Fatal("only a known key request should shorten the idle wait")
+	}
+	for range maxTailRetries {
+		at = at.Add(stillPoll)
+		if p.choose(at, false, true, [4]int32{}, false, true, false) != replayFrame || p.pending {
+			t.Fatal("an explicit key request manufactured a tail")
+		}
+	}
+	if p.captureWaitMS(true) != 200 || !p.tracking() {
+		t.Fatal("stalled key request should back off, not disable tracking")
+	}
+}
+
+func TestPreviewCachedKeyAfterEncoderRestart(t *testing.T) {
+	for _, preferred := range []bool{false, true} {
+		var p streamPacing
+		p.start(preferred, false, false)
+		at := time.Unix(1, 0)
+		p.choose(at, true, false, tinyFixture, false, false, false)
+		old := p.latest
+		p.written(old)
+		p.newSource()
+		at = at.Add(stillPoll)
+		if p.choose(at, false, true, [4]int32{}, false, true, false) != replayFrame || p.pending || p.latest != old {
+			t.Fatal("an IDR request alone cannot prove a cache hit")
+		}
+		p.cached(at)
+		id := p.latest
+		if id == 0 || id == old || !p.pending || p.verified {
+			t.Fatal("cached picture reused the old encoder's tag or receipt")
+		}
+		at = at.Add(stillPoll)
+		if p.choose(at, false, true, [4]int32{}, false, true, false) != replayFrame {
+			t.Fatal("buffered IDR stalled")
+		}
+		p.cached(at)
+		if p.latest != id || !p.written(id) || p.pending || !p.verified {
+			t.Fatal("replayed IDR did not confirm the cached picture")
+		}
+	}
+}
+
 func TestPreviewAdmissionAndIdle(t *testing.T) {
 	for _, v := range []bool{false, true} {
 		if got := stillPreviewEnabled(v, false); got != v || stillPreviewEnabled(v, true) {

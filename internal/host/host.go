@@ -106,6 +106,7 @@ type session struct {
 	c                      net.Conn
 	desktop                *desktopMediaLink
 	wmu                    sync.Mutex
+	rateWrites             sync.WaitGroup // at most one periodic report, joined after transport close
 	cap                    *media.Capture
 	enc                    *media.Encoder
 	dispIdx                int
@@ -185,6 +186,7 @@ type session struct {
 	badSamples                int
 	captureFPS10, encodeFPS10 uint32
 	ratesReady                bool
+	videoTiming               *videoTiming
 }
 
 type heldKey struct {
@@ -229,14 +231,19 @@ func (s *session) trackKey(k heldKey, down bool) []heldKey {
 }
 
 func (s *session) send(typ uint32, payload []byte) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	return s.sendLocked(typ, payload)
+}
+
+// Both transports share the same publication order, including periodic reports.
+func (s *session) sendLocked(typ uint32, payload []byte) error {
 	if s.desktop != nil {
 		return s.desktop.peer.WriteControl(s.desktop.ctx, typ, payload)
 	}
 	if s.watchOnly && !proto.WatchHostControl(typ) {
 		return fmt.Errorf("watch session: unexpected outgoing control %d", typ)
 	}
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
 	if err := s.c.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		return err
 	}
@@ -260,8 +267,9 @@ func transportOf(a net.Addr) string {
 	return "UDP 直连"
 }
 
-// reportEncoder 把本端身份信息推给控制端（UU 连接信息面板）；编码器路径确定后重复推送。
-func (s *session) reportEncoder(name string) {
+// Snapshot on the handshake/video worker: timing, pacing and mouse state
+// must never be read by the asynchronous writer.
+func (s *session) encoderReport(name string) (payload []byte, profile videoProfile, relativeDisplay uint32) {
 	var pi ident.PeerInfo
 	if s.desktop != nil {
 		pi = s.desktop.identity
@@ -284,6 +292,12 @@ func (s *session) reportEncoder(name string) {
 	}
 	pi.Encoder = name
 	pi.VideoRatesV1, pi.CaptureFPS10, pi.EncodeFPS10 = s.ratesReady, s.captureFPS10, s.encodeFPS10
+	if s.ratesReady && s.videoTiming != nil {
+		pi.VideoWriteP95US = s.videoTiming.writeP95
+		if s.pacing.tracking() {
+			pi.CaptureWriteP95US = s.videoTiming.totalP95
+		}
+	}
 	pi.QualityControlV1 = !s.watchOnly
 	pi.QualitySettingsV1 = !s.watchOnly
 	pi.DisplaySwitchV1 = s.displaySwitchV1
@@ -298,15 +312,51 @@ func (s *session) reportEncoder(name string) {
 	}
 	pi.AppWindowsV1 = s.apps != nil
 	pi.LimitedAssist = s.limitedAssist
-	if jb, err := json.Marshal(pi); err == nil {
-		if err := s.send(proto.CtrlPeerInfo, proto.Blob(jb)); err != nil {
-			log.Printf("send peer info: %v", err)
-		} else {
-			s.reportedProfile = p
-			s.mouseScene.reported = pi.RelativeDisplay
-			s.mouseScene.sent = time.Now()
-		}
+	jb, err := json.Marshal(pi)
+	if err != nil {
+		return nil, p, 0
 	}
+	return proto.Blob(jb), p, pi.RelativeDisplay
+}
+
+// Handshake, encoder/profile changes and mouse hints are synchronous. Only
+// their successful writes may acknowledge state or renew the mouse lease.
+func (s *session) reportEncoder(name string) {
+	payload, p, display := s.encoderReport(name)
+	if payload == nil {
+		return
+	}
+	if err := s.send(proto.CtrlPeerInfo, payload); err != nil {
+		log.Printf("send peer info: %v", err)
+		return
+	}
+	s.reportedProfile = p
+	s.mouseScene.reported = display
+	s.mouseScene.sent = time.Now()
+}
+
+func (s *session) updateVideoReport(now time.Time, captured, out uint64) {
+	ratesDue := s.sampleVideoRates(now, captured, out)
+	if s.lastEncoder == "" {
+		return
+	}
+	if s.reportedProfile != s.activeProfile() || s.updateMouseScene(now) {
+		s.reportEncoder(s.lastEncoder)
+		return
+	}
+	if !ratesDue || s.stop.Load() {
+		return
+	}
+	payload, _, _ := s.encoderReport(s.lastEncoder)
+	// Reserve the writer before dispatch: no queue, and a newer state change
+	// cannot overtake this snapshot even if the goroutine starts late.
+	if payload == nil || !s.wmu.TryLock() {
+		return
+	}
+	s.rateWrites.Go(func() {
+		defer s.wmu.Unlock()
+		_ = s.sendLocked(proto.CtrlPeerInfo, payload)
+	})
 }
 
 // announceLoop 每 2 秒向局域网广播一次自身信息，供客户端「我的设备」页自动发现。
@@ -887,16 +937,20 @@ func (s *session) videoLoop() {
 	s.runVideoLoop(s.configureEncoder, s.restartAtLimit)
 }
 
+func (s *session) closeVideoTransport() {
+	// Close without taking wmu: the periodic writer may be blocked in I/O.
+	if s.desktop != nil {
+		s.desktop.peer.Close()
+	} else {
+		_ = s.c.Close()
+	}
+	s.rateWrites.Wait()
+}
+
 func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	defer func() {
-		if s.desktop != nil {
-			s.desktop.peer.Close()
-		} else {
-			_ = s.c.Close()
-		}
-	}()
+	defer s.closeVideoTransport()
 	closeCOM, err := media.OpenCOM()
 	if err != nil {
 		log.Printf("open video COM: %v", err)
@@ -908,11 +962,13 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 			log.Printf("Video thread panic: %v", r)
 		}
 	}()
-	s.pacing.enabled = stillPreviewEnabled(mediapref.StillPacing(), s.watchOnly)
+	s.pacing.start(mediapref.StillPacing(), s.watchOnly, s.h.webInvite)
+	if !s.h.webInvite {
+		s.videoTiming = new(videoTiming)
+	}
 	log.Printf("Video thread started (near-static preview=%t)", s.pacing.enabled)
 	lastStat := time.Now()
-	var prevCapture, prevEncode uint64
-	ratesAt := lastStat
+	var lastSwaps uint64
 	lastIDR := time.Now()
 	var requestedIDR bool
 	var cadence captureCadence
@@ -935,24 +991,25 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 		if s.cap == nil || s.enc == nil {
 			return
 		}
+		previousLimit := s.lastRelayLimit
 		if !s.refreshRoute(configure, restart) || !s.applyPendingQuality(configure, restart) || s.enc == nil {
 			return
 		}
 		if !s.applyRequestedBitrate(configure, restart) || s.enc == nil {
 			return
 		}
-		ratesDue := time.Since(ratesAt) >= time.Second && !s.h.webInvite
-		if ratesDue {
-			now := time.Now()
-			dt := now.Sub(ratesAt).Seconds()
-			s.captureFPS10 = uint32(float64(captured-prevCapture)*10/dt + .5)
-			s.encodeFPS10 = uint32(float64(out-prevEncode)*10/dt + .5)
-			prevCapture, prevEncode, ratesAt = captured, out, now
-			s.ratesReady = true
+		if previousLimit != s.lastRelayLimit {
+			s.resetVideoRates()
 		}
-		if s.lastEncoder != "" && (s.reportedProfile != s.activeProfile() || s.updateMouseScene(time.Now()) || ratesDue) {
-			s.reportEncoder(s.lastEncoder)
+		if s.desktop != nil {
+			if link, ok := s.desktop.peer.(interface{ Swaps() uint64 }); ok {
+				if swaps := link.Swaps(); swaps != lastSwaps {
+					s.resetVideoRates()
+					lastSwaps = swaps
+				}
+			}
 		}
+		s.updateVideoReport(time.Now(), captured, out)
 		// Charge every acquisition attempt, including buffered inputs and dropped
 		// outputs. DXGI still decides whether any fresh pixels are available.
 		if d := cadence.reserve(time.Now(), s.h.fps.Load()); d > 0 {
@@ -960,12 +1017,13 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 		}
 		var fr media.Frame
 		var area [4]int32
+		wait := s.pacing.captureWaitMS(s.needsIDR || requestedIDR || s.requestIDR.Load())
 		if s.pacing.enabled {
 			var activity media.FrameActivity
-			fr, activity = s.cap.NextActivityFrame(s.pacing.waitMS())
+			fr, activity = s.cap.NextActivityFrame(wait)
 			area = activity.TinyRect()
 		} else {
-			fr = s.cap.NextFrame(200)
+			fr = s.cap.NextFrame(wait)
 		}
 		if fr.Lost {
 			if s.h.webInvite {
@@ -989,21 +1047,25 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 		if fresh {
 			captured++
 		}
-		if s.pacing.enabled && !fresh && !fr.Timeout {
-			log.Printf("Near-static preview disabled: invalid capture; using original path")
+		if s.pacing.tracking() && !fresh && !fr.Timeout {
+			log.Printf("Video tail tracking disabled: invalid capture; using original path")
 			s.pacing.disable()
 			requestedIDR = true
 			continue
 		}
 		forceKey := needKey || periodic
-		switch s.pacing.choose(now, fresh, fr.Timeout, area, s.videoInput.Swap(false), needKey, periodic) {
+		choice := s.pacing.choose(now, fresh, fr.Timeout, area, s.videoInput.Swap(false), needKey, periodic)
+		if fresh && s.pacing.tracking() && s.videoTiming != nil {
+			s.videoTiming.capture(s.pacing.latest, now)
+		}
+		switch choice {
 		case skipFrame:
 			if fresh {
 				coalesced++
 			}
 			continue
 		case recoverFrame:
-			log.Printf("Near-static preview disabled: final output unconfirmed; requesting IDR")
+			log.Printf("Video tail tracking disabled: final output unconfirmed; requesting IDR")
 			requestedIDR, forceKey = true, true
 			fallthrough
 		case replayFrame:
@@ -1012,6 +1074,7 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 			if fr.P == nil || fr.Len <= 0 {
 				continue
 			}
+			s.pacing.cached(now)
 			replayed++
 		}
 		in++
@@ -1046,7 +1109,14 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 		}
 		out++
 		bytes += uint64(len(nal))
+		var writeStart time.Time
+		if s.videoTiming != nil {
+			writeStart = time.Now()
+		}
 		if s.sendFragments(nal) {
+			if s.videoTiming != nil {
+				s.videoTiming.written(outputSeq, writeStart, time.Now())
+			}
 			sent++
 			s.encBytes.Add(uint64(len(nal)))
 			if key {
@@ -1058,7 +1128,7 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 				}
 			}
 			if !s.pacing.written(outputSeq) {
-				log.Printf("Near-static preview disabled: encoder output has no capture tag; requesting IDR")
+				log.Printf("Video tail tracking disabled: encoder output has no capture tag; requesting IDR")
 				requestedIDR = true
 			}
 		} else {
@@ -1072,12 +1142,24 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 	}
 }
 
+// An AVC-only request can reopen NVENC directly, bypassing encoderBoundary.
+// Don't publish rates under the old codec while waiting for the new IDR.
+func (s *session) prepareAVCRestart() bool {
+	if !s.nvenc || s.activeCodec == 0 || !s.onlyAVC.Load() {
+		return false
+	}
+	s.nvenc, s.nvencTried, s.needsIDR = false, false, true
+	s.lastEncoder = ""
+	s.resetVideoRates()
+	return true
+}
+
 // encodeVideo returns the capture sequence attributed to this output, never
 // the sequence merely offered on this call. Compatibility paths do not tag.
 func (s *session) encodeVideo(fr media.Frame, forceKey bool) ([]byte, uint64) {
-	if s.nvenc && s.activeCodec != 0 && s.onlyAVC.Load() {
+	if s.prepareAVCRestart() {
 		media.NvencClose()
-		s.nvenc, s.nvencTried, s.needsIDR, forceKey = false, false, true, true
+		forceKey = true
 	}
 	if s.h != nil && s.h.webInvite {
 		fr = s.inviteFrames.fit(fr)
@@ -1093,9 +1175,7 @@ func (s *session) encodeVideo(fr media.Frame, forceKey bool) ([]byte, uint64) {
 			}
 			if media.NvencOpenFormat(int(s.h.fps.Load()), int(s.h.bitrate.Load()), codec) {
 				s.nvenc, s.activeCodec = true, codec
-				if codec != 0 {
-					s.pacing.disable()
-				}
+				s.pacing.useNVENC(codec == 0)
 				break
 			}
 		}
@@ -1126,6 +1206,7 @@ func (s *session) encodeVideo(fr media.Frame, forceKey bool) ([]byte, uint64) {
 		s.activeCodec = 0
 		s.nvenc, s.needsIDR, forceKey = false, true, true
 		s.pacing.disable()
+		s.encoderBoundary()
 		if s.fallbackDirty {
 			// The standby MFT did not accept the last rate. Never send even one
 			// frame from it at an obsolete profile (especially on TURN).
@@ -1136,13 +1217,18 @@ func (s *session) encodeVideo(fr media.Frame, forceKey bool) ([]byte, uint64) {
 		}
 		log.Printf("Switching to MF at an IDR boundary; near-static preview off")
 	}
-	if s.pacing.enabled && s.pacing.useLegacyMFT(s.enc.HardwareMFT()) {
-		log.Printf("Near-static preview disabled: software MFT uses original cadence")
+	// A live NVENC fallback may reach this point without a tracked
+	// submission. Give the new MFT its own tag, never the old receipt.
+	if s.pacing.tracking() && s.pacing.latest == s.pacing.sourceBase {
+		s.pacing.cached(time.Now())
+	}
+	if s.pacing.tracking() && !s.pacing.verified && s.pacing.useLegacyMFT(s.enc.HardwareMFT()) {
+		log.Printf("Video tail tracking disabled: software MFT uses original cadence")
 	}
 	if forceKey {
 		s.enc.ForceKeyFrame()
 	}
-	if s.pacing.enabled {
+	if s.pacing.tracking() {
 		nal, _, seq := s.enc.EncodeTracked(fr, s.pacing.latest)
 		return nal, seq
 	}
@@ -1688,7 +1774,10 @@ func (s *session) sampleBandwidth() {
 	tot := s.encBytes.Load()
 	s.bwMu.Lock()
 	defer s.bwMu.Unlock()
-	if s.bwPrevAt.IsZero() {
+	// The viewer aggregates up to three sparse intervals and sends no
+	// report at all while idle. Do not join loss across a longer pause.
+	if s.bwPrevAt.IsZero() || now.Sub(s.bwPrevAt) > 4*time.Second {
+		s.badSamples = 0
 		s.bwPrev, s.bwPrevAt, s.bwKbpsNow = tot, now, 0
 		return
 	}
@@ -1709,6 +1798,8 @@ func (s *session) adaptBitrate(st proto.StatsReport) {
 	kbpsNow := s.bwKbpsNow
 	next := cur
 	switch {
+	case st.LossMilliPercent > 1000:
+		s.badSamples = 0 // an invalid ratio is neither pressure nor proof of recovery
 	case st.LossMilliPercent >= 20:
 		// 单次采样抖动很常见，连续两次判丢才降档，避免把 4K 一路压到糊
 		s.badSamples++
@@ -1722,10 +1813,12 @@ func (s *session) adaptBitrate(st proto.StatsReport) {
 			next = cur * 95 / 100
 			s.badSamples = 0
 		}
-	case st.RTTMs < 80 && kbpsNow*100 >= cur*60:
-		// 只有真正用掉当前目标 60% 以上才继续上调；静止画面不虚抬
-		s.badSamples = 0
-		next = cur * 108 / 100
+	default:
+		s.badSamples = 0 // even a high-RTT clean sample interrupts the loss streak
+		// Only a measured RTT and sustained demand justify increasing the rate.
+		if st.RTTMs > 0 && st.RTTMs < 80 && kbpsNow*100 >= cur*60 {
+			next = cur * 108 / 100
+		}
 	}
 	// Preserve the original 6 Mbit/s floor for ordinary high-rate streams;
 	// a smaller custom/relay ceiling must still be able to back off on loss.

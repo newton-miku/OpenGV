@@ -101,7 +101,12 @@ func (s *session) refreshRoute(set, restart func(videoProfile) bool) bool {
 
 func (s *session) encoderBoundary() {
 	s.needsIDR, s.idrSeen = true, false
-	s.pacing.newSource()
+	if s.nvenc {
+		s.pacing.newSource() // in-place reconfigure, not an encoder change
+	} else {
+		s.pacing.backendChanged()
+	}
+	s.resetVideoRates()
 }
 
 type openVideoEncoder func(w, h, fps, kbps int) (*media.Encoder, error)

@@ -475,3 +475,44 @@ func TestHighFPSCaptureCadenceNoBufferedBurst(t *testing.T) {
 		}
 	}
 }
+
+func TestAdaptiveHostNeedsConsecutiveLoss(t *testing.T) {
+	for _, middle := range []proto.StatsReport{{RTTMs: 100}, {LossMilliPercent: 1001}, {}} {
+		s, l := remoteProfile(t)
+		l.route = directPair
+		s.publishProfile(videoProfile{60, 10000})
+		s.h.maxBitrate.Store(20000)
+		s.bwPrevAt = time.Now()
+		s.bwKbpsNow = 9000
+		loss := proto.StatsReport{LossMilliPercent: 21}
+		s.adaptBitrate(loss)
+		s.adaptBitrate(middle)
+		s.adaptBitrate(loss)
+		if s.requestedRate.Load() != 0 {
+			t.Fatalf("unrelated losses joined or unknown RTT treated as low: %+v", middle)
+		}
+		s.adaptBitrate(loss)
+		if got := s.requestedRate.Load(); got != 8800 {
+			t.Fatal("real run of losses not acted on", got)
+		}
+	}
+}
+
+func TestAdaptiveHostLongIdleSplitsLoss(t *testing.T) {
+	s, l := remoteProfile(t)
+	l.route = directPair
+	s.publishProfile(videoProfile{60, 10000})
+	s.h.maxBitrate.Store(20000)
+	loss := proto.StatsReport{LossMilliPercent: 100}
+	s.adaptBitrate(loss)
+	s.bwPrevAt = time.Now().Add(-20 * time.Second)
+	s.adaptBitrate(loss)
+	if s.requestedRate.Load() != 0 {
+		t.Fatal("joined unrelated loss reports across idle period")
+	}
+	s.bwPrevAt = time.Now().Add(-2 * time.Second)
+	s.adaptBitrate(loss)
+	if got := s.requestedRate.Load(); got != 8800 {
+		t.Fatal("ignored adjacent sparse loss samples", got)
+	}
+}

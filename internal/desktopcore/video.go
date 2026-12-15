@@ -31,7 +31,7 @@ type Assembler struct {
 	newest       uint16
 	started      bool
 	pending      map[uint16]*partialFrame
-	done         map[uint16]struct{}
+	done         map[uint16]bool // true: completed, false: displaced by byte pressure
 }
 
 // Push returns a complete access unit, the number of incomplete frames
@@ -45,7 +45,7 @@ func (a *Assembler) Push(datagram []byte) (unit AccessUnit, evicted uint64, vali
 	valid = true
 	if !a.started {
 		a.pending = make(map[uint16]*partialFrame)
-		a.done = make(map[uint16]struct{})
+		a.done = make(map[uint16]bool)
 		a.newest, a.started = h.FrameID, true
 	} else if int16(h.FrameID-a.newest) > 0 {
 		a.newest = h.FrameID
@@ -66,19 +66,39 @@ func (a *Assembler) Push(datagram []byte) (unit AccessUnit, evicted uint64, vali
 	if _, seen := a.done[h.FrameID]; seen {
 		return unit, evicted, valid
 	}
+	payload := datagram[10:]
 	p := a.pending[h.FrameID]
-	if p == nil {
-		p = &partialFrame{chunks: make([][]byte, h.FragCount)}
-		a.pending[h.FrameID] = p
-	} else if len(p.chunks) != int(h.FragCount) {
-		return unit, evicted, false
+	if p != nil {
+		if len(p.chunks) != int(h.FragCount) {
+			return unit, evicted, false
+		}
+		if p.chunks[h.FragIdx] != nil {
+			return unit, evicted, valid
+		}
+	} else if h.FragCount == 1 {
+		// A single fragment needs an owned payload, not a pending frame.
+		unit = AccessUnit{ID: h.FrameID, Data: make([]byte, len(payload))}
+		copy(unit.Data, payload)
+		a.done[h.FrameID] = true
+		return unit, evicted, valid
 	}
-	if p.chunks[h.FragIdx] != nil {
+	// The last arrival fills the only empty slot, not necessarily the last
+	// index. Copy it directly into the unit without charging pending bytes.
+	if p != nil && p.got+1 == len(p.chunks) {
+		a.discard(h.FrameID)
+		a.done[h.FrameID] = true
+		unit = AccessUnit{ID: h.FrameID, Data: make([]byte, 0, p.bytes+len(payload))}
+		for _, chunk := range p.chunks {
+			if chunk == nil {
+				chunk = payload
+			}
+			unit.Data = append(unit.Data, chunk...)
+		}
 		return unit, evicted, valid
 	}
 	// Prefer newer frames on pressure. Remember a displaced frame so its
 	// remaining fragments cannot keep allocating and displacing useful work.
-	for a.pendingBytes+int(h.PayloadLen) > maxPendingBytes {
+	for a.pendingBytes+len(payload) > maxPendingBytes {
 		oldest := h.FrameID
 		for id := range a.pending {
 			if a.newest-id > a.newest-oldest {
@@ -86,31 +106,41 @@ func (a *Assembler) Push(datagram []byte) (unit AccessUnit, evicted uint64, vali
 			}
 		}
 		a.discard(oldest)
-		a.done[oldest] = struct{}{}
+		a.done[oldest] = false
 		evicted++
 		if oldest == h.FrameID {
 			return unit, evicted, valid
 		}
 	}
-	p.chunks[h.FragIdx] = make([]byte, h.PayloadLen)
-	copy(p.chunks[h.FragIdx], datagram[10:])
-	a.pendingBytes += int(h.PayloadLen)
-	p.got++
-	p.bytes += int(h.PayloadLen)
-	if p.got == len(p.chunks) {
-		a.discard(h.FrameID)
-		a.done[h.FrameID] = struct{}{}
-		unit = AccessUnit{ID: h.FrameID, Data: make([]byte, 0, p.bytes)}
-		for _, chunk := range p.chunks {
-			unit.Data = append(unit.Data, chunk...)
-		}
+	// Don't allocate a potentially large chunk table for a rejected frame.
+	if p == nil {
+		p = &partialFrame{chunks: make([][]byte, h.FragCount)}
+		a.pending[h.FrameID] = p
 	}
+	p.chunks[h.FragIdx] = make([]byte, len(payload))
+	copy(p.chunks[h.FragIdx], payload)
+	a.pendingBytes += len(payload)
+	p.got++
+	p.bytes += len(payload)
 	return unit, evicted, valid
 }
 
+func (a *Assembler) hasNewerComplete(id uint16) bool {
+	// All entries are within frameWindow of newest, even across wrap.
+	for other, complete := range a.done {
+		if complete && int16(other-id) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *Assembler) discard(id uint16) {
-	a.pendingBytes -= a.pending[id].bytes
-	delete(a.pending, id)
+	// Under pressure the oldest frame can be the incoming first fragment.
+	if p := a.pending[id]; p != nil {
+		a.pendingBytes -= p.bytes
+		delete(a.pending, id)
+	}
 }
 
 // Receiver assembles fragments and queues complete access units for one stream.
@@ -151,7 +181,8 @@ func (p *IdleRefresh) Due(r *Receiver, awaitingOutput bool) bool {
 // Push never waits for the decoder. The queue must have capacity >= 1, one
 // reader and no other producer, and must not be closed during Push.
 // A valid packet may be incomplete, stale or a duplicate. Evicted counts
-// incomplete frames lost in assembly; dropped counts units removed from queue.
+// incomplete frames lost in assembly; dropped counts complete units lost to
+// queue pressure or keyframe replacement, including a rejected late arrival.
 func (r *Receiver) Push(packet []byte, queue chan AccessUnit) (valid, completed bool, evicted, dropped uint64) {
 	return PushAs(r, packet, queue, func(u AccessUnit) AccessUnit { return u })
 }
@@ -173,9 +204,10 @@ func PushAs[T any](r *Receiver, packet []byte, queue chan T, wrap func(AccessUni
 		return valid, false, evicted, 0
 	}
 
-	// A fresh random access point supersedes the queued reference chain.
-	// Never flush newer frames for a reordered keyframe.
-	if len(queue) > 0 && u.ID == r.assembler.newest {
+	// A partial successor isn't in the FIFO. Only a newer completion
+	// prevents a keyframe from superseding the queued reference chain.
+	late := u.ID != r.assembler.newest && r.assembler.hasNewerComplete(u.ID)
+	if len(queue) > 0 && !late {
 		if _, key, _ := proto.UnpackVideo(u.Data); key {
 			for n := len(queue); n > 0; n-- {
 				select {
@@ -190,6 +222,11 @@ func PushAs[T any](r *Receiver, packet []byte, queue chan T, wrap func(AccessUni
 	select {
 	case queue <- item:
 	default:
+		// A full FIFO cannot put a late unit before a newer completion.
+		// Evicting its head could lose the last keyframe on a still desktop.
+		if late {
+			return valid, true, evicted, 1
+		}
 		// Favor recent frames. Order detects any gap at decode time.
 		select {
 		case <-queue:

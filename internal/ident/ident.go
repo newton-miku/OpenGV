@@ -17,7 +17,7 @@ import (
 
 // AppVersion 是当前软件版本号（UU 连接信息里展示双方版本）。
 // Desktop builds may replace it once at entry, before starting any workers.
-var AppVersion = "0.4.1"
+var AppVersion = "0.4.2"
 
 // Info 是本机持久身份：首次运行生成 device.json，之后保持不变。
 type Info struct {
@@ -36,16 +36,18 @@ type PeerInfo struct {
 	Transport       string `json:"transport,omitempty"`
 	Encryption      string `json:"encryption,omitempty"`
 	DisplaySwitchV1 bool   `json:"displaySwitchV1,omitempty"`
-	// Optional desktop cursor hint on the existing authenticated peer report.
+	// Host-local completion times, not RTT. Omitted without enough samples.
+	VideoWriteP95US   uint32 `json:"videoWriteP95Us,omitempty"`
+	CaptureWriteP95US uint32 `json:"captureWriteP95Us,omitempty"`
+	CaptureFPS10      uint32 `json:"captureFPS10,omitempty"`
+	EncodeFPS10       uint32 `json:"encodeFPS10,omitempty"`
+	VideoRatesV1      bool   `json:"videoRatesV1,omitempty"`
+	DesktopCodecsV1   uint8  `json:"desktopCodecsV1,omitempty"`
+	TextInputV1       bool   `json:"textInputV1,omitempty"`
+	GameLayoutV1      bool   `json:"gameLayoutV1,omitempty"`
+	SmartMouseV1      bool   `json:"smartMouseV1,omitempty"`
+	GameTag           string `json:"gameTag,omitempty"`
 	// Zero means a free pointer; positive values are one-based display slots.
-	CaptureFPS10     uint32 `json:"captureFPS10,omitempty"`
-	EncodeFPS10      uint32 `json:"encodeFPS10,omitempty"`
-	VideoRatesV1     bool   `json:"videoRatesV1,omitempty"`
-	DesktopCodecsV1  uint8  `json:"desktopCodecsV1,omitempty"`
-	TextInputV1      bool   `json:"textInputV1,omitempty"`
-	GameLayoutV1     bool   `json:"gameLayoutV1,omitempty"`
-	SmartMouseV1     bool   `json:"smartMouseV1,omitempty"`
-	GameTag          string `json:"gameTag,omitempty"`
 	RelativeDisplay  uint32 `json:"relativeDisplay,omitempty"`
 	AppWindowsV1     bool   `json:"appWindowsV1,omitempty"`
 	LimitedAssist    bool   `json:"limitedAssist,omitempty"` // LAN receiver: no desktop tools or clipboard

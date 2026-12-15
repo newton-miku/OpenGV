@@ -14,7 +14,7 @@ const (
 	skipFrame frameChoice = iota
 	offerFrame
 	replayFrame  // borrow LastFrame on the capture thread, only after a timeout
-	recoverFrame // leave preview and request a clean IDR using the original path
+	recoverFrame // leave tracking and request a clean IDR using the original path
 )
 
 const (
@@ -28,8 +28,29 @@ type streamPacing struct {
 	stillPacer
 	sourceBase        uint64 // last tag before this source opened (zero is reserved)
 	enabled, verified bool
+	allowTail         bool // the session may re-evaluate eligibility on a real backend change
+	tailOnly          bool // hardware MFT can return the previous picture even without coalescing
 	interactiveUntil  time.Time
-	retries           int
+	retries           int // timeout replays since the last fresh capture
+}
+
+func (p *streamPacing) start(preferred, watchOnly, webInvite bool) {
+	p.enabled = stillPreviewEnabled(preferred, watchOnly)
+	// Resolve the actual encoder on the first offer, before any write. No
+	// DXGI activity metadata or frame suppression on the default path.
+	p.allowTail = !preferred && !watchOnly && !webInvite
+	p.tailOnly = p.allowTail
+}
+
+func (p *streamPacing) tracking() bool { return p.enabled || p.tailOnly }
+
+// An explicit IDR may need the cache even after the tail was confirmed.
+// Don't keep polling fast on a cache miss or an unresponsive encoder.
+func (p *streamPacing) captureWaitMS(needKey bool) int {
+	if needKey && p.tracking() && p.latest != 0 && p.retries < maxTailRetries {
+		return int(stillPoll / time.Millisecond)
+	}
+	return p.waitMS()
 }
 
 func (p *streamPacing) newSource() {
@@ -38,16 +59,29 @@ func (p *streamPacing) newSource() {
 	p.verified, p.retries, p.interactiveUntil = false, 0, time.Time{}
 }
 
-func (p *streamPacing) disable() {
-	p.enabled = false
+// Re-evaluate the default policy only for a new backend. Reconfiguration
+// on the same uncorrelated driver must not reset an exhausted retry budget.
+func (p *streamPacing) backendChanged() {
 	p.newSource()
+	p.tailOnly = p.allowTail
+}
+
+func (p *streamPacing) disable() {
+	p.enabled, p.tailOnly = false, false
+	p.newSource()
+}
+
+func (p *streamPacing) useNVENC(avc bool) {
+	if !avc || p.tailOnly {
+		p.disable()
+	}
 }
 
 // Only reached for the MF encoder actually about to produce the stream,
 // after the dedicated NVENC path has had its chance. The standard software
 // MFT can retain pictures longer than the tail budget, even after a receipt.
 func (p *streamPacing) useLegacyMFT(hardware bool) bool {
-	if !p.enabled || hardware {
+	if !p.tracking() || hardware {
 		return false
 	}
 	p.disable()
@@ -57,7 +91,7 @@ func (p *streamPacing) useLegacyMFT(hardware bool) bool {
 // Every fresh frame is classified; a periodic keyframe is a priority only
 // when there are pixels to send. It must not manufacture ordinary idle frames.
 func (p *streamPacing) choose(now time.Time, fresh, timeout bool, area [4]int32, input, needKey, periodic bool) frameChoice {
-	if !p.enabled {
+	if !p.tracking() {
 		if fresh {
 			return offerFrame
 		}
@@ -72,27 +106,33 @@ func (p *streamPacing) choose(now time.Time, fresh, timeout bool, area [4]int32,
 	hot := now.Before(p.interactiveUntil)
 	if fresh {
 		p.retries = 0
-		if p.encode(now, area, !p.verified || hot || needKey || periodic) {
+		if p.encode(now, area, !p.enabled || !p.verified || hot || needKey || periodic) {
 			return offerFrame
 		}
 	} else if timeout && (needKey || p.flush(now, hot)) {
-		if p.pending {
-			if p.retries >= maxTailRetries {
-				p.disable()
-				return recoverFrame
-			}
-			p.retries++
+		if p.pending && p.retries >= maxTailRetries {
+			p.disable()
+			return recoverFrame
 		}
+		p.retries = min(p.retries+1, maxTailRetries)
 		return replayFrame
 	}
 	return skipFrame
+}
+
+// An encoder-only restart can retain DXGI's last picture, but not its tag.
+// Call only after LastFrame returned pixels; a new display has no such cache.
+func (p *streamPacing) cached(now time.Time) {
+	if p.tracking() && p.latest == p.sourceBase {
+		p.encode(now, [4]int32{}, true)
+	}
 }
 
 // Call only for a nonempty AU after all its fragments were accepted locally.
 // A backend that does not return usable attribution immediately loses the
 // privilege to coalesce; do not guess from the last input or FIFO adjacency.
 func (p *streamPacing) written(seq uint64) bool {
-	if !p.enabled {
+	if !p.tracking() {
 		return true
 	}
 	// Unsigned distances also cover a sequence wrap. A late output from the old

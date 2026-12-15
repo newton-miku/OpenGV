@@ -21,6 +21,7 @@ func TestAssemblerRejectsMalformedWithoutChangingWindow(t *testing.T) {
 		nil, frag(20, 0, 0, []byte("x")), frag(20, 0, MaxFragments+1, []byte("x")),
 		frag(20, 1, 1, []byte("x")), frag(20, 0, 1, nil), frag(20, 0, 1, make([]byte, proto.VideoMTU+1)),
 		frag(20, 0, 1, []byte("xy"))[:11], append(frag(20, 0, 1, []byte("x")), 0),
+		frag(65535, 0, 1, []byte("wrong count")),
 		frag(65535, 0, 3, []byte("c")),
 	} {
 		if u, drops, valid := a.Push(bad); valid || drops != 0 || u.Data != nil || a.pendingBytes != 1 {
@@ -50,6 +51,10 @@ func TestAssemblerPendingByteBudgetAndRecovery(t *testing.T) {
 	if a.pendingBytes != maxPendingBytes {
 		t.Fatalf("at exact cap: %d bytes", a.pendingBytes)
 	}
+	old := frag(65534, 0, MaxFragments, []byte{1})
+	if _, n, ok := a.Push(old); !ok || n != 1 || a.pendingBytes != maxPendingBytes || a.hasNewerComplete(65533) {
+		t.Fatal("an older fragment displaced useful data or counted as a completed frame")
+	}
 	if _, n, ok := a.Push(frag(0, 1, 3, body)); !ok || n != 1 || a.pendingBytes != 2*len(body) {
 		t.Fatal("pressure did not release oldest frame across wrap")
 	}
@@ -58,6 +63,62 @@ func TestAssemblerPendingByteBudgetAndRecovery(t *testing.T) {
 	}
 	if u, n, ok := a.Push(frag(0, 2, 3, body)); !ok || n != 0 || u.ID != 0 || len(u.Data) != 3*len(body) || a.pendingBytes != 0 {
 		t.Fatal("surviving frame failed to complete")
+	}
+}
+
+func TestAssemblerCompletionAtByteLimit(t *testing.T) {
+	var a Assembler
+	body := make([]byte, proto.VideoMTU)
+	for i := uint16(0); i < MaxFragments-1; i++ {
+		a.Push(frag(65535, i, MaxFragments, body))
+	}
+	a.Push(frag(0, 1, 2, body))
+	if a.pendingBytes != maxPendingBytes {
+		t.Fatal("expected a full pending budget")
+	}
+
+	// Neither a whole packet nor the missing head of frame 0 needs to
+	// stay pending. Both must leave the older reference intact.
+	check := func(id uint16, packet, want []byte, pending int) {
+		t.Helper()
+		u, n, ok := a.Push(packet)
+		clear(packet)
+		if !ok || n != 0 || u.ID != id || !bytes.Equal(u.Data, want) || a.pendingBytes != pending {
+			t.Fatalf("frame %d: valid=%t evicted=%d id=%d bytes=%d pending=%d, want pending=%d",
+				id, ok, n, u.ID, len(u.Data), a.pendingBytes, pending)
+		}
+	}
+	check(1, frag(1, 0, 1, []byte("single")), []byte("single"), maxPendingBytes)
+	check(0, frag(0, 0, 2, []byte("head")), append([]byte("head"), body...), maxPendingBytes-len(body))
+	u, n, ok := a.Push(frag(65535, MaxFragments-1, MaxFragments, body))
+	if !ok || n != 0 || u.ID != 65535 || len(u.Data) != maxPendingBytes || a.pendingBytes != 0 {
+		t.Fatal("the older frame could not finish")
+	}
+}
+
+func BenchmarkAssemblerPush(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		count uint16
+	}{{"single", 1}, {"fragmented", 8}} {
+		b.Run(tc.name, func(b *testing.B) {
+			var a Assembler
+			h := proto.VideoFragHdr{FragCount: tc.count, PayloadLen: proto.VideoMTU}
+			packet := make([]byte, 10+proto.VideoMTU)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				h.FrameID = uint16(i)
+				for idx := range tc.count {
+					h.FragIdx = idx
+					copy(packet, h.Marshal())
+					u, _, ok := a.Push(packet)
+					if !ok || (u.Data != nil) != (idx == tc.count-1) {
+						b.Fatal("unexpected assembly result")
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -94,6 +155,8 @@ func TestOrderRecoveryAndEpoch(t *testing.T) {
 	check(65535, true, false, false, 65535)
 	check(0, false, false, true, 0)
 	check(1, true, true, false, 1)
+	check(32769, true, false, false, 1) // ambiguous half-range
+	check(32768, true, true, false, 32768)
 }
 
 func TestReceiverFragmentAndQueueAccounting(t *testing.T) {
@@ -168,6 +231,65 @@ func TestReceiverPrioritizesOnlyFreshKeys(t *testing.T) {
 	}
 }
 
+func TestReceiverFullQueueLateCompletion(t *testing.T) {
+	idr := []byte{0, 0, 1, 0x65}
+	for _, size := range []int{1, 3} {
+		var r Receiver
+		queue := make(chan AccessUnit, size)
+		r.Push(frag(65535, 0, 2, idr[:2]), queue)
+		r.Push(frag(0, 0, 1, idr), queue)
+		for i := 1; i < size; i++ {
+			r.Push(frag(uint16(i), 0, 1, []byte{0, 0, 1, 0x41}), queue)
+		}
+		// The desktop stops changing here. There may be no next keyframe.
+		v, c, e, d := r.Push(frag(65535, 1, 2, idr[2:]), queue)
+		if !v || !c || e != 0 || d != 1 || len(queue) != size {
+			t.Fatalf("size %d: valid=%t complete=%t evicted=%d dropped=%d queued=%d", size, v, c, e, d, len(queue))
+		}
+		for i := range size {
+			if u := <-queue; u.ID != uint16(i) {
+				t.Errorf("size %d: queued frame %d, want %d", size, u.ID, i)
+			}
+		}
+	}
+}
+
+func TestReceiverLatestCompleteKeyBeforePartial(t *testing.T) {
+	var r Receiver
+	queue := make(chan AccessUnit, 3)
+	for i := range cap(queue) {
+		r.Push(frag(uint16(65532+i), 0, 1, []byte{0, 0, 1, 0x41}), queue)
+	}
+	r.Push(frag(0, 0, 2, []byte{0, 0}), queue)
+	_, c, e, d := r.Push(frag(65535, 0, 1, []byte{0, 0, 1, 0x65}), queue)
+	// Merely making one slot would leave two broken dependents ahead of
+	// the IDR, causing Order to ask for a keyframe already in the queue.
+	var order Order
+	order.Accept(65531, true)
+	requests := 0
+	for len(queue) > 0 {
+		u := <-queue
+		_, key, _ := proto.UnpackVideo(u.Data)
+		if _, request := order.Accept(u.ID, key); request {
+			requests++
+		}
+	}
+	if !c || e != 0 || d != 3 || order.Last() != 65535 || requests != 0 {
+		t.Fatalf("complete=%t evicted=%d dropped=%d last=%d requests=%d", c, e, d, order.Last(), requests)
+	}
+	var refresh IdleRefresh
+	if refresh.Due(&r, false) || !refresh.Due(&r, false) {
+		t.Fatal("the incomplete successor no longer triggers idle recovery")
+	}
+	_, c, e, d = r.Push(frag(0, 1, 2, []byte{1, 0x41}), queue)
+	if !c || e != 0 || d != 0 || len(queue) != 1 {
+		t.Fatal("keyframe replacement discarded the partial successor")
+	}
+	if decode, request := order.Accept((<-queue).ID, false); !decode || request {
+		t.Fatal("the wrapped successor lost its reference")
+	}
+}
+
 func TestReceiverConcurrentReader(t *testing.T) {
 	const frames = 1024
 	queue := make(chan AccessUnit, 3)
@@ -234,6 +356,27 @@ func TestIdleRefreshIncompleteTail(t *testing.T) {
 	refresh = IdleRefresh{} // decoder output, not just a completed packet
 	if !refresh.Due(&r, true) {
 		t.Fatal("missing decoder output did not request a picture")
+	}
+}
+
+func TestIdleRefreshWrapWithStalePackets(t *testing.T) {
+	var r Receiver
+	var refresh IdleRefresh
+	queue := make(chan AccessUnit, 1)
+	r.Push(frag(65535, 0, 2, []byte("a")), queue)
+	if refresh.Due(&r, false) {
+		t.Fatal("missing reorder grace")
+	}
+	// The exact half-range is ambiguous, not a forward jump. Neither it
+	// nor a frame just outside the receive window may hide the missing tail.
+	for _, id := range []uint16{32767, 65535 - frameWindow - 1} {
+		v, c, e, d := r.Push(frag(id, 0, 1, []byte("stale")), queue)
+		if !v || c || e != 0 || d != 0 {
+			t.Fatalf("stale frame %d disturbed the receive window", id)
+		}
+	}
+	if !refresh.Due(&r, false) {
+		t.Fatal("frame 65535 was mistaken for a complete tail")
 	}
 }
 

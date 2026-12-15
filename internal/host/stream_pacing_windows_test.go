@@ -26,6 +26,11 @@ func TestPreviewTransportAndInputGate(t *testing.T) {
 	if !s.videoInput.Swap(false) {
 		t.Fatal("admitted input did not wake video")
 	}
+	s.applyInput(proto.InputEvent{Type: proto.InKey, P1: 13, P2: 28, P4: 1})
+	s.applyInput(proto.InputEvent{Type: proto.InMouseBtn, P1: 1})
+	if !s.videoInput.Swap(false) {
+		t.Fatal("end of a short interaction did not wake video")
+	}
 	s.stopInput()
 	pressShutdownInputs(s)
 	if s.videoInput.Load() {
@@ -56,6 +61,46 @@ func TestPreviewTransportAndInputGate(t *testing.T) {
 	}
 }
 
+func TestPreviewBusyCaptureAndDelayedTail(t *testing.T) {
+	for _, fps := range []int32{15, 30, 60, 144, 240} {
+		var p streamPacing
+		p.start(false, false, false)
+		var cadence captureCadence
+		now := time.Unix(1, 0)
+		step := time.Second / time.Duration(fps)
+		for i := 0; i < int(fps)*2; i++ {
+			// One slow encode, then normal work. Neither a catch-up burst nor
+			// extra throttling is appropriate for a busy desktop.
+			work := step / 3
+			if i == int(fps) {
+				work = 3 * step
+			}
+			ready := now.Add(work)
+			next := ready.Add(cadence.reserve(ready, fps))
+			old := p.latest
+			if i > 0 && next.Sub(now) != max(work, step) {
+				t.Fatalf("%d FPS: unexpected gap %v", fps, next.Sub(now))
+			}
+			now = next
+			if p.choose(now, true, false, tinyFixture, false, false, false) != offerFrame {
+				t.Fatalf("%d FPS: default path dropped fresh capture %d", fps, i)
+			}
+			if i > 0 && (!p.written(old) || !p.pending) {
+				t.Fatal("one-frame-late MFT output retired the latest capture")
+			}
+		}
+		last := p.latest
+		at := now.Add(cadence.reserve(now, fps)).Add(time.Duration(p.captureWaitMS(false)) * time.Millisecond)
+		if at.Sub(now) > step+stillPoll || p.choose(at, false, true, [4]int32{}, false, false, false) != replayFrame {
+			t.Fatalf("%d FPS: missing or late tail after %v", fps, at.Sub(now))
+		}
+		p.cached(at)
+		if p.latest != last || !p.written(last) || p.choose(at.Add(time.Second), false, true, [4]int32{}, false, false, true) != skipFrame {
+			t.Fatal("confirmed frozen picture was retagged or replayed again")
+		}
+	}
+}
+
 // Exercise the production decision/encoder/write path with synthetic DXGI
 // hints and in-memory transport, then check decoded pixels rather than counts.
 // No screen capture, input injection, account, or device setup is involved.
@@ -66,12 +111,18 @@ func TestPreviewH264FrozenPixels(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		preferD3D11 bool
-	}{{"compatibility", false}, {"prefer-D3D11", true}} {
-		t.Run(tc.name, func(t *testing.T) { verifyPacedFrozenPixels(t, tc.preferD3D11) })
+		preview     bool
+	}{
+		{"compatibility", false, true},
+		{"prefer-D3D11", true, true},
+		{"default-single-update", false, false},
+		{"default-single-update-D3D11", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) { verifyPacedFrozenPixels(t, tc.preferD3D11, tc.preview) })
 	}
 }
 
-func verifyPacedFrozenPixels(t *testing.T, preferD3D11 bool) {
+func verifyPacedFrozenPixels(t *testing.T, preferD3D11, preview bool) {
 	t.Chdir(t.TempDir())
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -95,7 +146,8 @@ func verifyPacedFrozenPixels(t *testing.T, preferD3D11 bool) {
 		t.Fatal(err)
 	}
 	defer dec.Close()
-	s := &session{enc: enc, nvencTried: true, needsIDR: true, pacing: streamPacing{enabled: true}, desktop: &desktopMediaLink{ctx: t.Context(), peer: newStubLink()}}
+	s := &session{enc: enc, nvencTried: true, needsIDR: true, desktop: &desktopMediaLink{ctx: t.Context(), peer: newStubLink()}}
+	s.pacing.start(preview, false, false)
 	pix := make([]byte, w*h*3/2)
 	for i := range pix {
 		if i < w*h {
@@ -108,7 +160,7 @@ func verifyPacedFrozenPixels(t *testing.T, preferD3D11 bool) {
 	if !enc.HardwareMFT() {
 		s.pacing.choose(time.Now(), true, false, tinyFixture, false, true, false)
 		_, seq := s.encodeVideo(fr, true)
-		if seq != 0 || s.pacing.enabled || s.pacing.pending {
+		if seq != 0 || s.pacing.tracking() || s.pacing.pending {
 			t.Fatal("software MFT produced a preview receipt")
 		}
 		t.Log("HOST_PACING_SOFTWARE_BYPASS=PASS; hardware pixel path not exercised on this adapter")
@@ -160,36 +212,61 @@ func verifyPacedFrozenPixels(t *testing.T, preferD3D11 bool) {
 		}
 	}
 	now := time.Unix(1, 0)
+	step := time.Second / fps
 	for i := 0; i < 180; i++ {
-		now = now.Add(16 * time.Millisecond)
+		now = now.Add(step)
 		if s.pacing.choose(now, true, false, rect, false, s.needsIDR, false) == skipFrame {
 			break
 		}
 		submit()
-		time.Sleep(6 * time.Millisecond)
+		time.Sleep(step)
+		if !preview && decoded >= 4 {
+			break
+		}
 	}
-	if decoded < 4 || bright || !s.pacing.verified {
+	if decoded < 4 || bright || preview && !s.pacing.verified {
 		t.Fatal("missing decoded dark baseline")
+	}
+	drain := func() int {
+		t.Helper()
+		tail := 0
+		for s.pacing.pending && tail < maxTailRetries {
+			wait := time.Duration(s.pacing.captureWaitMS(false)) * time.Millisecond
+			now = now.Add(wait)
+			time.Sleep(wait)
+			if s.pacing.choose(now, false, true, [4]int32{}, false, false, false) != replayFrame {
+				t.Fatal("missed owed tail")
+			}
+			s.pacing.cached(now)
+			submit()
+			tail++
+		}
+		return tail
+	}
+	if !preview {
+		// Let the old picture settle, then make exactly one change.
+		drain()
+		now = now.Add(time.Second)
+		if bright || s.pacing.pending || s.pacing.choose(now, false, true, [4]int32{}, false, false, false) != skipFrame {
+			t.Fatal("baseline did not settle")
+		}
 	}
 	for dy := 0; dy < 6; dy++ {
 		for dx := 0; dx < 8; dx++ {
 			pix[(y+dy)*w+x+dx] = 210
 		}
 	}
-	now = now.Add(16 * time.Millisecond)
-	if s.pacing.choose(now, true, false, rect, false, false, false) != skipFrame {
-		t.Fatal("fixture did not coalesce the final capture")
-	}
-	tail := 0
-	for s.pacing.pending && tail < maxTailRetries {
-		now = now.Add(stillPoll)
-		if s.pacing.choose(now, false, true, [4]int32{}, false, false, false) != replayFrame {
-			t.Fatal("missed owed tail")
+	now = now.Add(step)
+	choice := s.pacing.choose(now, true, false, rect, !preview, false, false)
+	if !preview {
+		if choice != offerFrame {
+			t.Fatal("single interactive update was not offered immediately")
 		}
 		submit()
-		tail++
-		time.Sleep(stillPoll)
+	} else if choice != skipFrame {
+		t.Fatal("fixture did not coalesce the final capture")
 	}
+	tail := drain()
 	if s.pacing.pending || !bright || dec.ErrCount() != 0 || s.pacing.choose(now.Add(time.Minute), false, true, [4]int32{}, false, false, true) != skipFrame {
 		t.Fatalf("final pixels: bright=%t pending=%t decoderErrors=%d tail=%d", bright, s.pacing.pending, dec.ErrCount(), tail)
 	}
