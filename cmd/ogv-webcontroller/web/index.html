@@ -40,7 +40,11 @@
         <noscript><p class="hint">请启用 JavaScript，使用本机服务提供的完整启动链接重新打开此页。</p></noscript>
       </section>
       <section class="panel display" aria-labelledby="display-title">
-        <div class="section-head display-head"><div><p class="index"><b>02</b> / 画面</p><h2 id="display-title">远端桌面</h2></div><span class="mode-chip" id="mode">仅观看</span></div>
+        <div class="section-head display-head">
+          <div><p class="index"><b>02</b> / 画面</p><h2 id="display-title">远端桌面</h2></div>
+          <span class="mode-chip" id="mode">仅观看</span>
+          <button class="button secondary fullscreen-button" id="fullscreen" type="button" aria-pressed="false" aria-controls="screen" aria-describedby="input-note" disabled>全屏观看</button>
+        </div>
         <div class="stage" id="stage">
           <canvas id="screen" width="320" height="180" tabindex="-1" data-ready="false" data-frames="0" aria-label="远端桌面画面" aria-describedby="input-note">浏览器不支持画布。</canvas>
           <div class="standby" id="standby">
@@ -48,8 +52,13 @@
             <strong id="standby-title">尚无远端画面</strong><p id="standby-detail">建立连接后，桌面会显示在这里。</p>
           </div>
         </div>
-        <div class="readout" aria-label="画面信息"><span>分辨率 <b id="resolution">—</b></span><span>协商帧率 <b id="fps">—</b></span><span id="stream-health">无视频流</span></div>
-        <div class="control-row"><div><strong>键鼠控制</strong><p id="input-note">默认仅观看。收到画面后可手动开启控制。</p></div><button class="button secondary control-button" id="enable-input" type="button" aria-pressed="false" aria-describedby="input-note" disabled>开启键鼠</button></div>
+        <div class="readout" aria-label="画面信息">
+          <span>分辨率 <b id="resolution">—</b></span>
+          <span title="按实际用时统计画布成功绘制的帧数，约每秒更新一次，不代表显示器刷新率。">实测帧率 <b id="draw-fps">—</b></span>
+          <span>协商帧率 <b id="fps">—</b></span>
+          <span id="stream-health">无视频流</span>
+        </div>
+        <div class="control-row"><div><strong>键鼠控制</strong><p id="input-note" aria-live="polite">默认仅观看。收到画面后可手动开启控制。</p></div><button class="button secondary control-button" id="enable-input" type="button" aria-pressed="false" aria-describedby="input-note" disabled>开启键鼠</button></div>
       </section>
     </div>
     <aside class="guide" aria-label="协助流程"><span class="guide-title">协助流程</span><ol><li><span>1</span> 对方开启协助</li><li><span>2</span> 使用口令发起连接</li><li><span>3</span> 对方确认后查看</li></ol></aside>

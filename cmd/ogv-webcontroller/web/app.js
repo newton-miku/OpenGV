@@ -4,6 +4,8 @@ const MAX_UNIT = 6 * 1024 * 1024; // same limit as the gateway; prefix not inclu
 const QUEUE_FRAMES = 8;
 const QUEUE_BYTES = 10 * 1024 * 1024;
 const KEY_INTERVAL_MS = 800;
+const FRAME_STALE_MS = 5000;
+const FULLSCREEN_TIMEOUT_MS = 5000;
 
 export function launchMode(location, secure) {
   if (!secure) return null;
@@ -205,7 +207,9 @@ export function bindCanvasInput({ canvas, toggle, gate, send, onMode, doc, win }
   }
   function releaseCapture() {
     const id = pointer; pointer = null;
-    if (id !== null && canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+    if (id === null) return;
+    try { if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id); }
+    catch { /* A vanished pointer must not prevent the reset and mode-off messages. */ }
   }
   function clearLocal() {
     forgetMove(); keys.clear(); held = 0; wheel = 0; releaseCapture();
@@ -217,10 +221,14 @@ export function bindCanvasInput({ canvas, toggle, gate, send, onMode, doc, win }
   function setMode(value) {
     if (value === enabled) return;
     if (value) {
-      if (!gate() || doc.hidden || !send({ type: "input-mode", enabled: true })) return;
-      enabled = true; canvas.tabIndex = 0;
+      if (!gate() || doc.hidden) return;
+      canvas.tabIndex = 0;
       canvas.focus({ preventScroll: true });
-      if (doc.activeElement !== canvas) { setMode(false); return; }
+      // Focus can fail or synchronously change the state checked above.
+      if (doc.activeElement !== canvas || !gate() || doc.hidden || !send({ type: "input-mode", enabled: true })) {
+        canvas.tabIndex = -1; return;
+      }
+      enabled = true;
     } else {
       // Set local state first, even if a send fails and ends the socket.
       enabled = false; clearLocal(); canvas.tabIndex = -1;
@@ -255,26 +263,32 @@ export function bindCanvasInput({ canvas, toggle, gate, send, onMode, doc, win }
     canvas.focus({ preventScroll: true });
     if (!active()) return;
     e.preventDefault(); forgetMove();
-    try { canvas.setPointerCapture(e.pointerId); pointer = e.pointerId; } catch { return; }
+    try {
+      canvas.setPointerCapture(e.pointerId);
+      if (!canvas.hasPointerCapture(e.pointerId)) return;
+      pointer = e.pointerId;
+    } catch { return; }
     syncButtons(mask, p);
   });
   canvas.addEventListener("pointermove", e => {
     if (!e.isTrusted || !e.isPrimary || !active() || (pointer !== null && pointer !== e.pointerId)) return;
     const captured = pointer === e.pointerId;
     if (!captured && e.buttons) return; // drag started outside the image
+    if (captured && e.buttons === 0) { endDrag(e); return; } // missed pointerup
     const p = point(e, captured);
     if (!p) return;
     e.preventDefault();
     if (captured && held !== (e.buttons & 7)) { forgetMove(); syncButtons(e.buttons & 7, p); }
     else queueMove(p);
   });
-  canvas.addEventListener("pointerup", e => {
+  function endDrag(e) {
     if (!e.isTrusted || pointer !== e.pointerId) return;
     const p = point(e, true);
     if (!active() || !p) { reset(); return; }
     e.preventDefault(); forgetMove(); syncButtons(0, p); releaseCapture();
-  });
-  canvas.addEventListener("pointercancel", e => { if (e.isTrusted && enabled) reset(); });
+  }
+  canvas.addEventListener("pointerup", endDrag);
+  canvas.addEventListener("pointercancel", e => { if (e.isTrusted && pointer === e.pointerId) reset(); });
   canvas.addEventListener("lostpointercapture", e => { if (pointer === e.pointerId) reset(); });
   canvas.addEventListener("wheel", e => {
     if (!e.isTrusted || !active()) return;
@@ -334,7 +348,18 @@ export async function mount(win, doc) {
   const canvas = $("screen"), form = $("connection-form"), host = $("host"), password = $("password");
   const connect = $("connect"), disconnect = $("disconnect"), toggle = $("enable-input"), status = $("status");
   const standby = $("standby"), health = $("stream-health"), resolution = $("resolution");
+  const fullscreen = $("fullscreen"), drawFPS = $("draw-fps");
   let ctx, available = false, session = null, phase = "idle", ready = false, count = 0, fixedHost = "";
+  let focused = doc.hasFocus?.() !== false, meter = null, lastDraw = 0;
+  let switching = null, seenFullscreen = doc.fullscreenElement, fullscreenDenied = false;
+  const inFullscreen = () => doc.fullscreenElement === canvas;
+  const supportsFullscreen = () => doc.fullscreenEnabled !== false && "fullscreenElement" in doc &&
+    typeof canvas.requestFullscreen === "function" && typeof doc.exitFullscreen === "function";
+  const connected = () => Boolean(session) && !session.finishing && phase === "connected";
+  const inForeground = () => focused && !doc.hidden && doc.hasFocus?.() !== false;
+  const hasFreshFrame = () => connected() && session.ws.readyState === win.WebSocket.OPEN && ready &&
+    inForeground() && meter !== null && win.performance.now() - lastDraw < FRAME_STALE_MS;
+  const windowReady = () => hasFreshFrame() && !switching && !seenFullscreen && !doc.fullscreenElement;
   const titles = { idle: "准备连接", connecting: "正在连接", waiting: "等待对方确认", connected: "对方已同意", closed: "已断开", error: "需要处理" };
   function setState(state, detail) {
     phase = state; status.dataset.state = state;
@@ -345,40 +370,93 @@ export async function mount(win, doc) {
   function syncControls() {
     connect.disabled = !available || Boolean(session); disconnect.disabled = !session;
     host.disabled = !available || Boolean(session); password.disabled = !available || Boolean(session);
-    toggle.disabled = !session || phase !== "connected" || !ready;
+    const full = inFullscreen(), supported = supportsFullscreen(), windowed = windowReady();
+    toggle.disabled = !windowed;
+    fullscreen.disabled = full ? Boolean(switching) : !supported || !windowed;
+    fullscreen.setAttribute("aria-pressed", String(full));
+    fullscreen.textContent = full ? "退出全屏" : supported ? "全屏观看" : "全屏不可用";
+    modeLabel(controller.enabled);
   }
   function modeLabel(enabled) {
+    if (enabled) fullscreenDenied = false;
     toggle.setAttribute("aria-pressed", String(enabled)); toggle.textContent = enabled ? "停用键鼠" : "开启键鼠";
     const chip = $("mode"); chip.textContent = enabled ? "可控制" : "仅观看"; chip.classList.toggle("active", enabled);
     $("stage").classList.toggle("control", enabled);
-    $("input-note").textContent = enabled ? "只转发画布内的键鼠。Shift + Esc 可退出控制。" :
-      ready ? "当前只读。开启后可在画布内操作，Shift + Esc 退出。" : "默认仅观看。收到画面后可手动开启控制。";
+    const note = $("input-note");
+    let text = "默认仅观看。收到画面后可手动开启控制。";
+    if (enabled) {
+      text = "只转发画布内的键鼠。Shift + Esc 退出控制。";
+      if (supportsFullscreen()) text += "全屏会关闭键鼠。按 Esc 或轻点画面退出后，需再点「开启键鼠」。";
+    } else if (ready && !hasFreshFrame()) text = "键鼠已关闭。收到新画面后，请手动点「开启键鼠」恢复控制。";
+    else if (ready && (fullscreenDenied || !supportsFullscreen())) text = "全屏不可用。请在窗口内观看，需要控制时点「开启键鼠」。";
+    else if (ready) text = "全屏仅观看。按 Esc 或轻点画面退出，再点「开启键鼠」恢复控制。";
+    if (note.textContent !== text) note.textContent = text;
+  }
+  // Input or decoder callbacks may precede a queued close event or a delayed
+  // sampling tick. Retire the old view before accepting either, not just on tick.
+  function checkVideo(s) {
+    if (s !== session || !connected()) return false;
+    if (s.ws.readyState !== win.WebSocket.OPEN) { socketClosed(s); return false; }
+    if (meter !== null && !hasFreshFrame()) suspendView();
+    return session === s; // releasing input can itself end the session
+  }
+  function canInteract() {
+    // A cancelled entry can take effect before fullscreenchange. Drop the
+    // triggering input even if reconciling it exits fullscreen synchronously.
+    if (!seenFullscreen && doc.fullscreenElement) { fullscreenChanged(); return false; }
+    return checkVideo(session) && windowReady();
+  }
+  // Count successful canvas draws, not incoming packets, negotiated FPS or display refreshes.
+  function startMeter(s) {
+    let start = lastDraw, baseline = count;
+    health.textContent = "画面已就绪";
+    meter = win.setInterval(() => {
+      if (!checkVideo(s) || meter === null) return;
+      const now = win.performance.now(), elapsed = now - start;
+      if (elapsed <= 0) return;
+      drawFPS.textContent = `${((count - baseline) * 1000 / elapsed).toFixed(1)} FPS`;
+      start = now; baseline = count;
+      if (seenFullscreen !== doc.fullscreenElement) fullscreenChanged();
+    }, 1000);
+  }
+  function suspendView() {
+    win.clearInterval(meter); meter = null;
+    drawFPS.textContent = "—";
+    if (ready) health.textContent = "等待新帧";
+    void setFullscreen(false);
   }
   function placeholder(title, detail) {
     standby.hidden = false; $("standby-title").textContent = title; $("standby-detail").textContent = detail;
   }
   function clearVideo(reason = "") {
-    controller.stop(); ready = false; canvas.dataset.ready = "false";
+    ready = false; canvas.dataset.ready = "false";
     canvas.width = 320; canvas.height = 180; // reset bitmap immediately, not just hide the element
     resolution.textContent = "—";
     if (!reason) { count = 0; canvas.dataset.frames = "0"; $("fps").textContent = "—"; }
     health.textContent = reason ? "等待关键帧" : "无视频流";
     placeholder(reason ? "正在同步画面" : "尚无远端画面", reason || "建立连接后，桌面会显示在这里。");
-    modeLabel(false); syncControls();
+    suspendView();
   }
   function draw(s, frame) {
-    if (session !== s || phase !== "connected") return;
+    if (!checkVideo(s)) return;
     const w = frame.displayWidth, h = frame.displayHeight;
     if (!Number.isInteger(w) || !Number.isInteger(h) || w < 1 || h < 1 || w > 16384 || h > 16384 || w * h > 33554432) {
       finish(s, "error", "画面尺寸无效或过大。请调低被控端的分辨率。", true); return;
     }
-    const wasReady = ready;
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     ctx.drawImage(frame, 0, 0, w, h);
-    count++; ready = true; canvas.dataset.frames = String(count);
-    if (!wasReady) {
-      canvas.dataset.ready = "true"; standby.hidden = true; health.textContent = "画面已就绪";
-      win.clearInterval(s.retries); s.retries = null; modeLabel(false);
+    count++; canvas.dataset.frames = String(count);
+    if (inForeground()) {
+      lastDraw = win.performance.now();
+      if (meter === null) {
+        startMeter(s);
+        if (ready) syncControls();
+      }
+    }
+    if (!ready) {
+      ready = true; canvas.dataset.ready = "true"; standby.hidden = true;
+      if (meter === null) health.textContent = "等待新帧";
+      win.clearInterval(s.retries); s.retries = null;
       setState("connected", "已收到远端画面。键鼠默认关闭，可按需开启。");
     }
     const size = `${w} × ${h}`; if (resolution.textContent !== size) resolution.textContent = size;
@@ -395,7 +473,69 @@ export async function mount(win, doc) {
     if (!ok && !s.finishing) finish(s, "error", "连接已中断，键鼠控制已停止。", false);
     return ok;
   }
-  const controller = bindCanvasInput({ canvas, toggle, doc, win, send: sendLive, onMode: modeLabel, gate: () => Boolean(session) && phase === "connected" && ready });
+  const controller = bindCanvasInput({ canvas, toggle, doc, win, send: sendLive, onMode: modeLabel, gate: canInteract });
+
+  // Browser state is authoritative (including Esc). A blur or lost stream can
+  // cancel the intent while the browser is still deciding the original request.
+  function clearSwitch() {
+    if (switching) win.clearTimeout(switching.timer);
+    switching = null;
+  }
+  async function setFullscreen(enter) {
+    if (enter && (!canInteract() || !supportsFullscreen())) return;
+    controller.stop(); // releases capture, held keys/buttons and queued movement before the switch
+    if (enter && !windowReady()) return; // sending the reset may itself have closed the session
+    fullscreenDenied = false;
+    if (!enter && switching?.enter) clearSwitch();
+    if (switching || inFullscreen() === enter) { syncControls(); return; }
+    const op = { enter };
+    // Exit may begin after entry took effect but before its event or promise.
+    seenFullscreen = doc.fullscreenElement;
+    switching = op;
+    op.timer = win.setTimeout(() => fullscreenChanged(op), FULLSCREEN_TIMEOUT_MS);
+    syncControls();
+    try {
+      const result = enter ? canvas.requestFullscreen() : doc.exitFullscreen();
+      if (typeof result?.then === "function") await result;
+      else if (inFullscreen() !== enter) { op.eventOnly = true; return; }
+    } catch { /* Never fake fullscreen or restore control on failure. */ }
+    fullscreenChanged(op);
+  }
+  function fullscreenChanged(completed) {
+    // Expire a stalled view before clearing an in-flight exit (no duplicate exit).
+    checkVideo(session);
+    // Promises and events may arrive in either order. Only process each change
+    // once, without disabling a later, explicit re-enable in the window.
+    if (seenFullscreen === doc.fullscreenElement && (!completed || completed !== switching)) return;
+    seenFullscreen = doc.fullscreenElement;
+    const op = switching;
+    clearSwitch();
+    controller.stop();
+    if (op?.enter && !inFullscreen()) fullscreenDenied = true;
+    if (inFullscreen() && (!op || (op.enter && !hasFreshFrame()))) {
+      // A late entry after cancellation. Don't loop if the browser refuses exit.
+      void setFullscreen(false); return;
+    }
+    syncControls();
+  }
+  fullscreen.addEventListener("click", e => {
+    if (e.isTrusted) void setFullscreen(!inFullscreen());
+  });
+  canvas.addEventListener("click", e => {
+    if (e.isTrusted && inFullscreen()) void setFullscreen(false);
+  });
+  doc.addEventListener("fullscreenchange", () => fullscreenChanged());
+  canvas.addEventListener("fullscreenerror", () => {
+    // A rejected promise can also generate a later event, even during a retry.
+    if (switching?.eventOnly) fullscreenChanged(switching);
+  });
+  win.addEventListener("blur", () => { focused = false; suspendView(); });
+  win.addEventListener("focus", () => { focused = true; });
+  doc.addEventListener("visibilitychange", () => { if (doc.hidden) suspendView(); });
+
+  function socketClosed(s) {
+    finish(s, "closed", "连接已断开。如需继续协助，请重新输入口令并等待对方同意。", false);
+  }
   function finish(s, state, detail, tellGateway) {
     if (!s || session !== s || s.finishing) return;
     s.finishing = true; password.value = ""; s.secret = "";
@@ -414,7 +554,7 @@ export async function mount(win, doc) {
   function waitForVideo(s, text) {
     if (session !== s) return;
     clearVideo(text);
-    if (s.retries !== null) return;
+    if (session !== s || s.retries !== null) return;
     s.retries = win.setInterval(() => { if (session === s && !ready) s.pump?.requestKey(); }, 1200);
   }
   function receive(s, data) {
@@ -474,7 +614,7 @@ export async function mount(win, doc) {
     };
     ws.onmessage = event => receive(s, event.data);
     ws.onerror = () => finish(s, "error", "无法连接协助网关，请检查启动链接和网关状态。", false);
-    ws.onclose = () => finish(s, "closed", "连接已断开。如需继续协助，请重新输入口令并等待对方同意。", false);
+    ws.onclose = () => socketClosed(s);
   });
   disconnect.addEventListener("click", e => {
     if (e.isTrusted) finish(session, "closed", "本次协助已结束。画面与口令已清除。", true);

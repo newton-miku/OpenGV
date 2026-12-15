@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const version = "0.1.0"
+var version = "0.4.2"
 
 func launcher(u string) error {
 	var c *exec.Cmd

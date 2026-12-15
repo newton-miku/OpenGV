@@ -10,6 +10,12 @@
 4. 在页面填对方显示的 IPv4 地址及端口、临时验证码，点「请求连接」。先看到等待对方同意；**被控电脑**核对请求后点击「同意协助」，浏览器才会收到视频。密码错误或对方未同意时没有画面。
 5. 出现真实画面后，默认**仅观看**。需要操作时点「开启键鼠」，在画面内移动/点击/滚动或使用普通键盘；`Shift+Esc` 退出控制。焦点离开画布会释放已按下的键鼠；隐藏标签页或切到其他窗口会退出控制，回来后需再次开启。在页面点「断开」，或让对方在 OpenGV 桌面端结束本次协助。关闭网关可结束所有连接并使旧启动链接失效。
 
+### 全屏和帧率
+
+画面就绪后，可点「全屏观看」让画布占满浏览器。进入全屏会停用键鼠，按 Esc 或单击画面返回窗口，**不会自动恢复控制**。切出页面、失去焦点或画面长时间没有更新时，请先确认视频恢复，再手动开启键鼠。此处的全屏功能与桌面端的游戏鼠标捕获无关。
+
+「实测帧率」按画布成功绘制的次数和实际经过时间计算，与协商的目标帧率分开。无新画面达 5 秒时不再沿用上一段帧率；这不是显示器的扫描频率。
+
 ## 三段链路与适用网络
 
 `浏览器（WebCodecs，H.264 → canvas） ← WebSocket → Go 网关 ← OpenGV TCP 控制 + UDP 视频 → OpenGV 桌面被控端（Windows）`。浏览器本身不连原生 UDP；原生主控程序不必装在协助者那台电脑。网关没有转码，网页和静态资源全在程序内，没有 CDN。
@@ -39,13 +45,27 @@ ogv-webcontroller-windows-amd64.exe -listen 192.168.1.10:8443 -host 192.168.1.20
 | 同意后仍无首帧或视频中断 | 核对被控电脑有活动显示屏、宿主能采集和编码、两台设备能互达宿主显示的控制端口及协商的 UDP 媒体端口。勿用全面关闭防火墙代替按应用放行。 |
 | 能看但没有键鼠 | 首帧出现后，点击「开启键鼠」；黑边不属于远端桌面。回到页面后，若控制已退出请再次开启；控制已开启时，请先让画布获得焦点。个别系统快捷键仍由本地浏览器/操作系统保留。 |
 
-从源码构建（Go 1.27.3+，依赖已缓存时可离线）：
+### 从源码测试与打包
 
-```bash
-go test -mod=readonly ./cmd/ogv-webcontroller ./internal/webnative ./internal/webinput
-go build -mod=readonly -o ogv-webcontroller ./cmd/ogv-webcontroller
+在仓库根目录执行。打包需要 Go 1.27.3+、已缓存的 Go 依赖和 Python 3（仅标准库）；网页测试使用 Node.js 24。
+
+```powershell
+go test -mod=readonly -buildvcs=false ./cmd/ogv-webcontroller ./internal/webnative ./internal/webinput
+node --test cmd/ogv-webcontroller/web.test.mjs
 python tools/build-webcontroller.py --bundle
-python tools/verify-webcontroller.py
+python tools/build-webcontroller.py --verify
 ```
 
-ZIP 内含六个平台/架构的**主控网关**、本说明及 `SHA256SUMS-binaries.txt`；外部 `SHA256SUMS-webcontroller.txt` 还覆盖 ZIP 本身。Windows/Linux/macOS 的构建结果和真实桌面兼容性分开记录，项目中见 `reports/webcontroller/acceptance.md`。OpenGV 桌面端的 Linux 移植计划另见 `docs/linux-client-port-review.md`。
+可选浏览器测试使用独立的无头 Chrome 或 Edge，模拟网关和解码器，不连接被控电脑：
+
+```powershell
+$env:OGV_TEST_GATEWAY_BROWSER='1'
+node --test cmd/ogv-webcontroller/web.browser.test.mjs
+```
+
+`--bundle` 离线交叉编译并验包，默认新建 `dist/webcontroller-042/`，不覆盖已有目录。再次打包时给两条 Python 命令都加上同一个 `--out 新目录`。输出为：
+
+- `OpenGV-WebController-0.4.2.zip`：Windows、Linux、macOS（darwin）各含 amd64 和 arm64 两个主控程序，另附 `docs/web-controller.md`、`docs/webcontroller-notices.txt` 和 `SHA256SUMS-binaries.txt`。
+- `SHA256SUMS-webcontroller.txt`：整个 ZIP 的 SHA-256。
+
+`--verify` 只读复核 ZIP 和六个程序的 SHA-256、包内文件清单及各程序的文件格式和 CPU 架构，不启动程序，也不代表六个平台均已实机测试。
