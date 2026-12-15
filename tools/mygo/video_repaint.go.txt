@@ -1,0 +1,31 @@
+// Added only to the temporary MyGo v0.11.1 source via build-video.ps1.
+// The decoder posts one mailbox callback; only the UI thread mutates an image.
+package ui
+
+// PostVideo is asynchronous like Window.Update, without its unconditional build.
+// The decision belongs to the drain, not the producer: a queued frame may
+// acquire a display change, disconnect or another state update before it runs.
+func (s Services) PostVideo(drain func() bool) {
+	if rt := s.owner.Value(); rt != nil {
+		rt.host.post(func() {
+			if !rt.closed {
+				s.VideoChanged(drain())
+			}
+		})
+	}
+}
+
+// VideoChanged runs on the UI thread. askLook requests a paint of the existing
+// elements, preserving any pending build. MyGo still checks for size, scale
+// and font changes. Do not turn a pending input event into a paint-only pass.
+func (s Services) VideoChanged(pixelsOnly bool) {
+	rt := s.owner.Value()
+	if rt == nil || rt.closed {
+		return
+	}
+	if !pixelsOnly || rt.input || rt.inFrame || rt.paceRate != 0 {
+		rt.changed()
+		return
+	}
+	rt.askLook()
+}

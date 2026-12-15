@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"opengv/internal/desktopcore"
 	"opengv/internal/proto"
 )
 
@@ -15,10 +16,13 @@ func TestLiveQualityClampFPS(t *testing.T) {
 		in   int32
 		want int32
 	}{
-		{"legacy peer never sees more than 144", 0, 0, 240, legacyQualityFPS},
+		{"legacy peer never sees more than 144", 0, 0, 240, desktopcore.LegacyQualityFPS},
 		{"declared ceiling is the protocol one", 240, 0, 240, 240},
 		{"60 Hz panel reduces 240", 240, 60, 240, 60},
 		{"59 Hz panel still gets 60", 240, 59, 60, 60},
+		{"legacy cap cannot round up", 0, 144, 145, 144},
+		{"advertised cap cannot round up", 164, 165, 165, 164},
+		{"display can round up", 165, 164, 165, 165},
 		{"keep current is untouched", 240, 60, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -34,7 +38,10 @@ func TestQualityCeilingNotice(t *testing.T) {
 	if got := qualityCeilingNotice(60, 60); !strings.Contains(got, "60 Hz") {
 		t.Fatalf("notice %q must name the panel rate", got)
 	}
-	if got := qualityCeilingNotice(legacyQualityFPS, 0); !strings.Contains(got, "144 fps") {
+	if got := qualityCeilingNotice(144, 240); strings.Contains(got, "240 Hz") || !strings.Contains(got, "144 fps") {
+		t.Fatalf("notice %q should name the protocol limit rather than the panel", got)
+	}
+	if got := qualityCeilingNotice(desktopcore.LegacyQualityFPS, 0); !strings.Contains(got, "144 fps") {
 		t.Fatalf("notice %q must name the legacy ceiling", got)
 	}
 }

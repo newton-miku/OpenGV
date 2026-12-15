@@ -99,50 +99,66 @@ func (a *appLoopback) probe(t *testing.T, pid int, desktop uintptr) {
 	t.Helper()
 	const script = `
 $ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 $child=[int]$env:OGV_FIXTURE_PID
 $filter=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ProcessIdProperty,$child)
 $session=[System.Windows.Automation.AutomationElement]::FromHandle([intptr][long]$env:OGV_FIXTURE_WINDOW)
 if ($session.Current.ProcessId -ne $child) {throw 'Unexpected session process'}
-function Find-ChildControl([string]$label,[string]$title) {
-    $deadline=[datetime]::UtcNow.AddSeconds(10)
+function Wait-ChildControl([string]$label,[string]$title='OpenGV') {
+    $timer=[Diagnostics.Stopwatch]::StartNew()
     $condition=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,$label)
-    while ([datetime]::UtcNow -lt $deadline) {
-        if ($title -eq 'OpenGV') {
-            $roots=@($session)
-        } else {
-            $roots=[System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children,$filter)
-        }
-        foreach ($root in $roots) {
-            if (!$root.Current.Name.StartsWith($title)) {continue}
-            $el=$root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$condition)
-            if ($null -eq $el -or !$el.Current.IsEnabled) {continue}
-            if ($label -eq '远程画面') {return $root.Current.NativeWindowHandle}
-            if ($label.StartsWith('鼠标：') -or $label.StartsWith('单击画面')) {return}
-            $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-            return
+    while ($timer.ElapsedMilliseconds -lt 10000) {
+        try {
+            if ($title -eq 'OpenGV') {
+                $roots=@($session)
+            } else {
+                $roots=[System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children,$filter)
+            }
+            foreach ($root in $roots) {
+                if (!$root.Current.Name.StartsWith($title)) {continue}
+                $el=$root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$condition)
+                if ($null -eq $el -or !$el.Current.IsEnabled) {continue}
+                if ($el.Current.ProcessId -ne $child) {throw "Unexpected control process: $label"}
+                return @{Control=$el;Window=$root.Current.NativeWindowHandle}
+            }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {
+            # A UI update can invalidate a read. Never replay an action.
         }
         Start-Sleep -Milliseconds 75
     }
-    throw "Child control not found: $label"
+    throw "Timed out waiting for enabled control '$label' in '$title'"
 }
-Find-ChildControl '远控选项' 'OpenGV'
-Find-ChildControl '鼠标：智能  ·  输入法：远端' 'OpenGV'
-Find-ChildControl '关闭选项' 'OpenGV'
-# Reuse the display fixture: rejection, restoration, new pixels ahead of
-# the switch reply, and a switch back requiring a fresh keyframe.
-foreach ($index in @(2,2,2,1)) {
-    if ($index -eq 1) {Find-ChildControl '单击画面进入游戏视角  ·  Shift + Esc 释放鼠标' 'OpenGV'}
-    Find-ChildControl "切换到显示屏 $index" 'OpenGV'
-    Start-Sleep -Milliseconds 400
+function Invoke-ChildControl([string]$label,[string]$title='OpenGV') {
+    $el=(Wait-ChildControl $label $title).Control
+    $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
-Find-ChildControl '独立窗口' 'OpenGV'
-Find-ChildControl '独立打开' 'OpenGV · 独立窗口'
-Find-ChildControl '远程画面' 'OpenGV rendered fixture'
+(Wait-ChildControl '控制中心').Control.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+Invoke-ChildControl '远控选项'
+$null=Wait-ChildControl '鼠标：智能  ·  输入法：远端'
+Invoke-ChildControl '关闭选项'
+# The same tab can still look enabled before the previous Invoke is processed.
+# Require each distinct result before sending the next of exactly four requests.
+Invoke-ChildControl '切换到显示屏 2'
+$null=Wait-ChildControl '被控端未切换显示屏，已保留原画面'
+Invoke-ChildControl '切换到显示屏 2'
+$null=Wait-ChildControl '切换失败，已恢复原显示屏'
+Invoke-ChildControl '切换到显示屏 2'
+$null=Wait-ChildControl '单击画面进入游戏视角  ·  Shift + Esc 释放鼠标'
+Invoke-ChildControl '切换到显示屏 1'
+# The original resolution returns only after the replacement keyframe.
+Invoke-ChildControl '连接信息'
+$null=Wait-ChildControl '分辨率'
+$null=Wait-ChildControl '%d × %d'
+Invoke-ChildControl '连接信息'
+$null=Wait-ChildControl '远程画面'
+Invoke-ChildControl '独立窗口'
+Invoke-ChildControl '独立打开' 'OpenGV · 独立窗口'
+(Wait-ChildControl '远程画面' 'OpenGV rendered fixture').Window
 `
 	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", fmt.Sprintf(script, fixtureWidth, fixtureHeight))
 	cmd.Env = append(cmd.Environ(), "OGV_FIXTURE_PID="+strconv.Itoa(pid), "OGV_FIXTURE_WINDOW="+strconv.FormatUint(uint64(desktop), 10))
 	out, err := cmd.CombinedOutput()
 	if err != nil {

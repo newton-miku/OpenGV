@@ -17,6 +17,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"opengv/internal/desktopui"
+	"opengv/internal/ident"
 	"opengv/internal/proto"
 	"opengv/internal/wake"
 )
@@ -64,7 +65,13 @@ func shouldRegisterDesktopProtocol(args []string, release, preview bool, getenv 
 	return release && !preview && len(args) == 0 && getenv("OGV_SMOKE_TRAY") == "" && getenv("OGV_MYGO_TEST_CLIENT") == ""
 }
 
+// Set by the existing CI and tag builds with -X main.version=...
+var version string
+
 func main() {
+	if tag := strings.TrimPrefix(version, "v"); tag != "" {
+		ident.AppVersion = tag
+	}
 	args, launchErr := desktopStartupArgs(os.Args[1:])
 	if launchErr != nil {
 		log.Fatal(launchErr)
@@ -199,6 +206,7 @@ func main() {
 			Fs:       desktopui.Files{SelL: -1, SelR: -1, Msg: "文件传输尚未接入 OpenGV 窗口"},
 			Settings: desktopui.Settings{Quality: 1, Fps: 60},
 			About:    "自由、开放、低延迟的远程桌面体验",
+			Version:  ident.AppVersion,
 			Nav:      desktopui.NavDevices,
 			OnConnect: func(addr, password string) error {
 				if preview {
@@ -249,7 +257,7 @@ func main() {
 					return desktopui.ErrSessionActive
 				}
 				if *client != "" {
-					return fmt.Errorf("旧版会话客户端不支持直接打开工具，请进入桌面后从控制栏打开")
+					return fmt.Errorf("旧版会话客户端不支持直接打开工具，请进入桌面后从控制中心打开")
 				}
 				return withOutboundRole(func() error {
 					cmd, err := newSessionProcessCommand(sessionClient, addr, a.AccessPassword, false)
@@ -430,6 +438,7 @@ func demoApp(connected bool, invalidate func()) *desktopui.App {
 		},
 		Settings:            desktopui.Settings{Quality: 1, Fps: 60, Privacy: true, Auto: false, Password: "••••••••"},
 		About:               "自由、开放、低延迟的远程桌面体验",
+		Version:             ident.AppVersion,
 		OnWatch:             func(_, _ string) error { openDemoSession(preview, true); return nil },
 		OnFiles:             func(addr string) { fmt.Println("files:", addr) },
 		OnFilesWithPassword: func(addr, password string) { openDemoFileTransferWindow() },

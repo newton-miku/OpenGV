@@ -118,3 +118,52 @@ func TestPresenterBurstReuse(t *testing.T) {
 		t.Fatalf("expected displayed, pending and copying buffers; used %d", len(buffers))
 	}
 }
+
+func TestPresenterPaintOnlyDrain(t *testing.T) {
+	var pending func() bool
+	var last liveSessionModel
+	var pixels int
+	p := &livePresenter{
+		model: liveSessionModel{displays: []string{"A", "B"}},
+		scheduleVideo: func(drain func() bool) {
+			if pending != nil {
+				t.Fatal("unbounded UI queue")
+			}
+			pending = drain
+		},
+		apply:      func(m liveSessionModel, f liveFrame) []byte { last = m; return nil },
+		applyVideo: func(liveFrame, int) []byte { pixels++; return nil },
+	}
+	check := func(want bool) {
+		t.Helper()
+		if pending == nil || pending() != want {
+			t.Fatalf("expected paint only: %t", want)
+		}
+		pending = nil
+	}
+	frame := func() { p.frame(2, 2, make([]byte, 6), nil) }
+	frame()
+	check(false) // first frame
+	frame()
+	frame()
+	check(true)
+	frame()
+	p.update(func(m *liveSessionModel) { m.stats.RTT = "5 ms" })
+	frame()
+	check(false) // model change during a pending repaint
+	if last.stats.RTT != "5 ms" {
+		t.Fatal("stale UI")
+	}
+	frame()
+	p.frame(2, 2, make([]byte, 6), &liveDisplayCommit{index: 1})
+	check(false)
+	if last.displayName != "B" {
+		t.Fatal("stale display")
+	}
+	frame()
+	p.close()
+	check(false)
+	if pixels != 1 {
+		t.Fatal("closed presenter updated image")
+	}
+}

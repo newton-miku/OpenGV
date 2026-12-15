@@ -2,8 +2,10 @@ package desktopui
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/egoist/mygo/ui"
+	"opengv/internal/desktopcore"
 	"opengv/internal/proto"
 )
 
@@ -30,11 +32,7 @@ type streamQualityDraft struct {
 }
 
 func streamPreferenceFPS(fps int32) bool {
-	switch fps {
-	case 30, 60, 90, 120, 144, 240:
-		return true
-	}
-	return false
+	return slices.Contains(desktopcore.FrameRateTiers(), fps)
 }
 
 // SetStreamQuality hydrates an explicitly saved pair, without writing it or

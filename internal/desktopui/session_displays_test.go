@@ -118,10 +118,13 @@ func TestSessionDisplayTabsAndFullscreen(t *testing.T) {
 	workspacePreview(t, "OGV_DISPLAY_TABS_PREVIEW", w.Image())
 	full = true
 	w.Frame()
-	if err := w.Click("切换显示屏"); err != nil {
-		t.Fatal(err, w.Texts())
+	if w.HasText("控制中心") || w.HasText("切换显示屏") || w.HasText("远控选项") {
+		t.Fatal("a toolbar covers fullscreen video")
 	}
-	if err := w.ChooseMenuItem("设计主屏"); err != nil || len(requests) != 3 || requests[2] != 0 {
+	w.Move(620, 2)
+	w.Advance(titleDwell)
+	w.Frame()
+	if err := w.Click("切换到显示屏 1"); err != nil || len(requests) != 3 || requests[2] != 0 {
 		t.Fatal("full-screen", err, requests)
 	}
 	s.DisplayBusy = false
@@ -135,12 +138,12 @@ func TestSessionDisplayTabsAndFullscreen(t *testing.T) {
 	w.Key(0, ui.KeyEscape)
 	s.ViewOnly = true
 	w.Frame()
-	if w.HasText("独立窗口") || !w.HasText("切换显示屏") {
+	if w.HasText("独立窗口") || !w.HasText("切换到显示屏 2") {
 		t.Fatal("wrong watching scope")
 	}
 	s.OnSelectDisplay = nil
 	w.Frame()
-	if w.HasText("切换显示屏") {
+	if w.HasText("切换到显示屏 2") {
 		t.Fatal("legacy host offered a switch")
 	}
 }

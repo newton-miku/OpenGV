@@ -9,6 +9,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -191,9 +192,18 @@ func fixtureQualitySession() *Session {
 	}
 }
 
+func clickSessionOptions(t *testing.T, w *ui.Tester) {
+	t.Helper()
+	clickQuality(t, w, "控制中心")
+	if err := w.ChooseMenuItem("远控选项"); err != nil {
+		t.Fatal(err)
+	}
+	w.Frame()
+}
+
 func clickAdvancedOptions(t *testing.T, w *ui.Tester) {
 	t.Helper()
-	clickQuality(t, w, "远控选项")
+	clickSessionOptions(t, w)
 	clickQuality(t, w, "高级设置")
 }
 
@@ -232,7 +242,7 @@ func TestStreamQualitySessionDraftTelemetryAndMenu(t *testing.T) {
 		t.Fatal("cancel dispatched or left overlay open")
 	}
 	clickQuality(t, w, "控制中心")
-	if err := w.ChooseMenuItem("画质", "高级设置", "帧率", "90 fps"); err != nil {
+	if err := w.ChooseMenuItem("画质", "帧率", "90 fps"); err != nil {
 		t.Fatal(err)
 	}
 	w.Frame()
@@ -256,6 +266,61 @@ func TestStreamQualitySessionDraftTelemetryAndMenu(t *testing.T) {
 	w.Frame()
 	if w.HasText("6.2 Mbps") || w.HasText("编码目标：8 Mbps") {
 		t.Fatal("ended session presented stale live measurements/target")
+	}
+}
+
+func TestStreamQualityLocalOptionsPreserveAutomaticMode(t *testing.T) {
+	s := fixtureQualitySession()
+	s.QualityAutomatic = true
+	s.OnQualitySettings = func(int32, int32, uint32) { t.Fatal("an unedited draft was sent") }
+	w := openQualityWindow(t, s, 920, 700, 1)
+	if !w.HasText("退出自动推荐") {
+		t.Fatal("manual mode transition not explained")
+	}
+	s.setStatsVisible(!s.ShowStats)
+	s.QualityDesiredKbps = 24000 // adaptive recommendation changed behind the dialog
+	w.Frame()
+	if !qualityNode(t, w, ui.RoleButton, "应用").Disabled {
+		t.Fatal("local adjustment would disable automatic quality")
+	}
+	s.applyOptionsPanel()
+	clickQuality(t, w, "高清 8M")
+	if qualityNode(t, w, ui.RoleButton, "应用").Disabled {
+		t.Fatal("explicit picture choice ignored")
+	}
+	clickQuality(t, w, "取消")
+	clickAdvancedOptions(t, w)
+	if !qualityNode(t, w, ui.RoleButton, "应用").Disabled || s.qualityMbps != "24" {
+		t.Fatal("reopening retained an edited flag or stale recommendation")
+	}
+}
+
+func TestStreamQualityHighRefreshTiers(t *testing.T) {
+	s := fixtureQualitySession()
+	s.HostWidth, s.HostHeight = 3840, 2160
+	s.HostMaxFPS, s.HostDisplayHz = 165, 164
+	var requests [][2]int32
+	s.OnQualitySettings = func(k, f int32, _ uint32) { requests = append(requests, [2]int32{k, f}) }
+	w := openQualityWindow(t, s, 920, 700, 1.25)
+	clickQuality(t, w, "4K144 60.48 Mbps · 144 fps")
+	workspacePreview(t, "OGV_UHD_PREVIEW", w.Image())
+	if len(requests) != 0 || s.qualityDraftFPS != 144 || s.qualityMbps != "60.48" {
+		t.Fatalf("4K144 draft %q/%d, premature requests %v", s.qualityMbps, s.qualityDraftFPS, requests)
+	}
+	clickQuality(t, w, "应用")
+	if len(requests) != 1 || requests[0] != [2]int32{60480, 144} {
+		t.Fatalf("4K144: %v", requests)
+	}
+	clickAdvancedOptions(t, w)
+	clickQuality(t, w, "165 fps")
+	clickQuality(t, w, "应用")
+	if len(requests) != 2 || requests[1] != [2]int32{18750, 165} {
+		t.Fatalf("165 fps: %v", requests)
+	}
+	s.HostMaxFPS, s.HostDisplayHz = 164, 165
+	clickAdvancedOptions(t, w)
+	if !qualityNode(t, w, ui.RoleButton, "165 fps").Disabled {
+		t.Fatal("exceeded hard cap")
 	}
 }
 
@@ -327,7 +392,7 @@ func TestStreamQualitySessionCapabilities(t *testing.T) {
 
 func assertQualityGeometry(t *testing.T, w *ui.Tester, width, height, left int, rateUnit, apply string, extra ...string) {
 	t.Helper()
-	labels := []string{"原画 30M", "超清 14M", "高清 8M", "流畅 4M", qualityInputLabel, "30 " + rateUnit, "60 " + rateUnit, "90 " + rateUnit, "144 " + rateUnit, apply}
+	labels := []string{"原画 30M", "超清 14M", "高清 8M", "流畅 4M", qualityInputLabel, "30 " + rateUnit, "60 " + rateUnit, "90 " + rateUnit, "144 " + rateUnit, "165 " + rateUnit, "240 " + rateUnit, apply}
 	labels = append(labels, extra...)
 	var seen []ui.Rect
 	for _, label := range labels {
@@ -399,5 +464,63 @@ func TestStreamQualitySyntheticPreviews(t *testing.T) {
 		if err := errors.Join(png.Encode(f, file.w.Image()), f.Close()); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestSessionQualityQuickChoices(t *testing.T) {
+	s := fixtureQualitySession()
+	s.Preview = false
+	var policies []string
+	var pictures [][2]int32
+	s.OnAutomaticQuality = func(policy string) bool {
+		policies = append(policies, policy)
+		return true
+	}
+	s.OnQualitySettings = func(kbps, fps int32, _ uint32) { pictures = append(pictures, [2]int32{kbps, fps}) }
+	w := ui.NewTester(s.View, 800, 480)
+	choose := func(path ...string) {
+		t.Helper()
+		clickQuality(t, w, "控制中心")
+		if err := w.ChooseMenuItem(append([]string{"画质"}, path...)...); err != nil {
+			t.Fatal(err)
+		}
+		w.Frame()
+	}
+	choose("自动推荐")
+	if s.QualityAutomatic || s.AdaptationPolicy != "" {
+		t.Fatal("UI claimed a new mode before a presenter update")
+	}
+	s.QualityAutomatic = true
+	choose("适应策略", "帧率优先")
+	s.AdaptationPolicy = "FrameRate"
+	choose("适应策略", "帧率优先")
+	choose("适应策略", "画质优先")
+	if strings.Join(policies, ",") != "Balanced,FrameRate,Quality" || len(pictures) > 0 {
+		t.Fatal(policies, pictures)
+	}
+	// A matching target in auto mode can still be selected explicitly.
+	s.QualityDesiredKbps, s.QualityDesiredFPS = 8000, 60
+	choose("高清")
+	choose("帧率", "60 fps")
+	if len(pictures) != 2 || pictures[0] != [2]int32{8000, 60} || pictures[1] != pictures[0] {
+		t.Fatal(pictures)
+	}
+	s.HostDisplayHz = 60
+	clickQuality(t, w, "控制中心")
+	if err := w.ChooseMenuItem("画质", "帧率", "144 fps"); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatal("unsupported refresh rate offered", err)
+	}
+	w.Key(0, ui.KeyEscape)
+	s.QualityAutomatic = false
+	for _, state := range []string{"busy", "ended", "legacy", "watching"} {
+		s.QualityBusy, s.Ended, s.QualitySettings, s.ViewOnly = state == "busy", state == "ended", state != "legacy", state == "watching"
+		clickQuality(t, w, "控制中心")
+		if err := w.ChooseMenuItem("画质", "自动推荐"); err == nil {
+			t.Fatalf("auto action available when %s", state)
+		}
+		w.Key(0, ui.KeyEscape)
+	}
+	if len(policies) != 3 || len(pictures) != 2 {
+		t.Fatal(policies, pictures)
 	}
 }

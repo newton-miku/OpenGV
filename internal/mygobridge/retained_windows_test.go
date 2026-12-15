@@ -6,33 +6,16 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/egoist/mygo/internal/imagesrc"
-	"github.com/egoist/mygo/internal/scene"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-// Experimental one-view adapter. Production remains on the immediate UI
-// until the session's focus, input and window lifetimes are migrated.
-type retainedVideo struct {
-	imagesrc.Mark
-	current *Video
-	refresh func()
-}
-
-func (r *retainedVideo) Size() (float32, float32) { return r.current.Size() }
-func (r *retainedVideo) Frame(key any, refresh func()) *scene.Image {
-	r.refresh = refresh
-	return r.current.Frame(key, refresh)
-}
-
 func TestRetainedVideoLayer(t *testing.T) {
-	imagesrc.Enable()
-	var drawn, presented atomic.Uint64
-	next := func(y byte) *Video {
-		return NV12(2, 2, []byte{y, y, y, y, 128, 128}, &drawn, &presented)
+	var drawn atomic.Uint64
+	r := &RetainedVideo{}
+	if !r.Publish(retainedNV12(16, &drawn)) {
+		t.Fatal("first frame rejected")
 	}
-	r := &retainedVideo{current: next(16)}
 	value := ui.NewSignal("27 ms")
 	mounts, reads := 0, 0
 	win := ui.NewTester(func() {
@@ -42,7 +25,9 @@ func TestRetainedVideoLayer(t *testing.T) {
 			ui.Image(func() ui.ImageSource { return r }).Fit(ui.FillBox).Style(style.Width(64), style.Height(64))
 		})
 	}, 120, 110)
-	if r.refresh == nil || drawn.Load() != 1 || !win.HasText("27 ms") {
+	t.Cleanup(win.Close)
+	t.Cleanup(r.Close)
+	if drawn.Load() != 1 || !win.HasText("27 ms") {
 		t.Fatal("video did not mount")
 	}
 	if win.Image().RGBAAt(32, 48).R > 20 {
@@ -54,13 +39,17 @@ func TestRetainedVideoLayer(t *testing.T) {
 		if i%2 == 1 {
 			y = 235
 		}
-		r.current = next(y)
-		r.refresh()
+		if !r.Publish(retainedNV12(y, &drawn)) || !win.FrameRequested() {
+			t.Fatalf("frame %d did not request paint", i)
+		}
 		win.Frame()
 	}
 	after := win.Stats()
-	if drawn.Load() != 145 || reads != initial || mounts != 1 || after.Bindings != before.Bindings || after.Measured != before.Measured {
-		t.Fatalf("frames=%d reads=%d mounts=%d bindings=%d measures=%d", drawn.Load(), reads, mounts, after.Bindings-before.Bindings, after.Measured-before.Measured)
+	if drawn.Load() != 145 || reads != initial || mounts != 1 {
+		t.Fatalf("frames=%d reads=%d mounts=%d", drawn.Load(), reads, mounts)
+	}
+	if after.Bindings != before.Bindings || after.Measured != before.Measured || after.Arranged != before.Arranged {
+		t.Fatalf("bindings=%d measures=%d arrangements=%d", after.Bindings-before.Bindings, after.Measured-before.Measured, after.Arranged-before.Arranged)
 	}
 	if win.Image().RGBAAt(32, 48).R < 230 {
 		t.Fatal("last frame was not white")
@@ -69,5 +58,38 @@ func TestRetainedVideoLayer(t *testing.T) {
 	win.Frame()
 	if !win.HasText("12 ms") || drawn.Load() != 145 {
 		t.Fatal("static overlay failed")
+	}
+}
+
+func TestRetainedVideoMountEmpty(t *testing.T) {
+	r := &RetainedVideo{}
+	win := ui.NewTester(func() {
+		ui.Image(func() ui.ImageSource { return r }).Fit(ui.FillBox).Style(style.Width(20), style.Height(20))
+	}, 32, 32)
+	t.Cleanup(win.Close)
+	t.Cleanup(r.Close)
+	before := win.Stats()
+	var drawn atomic.Uint64
+	done := make(chan bool)
+	go func() { done <- r.Publish(retainedNV12(16, &drawn)) }()
+	if !<-done || !win.FrameRequested() || drawn.Load() != 0 {
+		t.Fatal("publishing to the empty view should request paint, not draw")
+	}
+	win.Frame()
+	if drawn.Load() != 1 || win.Image().RGBAAt(10, 10).R > 20 {
+		t.Fatal("first frame did not reach the empty view")
+	}
+	after := win.Stats()
+	if after.Bindings != before.Bindings || after.Measured != before.Measured || after.Arranged != before.Arranged {
+		t.Fatal("the first frame reran bindings or layout")
+	}
+	// Let the tester drain a post that was already queued at shutdown.
+	if !r.Publish(retainedNV12(235, &drawn)) || !win.FrameRequested() {
+		t.Fatal("second frame did not request paint")
+	}
+	r.Close()
+	win.Frame()
+	if drawn.Load() != 1 || win.FrameRequested() {
+		t.Fatal("a stale post drew a frame or rearmed the closed source")
 	}
 }

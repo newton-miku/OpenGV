@@ -55,10 +55,10 @@ If fullscreen is unavailable or denied, expand the session to fill the browser w
 | **Guest receive** | The host needs no account. Its ID stays visible in gray while receiving is off; a verification code is available only while receiving. The 8-character alphanumeric code ignores case and rotates every 10 minutes. |
 | **LAN mode** | Direct LAN assistance with a temporary code — no account or internet |
 | **High-quality video** | Native sessions: H.264 targets up to 4K 240 fps / 200 Mbps (actual throughput depends on both endpoints and network); browser viewer: up to 1920×1080 60 fps (H.264 Level 4.2 browser limit) |
-| **Desktop keyboard settings** | Customize fullscreen, next display, control bar and disconnect under Settings → Keyboard. Saved bindings and local key echo preferences apply to new sessions. |
+| **Desktop keyboard settings** | Customize fullscreen, next display, title bar and disconnect under Settings → Keyboard. Saved bindings and local key echo preferences apply to new sessions. |
 | **File transfer** | Bidirectional file transfer with a dedicated window |
 | **Clipboard sync** | Text clipboard forwarded both ways during a session |
-| **Floating toolbar** | In-session controls accessible in both windowed and fullscreen mode |
+| **Desktop Control Center** | Adjust quality, scaling and mouse mode in the title bar. Tools remembers whether to show the click-through network readout. |
 | **Compact invites** | Optional short invite URLs (46-char fragment) alongside the classic format |
 | **Cast preview** | Read-only LAN screen mirror — no keyboard or mouse access |
 | **Web-ID connection** | Browser enters a device ID and receives a live invite without installing anything |
@@ -93,6 +93,8 @@ Self-host the browser viewer and account server: see [docs/hosted-web-quickstart
 <a id="build"></a>
 
 ## Build
+
+**Windows streaming (Chinese):** [Quality and presentation metrics](docs/uhd-quality.md) · [MyGo layers and read-only 1.0 beta preview](docs/mygo-migration.md) · [Comparison with uulan](docs/uulan-comparison.md)
 
 **Windows preview with live services:** with PowerShell 7 (pwsh) available, run `go run ./tools/windows-preview` with `OGV_ACCOUNT_URL` (HTTPS origin) and optionally both `OGV_VIEWER_BASE` (HTTPS) and `OGV_HOST_SIGNAL` (WSS, path `/v1/host`). Alternatively, pass `-config` with an external JSON file containing `accountURL`, `viewerBase` and `hostSignal`. The builder validates the public client configuration before replacing `dist/OpenGV-local-windows-amd64.exe`. Endpoints are public in the binary; never supply credentials. This build does not register the desktop protocol.
 
@@ -148,7 +150,7 @@ After the host accepts desktop assistance, choose **独立窗口** and request t
 
 Click a field in the remote app to use your local input method. Only committed text is sent. Uncheck **使用本机输入法** in the floating settings menu to use physical keys instead. Older hosts stay in physical key mode. Click again after switching apps or restoring a window.
 
-Use the desktop tabs or the full-screen toolbar to switch monitors. **The full desktop remains shared**; app windows are not a privacy boundary. [Controls, usage and limitations (Chinese)](docs/independent-window-remote.md)
+Switch monitors from the title bar tabs. In fullscreen or with the title bar hidden, hover at the top center for about 0.4 s to bring it back. Release a captured game mouse first with Shift+Esc. **The full desktop remains shared**; app windows are not a privacy boundary. [Controls, usage and limitations (Chinese)](docs/independent-window-remote.md)
 
 **Browser viewer (share by link)**
 

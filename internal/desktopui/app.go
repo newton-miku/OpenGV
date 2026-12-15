@@ -120,6 +120,7 @@ type App struct {
 	Fs                Files
 	Settings          Settings
 	About             string
+	Version           string
 	Window            WindowControls
 	Account           AccountPage
 	Inbox             AnnouncementInbox
@@ -1545,10 +1546,16 @@ func (a *App) aboutPage(c *ui.Context) {
 			ui.Column(c).Grow(1).Gap(5).AlignItems(ui.Start).Children(func() {
 				ui.Row(c).AlignItems(ui.Center).Gap(10).Children(func() {
 					ui.Text(c, "OpenGV").FontSize(22).Bold().TextColor(colWhite)
-					ui.Box(c).Height(20).PaddingX(8).Radius(10).Background(ui.RGBA(0xFF, 0xFF, 0xFF, 0.18)).
-						Center().Children(func() {
-						ui.Text(c, "v1.0.0").FontSize(9).Bold().TextColor(colWhite)
-					})
+					if a.Version != "" {
+						label := a.Version
+						if label[0] >= '0' && label[0] <= '9' {
+							label = "v" + label
+						}
+						ui.Box(c).Height(20).PaddingX(8).Radius(10).Background(ui.RGBA(0xFF, 0xFF, 0xFF, 0.18)).
+							Center().Children(func() {
+							ui.Text(c, label).MaxWidth(170).SingleLine().Tooltip(label).FontSize(10).Bold().TextColor(colWhite)
+						})
+					}
 				})
 				about := a.About
 				if about == "" {

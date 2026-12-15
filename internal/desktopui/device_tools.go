@@ -41,7 +41,7 @@ func ValidDeviceTool(tool string) bool {
 
 // SessionToolHint replaces the launch notice when the device already has a
 // control session: the requested tool lives in that window's control bar.
-const SessionToolHint = "已在会话中，可从控制栏打开"
+const SessionToolHint = "已在会话中，可从控制中心打开"
 
 // ErrSessionActive reports that a session window already exists, so the launcher
 // reused it instead of starting another child.

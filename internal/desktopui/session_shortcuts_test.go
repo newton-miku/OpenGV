@@ -209,6 +209,7 @@ func TestSessionClearedShortcutsReachCanvas(t *testing.T) {
 
 func TestSessionConfiguredShortcutMenu(t *testing.T) {
 	s := sampleSession()
+	s.OnSwitchDisplay = func() {}
 	s.Shortcuts = shortcut.Bindings{Fullscreen: "F6", NextDisplay: "F7", ControlBar: "F8", Disconnect: "F9"}
 	full := 0
 	s.OnFullscreen = func() { full++ }

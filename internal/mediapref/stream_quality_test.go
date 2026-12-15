@@ -28,7 +28,7 @@ func TestStreamQualityRequiresExplicitValidSelection(t *testing.T) {
 	if _, e := os.Stat(filepath.Dir(s.Path)); !errors.Is(e, os.ErrNotExist) {
 		t.Fatalf("read touched disk: %v", e)
 	}
-	for _, q := range []StreamQuality{{1000, 30}, {12500, 60}, {23125, 90}, {200000, 144}, {60000, 120}, {80000, 240}} {
+	for _, q := range []StreamQuality{{1000, 30}, {12500, 60}, {23125, 90}, {200000, 144}, {60000, 120}, {69300, 165}, {80000, 240}} {
 		if err := s.Save(q); err != nil {
 			t.Fatal(err)
 		}
@@ -37,7 +37,7 @@ func TestStreamQualityRequiresExplicitValidSelection(t *testing.T) {
 			t.Fatalf("lost %v => %d/%d", q, k, f)
 		}
 	}
-	for _, bad := range []StreamQuality{{-1, 60}, {999, 60}, {200001, 90}, {5000, 0}, {5000, 59}, {5000, 121}, {5000, 165}, {5000, 241}} {
+	for _, bad := range []StreamQuality{{-1, 60}, {999, 60}, {200001, 90}, {5000, 0}, {5000, 59}, {5000, 121}, {5000, 166}, {5000, 241}} {
 		if s.Save(bad) == nil {
 			t.Fatalf("accepted %v", bad)
 		}

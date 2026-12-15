@@ -27,8 +27,12 @@ func (v *Video) Frame(any, func()) *scene.Image {
 	return v.img
 }
 
-// Pool bounds open handles even when GPU-only frames create little Go heap pressure.
-type Pool struct{ cached [4]*scene.Surface }
+// Pool belongs to a single producer and video element. It bounds open
+// handles even when GPU-only frames create little Go heap pressure.
+type Pool struct {
+	cached [4]*scene.Surface
+	planes *scene.Image // pristine texture identity, never handed to a renderer
+}
 
 func (pool *Pool) New(w, h int, handle uintptr, id uint64, drawn, presented *atomic.Uint64, fallback func()) *Video {
 	slot := id % uint64(len(pool.cached))
@@ -66,13 +70,28 @@ func attach(img *scene.Image, presented *atomic.Uint64, fallback func()) {
 	// Present callback
 }
 func NV12(w, h int, pix []byte, drawn, presented *atomic.Uint64) *Video {
+	return new(Pool).NV12(w, h, pix, drawn, presented)
+}
+
+// NV12 reuses a single D3D11 luma/chroma cache key across a stream. Each
+// version gets a distinct immutable descriptor: a retained scene, a software
+// readback and a delayed Present must never see the next frame's callbacks.
+// The renderer re-creates the plane textures itself on a dimension change.
+func (pool *Pool) NV12(w, h int, pix []byte, drawn, presented *atomic.Uint64) *Video {
+	if pool.planes == nil {
+		pool.planes = scene.NewImageRGBA(w, h, nil)
+	} else {
+		pool.planes.W, pool.planes.H = w, h
+		pool.planes.Changed()
+	}
+	frame := *pool.planes
 	matrix := scene.BT709
 	if w < 1280 && h <= 576 {
 		matrix = scene.BT601
 	}
 	y := w * h
 	s := &scene.Surface{Format: scene.SurfaceNV12, Matrix: matrix, Planes: [2]scene.Plane{{Pix: pix[:y:y], Stride: w}, {Pix: pix[y:], Stride: w}}}
-	img := scene.NewImageRGBA(w, h, nil)
+	img := &frame
 	img.Surface = s
 	attach(img, presented, func() {})
 	img.Restore = func() []byte { return s.RGBA(nil, w, h) }

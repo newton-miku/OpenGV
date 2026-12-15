@@ -80,7 +80,7 @@ func TestSessionMediaPathsInWatchDetailsAndCopy(t *testing.T) {
 		t.Fatal("retained stale hardware path after rebuild")
 	}
 	click("控制中心")
-	if err := w.ChooseMenuItem("更多", "复制连接信息"); err != nil {
+	if err := w.ChooseMenuItem("安全", "复制连接信息"); err != nil {
 		t.Fatal(err)
 	}
 	w.Frame()

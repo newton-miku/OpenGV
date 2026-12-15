@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"opengv/internal/desktopcore"
 	"opengv/internal/proto"
 )
 
@@ -14,14 +15,6 @@ import (
 // so the user can retry, without closing the session. Unlike a display receipt, an
 // unanswered optional profile carries no media-ordering risk.
 const qualityTimeout = 8 * time.Second
-
-// The desktop client's ceiling rules, reused verbatim so both controllers ask for
-// the same thing: a host that never advertised MaxQualityFPS still enforces the
-// legacy 144 fps cap, and 2 fps of slack absorbs refresh-rate rounding.
-const (
-	legacyQualityFPS = 144
-	qualityHzSlack   = 2
-)
 
 // qualityRequest is one outstanding CtrlQualitySettings request. The host echoes its
 // ID, so a late or unrelated receipt can never settle this request.
@@ -110,28 +103,6 @@ func (s *Session) peerInfo(payload []byte) bool {
 	return true
 }
 
-// fpsLimitLocked is the highest cadence this host can honour. mu must be held.
-func (s *Session) fpsLimitLocked() uint32 {
-	limit := uint32(legacyQualityFPS)
-	if s.state.PeerMaxFPS != 0 {
-		limit = min(s.state.PeerMaxFPS, proto.MaxQualityFPS)
-	}
-	if s.state.PeerHz != 0 {
-		limit = min(limit, s.state.PeerHz)
-	}
-	return limit
-}
-
-// clampQualityFPS asks for what the host can actually run instead of a value the
-// desktop client would also have refused to send. The requested value is kept in
-// State.Requested*, so the UI can show a downgrade instead of pretending.
-func clampQualityFPS(fps, limit uint32) uint32 {
-	if fps == 0 || fps <= limit+qualityHzSlack {
-		return fps
-	}
-	return limit
-}
-
 // RequestQuality sends one picture-profile request and reports only that the request
 // was written. State.Applied* changes solely on the host receipt: a written request is
 // not evidence that the encoder accepted it.
@@ -146,7 +117,11 @@ func (s *Session) RequestQuality(epoch int64, kbps, fps, color uint32) bool {
 		s.mu.Unlock()
 		return false
 	}
-	fps = clampQualityFPS(fps, s.fpsLimitLocked())
+	fps = uint32(desktopcore.ClampQualityFPS(int32(fps), int32(s.state.PeerMaxFPS), s.state.PeerHz))
+	if !proto.ValidQualityFPS(fps) {
+		s.mu.Unlock()
+		return false
+	}
 	s.state.RequestedKbps, s.state.RequestedFPS, s.state.RequestedColor = kbps, fps, color
 	s.qualityID++
 	if s.qualityID == 0 {

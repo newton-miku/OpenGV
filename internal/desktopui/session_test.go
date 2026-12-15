@@ -9,10 +9,9 @@ import (
 
 func sampleSession() *Session {
 	return &Session{
-		PeerName:       "Studio-PC",
-		DisplayName:    "主屏 1",
-		Status:         "已连接",
-		ShowMicrophone: true,
+		PeerName:    "Studio-PC",
+		DisplayName: "主屏 1",
+		Status:      "已连接",
 		Conn: SessionConnection{
 			DeviceID:   "DEV-42",
 			Version:    "0.10.0",
@@ -55,7 +54,7 @@ func TestSessionShowsHeaderAndStats(t *testing.T) {
 			t.Fatalf("title bar missing %q, got %q", want, w.Texts())
 		}
 	}
-	for _, want := range []string{"连接信息", "麦克风", "控制中心", "最小化", "最大化", "关闭"} {
+	for _, want := range []string{"连接信息", "控制中心", "最小化", "最大化", "关闭"} {
 		if !w.HasText(want) {
 			t.Fatalf("title bar missing control %q, got %q", want, w.Texts())
 		}
@@ -170,7 +169,7 @@ func TestSessionConnectionUsesCurrentRoute(t *testing.T) {
 	copyRoute := func() string {
 		t.Helper()
 		click("控制中心")
-		if err := w.ChooseMenuItem("更多", "复制连接信息"); err != nil {
+		if err := w.ChooseMenuItem("安全", "复制连接信息"); err != nil {
 			t.Fatal(err)
 		}
 		w.Frame()
@@ -237,7 +236,7 @@ func TestSessionConnectionAfterDisconnect(t *testing.T) {
 		t.Fatalf("bad disconnect projection: stats=%v underlying=%+v", s.statFields(), s.Conn)
 	}
 	click("控制中心")
-	if err := w.ChooseMenuItem("更多", "复制连接信息"); err != nil {
+	if err := w.ChooseMenuItem("安全", "复制连接信息"); err != nil {
 		t.Fatal(err)
 	}
 	w.Frame()
@@ -343,7 +342,7 @@ func TestSessionControlCenterInvokesCallbacks(t *testing.T) {
 		if fullscreen {
 			full = "退出全屏"
 		}
-		want := []string{s.DisplayName, "切换下一个屏幕", "-", "画质", "窗口", "声音", "安全", "外设", "电源", "工具", "更多", "-", full, "退出远控"}
+		want := []string{s.DisplayName, "切换下一个屏幕", "-", "分辨率", "画质", "窗口", "声音", "安全", "外设", "电源", "工具", "远控选项", "-", full, "退出远控"}
 		if got := w.Menu(); strings.Join(got, "|") != strings.Join(want, "|") {
 			t.Fatalf("menu order = %q, want %q", got, want)
 		}
@@ -359,19 +358,19 @@ func TestSessionControlCenterInvokesCallbacks(t *testing.T) {
 			t.Fatalf("menu did not close after %q: %q", path, got)
 		}
 	}
-	choose("工具", "显示统计球")
+	choose("工具", "显示网络状态")
 	if !s.ShowStats || !w.HasText("0.2% loss") {
 		t.Fatal("statistics action did not show the layer")
 	}
-	choose("工具", "显示统计球")
+	choose("工具", "显示网络状态")
 	if s.ShowStats || w.HasText("0.2% loss") {
 		t.Fatal("statistics action did not hide the layer")
 	}
-	choose("窗口", "等比填满窗口")
+	choose("分辨率", "等比填满窗口")
 	if s.videoScale != sessionScaleFill || s.videoFit() != ui.Cover {
 		t.Fatal("fill action did not change scaling")
 	}
-	choose("窗口", "等比适应窗口")
+	choose("分辨率", "等比适应窗口")
 	choose("窗口", "窗口置顶")
 	choose("声音", "静音远端声音")
 	if s.videoScale != sessionScaleFit || s.videoFit() != ui.Contain || !pinned || !s.AudioMuted || !muted {
@@ -382,7 +381,7 @@ func TestSessionControlCenterInvokesCallbacks(t *testing.T) {
 	if pinned || s.AudioMuted || muted {
 		t.Fatal("pin and mute did not toggle off")
 	}
-	choose("更多", "复制连接信息")
+	choose("安全", "复制连接信息")
 	got := w.Clipboard()
 	for _, want := range []string{"设备 ID：DEV-42", "传输方式：UDP", "IP 版本：IPv4", "ICE 候选：host / srflx"} {
 		if !strings.Contains(got, want) {
@@ -453,9 +452,12 @@ func TestSessionControlCenterDisablesMissingCapabilities(t *testing.T) {
 	if err := w.Click("控制中心"); err != nil {
 		t.Fatal(err)
 	}
+	if w.HasText("切换下一个屏幕") || w.HasText("独立窗口") {
+		t.Fatal("single display advertised extra actions")
+	}
 	for _, p := range [][]string{
-		{"切换下一个屏幕"}, {"画质", "高级设置", "原画"}, {"声音", "静音远端声音"},
-		{"外设", "键盘"}, {"外设", "鼠标"}, {"外设", "手柄"}, {"全屏"}, {"退出观看"},
+		{"画质", "原画"}, {"声音", "静音远端声音"},
+		{"外设", "键盘"}, {"外设", "鼠标"}, {"全屏"}, {"退出观看"},
 	} {
 		if err := w.ChooseMenuItem(p...); err == nil || !strings.Contains(err.Error(), "disabled") {
 			t.Fatalf("choosing %q: got %v, want disabled", p, err)

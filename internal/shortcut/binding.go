@@ -24,7 +24,7 @@ func (a Action) Label() string {
 	case NextDisplay:
 		return "切换下一个屏幕"
 	case ControlBar:
-		return "显示或隐藏控制栏"
+		return "显示或隐藏标题栏"
 	case Disconnect:
 		return "断开连接"
 	}
@@ -258,7 +258,7 @@ var keyNames = func() map[ui.Key]string {
 // FromKey returns a canonical chord only for supported keys and modifiers.
 func FromKey(mods ui.Modifiers, key ui.Key) (string, bool) {
 	name, ok := keyNames[key]
-	if !ok || mods &^ (ui.Ctrl|ui.Alt|ui.Shift) != 0 {
+	if !ok || mods&^(ui.Ctrl|ui.Alt|ui.Shift) != 0 {
 		return "", false
 	}
 	return formatChord(mods, name), true

@@ -118,7 +118,7 @@ func keymapToggle(rules []string, preset keymapPreset) []string {
 // applyKeymap hands the rules to the session, which validates and persists them.
 // A rejected table keeps the panel open so the user sees which line failed.
 func (s *Session) applyKeymap() {
-	if s.OnKeymap == nil {
+	if !s.keymapOpen || s.keymapMenuTip() != "" {
 		s.closeKeymap()
 		return
 	}
@@ -135,9 +135,7 @@ func (s *Session) keymapDialog(c *ui.Context) {
 	if !s.keymapOpen {
 		return
 	}
-	if s.Ended || s.OnKeymap == nil {
-		// The session lost its control channel while the panel was open; an
-		// Apply button that cannot reach anything would be a lie.
+	if s.keymapMenuTip() != "" {
 		s.closeKeymap()
 		return
 	}
@@ -171,6 +169,9 @@ func (s *Session) keymapDialog(c *ui.Context) {
 			})
 		})
 	})
+	if !s.keymapOpen {
+		s.closeKeymap() // Escape and backdrop clicks bypass the cancel button.
+	}
 }
 
 // keymapDraftText renders the pending rules, saying plainly when nothing is set.

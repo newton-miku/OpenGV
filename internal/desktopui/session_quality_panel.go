@@ -5,29 +5,22 @@ import (
 	"strconv"
 	"strings"
 
+	"opengv/internal/desktopcore"
 	"opengv/internal/proto"
 )
 
-var sessionFrameRates = []struct {
+type sessionFrameRate struct {
 	label string
 	fps   int32
-}{
-	{label: "跟随被控端", fps: 0},
-	{label: "30 fps", fps: 30},
-	{label: "60 fps", fps: 60},
-	{label: "90 fps", fps: 90},
-	{label: "120 fps", fps: 120},
-	{label: "144 fps", fps: 144},
-	{label: "240 fps", fps: 240},
 }
 
-// legacyQualityFPS is the ceiling a host that never advertised MaxQualityFPS
-// still enforces: the original protocol rejected any cadence above 144.
-const legacyQualityFPS = 144
-
-// qualityHzSlack tolerates drivers that report 59/89/143 for 59.94/89.9/143.9 Hz,
-// so a 60 FPS request on a 59 Hz mode is not presented as a downgrade.
-const qualityHzSlack = 2
+var sessionFrameRates = func() []sessionFrameRate {
+	rates := []sessionFrameRate{{label: "跟随被控端"}}
+	for _, fps := range desktopcore.FrameRateTiers() {
+		rates = append(rates, sessionFrameRate{label: fmt.Sprintf("%d fps", fps), fps: fps})
+	}
+	return rates
+}()
 
 // fourKWidth and fourKHeight name the resolution class the 4K tiers assume.
 const (
@@ -35,30 +28,11 @@ const (
 	fourKHeight = 2160
 )
 
-// hostFPSLimit is the highest cadence this peer accepts: its advertised
-// ceiling (144 when it never declared one) reduced by its selected display mode.
-func (s *Session) hostFPSLimit() int32 {
-	limit := s.HostMaxFPS
-	if limit <= 0 {
-		limit = legacyQualityFPS
-	}
-	if limit > proto.MaxQualityFPS {
-		limit = proto.MaxQualityFPS
-	}
-	if hz := int32(s.HostDisplayHz); hz > 0 && hz < limit {
-		return hz
-	}
-	return limit
-}
-
 // fpsSupported reports whether this peer can deliver a cadence. A tier above
 // it stays visible but disabled, so a reduced ceiling is explained instead of
 // silently requesting a cadence the host would throw away.
 func (s *Session) fpsSupported(fps int32) bool {
-	if fps <= 0 {
-		return true
-	}
-	return fps <= s.hostFPSLimit()+qualityHzSlack
+	return s.clampRequestFPS(fps) == fps
 }
 
 // modeSupported reports whether the peer can deliver a preset end to end: the
@@ -82,11 +56,14 @@ func (s *Session) modeSupported(mode sessionQualityMode) bool {
 // 4K240 chip reads as a host limit rather than a missing feature.
 func (s *Session) qualityCeilingNote() string {
 	var notes []string
+	limit := desktopcore.PeerFPSLimit(s.HostMaxFPS)
 	switch {
-	case s.HostDisplayHz > 0 && !s.fpsSupported(proto.MaxQualityFPS):
-		notes = append(notes, fmt.Sprintf("被控端显示器最高 %d Hz，高于该刷新率的帧率会按实际刷新率降级。", s.HostDisplayHz))
-	case s.HostMaxFPS == 0 && s.HostDisplayHz == 0:
-		notes = append(notes, fmt.Sprintf("被控端未声明高刷能力，最高按 %d fps 请求。", legacyQualityFPS))
+	case s.clampRequestFPS(limit) < limit:
+		notes = append(notes, fmt.Sprintf("被控端当前显示器为 %d Hz，较高帧率将按刷新率下调。", s.HostDisplayHz))
+	case s.HostMaxFPS <= 0:
+		notes = append(notes, fmt.Sprintf("被控端未声明高刷能力，最高按 %d fps 请求。", limit))
+	case limit < proto.MaxQualityFPS:
+		notes = append(notes, fmt.Sprintf("被控端声明的帧率上限为 %d fps。", limit))
 	}
 	if s.HostWidth > 0 && s.HostHeight > 0 && (s.HostWidth < fourKWidth || s.HostHeight < fourKHeight) {
 		notes = append(notes, fmt.Sprintf("被控端当前采集 %d×%d，4K 档位不可用。", s.HostWidth, s.HostHeight))
@@ -97,13 +74,7 @@ func (s *Session) qualityCeilingNote() string {
 // clampRequestFPS keeps a request inside what the peer accepts, so an older
 // host never receives a cadence its parser rejects (that closes the session).
 func (s *Session) clampRequestFPS(fps int32) int32 {
-	if fps <= 0 {
-		return fps
-	}
-	if limit := s.hostFPSLimit(); fps > limit+qualityHzSlack {
-		return limit
-	}
-	return fps
+	return desktopcore.ClampQualityFPS(fps, s.HostMaxFPS, s.HostDisplayHz)
 }
 
 var sessionColors = []struct {
@@ -164,7 +135,7 @@ func (s *Session) hasExtendedQuality() bool {
 }
 
 func (s *Session) canEditQuality() bool {
-	return !s.ViewOnly && !s.Ended && !s.QualityBusy && s.QualityControl && (s.OnQuality != nil || s.hasExtendedQuality())
+	return !s.ViewOnly && !s.Ended && !s.DisplayBusy && !s.QualityBusy && s.QualityControl && (s.OnQuality != nil || s.hasExtendedQuality())
 }
 
 // Preserve the requested pair when the encoder clamps it (including by relay policy).

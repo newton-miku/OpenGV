@@ -70,6 +70,39 @@ func TestQualityRequestIsClampedAndSettledByItsOwnReceipt(t *testing.T) {
 	joinReader(t, s, done)
 }
 
+func TestQualityRequestsRespectHardFPSLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name, capabilities string
+		request, want      uint32
+	}{
+		{"legacy", `{"qualitySettingsV1":true,"displayRefreshHz":240}`, 145, 144},
+		{"encoder", `{"qualitySettingsV1":true,"maxQualityFps":164,"displayRefreshHz":165}`, 165, 164},
+		{"display", `{"qualitySettingsV1":true,"maxQualityFps":165,"displayRefreshHz":164}`, 165, 165},
+		{"below wire minimum", `{"qualitySettingsV1":true,"displayRefreshHz":8}`, 60, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, l := openScript(t, nil)
+			if !s.peerInfo(peerAnnounce(tc.capabilities)) {
+				t.Fatal("invalid test announcement")
+			}
+			ok := s.RequestQuality(s.State().Epoch, 8000, tc.request, 0)
+			if tc.want == 0 {
+				if ok || s.State().QualityPending {
+					t.Fatal("invalid wire cadence accepted")
+				}
+				return
+			}
+			if !ok {
+				t.Fatal("request rejected")
+			}
+			req, err := proto.ParseQualitySettings(l.expect(t, proto.CtrlQualitySettings))
+			if err != nil || req.FPS != tc.want {
+				t.Fatalf("fps=%d want %d err=%v", req.FPS, tc.want, err)
+			}
+		})
+	}
+}
+
 func TestRefusedBitrateKeepsThePreviousValue(t *testing.T) {
 	s, l := openScript(t, nil)
 	done := startReader(t, s)

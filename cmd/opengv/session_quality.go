@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"opengv/internal/desktopcore"
 	"opengv/internal/desktopui"
 	"opengv/internal/mediapref"
 	"opengv/internal/proto"
@@ -13,9 +14,16 @@ import (
 
 const liveQualityTimeout = 8 * time.Second
 
+const (
+	policyBalanced  = "Balanced"
+	policyFrameRate = "FrameRate"
+	policyQuality   = "Quality"
+)
+
 type liveQualityState struct {
 	adaptive                 adaptiveQuality
-	authorized               bool // set only after the control-session handshake succeeds
+	policy                   string // session only; the zero value behaves as Balanced
+	authorized               bool   // set only after the control-session handshake succeeds
 	supported                bool
 	settings                 bool  // host accepts frame rate and color in one request
 	desiredKbps, desiredFPS  int32 // manual intent or a connection-local recommendation, not application
@@ -28,7 +36,9 @@ type liveQualityState struct {
 	probeStarted, probeReady bool
 	localHz, peerHz          uint32
 	peerMaxFPS               int32 // declared cadence ceiling; zero keeps the legacy 144 limit
-	negWidth, negHeight      int   // selected source at the admitted handshake
+	negWidth, negHeight      int   // selected source at handshake or a matching display commit
+	lastDisplay              int   // one-based; zero before first pixels
+	displaySwitched          bool  // untagged PeerInfo Hz can no longer be tied to the display
 	autoReason               string
 	initialInFlight          bool // initial request in flight may yield to a manual click
 	deferredManual           *liveQualityIntent
@@ -44,46 +54,15 @@ type liveQualityState struct {
 // busy reports a request of either shape awaiting its matching reply.
 func (q *liveQualityState) busy() bool { return q.pending.ID != 0 || q.pendingSettings.ID != 0 }
 
-// legacyQualityFPS is the cadence ceiling a peer that never advertised
-// MaxQualityFPS still enforces; sending more would close the session.
-const legacyQualityFPS = 144
-
-// qualityHzSlack absorbs drivers that report 59.94/89.9/143.9 Hz as 59/89/143,
-// so a 60 FPS request on a 59 Hz mode is not reported as a downgrade.
-const qualityHzSlack = 2
-
-// fpsLimit is the highest cadence this peer can deliver: its declared ceiling
-// reduced by its selected display mode.
-func (q *liveQualityState) fpsLimit() int32 {
-	limit := q.peerMaxFPS
-	if limit <= 0 {
-		limit = legacyQualityFPS
-	}
-	if limit > proto.MaxQualityFPS {
-		limit = proto.MaxQualityFPS
-	}
-	if hz := int32(q.peerHz); hz > 0 && hz < limit {
-		return hz
-	}
-	return limit
-}
-
-// clampFPS keeps the wire request inside what the peer accepts. The user's ask
-// stays in desiredFPS, so the panel can show intent next to what really runs.
+// clampFPS uses the same hard limit and display tolerance as the panel.
 func (q *liveQualityState) clampFPS(fps int32) int32 {
-	if fps <= 0 {
-		return fps
-	}
-	if limit := q.fpsLimit(); fps > limit+qualityHzSlack {
-		return limit
-	}
-	return fps
+	return desktopcore.ClampQualityFPS(fps, q.peerMaxFPS, q.peerHz)
 }
 
 // qualityCeilingNotice explains a locally reduced cadence instead of letting the
 // confirmation imply the peer delivered the requested rate.
 func qualityCeilingNotice(fps int32, peerHz uint32) string {
-	if peerHz > 0 && fps <= int32(peerHz) {
+	if peerHz > 0 && uint32(fps) == peerHz {
 		return fmt.Sprintf("被控端显示器最高 %d Hz，已按 %d fps 请求", peerHz, fps)
 	}
 	return fmt.Sprintf("被控端最高支持 %d fps，已按该值请求", fps)
@@ -113,37 +92,105 @@ func (p *livePresenter) prepareSessionQuality(viewOnly bool, read func() (mediap
 	})
 }
 
-// Take at most one window-specific mode reading. Never call a platform probe
-// with the presenter lock held; a manual click or disconnect while it runs wins.
+func (p *livePresenter) automaticQualityAllowedLocked() bool {
+	m, q := &p.model, &p.model.quality
+	return !p.closed && !m.ended && m.videoReady && !m.displayBusy &&
+		q.authorized && q.supported && q.settings && p.settingsRequests != nil &&
+		!q.busy() && !q.savedPending && q.deferredManual == nil
+}
+
+// A policy change affects the next adaptation, not the current encoder target.
+// Only leaving manual mode starts a new recommendation. The confirmed settings
+// and any completed window reading belong to this connection, not to the policy.
+func (p *livePresenter) requestAutomaticQuality(policy string) bool {
+	if policy != policyBalanced && policy != policyFrameRate && policy != policyQuality {
+		return false
+	}
+	p.mu.Lock()
+	if !p.automaticQualityAllowedLocked() {
+		p.mu.Unlock()
+		return false
+	}
+	q := &p.model.quality
+	q.policy = policy
+	resume := !q.automatic
+	if resume {
+		q.automatic, q.autoDone = true, false
+		q.adaptive = adaptiveQuality{}
+		q.desiredKbps, q.desiredFPS, q.notice = 0, 0, ""
+		p.tryInitialQualityLocked()
+	}
+	probe := resume && !q.probeReady && !q.probeStarted
+	p.afterChangeLocked()
+	if probe {
+		go p.probeQualityWindow() // UI callback: neither wait for the OS nor hold p.mu
+	}
+	return true
+}
+
+// The sampler and the UI share one in-flight read. A manual request changes
+// nextID even if it is acknowledged and auto is re-enabled before the read ends.
 func (p *livePresenter) probeQualityWindow() {
 	p.mu.Lock()
-	m, q := &p.model, &p.model.quality
-	if p.closed || m.ended || !q.authorized || !m.videoReady || !q.supported || !q.settings ||
-		!q.automatic || q.autoDone || q.probeStarted {
+	q := &p.model.quality
+	if !p.automaticQualityAllowedLocked() || !q.automatic || q.autoDone || q.probeReady || q.probeStarted {
 		p.mu.Unlock()
 		return
 	}
 	q.probeStarted = true
-	read := p.readWindowHz
-	p.mu.Unlock()
-	var hz uint32
-	if read != nil {
-		hz = read()
-	}
-	p.update(func(m *liveSessionModel) {
-		q := &m.quality
-		if !m.ended && q.automatic && !q.autoDone && q.authorized {
-			q.localHz, q.probeReady = hz, true
-			p.tryInitialQualityLocked()
+	for {
+		id, read := q.nextID, p.readWindowHz
+		p.mu.Unlock()
+		var hz uint32
+		if read != nil {
+			hz = read()
 		}
-	})
+		p.mu.Lock()
+		if !p.automaticQualityAllowedLocked() || !q.automatic || q.autoDone {
+			if !p.closed && !p.model.ended {
+				q.probeStarted = false // a later manual-to-auto transition can try again
+			}
+			p.mu.Unlock()
+			return
+		}
+		if id != q.nextID {
+			continue // still automatic, but only a fresh reading can serve this intent
+		}
+		q.localHz, q.probeReady = hz, true
+		p.tryInitialQualityLocked()
+		p.afterChangeLocked()
+		return
+	}
+}
+
+// The decoder commits an index only with pixels matching the switch reply.
+// That proves dimensions, not Hz: two outputs can have identical dimensions
+// and even a later PeerInfo has no display ID. Keep this guard in manual mode
+// and during pending requests, not just when making a recommendation.
+func (q *liveQualityState) observeDisplay(index, w, h int) {
+	if q.lastDisplay != 0 && q.lastDisplay != index+1 {
+		q.displaySwitched = true
+		q.negWidth, q.negHeight = w, h
+		q.adaptive = adaptiveQuality{}
+		if q.automatic {
+			q.autoReason = "已切换显示屏，沿用被控端"
+		}
+	}
+	q.lastDisplay = index + 1
+	if q.displaySwitched || w != q.negWidth || h != q.negHeight {
+		q.peerHz = 0
+	}
 }
 
 // Called on first pixels, capability/route changes and settlement. A startup
 // request is consumed once, never re-armed by an ACK, timeout or stats tick.
 func (p *livePresenter) tryInitialQualityLocked() {
 	m, q := &p.model, &p.model.quality
-	if p.closed || m.ended || !q.authorized || !m.videoReady || q.busy() {
+	if p.closed || m.ended || !q.authorized || !m.videoReady {
+		return
+	}
+	q.observeDisplay(m.displayIndex, p.frameW, p.frameH)
+	if q.busy() {
 		return
 	}
 	if d := q.deferredManual; d != nil {
@@ -169,14 +216,8 @@ func (p *livePresenter) tryInitialQualityLocked() {
 		q.autoReason = "正在确认会话窗口所在屏幕"
 		return
 	}
-	// Hz has no monitor ID on the wire. Never credit it to a frame whose
-	// dimensions differ from the selected source confirmed at negotiation.
-	peerHz := q.peerHz
-	if p.frameW != q.negWidth || p.frameH != q.negHeight {
-		peerHz = 0
-	}
 	e := initialQualityEvidence{w: p.frameW, h: p.frameH, route: classifyInitialQualityRoute(m.conn),
-		encoder: m.conn.Codec, peerMaxFPS: q.peerMaxFPS, localHz: q.localHz, peerHz: peerHz, activeKbps: q.applied, activeFPS: q.appliedFPS, relayCap: q.relayPolicy}
+		encoder: m.conn.Codec, peerMaxFPS: q.peerMaxFPS, localHz: q.localHz, peerHz: q.peerHz, activeKbps: q.applied, activeFPS: q.appliedFPS, relayCap: q.relayPolicy}
 	c := recommendInitialQuality(e)
 	q.autoReason = c.reason
 	if !c.done {
@@ -227,6 +268,9 @@ func (p *livePresenter) requestQuality(kbps int32) bool {
 // transactions or mistake an old response for the user’s new selection.
 func (p *livePresenter) manualQualityLocked(kbps, fps int32, color uint32, combined bool) bool {
 	m, q := &p.model, &p.model.quality
+	if m.displayBusy {
+		return false // the visible frame and limits still belong to the old screen
+	}
 	if q.initialInFlight && q.busy() {
 		if p.closed || m.ended || !q.authorized || !m.videoReady || !q.supported ||
 			!proto.ValidQualityKbps(uint32(kbps)) || !proto.ValidQualityFPS(uint32(fps)) || !proto.ValidQualityColor(color) {
@@ -253,7 +297,11 @@ func (p *livePresenter) queueQualityLocked(kbps, fps int32, color uint32, combin
 	// A valid but undeliverable cadence is reduced here, never sent as-is: the
 	// peer clamps too, and the confirmation still carries what really applied.
 	requestedFPS := fps
-	if fps = q.clampFPS(fps); fps < requestedFPS {
+	fps = q.clampFPS(fps)
+	if !proto.ValidQualityFPS(uint32(fps)) {
+		return false
+	}
+	if fps < requestedFPS {
 		q.ceilingNote = qualityCeilingNotice(fps, q.peerHz)
 	} else {
 		q.ceilingNote = ""
@@ -443,6 +491,10 @@ func (l *liveLink) applyQualityResult(b []byte) error {
 // and decoded/submitted FPS remain exclusively in SessionStats.
 func (m *liveSessionModel) projectQuality(s *desktopui.Session, viewOnly bool) {
 	q := &m.quality
+	s.AdaptationPolicy = policyBalanced
+	if q.policy == policyFrameRate || q.policy == policyQuality {
+		s.AdaptationPolicy = q.policy
+	}
 	s.QualityAutomatic = q.automatic && !viewOnly
 	s.QualityAutoReason = ""
 	if s.QualityAutomatic {

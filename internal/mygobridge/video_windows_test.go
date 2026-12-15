@@ -62,3 +62,46 @@ func TestPoolSharedSurfaceLifetime(t *testing.T) {
 	}
 	runtime.KeepAlive(old)
 }
+
+func TestPoolNV12TextureLifetime(t *testing.T) {
+	var a, b Pool
+	var drawn, presented atomic.Uint64
+	next := func(pool *Pool, w int, y byte) *Video {
+		pix := make([]byte, w*3)
+		for i := range w * 2 {
+			pix[i] = y
+		}
+		for i := w * 2; i < len(pix); i++ {
+			pix[i] = 128
+		}
+		return pool.NV12(w, 2, pix, &drawn, &presented)
+	}
+	first := next(&a, 2, 16).Frame(nil, nil)
+	firstVersion := first.Version()
+	previous := first
+	var last = first
+	for i := 0; i < 500; i++ {
+		width := 2
+		if i >= 250 {
+			width = 4
+		}
+		last = next(&a, width, 235).Frame(nil, nil)
+		if last == previous || last.ID() != first.ID() || last.Version() != previous.Version()+1 || last.W != width {
+			t.Fatalf("frame %d lost texture identity/version", i)
+		}
+		previous = last
+	}
+	if first.Version() != firstVersion || first.W != 2 || first.Restore()[0] > 20 || last.Restore()[0] < 220 || drawn.Load() != 501 {
+		t.Fatal("previous frame or callback overwritten")
+	}
+	if next(&b, 2, 16).img.ID() == first.ID() {
+		t.Fatal("aliased separate viewers")
+	}
+	if present := reflect.ValueOf(first).Elem().FieldByName("VideoPresent"); present.IsValid() {
+		present.Interface().(func(bool))(true)
+		reflect.ValueOf(last).Elem().FieldByName("VideoPresent").Interface().(func(bool))(true)
+		if presented.Load() != 2 {
+			t.Fatal("per-frame presents lost")
+		}
+	}
+}

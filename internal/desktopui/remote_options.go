@@ -53,12 +53,13 @@ type sessionQualityMode struct {
 }
 
 var sessionQualityModes = []sessionQualityMode{
-	{label: "流畅", kbps: 2000, fps: 30, color: 0},
-	{label: "均衡", kbps: 8000, fps: 60, color: 0},
-	{label: "高清", kbps: 14000, fps: 60, color: 0},
-	{label: "超清", kbps: 30000, fps: 60, color: 0},
+	{label: "省流", kbps: 2000, fps: 30, color: 0},
+	{label: "高清", kbps: 8000, fps: 60, color: 0},
+	{label: "超清", kbps: 14000, fps: 60, color: 0},
+	{label: "原画", kbps: 30000, fps: 60, color: 0},
 	{label: "4K60", kbps: 40000, fps: 60, minWidth: fourKWidth, minHeight: fourKHeight},
 	{label: "4K120", kbps: 60000, fps: 120, minWidth: fourKWidth, minHeight: fourKHeight},
+	{label: "4K144", kbps: 60480, fps: 144, minWidth: fourKWidth, minHeight: fourKHeight},
 	{label: "4K240", kbps: 80000, fps: 240, minWidth: fourKWidth, minHeight: fourKHeight},
 }
 
@@ -89,6 +90,8 @@ func (s *Session) openOptionsPanel() {
 	kbps, fps := s.qualityRequestBase()
 	s.qualityMbps = sessionMbpsText(kbps)
 	s.qualityDraftFPS, s.qualityDraftColor = fps, s.QualityColor
+	s.qualityDraftEdited = false
+	s.ResetInput()
 	s.qualityOpen = true
 	s.menuOpen, s.open, s.displayMenu = false, false, false
 }
@@ -96,7 +99,7 @@ func (s *Session) openOptionsPanel() {
 func (s *Session) closeOptionsPanel() { s.qualityOpen = false }
 
 func (s *Session) applyOptionsPanel() {
-	if !s.qualityOpen {
+	if !s.qualityOpen || !s.qualityDraftEdited {
 		return
 	}
 	kbps, valid := sessionQualityKbps(s.qualityMbps)
@@ -111,18 +114,20 @@ func (s *Session) optionsPanel(c *ui.Context) {
 	if !s.qualityOpen {
 		return
 	}
-	ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).
-		AlignItems(ui.Center).Justify(ui.Center).Background(ui.RGBA(0x00, 0x00, 0x00, 0.42)).Children(func() {
-		panel := ui.Column(c.Key("options-dialog")).Width(468).MaxWidthPercent(96).MaxHeightPercent(96).Padding(14).Gap(8).Radius(8).
-			Background(colWhite).Border(1, colLine)
+	// Use MyGo's modal stack so Escape, focus traversal and backdrop
+	// dismissal stay local even when the title bar is temporarily recalled.
+	ui.DialogBase(c.Key("options-dialog"), &s.qualityOpen, func(back, panel ui.Element) {
+		back.Background(ui.RGBA(0, 0, 0, .32))
+		panel.Label("远控选项").Width(492).MaxWidthPercent(96).MaxHeightPercent(96).Radius(8).
+			Background(colWhite).Border(1, colLine).Clip()
 		// Disclosure belongs to this dialog instance; reopening starts simple without writing a preference.
 		advanced := ui.Local(panel, "advanced", func() bool { return false })
 		if *advanced {
-			panel.Height(566)
+			panel.Height(614)
 		} else {
 			panel.Height(284)
 		}
-		panel.Children(func() {
+		ui.Column(c).Fill().Padding(14).Gap(8).Children(func() {
 			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "远控选项").FontSize(16).Bold().TextColor(colTxt)
 				ui.Spacer(c)
@@ -139,8 +144,12 @@ func (s *Session) optionsPanel(c *ui.Context) {
 				})
 				return
 			}
-			ui.Text(c, "画质在应用后由被控端确认；窗口缩放等本机选项立即生效。").FontSize(11).TextColor(colTxt2).FillWidth()
-			ui.Scroll(c.Key("advanced-options")).FillWidth().Grow(1).MinHeight(0).Children(func() {
+			hint := "画质在应用后由被控端确认；窗口缩放等本机选项立即生效。"
+			if s.QualityAutomatic && !s.ViewOnly {
+				hint = "应用手动画质会退出自动推荐。调整本机选项不影响自动推荐。"
+			}
+			ui.Text(c, hint).FontSize(11).TextColor(colTxt2).FillWidth()
+			ui.Scroll(c.Key("advanced-options")).FillWidth().Grow(1).MinHeight(0).PaddingRight(12).Children(func() {
 				s.optionsQualitySection(c)
 				s.optionsDisplaySection(c)
 				s.optionsInputSection(c)
@@ -231,16 +240,18 @@ func (s *Session) optionsQualitySection(c *ui.Context) {
 			sessOptionsNote(c, "旧版被控端仅支持码率；应用时不发送帧率或色彩。")
 		}
 		if s.QualitySettings {
-			ui.Text(c, "画质模式").FontSize(11).TextColor(colTxt2)
 			sel := s.qualityDraftMode()
+			label := "画质模式"
+			if sel == len(sessionQualityModes) {
+				label += " · 自定义组合"
+			}
+			ui.Text(c, label).FontSize(11).TextColor(colTxt2)
 			ui.Grid(c).Columns(4).Gap(5).Children(func() {
 				for i, mode := range sessionQualityModes {
 					qualityTierChip(c, mode.label, mode.chipDetail(), sel == i, enabled && extended && s.modeSupported(mode), func() {
 						s.qualityMbps, s.qualityDraftFPS, s.qualityDraftColor = sessionMbpsText(mode.kbps), mode.fps, mode.color
+						s.qualityDraftEdited = true
 					})
-				}
-				if sel == len(sessionQualityModes) {
-					ui.Text(c, "自定义组合").AlignSelf(ui.Center).FontSize(10).TextColor(colTxt2)
 				}
 			})
 			if note := s.qualityCeilingNote(); note != "" {
@@ -251,12 +262,14 @@ func (s *Session) optionsQualitySection(c *ui.Context) {
 		draftKbps, valid := sessionQualityKbps(s.qualityMbps)
 		ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
 			for _, p := range sessionQualityPresets {
-				qualityChip(c, p.label+" "+p.detail, valid && draftKbps == p.kbps, enabled, func() { s.qualityMbps = sessionMbpsText(p.kbps) })
+				qualityChip(c, p.label+" "+p.detail, valid && draftKbps == p.kbps, enabled, func() { s.qualityMbps, s.qualityDraftEdited = sessionMbpsText(p.kbps), true })
 			}
 		})
 		ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "自定义码率").FontSize(11).TextColor(colTxt2).NoWrap()
-			qualityMbpsInput(c, &s.qualityMbps, enabled)
+			if qualityMbpsInput(c, &s.qualityMbps, enabled).Changed() && enabled {
+				s.qualityDraftEdited = true
+			}
 			ui.Text(c, "Mbps").FontSize(11).TextColor(colTxt2).NoWrap()
 		})
 		if enabled && !valid {
@@ -267,14 +280,14 @@ func (s *Session) optionsQualitySection(c *ui.Context) {
 		ui.Text(c, "帧率").FontSize(11).TextColor(colTxt2)
 		ui.Grid(c).Columns(4).Gap(5).Children(func() {
 			for _, rate := range sessionFrameRates {
-				qualityChip(c, rate.label, s.qualityDraftFPS == rate.fps, enabled && extended && s.fpsSupported(rate.fps), func() { s.qualityDraftFPS = rate.fps })
+				qualityChip(c, rate.label, s.qualityDraftFPS == rate.fps, enabled && extended && s.fpsSupported(rate.fps), func() { s.qualityDraftFPS, s.qualityDraftEdited = rate.fps, true })
 			}
 		})
 		if s.QualitySettings {
 			ui.Text(c, "色彩").FontSize(11).TextColor(colTxt2)
 			ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
 				for _, mode := range sessionColors {
-					qualityChip(c, mode.label+" · "+mode.detail, s.qualityDraftColor == mode.color, enabled && extended, func() { s.qualityDraftColor = mode.color })
+					qualityChip(c, mode.label+" · "+mode.detail, s.qualityDraftColor == mode.color, enabled && extended, func() { s.qualityDraftColor, s.qualityDraftEdited = mode.color, true })
 				}
 			})
 			if s.qualityDraftColor != 0 {
@@ -292,7 +305,7 @@ func (s *Session) optionsQualitySection(c *ui.Context) {
 
 func (s *Session) optionsDisplaySection(c *ui.Context) {
 	sessOptionsHeader(c, "画面", "立即生效 · 仅本机")
-	ui.Text(c, "分辨率缩放").FontSize(11).TextColor(colTxt2)
+	ui.Text(c, "画面缩放").FontSize(11).TextColor(colTxt2)
 	sel := int(s.videoScale)
 	seg := ui.Segmented(c, &sel, sessionScaleLabels...).FillEqually()
 	if seg.Changed() && sel >= 0 && sel < len(sessionScaleLabels) {
@@ -305,12 +318,12 @@ func (s *Session) optionsDisplaySection(c *ui.Context) {
 		}
 	})
 	bar := !s.controlBarHidden
-	sessOptionsSwitch(c, "显示远控工具条", &bar, false, func() {
-		s.controlBarHidden = !bar
+	sessOptionsSwitch(c, "窗口模式显示标题栏", &bar, false, func() {
+		s.ToggleControlBar()
 	})
 	stats := s.ShowStats
-	sessOptionsSwitch(c, "显示统计球", &stats, false, func() {
-		s.ShowStats = stats
+	sessOptionsSwitch(c, "显示网络状态", &stats, false, func() {
+		s.setStatsVisible(stats)
 	})
 }
 
@@ -420,100 +433,14 @@ func (s *Session) optionsFooter(c *ui.Context) {
 			Background(colWhite).Border(1, colLine).Center().Label("取消").OnClick(s.closeOptionsPanel)
 		cancel.Children(func() { ui.Text(c, "取消").FontSize(13).TextColor(colTxt).PassThrough() })
 		_, valid := sessionQualityKbps(s.qualityMbps)
-		canApply := valid && s.canEditQuality()
+		canApply := valid && s.canEditQuality() && s.qualityDraftEdited
 		apply := ui.ButtonBase(c.Key("options-apply")).Width(96).Height(32).Radius(4).
 			Background(colBlueD).Center().Label("应用").Disabled(!canApply)
 		if canApply {
 			apply = apply.OnClick(s.applyOptionsPanel)
+		} else {
+			apply = apply.Background(colTxt3)
 		}
 		apply.Children(func() { ui.Text(c, "应用").FontSize(13).TextColor(colWhite).PassThrough() })
 	})
-}
-
-var sessPinIcon = lineIcon(`<path d="M12 21v-4M8 3h8l-1 5 3 3v2H6v-2l3-3z"/>`)
-
-// floatingBar is the control strip that survives fullscreen, where the
-// session title bar is hidden. It hides while the options overlay is open.
-func (s *Session) floatingBar(c *ui.Context) {
-	if s.qualityOpen || s.controlBarHidden || s.mouse.captured {
-		return
-	}
-	var info ui.Element
-	full := !s.ControlBarVisible()
-	ui.Row(c).Absolute().Left(0).Right(0).Bottom(10).Height(40).
-		AlignItems(ui.Center).Justify(ui.Center).PassThrough().Children(func() {
-		ui.Row(c).Height(36).Shrink(0).PaddingX(6).Gap(2).Radius(18).Background(colWhite).
-			Border(1, colLine).Shadow(0, 8, 24, -6, colMenuShade).Cache().AlignItems(ui.Center).Children(func() {
-			info = s.barButton(c, "连接信息", iconInfo, s.toggleSignal, false)
-			if full && s.canChooseDisplay() {
-				s.displayPickerButton(c.Key("full-display"), true)
-			}
-			if full && !s.ViewOnly && !s.Ended && s.OnAppWindows != nil {
-				s.barButton(c, "独立窗口", appWindowIcon, s.OnAppWindows, false).Label("独立窗口")
-			}
-			s.barDivider(c)
-			fullLabel := "全屏"
-			if full {
-				fullLabel = "退出全屏"
-			}
-			s.barButton(c, fullLabel, iconFullScreen, s.OnFullscreen, false)
-			var pin, audio func()
-			pinLabel := "窗口置顶"
-			if s.SetAlwaysOnTop != nil && s.IsAlwaysOnTop != nil {
-				pinned := s.IsAlwaysOnTop()
-				if pinned {
-					pinLabel = "取消置顶"
-				}
-				pin = func() { s.SetAlwaysOnTop(!pinned) }
-			}
-			s.barButton(c, pinLabel, sessPinIcon, pin, false)
-			audioLabel := "静音远端声音"
-			if s.AudioReady && s.OnAudioMute != nil && !s.Ended {
-				if s.AudioMuted {
-					audioLabel = "恢复远端声音"
-				}
-				audio = func() {
-					s.AudioMuted = !s.AudioMuted
-					s.OnAudioMute(s.AudioMuted)
-				}
-			}
-			s.barButton(c, audioLabel, iconMicOff, audio, false)
-			s.barDivider(c)
-			s.barButton(c, "远控选项", iconSettings, s.openOptionsPanel, false)
-			s.barButton(c, "断开连接", iconDisconnect, s.OnDisconnect, true)
-		})
-	})
-	if full {
-		info.Label("连接信息")
-		s.signalPanel(c, info)
-	}
-}
-
-func (s *Session) barDivider(c *ui.Context) {
-	ui.Box(c).Width(1).Height(16).Shrink(0).Background(colLine)
-}
-
-// barButton renders a 32×32 icon button. It carries no label text so the
-// tester's text matching keeps pointing at the title-bar controls.
-func (s *Session) barButton(c *ui.Context, label string, icon *ui.SVG, action func(), danger bool) ui.Element {
-	btn := ui.ButtonBase(c).Size(32, 32).Shrink(0).Radius(16).Tooltip(label).Disabled(action == nil)
-	if label == "远控选项" {
-		btn = btn.Label(label)
-	}
-	color := colSessTitle
-	if action != nil {
-		btn = btn.OnClick(action)
-		if btn.Hovered() {
-			if danger {
-				btn = btn.Background(ui.RGB(0xE8, 0x11, 0x23))
-				color = colWhite
-			} else {
-				btn = btn.Background(colSessHover)
-			}
-		}
-	} else {
-		color = colSessFaint
-	}
-	btn.Children(func() { chromeIcon(c, icon, 16, color) })
-	return btn
 }

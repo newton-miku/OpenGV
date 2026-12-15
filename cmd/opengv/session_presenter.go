@@ -70,6 +70,7 @@ type livePresenter struct {
 	frameW, frameH   int
 	spare            [2][]byte // retired UI frame and superseded pending frame
 	schedule         func(func())
+	scheduleVideo    func(func() bool) // Optional UI-thread paint-only mailbox; see build-video.ps1.
 	apply            func(liveSessionModel, liveFrame) []byte
 	// control forwards interaction switches to the live transport once it exists.
 	// The UI thread reads it through sendControl, so the handoff uses the mutex.
@@ -264,19 +265,27 @@ func (p *livePresenter) afterChangeLocked() {
 }
 
 func (p *livePresenter) postLocked() {
-	post := !p.queued
+	if p.queued {
+		p.mu.Unlock()
+		return
+	}
 	p.queued = true
+	post := p.scheduleVideo
 	p.mu.Unlock()
-	if post {
-		p.schedule(p.flush)
+	if post != nil {
+		post(p.flush)
+	} else {
+		p.schedule(func() { p.flush() })
 	}
 }
 
-func (p *livePresenter) flush() {
+// flush reports whether the already mounted video element is the only thing
+// that changed. An intervening model update always wins, even on a busy UI.
+func (p *livePresenter) flush() bool {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
-		return
+		return false
 	}
 	next, index := p.pending, p.model.displayIndex
 	videoOnly := !p.modelDirty && !p.model.ended && p.applyVideo != nil && (next.pix != nil || next.handle != 0)
@@ -302,6 +311,7 @@ func (p *livePresenter) flush() {
 		p.recycleLocked(old)
 		p.mu.Unlock()
 	}
+	return videoOnly
 }
 
 func (p *livePresenter) recycleLocked(buf []byte) {

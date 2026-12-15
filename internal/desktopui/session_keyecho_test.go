@@ -19,6 +19,8 @@ func TestKeyEchoLabelNamesCombinations(t *testing.T) {
 		{"function key", ui.InputEvent{Kind: ui.InputKeyDown, Key: ui.KeyF5}, "F5"},
 		{"named key", ui.InputEvent{Kind: ui.InputKeyDown, Key: ui.KeyPageDown, Mods: ui.Alt}, "Alt+PageDown"},
 		{"modifier alone", ui.InputEvent{Kind: ui.InputKeyDown, Key: ui.KeyUnknown, Code: ui.CodeControlLeft}, "Ctrl"},
+		{"held modifier", ui.InputEvent{Kind: ui.InputKeyDown, Code: ui.CodeControlRight, Mods: ui.Ctrl}, "Ctrl"},
+		{"added modifier", ui.InputEvent{Kind: ui.InputKeyDown, Code: ui.CodeShiftLeft, Mods: ui.Ctrl | ui.Shift}, "Ctrl+Shift"},
 		{"unnamed key", ui.InputEvent{Kind: ui.InputKeyDown, Key: ui.KeyUnknown, Code: ui.CodeUnknown}, ""},
 	}
 	for _, c := range cases {
@@ -71,5 +73,30 @@ func TestSessionKeyEchoDrawsOverlay(t *testing.T) {
 	w = ui.NewTester(s.View, 960, 640)
 	if w.HasText("Ctrl+Shift+M") {
 		t.Fatalf("expired overlay still drawn, got %q", w.Texts())
+	}
+}
+
+func TestSessionKeyEchoClearsOnLocalActions(t *testing.T) {
+	s := sampleSession()
+	s.KeyEcho = true
+	var keys []ui.InputEvent
+	w := shortcutInputWindow(s, &keys)
+	s.OnInput = func(in SessionInput) bool { return in.Event.Key != ui.KeyB }
+	w.ClickAt(480, 300)
+	w.Key(0, ui.KeyB)
+	if s.echoText != "" {
+		t.Fatalf("rejected key echoed: %q", s.echoText)
+	}
+	w.Key(ui.Ctrl, ui.KeyC)
+	w.Frame()
+	if !w.HasText("Ctrl+C") {
+		t.Fatal("accepted local shortcut is missing")
+	}
+	if err := w.Click("控制中心"); err != nil {
+		t.Fatal(err)
+	}
+	w.Frame()
+	if w.HasText("Ctrl+C") || s.echoText != "" {
+		t.Fatal("echo remained after disarming input")
 	}
 }

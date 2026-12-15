@@ -332,7 +332,7 @@ func announceLoop(ctrlPort int, h *Host) {
 		}
 		n := len(h.displays)
 		h.mu.Unlock()
-		msg := fmt.Sprintf("%s|%s|%d|%dx%d|%d|%s", proto.DiscMagic, name, ctrlPort, w, hgt, n, "1.0.0")
+		msg := fmt.Sprintf("%s|%s|%d|%dx%d|%d|%s", proto.DiscMagic, name, ctrlPort, w, hgt, n, ident.AppVersion)
 		if h.enabled.Load() {
 			_ = conn.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
 			_, _ = conn.Write([]byte(msg))

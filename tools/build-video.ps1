@@ -1,21 +1,41 @@
-# Build against the pinned MyGo version without changing the module cache.
-param([string]$Output='OpenGV.exe', [string]$LinkFlags='-H windowsgui')
+# Build against a pinned MyGo version without changing the module cache.
+param([string]$Output, [string]$LinkFlags='-H windowsgui', [switch]$RetainedViewer)
 $ErrorActionPreference='Stop'
-go mod download github.com/egoist/mygo
-if ($LASTEXITCODE) { throw 'MyGo download failed' }
-$module=go list -m -f '{{.Dir}}' github.com/egoist/mygo
-if ($LASTEXITCODE) { throw 'MyGo unavailable' }
 $temp=New-Item -ItemType Directory -Path (Join-Path $env:TEMP ('ogv-overlay-'+[guid]::NewGuid()))
 try {
+$mod=Join-Path $temp.FullName 'video.mod'
+$sum=Join-Path $temp.FullName 'video.sum'
+Copy-Item go.mod $mod
+Copy-Item go.sum $sum
+$targetPackage='./cmd/opengv'
+$tags='opengv_video'
+if ($RetainedViewer) {
+ $targetPackage='./cmd/ogv-watch'
+ $tags+=',mygo_retained'
+ if (!$Output) { $Output='OpenGV-watch.exe' }
+ # Use the same experimental pin as the isolated bridge, never the app's go.mod.
+ $beta=go mod edit -json "-modfile=internal/mygobridge/beta13.mod" | ConvertFrom-Json
+ $version=($beta.Require | Where-Object Path -eq 'github.com/egoist/mygo').Version
+ if (!$version) { throw 'Missing experimental MyGo pin' }
+ # The Windows viewer also links x/sys at the beta's transitive minimum.
+ go mod edit "-modfile=$mod" "-require=github.com/egoist/mygo@$version" "-require=golang.org/x/sys@v0.50.0"
+ if ($LASTEXITCODE) { throw 'Cannot configure retained viewer' }
+ Get-Content internal/mygobridge/beta13.sum | Add-Content $sum -Encoding ascii
+}
+if (!$Output) { $Output='OpenGV.exe' }
+go mod download "-modfile=$mod" github.com/egoist/mygo
+if ($LASTEXITCODE) { throw 'MyGo download failed' }
+$module=go list -m "-modfile=$mod" -f '{{.Dir}}' github.com/egoist/mygo
+if ($LASTEXITCODE -or !$module) { throw 'MyGo unavailable' }
 $copy=Join-Path $temp.FullName 'mygo'
 Copy-Item -LiteralPath $module -Destination $copy -Recurse
 $module=$copy
-$mod=Join-Path $temp.FullName 'video.mod'
-Copy-Item go.mod $mod
-Copy-Item go.sum (Join-Path $temp.FullName 'video.sum')
 go mod edit "-modfile=$mod" "-replace=github.com/egoist/mygo=$copy"
 if ($LASTEXITCODE) {throw 'Cannot configure temporary module'}
 $files=@{}
+if (!$RetainedViewer) {
+ $files[[IO.Path]::GetFullPath("$module/ui/opengv_video.go")]=[IO.Path]::GetFullPath("$PSScriptRoot/mygo/video_repaint.go.txt")
+}
 function Add-VideoOverlay([string]$file,[string]$before,[string]$after) {
  $source=[IO.Path]::GetFullPath($file)
  $target=Join-Path $temp.FullName ([IO.Path]::GetFileName($file))
@@ -36,9 +56,12 @@ Add-VideoOverlay "$PSScriptRoot/../internal/mygobridge/video_windows.go" '// Pre
 $overlay=Join-Path $temp.FullName 'overlay.json'
 [IO.File]::WriteAllText($overlay,(@{Replace=$files}|ConvertTo-Json))
 # Exercise the patched callback, not just the ordinary no-overlay Go build.
-go test "-modfile=$mod" "-overlay=$overlay" -count=1 github.com/egoist/mygo/opengvbridge
+$check=@('github.com/egoist/mygo/opengvbridge')
+if ($RetainedViewer) { $check+=$targetPackage }
+$buildArgs=@("-modfile=$mod","-overlay=$overlay","-tags=$tags",'-mod=readonly')
+go test @buildArgs -count=1 @check
 if ($LASTEXITCODE) {throw 'MyGo video bridge verification failed'}
-go build "-modfile=$mod" "-overlay=$overlay" -trimpath -ldflags $LinkFlags -o $Output ./cmd/opengv
+go build @buildArgs -trimpath -ldflags $LinkFlags -o $Output $targetPackage
 if ($LASTEXITCODE) {throw 'OpenGV build failed'}
 } finally {
  $root=[IO.Path]::GetFullPath($env:TEMP).TrimEnd('\','/')

@@ -1,8 +1,6 @@
 package desktopui
 
 import (
-	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -10,13 +8,14 @@ import (
 
 	"opengv/internal/power"
 	"opengv/internal/shortcut"
+	"opengv/internal/streamhud"
 )
 
 // SessionTitleBarHeight is the height, in DIPs, of the session window's title bar.
 const SessionTitleBarHeight = 40
 
-const sessionStatsWidth = 100
-const sessionDemoMetrics = "演示数据 · 非实测"
+const sessionStatsWidth = streamhud.Width
+const sessionDemoMetrics = streamhud.PreviewLabel
 
 // SessionTransportUnavailable labels a missing live route on an ongoing session.
 const SessionTransportUnavailable = "链路暂不可用"
@@ -67,8 +66,8 @@ type Session struct {
 	statsCache              sessionStatsCache
 	Preview                 bool // Static sample values, not measurements from a live session.
 	ViewOnly                bool // Watching never enables the remote-input surface.
-	ShowMicrophone          bool
-	OnAddDisplay            func()
+	OnStatsChanged          func(bool)
+	OnFitWindow             func()
 	OnAppWindows            func()
 
 	Displays           []string
@@ -93,12 +92,12 @@ type Session struct {
 	QualityNotice      string
 	OnQuality          func(int32)
 	// V2 adds FPS and color; V1 still supports custom bitrate through OnQuality.
-	QualitySettings   bool
-	QualityFPS        int32
-	QualityColor      uint32
-	QualityTier       string // "Low" | "Medium" | "High" | ""
-	AdaptationPolicy  string // "FrameRate" | "Quality" | "Balanced" | ""
-	OnQualitySettings func(kbps, fps int32, color uint32)
+	QualitySettings    bool
+	QualityFPS         int32
+	QualityColor       uint32
+	OnAutomaticQuality func(policy string) bool
+	AdaptationPolicy   string // "FrameRate" | "Quality" | "Balanced" | ""
+	OnQualitySettings  func(kbps, fps int32, color uint32)
 	// Host picture capabilities, advertised during the handshake. Zero means
 	// "not declared": the legacy 144 FPS ceiling and an unknown capture size.
 	HostMaxFPS     int32
@@ -149,6 +148,8 @@ type Session struct {
 	// These are UI-thread state, retained across view rebuilds.
 	open, menuOpen, dismissed     bool
 	controlBarHidden, displayMenu bool
+	peekTitle                     bool
+	peekSince                     time.Time
 	videoScale                    sessionScale
 	mouse                         desktopMouse
 	inputSurface                  ui.Handle
@@ -162,14 +163,15 @@ type Session struct {
 	powerAction power.Action
 	// keymapOpen gates the mapping panel; keymapDraft is the pending edit and
 	// keymapError is what the last apply said, kept until the user changes it.
-	keymapOpen        bool
-	keymapDraft       []string
-	keymapError       string
-	qualityMbps       string
-	qualityDraftFPS   int32
-	qualityDraftColor uint32
-	echoText          string
-	echoAt            time.Time
+	keymapOpen         bool
+	keymapDraft        []string
+	keymapError        string
+	qualityMbps        string
+	qualityDraftFPS    int32
+	qualityDraftColor  uint32
+	qualityDraftEdited bool // only explicit picture edits may leave automatic mode
+	echoText           string
+	echoAt             time.Time
 }
 
 var (
@@ -189,12 +191,14 @@ var (
 // carries the window buttons and the control center. Its configured shortcut
 // stays active while the bar is hidden; fullscreen hides it regardless.
 func (s *Session) ToggleControlBar() {
+	s.ResetInput()
+	s.peekTitle, s.peekSince = false, time.Time{}
 	s.controlBarHidden = !s.controlBarHidden
 	s.open, s.menuOpen, s.displayMenu = false, false, false
 }
 
-// ControlBarVisible reports whether the session control bar is currently
-// rendered: it must be both toggled on and not suppressed by fullscreen.
+// ControlBarVisible reports whether the title bar reserves space above
+// the video. A temporary reveal must never change the video projection.
 func (s *Session) ControlBarVisible() bool {
 	if s.controlBarHidden {
 		return false
@@ -207,7 +211,8 @@ func (s *Session) View(c *ui.Context) {
 	s.dismissed = false
 	active := s.controlShortcuts(c)
 	width, _ := c.Size()
-	if !s.canChooseDisplay() || s.controlBarHidden || (s.ControlBarVisible() && len(s.Displays) <= displayTabCapacity(width)) || s.qualityOpen {
+	docked := s.ControlBarVisible()
+	if !s.canChooseDisplay() || len(s.Displays) <= displayTabCapacity(width) || s.modalOpen() {
 		s.displayMenu = false
 	}
 
@@ -216,10 +221,10 @@ func (s *Session) View(c *ui.Context) {
 	ui.Column(c).Fill().AlignItems(ui.Stretch).Background(colSessCanvas).
 		TabStop(false).FocusRing(false).AutoFocus().
 		ObserveInput(func(ev ui.InputEvent) { s.observeShortcutPress(active, ev) }).Children(func() {
-		if !s.controlBarHidden && (s.IsFullscreen == nil || !s.IsFullscreen()) {
+		if docked {
 			s.titleBar(c)
 		}
-		s.stage(c)
+		s.stage(c, docked)
 	})
 }
 
@@ -258,14 +263,6 @@ func (s *Session) titleBar(c *ui.Context) {
 						ui.Text(c, "独立窗口").SingleLine().FontSize(12).TextColor(colSessTitle)
 					})
 				})
-			} else if s.OnAddDisplay != nil || !s.canChooseDisplay() {
-				s.titleButton(c, "添加显示屏", 28, 28, false, s.OnAddDisplay, func() {
-					color := colSessTitle
-					if s.OnAddDisplay == nil {
-						color = colSessFaint
-					}
-					chromeIcon(c, iconPlus, 16, color)
-				})
 			}
 			signal = s.titleButton(c, "连接信息", 24, 28, s.open, s.toggleSignal, func() {
 				ui.Row(c).AlignItems(ui.End).Gap(2).Children(func() {
@@ -282,12 +279,6 @@ func (s *Session) titleBar(c *ui.Context) {
 		})
 		ui.Spacer(c)
 		ui.Row(c).Height(SessionTitleBarHeight).Shrink(0).AlignItems(ui.Center).Children(func() {
-			if s.ShowMicrophone {
-				s.titleButton(c, "麦克风", 28, 28, false, nil, func() {
-					chromeIcon(c, iconMicOff, 18, colSessFaint)
-				})
-				ui.Box(c).Width(8).Shrink(0)
-			}
 			s.controlCenterButton(c)
 			ui.Box(c).Width(8).Shrink(0)
 			s.windowButton(c, "最小化", iconMin, s.Window.Minimize, false)
@@ -306,7 +297,7 @@ func (s *Session) titleBar(c *ui.Context) {
 // titleButton disables commands whose implementation is not connected yet.
 func (s *Session) titleButton(c *ui.Context, label string, width, height float32, active bool, action, content func()) ui.Element {
 	btn := ui.ButtonBase(c).Size(width, height).Shrink(0).Radius(5).Label(label).Tooltip(label)
-	if action == nil {
+	if action == nil || s.modalOpen() {
 		btn = btn.Disabled(true)
 	} else {
 		btn = btn.OnClick(action)
@@ -340,8 +331,8 @@ func (s *Session) windowButton(c *ui.Context, label string, icon *ui.SVG, action
 	btn.Children(func() { chromeIcon(c, icon, 14, color) })
 }
 
-func (s *Session) stage(c *ui.Context) {
-	canvas := ui.Box(c).Fill().MinHeight(0).Background(colSessCanvas)
+func (s *Session) stage(c *ui.Context, docked bool) {
+	canvas := ui.Box(c.Key("desktop-canvas")).Fill().MinHeight(0).Background(colSessCanvas)
 	if s.OnSurfaceClick != nil && !s.ViewOnly {
 		canvas = canvas.OnClick(s.OnSurfaceClick)
 	}
@@ -350,6 +341,54 @@ func (s *Session) stage(c *ui.Context) {
 		s.videoLayer(c)
 		s.overlayLayer(c)
 	})
+
+	// A sibling, not a child of the input surface. Reuse the exact same
+	// title bar, including display tabs, window controls and menu anchors.
+	if s.revealTitle(c, canvas, docked) {
+		ui.Column(c.Key("recalled-title")).Absolute().Top(0).Left(0).Right(0).
+			Height(SessionTitleBarHeight).Children(func() { s.titleBar(c) })
+	}
+}
+
+const titleDwell = 420 * time.Millisecond
+
+// The hidden title has no hit target. A brief pass over the top, a remote
+// drag or a captured game mouse must never open controls or eat a click.
+func (s *Session) revealTitle(c *ui.Context, canvas ui.Element, docked bool) bool {
+	if docked || s.mouse.captured || s.modalOpen() {
+		s.peekTitle, s.peekSince = false, time.Time{}
+		return false
+	}
+	x, y, over := canvas.PointerPosition()
+	width, _ := c.Size()
+	_, held := canvas.PressedButton()
+	inside := over && c.WindowActive() && !held && y >= 0
+	// On a resizable frameless window the OS owns the first few DIPs
+	// for resizing. Leave a reachable strip below that non-client edge.
+	// Fullscreen has no resize border: keep its trigger small for games.
+	edge := float32(5)
+	if (s.IsFullscreen == nil || !s.IsFullscreen()) && (s.Window.IsMaximized == nil || !s.Window.IsMaximized()) {
+		edge = 18
+	}
+	switch {
+	case s.menuOpen || s.displayMenu || s.open:
+		s.peekTitle = true // keep the anchor until the popover closes
+	case s.peekTitle && inside && y < SessionTitleBarHeight:
+		return true
+	case inside && y < edge && x >= width/2-90 && x <= width/2+90:
+		if s.peekSince.IsZero() {
+			s.peekSince = c.Now()
+		}
+		if left := titleDwell - c.Now().Sub(s.peekSince); left > 0 {
+			c.After(left)
+			return false
+		}
+		s.peekTitle = true
+	default:
+		s.peekTitle = false
+	}
+	s.peekSince = time.Time{}
+	return s.peekTitle
 }
 
 // The video image is never cached as part of the control layers.
@@ -381,10 +420,19 @@ func (s *Session) overlayLayer(c *ui.Context) {
 	}
 	s.keyEchoLayer(c)
 	s.desktopMouseHint(c)
-	s.floatingBar(c)
 	s.optionsPanel(c)
 	s.powerDialog(c)
 	s.keymapDialog(c)
+}
+
+func (s *Session) setStatsVisible(show bool) {
+	if show == s.ShowStats {
+		return
+	}
+	s.ShowStats = show
+	if s.OnStatsChanged != nil {
+		s.OnStatsChanged(show)
+	}
 }
 
 // statsLayer is the translucent readout in the bottom-right corner. The layer
@@ -394,11 +442,11 @@ func (s *Session) statsLayer(c *ui.Context) {
 	if len(rows) == 0 {
 		return
 	}
-	ui.Column(c).Absolute().Right(10).Bottom(10).Size(sessionStatsWidth, float32(8+16*len(rows))).
-		Padding(4, 6).Radius(4).Background(ui.RGBA(0, 0, 0, 0.48)).
+	ui.Column(c).Absolute().Right(10).Bottom(10).Size(sessionStatsWidth, float32(2*streamhud.Padding+streamhud.RowHeight*len(rows))).
+		Padding(streamhud.Padding, 6).Radius(4).Background(ui.RGBA(0, 0, 0, streamhud.BackgroundAlpha)).
 		Label("会话统计").Cache().PassThrough().Children(func() {
 		for _, value := range rows {
-			ui.Text(c, value).FillWidth().Height(16).FontSize(11).TextColor(colWhite).
+			ui.Text(c, value).FillWidth().Height(streamhud.RowHeight).Font(streamhud.Font).FontSize(streamhud.FontSize).TextColor(colWhite).
 				SingleLine().TruncateMiddle().PassThrough()
 		}
 	})
@@ -539,13 +587,8 @@ func (s *Session) currentStats() SessionStats {
 
 // Keep the overlay independent of the detailed connection panel. Changes
 // to codec diagnostics or decode timings do not invalidate this snapshot.
-type sessionStatsKey struct {
-	duration, transport, fps, bitrate, rtt, interval, loss, resolution string
-	preview                                                            bool
-}
-
 type sessionStatsCache struct {
-	key  sessionStatsKey
+	key  streamhud.Sample
 	rows []string
 }
 
@@ -555,95 +598,13 @@ func (s *Session) statFields() []string {
 	if fps == "" {
 		fps = stats.FPS
 	}
-	key := sessionStatsKey{stats.Duration, s.currentConnection().Transport, fps, stats.Bitrate,
-		stats.RTT, stats.FrameInterval, stats.Loss, stats.Resolution, s.Preview}
-	if cached := &s.statsCache; cached.rows != nil && key == cached.key {
-		return cached.rows
+	key := streamhud.Sample{Duration: stats.Duration, Transport: s.currentConnection().Transport,
+		FPS: fps, Bitrate: stats.Bitrate, RTT: stats.RTT, Interval: stats.FrameInterval, Loss: stats.Loss,
+		Resolution: stats.Resolution, Preview: s.Preview}
+	if cached := &s.statsCache; cached.rows == nil || key != cached.key {
+		*cached = sessionStatsCache{key: key, rows: key.Rows()}
 	}
-	rows := make([]string, 0, 9)
-	for _, value := range [...]string{
-		key.duration, key.transport, compactStatNumber(fps, "fps"),
-		compactStatBitrate(key.bitrate), compactStatNumber(key.rtt, "ms"),
-		compactStatNumber(key.interval, "ms frm."), compactStatLoss(key.loss),
-		compactStatResolution(key.resolution),
-	} {
-		if value != "" && value != "—" {
-			rows = append(rows, value)
-		}
-	}
-	if s.Preview {
-		rows = append(rows, sessionDemoMetrics)
-	}
-	s.statsCache = sessionStatsCache{key: key, rows: rows}
-	return rows
-}
-
-func compactStatNumber(value, unit string) string {
-	fields := strings.Fields(strings.TrimSpace(value))
-	if len(fields) == 0 {
-		return "—"
-	}
-	n, err := strconv.ParseFloat(fields[0], 64)
-	if err != nil {
-		return sessDash(value)
-	}
-	return fmt.Sprintf("%.0f %s", n, unit)
-}
-
-func compactStatBitrate(value string) string {
-	fields := strings.Fields(strings.TrimSpace(value))
-	if len(fields) == 0 {
-		return "—"
-	}
-	n, err := strconv.ParseFloat(fields[0], 64)
-	if err != nil {
-		return sessDash(value)
-	}
-	if strings.Contains(strings.ToLower(value), "mbps") {
-		n *= 1000
-	}
-	if n < 1000 {
-		return fmt.Sprintf("%.1f Kbps", n)
-	}
-	return fmt.Sprintf("%.1f Mbps", n/1000)
-}
-
-func compactStatLoss(value string) string {
-	fields := strings.Fields(strings.TrimSpace(value))
-	if len(fields) == 0 {
-		return "—"
-	}
-	n, err := strconv.ParseFloat(strings.TrimSuffix(fields[0], "%"), 64)
-	if err != nil {
-		return sessDash(value)
-	}
-	return fmt.Sprintf("%.1f%% loss", n)
-}
-
-func compactStatResolution(value string) string {
-	value = strings.TrimSpace(value)
-	normalized := strings.NewReplacer("×", " ", "x", " ", "X", " ").Replace(value)
-	var w, h int
-	if _, err := fmt.Sscanf(normalized, "%d %d", &w, &h); err == nil && w > 0 && h > 0 {
-		if h > w {
-			w, h = h, w
-		}
-		switch {
-		case w >= 3500:
-			return "4K"
-		case w >= 2500:
-			return "2K"
-		default:
-			return fmt.Sprintf("%dp", h)
-		}
-	}
-	switch strings.ToUpper(value) {
-	case "2160P", "4K":
-		return "4K"
-	case "1440P", "2K":
-		return "2K"
-	}
-	return sessDash(value)
+	return s.statsCache.rows
 }
 
 func (stats SessionStats) qualityFields() [][2]string {

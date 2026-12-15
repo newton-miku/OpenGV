@@ -11,20 +11,27 @@ import (
 
 // askPower records the pending action and opens the confirmation dialog.
 func (s *Session) askPower(action power.Action) {
-	if s.Ended || s.powerHandler(action) == nil {
+	if s.powerHandler(action) == nil {
 		return
 	}
 	s.powerOpen = true
 	s.powerAction = action
 }
 
-// powerHandler picks the callback for an action, so the menu, the dialog and the
-// confirm path all agree on which request they are talking about.
+// Resolve the current callback and recheck the menu's restrictions on open,
+// repaint and confirmation. An unknown action has no handler.
 func (s *Session) powerHandler(action power.Action) func() {
-	if action == power.Shutdown {
-		return s.OnShutdownDevice
+	var run func()
+	switch action {
+	case power.Restart:
+		run = s.OnRestartDevice
+	case power.Shutdown:
+		run = s.OnShutdownDevice
 	}
-	return s.OnRestartDevice
+	if blocked, _ := s.powerBlocked(run); blocked {
+		return nil
+	}
+	return run
 }
 
 // powerBlocked explains why an entry cannot be used. The menu keeps both entries
@@ -61,6 +68,9 @@ func powerItem(sub *ui.Menu, s *Session, label string, action power.Action, run 
 // filled by the peer's result, so nothing here claims the machine went down:
 // that message could not arrive, because the machine is already off.
 func (s *Session) confirmPower(action power.Action) {
+	if !s.powerOpen || s.powerAction != action {
+		return
+	}
 	run := s.powerHandler(action)
 	s.closePower()
 	if run != nil {
@@ -80,9 +90,7 @@ func (s *Session) powerDialog(c *ui.Context) {
 		return
 	}
 	action := s.powerAction
-	if action == 0 || s.powerHandler(action) == nil || s.Ended {
-		// The channel disappeared while the dialog was open; a confirm button
-		// that cannot deliver anything would be a lie.
+	if s.powerHandler(action) == nil {
 		s.closePower()
 		return
 	}
@@ -98,13 +106,12 @@ func (s *Session) powerDialog(c *ui.Context) {
 			ui.Spacer(c)
 			ui.Row(c).FillWidth().Justify(ui.End).AlignItems(ui.Center).Gap(8).Children(func() {
 				accountButton(c.Key("power-cancel"), "取消", func() { s.closePower() }, false)
-				accountButton(c.Key("power-confirm"), "确认"+action.Label(), func() { s.confirmPower(action) }, true)
+				// A press on one action must not carry over to its replacement.
+				accountButton(c.Key(action), "确认"+action.Label(), func() { s.confirmPower(action) }, true)
 			})
 		})
 	})
-	if !s.powerOpen || s.powerAction != action {
-		// Dismissed by Escape, by the backdrop, or by a newer request: a stale
-		// action must not linger for the next repaint.
-		s.powerAction = 0
+	if !s.powerOpen {
+		s.closePower() // Escape and backdrop clicks bypass the cancel button.
 	}
 }

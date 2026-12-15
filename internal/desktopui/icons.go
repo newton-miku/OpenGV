@@ -40,7 +40,6 @@ var (
 	iconPorts       = lineIcon(`<rect x="3" y="4" width="6.5" height="16" rx="2"/><rect x="14.5" y="4" width="6.5" height="16" rx="2"/><path d="M6.25 8v1m11.5 6v1M10 12h4"/>`)
 	iconMore        = lineIcon(`<rect x="3" y="3" width="7.5" height="7.5" rx="1.4"/><circle cx="17.3" cy="6.7" r="3.8"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.4"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.4"/>`)
 	iconMonitor     = lineIcon(`<rect x="3" y="4" width="18" height="14" rx="2"/><path d="M9 21h6m-3-3v3"/>`)
-	iconMicOff      = lineIcon(`<path d="M4 4l16 16M9 9v3a3 3 0 0 0 5 2m1-3V6a3 3 0 0 0-5-2M6 11v1a6 6 0 0 0 10 4m2-4v-1m-6 7v4m-3 0h6"/>`)
 	iconControl     = lineIcon(`<rect x="3" y="3" width="18" height="7" rx="3.5"/><rect x="3" y="14" width="18" height="7" rx="3.5"/><path d="M7.5 6.5h.2m8.6 11h.2"/>`)
 	iconMin         = lineIcon(`<path d="M4 12h16"/>`)
 	iconMax         = lineIcon(`<rect x="4" y="4" width="16" height="16" rx="1.3"/>`)

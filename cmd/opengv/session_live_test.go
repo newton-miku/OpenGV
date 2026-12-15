@@ -2,15 +2,18 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"testing"
 	"time"
 
+	"opengv/internal/desktopcore"
 	"opengv/internal/desktopui"
 	"opengv/internal/host"
 	"opengv/internal/ident"
@@ -312,6 +315,14 @@ func liveTestFragment(id, index, count uint16, payload []byte) []byte {
 	return append(h.Marshal(), payload...)
 }
 
+// Adapt the shared assembler to the private units used by the session and view tests.
+type sessionAssembler struct{ desktopcore.Assembler }
+
+func (a *sessionAssembler) push(packet []byte) (sessionAccessUnit, uint64, bool) {
+	u, evicted, valid := a.Push(packet)
+	return asSessionUnit(u), evicted, valid
+}
+
 func TestLiveSessionAssemblerWindowAndWrap(t *testing.T) {
 	var a sessionAssembler
 	push := func(id, index, count uint16, payload string, want string, wantEvicted uint64, wantValid bool) {
@@ -332,14 +343,49 @@ func TestLiveSessionAssemblerWindowAndWrap(t *testing.T) {
 	push(10, 0, sessionMaxFragments+1, "limit", "", 0, false)
 }
 
+func TestLiveSessionReceiveCounters(t *testing.T) {
+	var l liveLink
+	queue := make(chan sessionAccessUnit, 3)
+	first := liveTestFragment(0, 0, 1, []byte{1})
+	key := proto.PackVideo(proto.AV1, true, []byte{2})
+	packets := [][]byte{
+		{0xff}, // Malformed: not counted as received video bytes.
+		liveTestFragment(65535, 0, 2, []byte{0}),
+		first, first, // Duplicate counts toward bandwidth, not completions.
+		liveTestFragment(1, 0, 1, []byte{1}),
+		liveTestFragment(8, 0, 1, key), // Evict one partial and flush two queued units.
+	}
+	var wantBytes uint64
+	for _, p := range packets[1:] {
+		wantBytes += uint64(len(p))
+	}
+	err := l.readVideo(context.Background(), func(context.Context) ([]byte, error) {
+		if len(packets) == 0 {
+			return nil, io.EOF
+		}
+		p := packets[0]
+		packets = packets[1:]
+		return p, nil
+	}, queue)
+	if !errors.Is(err, io.EOF) || len(queue) != 1 {
+		t.Fatalf("readVideo: err=%v queued=%d", err, len(queue))
+	}
+	if u := <-queue; u.id != 8 || !bytes.Equal(u.data, key) {
+		t.Fatalf("unexpected session unit: %+v", u)
+	}
+	if l.bytes.Load() != wantBytes || l.completed.Load() != 3 || l.lost.Load() != 1 || l.queueDrops.Load() != 2 {
+		t.Fatalf("bytes=%d (want %d) completed=%d lost=%d dropped=%d", l.bytes.Load(), wantBytes, l.completed.Load(), l.lost.Load(), l.queueDrops.Load())
+	}
+}
+
 func TestLiveSessionVideoOrderRecoversAtKeyframe(t *testing.T) {
-	var o sessionVideoOrder
+	var o desktopcore.Order
 	for _, x := range []struct {
 		id                   uint16
 		key, decode, request bool
 	}{{65534, false, false, true}, {65535, true, true, false}, {0, false, true, false},
 		{2, false, false, true}, {1, true, false, false}, {3, true, true, false}, {4, false, true, false}} {
-		if decode, request := o.accept(x.id, x.key); decode != x.decode || request != x.request {
+		if decode, request := o.Accept(x.id, x.key); decode != x.decode || request != x.request {
 			t.Fatalf("frame %d: decode=%v request=%v", x.id, decode, request)
 		}
 	}

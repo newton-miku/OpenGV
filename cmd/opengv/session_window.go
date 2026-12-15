@@ -12,12 +12,21 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"opengv/internal/desktopui"
+	"opengv/internal/ident"
 	"opengv/internal/keymap"
 	"opengv/internal/mediapref"
 	"opengv/internal/power"
 	"opengv/internal/proto"
 	"opengv/internal/winapi"
 )
+
+// Keep one image source mounted. Only its UI-thread frame pointer changes;
+// each resulting scene retains its original image and presentation callback.
+type sessionSurface struct{ *bridge.Video }
+
+type videoPoster interface {
+	PostVideo(func() bool)
+}
 
 // runSessionWindow owns the UI lifetime for exactly one live peer.
 func runSessionWindow(addr, password string, viewOnly bool) error {
@@ -52,7 +61,12 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 	}
 	var worker sync.WaitGroup
 	mygo.App.WhenReady(func() {
-		s := &desktopui.Session{PeerName: label, Status: "正在连接…", ShowStats: true, ViewOnly: viewOnly}
+		s := &desktopui.Session{PeerName: label, Status: "正在连接…", ShowStats: mediapref.SessionStatsVisible(), ViewOnly: viewOnly}
+		s.OnStatsChanged = func(visible bool) {
+			if err := mediapref.SaveSessionStatsVisible(visible); err != nil {
+				log.Printf("网络状态显示偏好未能保存，仅本次会话生效：%v", err)
+			}
+		}
 		keyboardStore, keyboardErr := mediapref.LocalKeyboardStore()
 		if err := loadSessionKeyboardPreferences(s, keyboardStore, keyboardErr); err != nil {
 			log.Printf("本机键盘设置读取失败，使用默认快捷键，按键提示已关闭：%v", err)
@@ -72,10 +86,21 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		}
 		var w *mygo.Window
 		var displayed []byte // UI-thread NV12 planes borrowed by Bitmap until the next update.
-		var drewVideo bool
+		var surface *sessionSurface
+		var mounted, drewVideo bool
 		var p *livePresenter
 		w = newSessionWindowWithView("OpenGV · "+label, s, func(c *ui.Context) {
 			s.View(c)
+			if !mounted && s.Frame != nil {
+				mounted = true
+				// Ordinary go builds keep Window.Update. The video overlay in
+				// preview and CI builds can repaint without rebuilding the view.
+				if post, ok := any(c.Services()).(videoPoster); ok {
+					p.mu.Lock()
+					p.scheduleVideo = post.PostVideo
+					p.mu.Unlock()
+				}
+			}
 			if reporter.out != nil && s.Frame != nil && !drewVideo {
 				drewVideo = true
 				// Run after the view's first video frame has gone through MyGo's
@@ -157,8 +182,10 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 				}
 				if s.QualitySettings {
 					s.OnQualitySettings = setQualitySettings
+					s.OnAutomaticQuality = p.requestAutomaticQuality
 				} else {
 					s.OnQualitySettings = nil
+					s.OnAutomaticQuality = nil
 				}
 				if m.displaySwitchV1 && m.videoReady && !m.ended && len(m.displays) > 1 {
 					s.OnSelectDisplay, s.OnSwitchDisplay = selectDisplay, nextDisplay
@@ -169,6 +196,7 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 					next.release()
 					s.ResetInput()
 					s.Frame, s.FrameWidth, s.FrameHeight = nil, 0, 0
+					surface, displayed = nil, nil
 					return next.pix
 				}
 				return p.applyVideo(next, m.displayIndex)
@@ -177,7 +205,7 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 				if next.pix == nil && next.handle == 0 {
 					return nil
 				}
-				var source ui.ImageSource
+				var source *bridge.Video
 
 				if next.handle != 0 {
 					source = pool.New(next.w, next.h, next.handle, next.textureID, &p.drawn, &p.presented, func() { p.fallbackGPU.Store(true) })
@@ -186,12 +214,16 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 						sharedLogged = true
 					}
 				} else {
-					source = bridge.NV12(next.w, next.h, next.pix, &p.drawn, &p.presented)
+					source = pool.NV12(next.w, next.h, next.pix, &p.drawn, &p.presented)
 				}
 				if s.FrameWidth != next.w || s.FrameHeight != next.h {
 					s.ResetInput()
 				}
-				s.Frame, s.FrameWidth, s.FrameHeight = source, next.w, next.h
+				if surface == nil {
+					surface = &sessionSurface{}
+				}
+				surface.Video = source
+				s.Frame, s.FrameWidth, s.FrameHeight = surface, next.w, next.h
 				old := displayed
 				displayed = next.pix
 				if !presented {
@@ -248,7 +280,7 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 
 		// In-window shortcuts run only while this window has the focus: the
 		// session view dispatches Ctrl+Alt+F (fullscreen), Ctrl+Shift+M
-		// (control bar) and Ctrl+Q (disconnect) itself. Nothing polls the
+		// (title bar) and Ctrl+Q (disconnect) itself. Nothing polls the
 		// keyboard globally anymore, and remote Ctrl+C stays session input
 		// data, never a local hotkey.
 		s.OnFullscreen = func() { w.Update(w.ToggleFullScreen) }
@@ -294,17 +326,16 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 // openDemoSession opens the OpenGV session preview with local sample data.
 func openDemoSession(frame ui.ImageSource, viewOnly bool) *mygo.Window {
 	s := &desktopui.Session{
-		PeerName:       "9950Station · 演示",
-		DisplayName:    "显示屏 1（Generic PnP Monitor）",
-		Status:         "会话界面预览 · 未连接设备",
-		Frame:          frame,
-		ShowStats:      true,
-		Preview:        true,
-		ShowMicrophone: true,
-		ViewOnly:       viewOnly,
+		PeerName:    "9950Station · 演示",
+		DisplayName: "显示屏 1（Generic PnP Monitor）",
+		Status:      "会话界面预览 · 未连接设备",
+		Frame:       frame,
+		ShowStats:   true,
+		Preview:     true,
+		ViewOnly:    viewOnly,
 		Conn: desktopui.SessionConnection{
 			DeviceID:   "00000000-0000-4000-8000-000000000001",
-			Version:    "1.0.0",
+			Version:    ident.AppVersion,
 			OS:         "Windows 11 (10.0.28000)",
 			Encryption: "无",
 			Transport:  "LAN P2P",
@@ -348,6 +379,7 @@ func newSessionWindowWithView(title string, s *desktopui.Session, view func(*ui.
 		Close:          w.Close,
 		IsMaximized:    w.IsMaximized,
 	}
+	s.OnFitWindow = func() { w.Update(func() { fitSessionWindow(w, s) }) }
 	s.OnDisconnect = w.Close
 	s.OnFullscreen, s.IsFullscreen = w.ToggleFullScreen, w.IsFullScreen
 	s.SetAlwaysOnTop, s.IsAlwaysOnTop = w.SetAlwaysOnTop, w.IsAlwaysOnTop

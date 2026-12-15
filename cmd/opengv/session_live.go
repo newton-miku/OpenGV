@@ -13,12 +13,14 @@ import (
 	"time"
 	"unicode"
 
+	"opengv/internal/desktopcore"
 	"opengv/internal/desktopui"
 	"opengv/internal/ident"
 	"opengv/internal/media"
 	"opengv/internal/nat"
 	"opengv/internal/power"
 	"opengv/internal/proto"
+	"opengv/internal/streamhud"
 )
 
 // Only an admitted account desktop whose media startup clock expires uses this
@@ -219,6 +221,7 @@ func punchSessionMedia(ctx context.Context, video, audio *net.UDPConn, binding p
 }
 
 type liveLink struct {
+	receiver                     desktopcore.Receiver
 	queueDrops, decodeNS         atomic.Uint64
 	openModern                   func(int, int, int, bool, byte) (liveVideoDecoder, error)
 	codecMask                    byte
@@ -528,7 +531,7 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 			stats.CoalescedFPS = fmt.Sprintf("%.1f 帧/秒", float64(coalesced-lastCoalesced)/dt)
 		}
 		if b > 0 {
-			stats.Bitrate = fmt.Sprintf("%.1f Mbps", kbps/1000)
+			stats.Bitrate = streamhud.Bitrate(kbps)
 		}
 		if fps > 0 {
 			stats.FrameInterval = fmt.Sprintf("%.1f ms", 1000/fps)
@@ -590,8 +593,7 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 }
 
 func liveDuration(d time.Duration) string {
-	s := int64(d / time.Second)
-	return fmt.Sprintf("%02d:%02d:%02d", s/3600, s/60%60, s%60)
+	return streamhud.Duration(d)
 }
 
 func directSessionConnection(addr net.Addr) desktopui.SessionConnection {

@@ -20,36 +20,13 @@ var sessionQualityPresets = []sessionQualityPreset{
 	{label: "流畅", detail: "4M", kbps: 4000},
 }
 
-var sessionQualityTiers = []struct {
-	label, detail string
-	tier         string
-}{
-	{label: "低画质", detail: "流畅优先", tier: "Low"},
-	{label: "中等画质", detail: "均衡", tier: "Medium"},
-	{label: "高画质", detail: "清晰优先", tier: "High"},
-}
-
 var sessionAdaptationPolicies = []struct {
 	label, detail string
-	policy       string
+	policy        string
 }{
 	{label: "帧率优先", detail: "保持流畅", policy: "FrameRate"},
 	{label: "均衡", detail: "自动调整", policy: "Balanced"},
 	{label: "画质优先", detail: "保持清晰", policy: "Quality"},
-}
-
-// qualityTierKbps maps a tier to base bitrate (without FPS scaling)
-func qualityTierKbps(tier string) int32 {
-	switch tier {
-	case "Low":
-		return 2500
-	case "Medium":
-		return 8000
-	case "High":
-		return 12000
-	default:
-		return 0
-	}
 }
 
 const relayCapLabel = "中转受限 · 服务器上限"
@@ -130,100 +107,71 @@ func (s *Session) qualitySummary() (mode, current, note string) {
 	return
 }
 
+// The menu is for one-click actions. Keep the full requested/confirmed/
+// measured breakdown in the options dialog, not in a second nested editor.
 func (s *Session) qualityMenu(sub *ui.Menu) {
-	mode, current, _ := s.qualitySummary()
-	sub.Item("画质模式").Trailing(mode).Disabled(true)
-	sub.Item("当前画质").Trailing(current).Disabled(true)
-	sub.Separator()
+	mode, current, note := s.qualitySummary()
+	sub.Item("当前画质").Trailing(mode).Tooltip(current + " · " + note).Disabled(true)
 	enabled := s.canEditQuality()
 	kbps, fps := s.qualityRequestBase()
-	// Tier selector
-	if s.QualityControl && s.QualitySettings && enabled {
-		sub.Submenu("画质等级", func(tier *ui.Menu) {
-			for _, t := range sessionQualityTiers {
-				if tier.Item(t.label).Trailing(t.detail).Radio(s.QualityTier == t.tier).Chosen() && s.QualityTier != t.tier {
-					tk := qualityTierKbps(t.tier)
-					s.QualityTier = t.tier
-					s.requestPicture(tk, fps, s.QualityColor)
-				}
-			}
-		})
-	}
-	// FPS selector
-	if s.QualityControl && s.QualitySettings && enabled {
-		sub.Submenu("帧率", func(f *ui.Menu) {
-			for _, rate := range sessionFrameRates {
-				if f.Item(rate.label).Radio(fps == rate.fps).Chosen() && fps != rate.fps {
-					s.requestPicture(kbps, rate.fps, s.QualityColor)
-				}
-			}
-		})
-	}
-	// Adaptation policy
-	if s.QualityControl && s.QualitySettings && enabled {
+	if s.hasExtendedQuality() && s.OnAutomaticQuality != nil && !s.ViewOnly && !s.Ended {
+		if sub.Item("自动推荐").Radio(s.QualityAutomatic).Disabled(!enabled).
+			Tooltip("根据设备和网络自动调整，本次会话生效").Chosen() && enabled && !s.QualityAutomatic {
+			s.OnAutomaticQuality("Balanced")
+		}
 		sub.Submenu("适应策略", func(pol *ui.Menu) {
 			for _, p := range sessionAdaptationPolicies {
-				if pol.Item(p.label).Trailing(p.detail).Radio(s.AdaptationPolicy == p.policy).Chosen() && s.AdaptationPolicy != p.policy {
-					s.AdaptationPolicy = p.policy
+				active := s.QualityAutomatic && (s.AdaptationPolicy == p.policy || s.AdaptationPolicy == "" && p.policy == "Balanced")
+				if pol.Item(p.label).Trailing(p.detail).Radio(active).Disabled(!enabled).Chosen() && !active && enabled {
+					s.OnAutomaticQuality(p.policy)
 				}
 			}
-		})
+		}).Tooltip("选择策略即恢复自动调整")
 	}
 	sub.Separator()
-	if sub.Item("远控选项…").Chosen() {
-		s.openOptionsPanel()
-	}
-	sub.Submenu("高级设置", s.advancedQualityMenu)
-}
-
-func (s *Session) advancedQualityMenu(sub *ui.Menu) {
-	if sub.Item("查看实时画质").Chosen() {
-		s.openConnectionInfo()
-	}
-	enabled := s.canEditQuality()
-	kbps, fps := s.qualityRequestBase()
 	for _, preset := range sessionQualityPresets {
-		current := kbps == preset.kbps
-		selectable := enabled && (!current || s.QualityNotice != "")
-		item := sub.Item(preset.label).Trailing(preset.detail).Radio(current).Disabled(!selectable)
-		if item.Chosen() && selectable {
+		selected := !s.QualityAutomatic && kbps == preset.kbps
+		selectable := enabled && (!selected || s.QualityNotice != "")
+		if sub.Item(preset.label).Trailing(preset.detail).Radio(selected).Disabled(!selectable).Chosen() && selectable {
 			s.requestPicture(preset.kbps, fps, s.QualityColor)
 		}
 	}
-	if s.QualityControl && s.QualitySettings {
-		change := enabled && s.hasExtendedQuality() && proto.ValidQualityKbps(uint32(kbps))
+	if s.hasExtendedQuality() {
+		change := enabled && proto.ValidQualityKbps(uint32(kbps))
 		sub.Separator()
 		sub.Submenu("帧率", func(f *ui.Menu) {
 			for _, rate := range sessionFrameRates {
-				selectable := change && (fps != rate.fps || s.QualityNotice != "")
-				item := f.Item(rate.label).Radio(fps == rate.fps).Disabled(!selectable)
-				if item.Chosen() && selectable {
+				selected := !s.QualityAutomatic && fps == rate.fps
+				selectable := change && s.fpsSupported(rate.fps) && (!selected || s.QualityNotice != "")
+				it := f.Item(rate.label).Radio(selected).Disabled(!selectable)
+				if !s.fpsSupported(rate.fps) {
+					it.Tooltip(s.qualityCeilingNote())
+				}
+				if it.Chosen() && selectable {
 					s.requestPicture(kbps, rate.fps, s.QualityColor)
 				}
 			}
 		})
 		sub.Submenu("色彩", func(col *ui.Menu) {
-			for _, mode := range sessionColors {
-				label := mode.label + " · " + mode.detail
-				selectable := change && s.QualityColor != mode.color
-				item := col.Item(label).Radio(s.QualityColor == mode.color).Disabled(!selectable)
-				if item.Chosen() && selectable {
-					s.requestPicture(kbps, fps, mode.color)
+			for _, item := range sessionColors {
+				selectable := change && s.QualityColor != item.color
+				if col.Item(item.label).Trailing(item.detail).Radio(s.QualityColor == item.color).
+					Disabled(!selectable).Chosen() && selectable {
+					s.requestPicture(kbps, fps, item.color)
 				}
 			}
 		})
 	}
-	requested, target, received, relay := s.qualityReadings()
-	sub.Item("期望设置").Trailing(requested).Disabled(true)
-	sub.Item("编码目标").Trailing(target).Disabled(true)
-	sub.Item("实测接收").Trailing(received).Disabled(true)
-	if relay != "" {
-		sub.Item(relayCapLabel).Trailing(relay).Disabled(true)
+	if s.RelayMaxKbps > 0 && !s.Ended {
+		sub.Item("中转上限").Trailing(sessionQualityBitrate(s.RelayMaxKbps)).Disabled(true)
 	}
 	if s.QualityBusy {
 		sub.Item("正在调整画质…").Disabled(true)
-	}
-	if s.QualityNotice != "" {
+	} else if s.QualityNotice != "" {
 		sub.Item(s.QualityNotice).Disabled(true)
+	}
+	sub.Separator()
+	if sub.Item("查看实时画质").Chosen() {
+		s.openConnectionInfo()
 	}
 }

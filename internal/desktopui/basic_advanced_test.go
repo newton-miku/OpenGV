@@ -108,7 +108,7 @@ func TestBasicSessionSummaryUsesEvidenceAndDisclosureOnly(t *testing.T) {
 		OnQualitySettings: func(int32, int32, uint32) { t.Fatal("browsing or staging sent a picture request") },
 	}
 	w := ui.NewTester(s.View, 600, 680)
-	clickQuality(t, w, "远控选项")
+	clickSessionOptions(t, w)
 	if !w.HasText("画质模式：自动推荐") || !w.HasText(s.QualityAutoReason) || !w.HasText("当前画质") || !w.HasText("等待对方确认或收到画面") || w.HasText("18 Mbps") || w.HasText("编码目标") {
 		t.Fatal("basis, current measurement and request were conflated on the simple panel")
 	}
@@ -137,7 +137,7 @@ func TestBasicSessionSummaryUsesEvidenceAndDisclosureOnly(t *testing.T) {
 		t.Fatal("disclosure destroyed the uncommitted session draft")
 	}
 	clickQuality(t, w, "取消")
-	clickQuality(t, w, "远控选项")
+	clickSessionOptions(t, w)
 	absentControl(t, w, ui.RoleTextField, qualityInputLabel)
 	if s.qualityMbps != "18" {
 		t.Fatal("cancelled draft was retained as the next request")

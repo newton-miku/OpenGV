@@ -43,7 +43,7 @@ func (s *Session) displayTabs(c *ui.Context) {
 			selected := i == s.DisplayIndex
 			label := fmt.Sprintf("显示屏 %d", i+1)
 			tab := ui.ButtonBase(c.Key("display-"+strconv.Itoa(i))).Width(tabWidth).Height(34).
-				Label("切换到"+label).Tooltip(s.Displays[i]).Radius(8, 8, 0, 0).Center().Disabled(!selected && s.DisplayBusy)
+				Label("切换到"+label).Tooltip(s.Displays[i]).Radius(8, 8, 0, 0).Center().Disabled(s.modalOpen() || !selected && s.DisplayBusy)
 			fg := colSessTime
 			if selected {
 				tab.Background(colWhite)
@@ -65,19 +65,14 @@ func (s *Session) displayTabs(c *ui.Context) {
 			})
 		}
 		if len(s.Displays) > count {
-			s.displayPickerButton(c.Key("more-displays"), false)
+			s.displayPickerButton(c.Key("more-displays"))
 		}
 	})
 }
 
-func (s *Session) displayPickerButton(c *ui.Context, full bool) {
-	width, label := float32(28), "全部显示屏"
+func (s *Session) displayPickerButton(c *ui.Context) {
 	options := ui.PopoverMenuButtonOptions{At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd, Open: &s.displayMenu}
-	if full {
-		width, label = 66, "切换显示屏"
-		options.At, options.Self = ui.AnchorTopEnd, ui.AnchorBottomEnd
-	}
-	btn := ui.ButtonBase(c).Size(width, 28).Center().Radius(8).Label(label).Tooltip(label).Disabled(s.DisplayBusy)
+	btn := ui.ButtonBase(c).Size(28, 28).Center().Radius(8).Label("全部显示屏").Tooltip("全部显示屏").Disabled(s.DisplayBusy || s.modalOpen())
 	btn.PopoverMenuButton(s.displayChoices, options)
 	if s.displayMenu {
 		s.open, s.menuOpen = false, false
@@ -86,15 +81,7 @@ func (s *Session) displayPickerButton(c *ui.Context, full bool) {
 	if s.displayMenu || btn.Hovered() {
 		btn.Background(colSessHover)
 	}
-	btn.Children(func() {
-		ui.Row(c).Gap(4).AlignItems(ui.Center).PassThrough().Children(func() {
-			if full {
-				chromeIcon(c, iconMonitor, 15, colSessTitle)
-				ui.Text(c, fmt.Sprintf("%d/%d", s.DisplayIndex+1, len(s.Displays))).FontSize(11).TextColor(colSessTitle).PassThrough()
-			}
-			chromeIcon(c, iconChevronDown, 14, colSessTitle)
-		})
-	})
+	btn.Children(func() { chromeIcon(c, iconChevronDown, 14, colSessTitle) })
 }
 
 func (s *Session) scaleChoices(m *ui.Menu) {

@@ -2,6 +2,8 @@ package desktopui
 
 import "github.com/egoist/mygo/ui"
 
+var sessPinIcon = lineIcon(`<path d="M12 21v-4M8 3h8l-1 5 3 3v2H6v-2l3-3z"/>`)
+
 // The application owns the entire client area. Local controls are siblings of
 // the remote surface, never part of its focus chain or coordinate transform.
 type AppWindowView struct {

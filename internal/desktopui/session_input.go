@@ -29,6 +29,7 @@ func (s *Session) ResetInput() {
 	if !s.inputArmed {
 		return
 	}
+	s.echoText = ""
 	s.inputArmed = false
 	s.appKeys = appWindowKeys{}
 	if s.OnInputReset != nil {
@@ -95,8 +96,12 @@ func (s *Session) takeShortcutTail(ev ui.InputEvent) bool {
 	return true
 }
 
+func (s *Session) modalOpen() bool {
+	return s.qualityOpen || s.powerOpen || s.keymapOpen
+}
+
 func (s *Session) acceptsInput() bool {
-	return s.inputAvailable() && !s.open && !s.menuOpen && !s.displayMenu && !s.qualityOpen && !s.powerOpen && !s.keymapOpen
+	return s.inputAvailable() && !s.open && !s.menuOpen && !s.displayMenu && !s.modalOpen()
 }
 
 func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element, app *AppWindowView) ui.Element {
@@ -185,8 +190,11 @@ func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element, app *AppWindowVi
 				}
 			}
 		}
-		s.echoKey(ev)
-		return s.OnInput(SessionInput{Event: ev, X: x, Y: y, Inside: inside, Rel: relative})
+		accepted := s.OnInput(SessionInput{Event: ev, X: x, Y: y, Inside: inside, Rel: relative})
+		if accepted {
+			s.echoKey(ev)
+		}
+		return accepted
 	})
 }
 

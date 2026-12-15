@@ -1,6 +1,10 @@
 package desktopcore
 
-import "opengv/internal/proto"
+import (
+	"sync/atomic"
+
+	"opengv/internal/proto"
+)
 
 const (
 	frameWindow  = 8
@@ -107,6 +111,95 @@ func (a *Assembler) Push(datagram []byte) (unit AccessUnit, evicted uint64, vali
 func (a *Assembler) discard(id uint16) {
 	a.pendingBytes -= a.pending[id].bytes
 	delete(a.pending, id)
+}
+
+// Receiver assembles fragments and queues complete access units for one stream.
+// Its zero value is ready for use by a single producer.
+type Receiver struct {
+	assembler Assembler
+	// Only the assembler touches the maps. The decoder may sample this
+	// watermark: zero means complete, otherwise newest incomplete ID + 1.
+	tail atomic.Uint32
+}
+
+// IdleRefresh is sampled by the decoder every 500 ms. A still desktop
+// may never send a successor to a lost final fragment. Wait a full tick
+// for reordering before requesting another keyframe. Stop after three
+// idle attempts rather than starting a permanent control loop.
+type IdleRefresh struct {
+	last     uint32
+	attempts int
+}
+
+func (p *IdleRefresh) Due(r *Receiver, awaitingOutput bool) bool {
+	tail := r.tail.Load()
+	stalled := tail != 0 && tail == p.last
+	p.last = tail
+	// A new frame ID, or even a complete access unit, is not proof of
+	// recovery. Once started, keep the same budget until the decoder
+	// resets this value on actual output or a new display epoch.
+	if p.attempts == 0 && !awaitingOutput && !stalled {
+		return false
+	}
+	if p.attempts >= 3 {
+		return false
+	}
+	p.attempts++
+	return true
+}
+
+// Push never waits for the decoder. The queue must have capacity >= 1, one
+// reader and no other producer, and must not be closed during Push.
+// A valid packet may be incomplete, stale or a duplicate. Evicted counts
+// incomplete frames lost in assembly; dropped counts units removed from queue.
+func (r *Receiver) Push(packet []byte, queue chan AccessUnit) (valid, completed bool, evicted, dropped uint64) {
+	return PushAs(r, packet, queue, func(u AccessUnit) AccessUnit { return u })
+}
+
+// PushAs is Push for a consumer with its own queued unit type. Wrap is called
+// only for complete units and can transfer the payload without copying it.
+func PushAs[T any](r *Receiver, packet []byte, queue chan T, wrap func(AccessUnit) T) (valid, completed bool, evicted, dropped uint64) {
+	previous, started := r.assembler.newest, r.assembler.started
+	u, evicted, valid := r.assembler.Push(packet)
+	if valid {
+		switch {
+		case u.Data != nil && u.ID == r.assembler.newest:
+			r.tail.Store(0)
+		case !started || previous != r.assembler.newest:
+			r.tail.Store(uint32(r.assembler.newest) + 1)
+		}
+	}
+	if u.Data == nil {
+		return valid, false, evicted, 0
+	}
+
+	// A fresh random access point supersedes the queued reference chain.
+	// Never flush newer frames for a reordered keyframe.
+	if len(queue) > 0 && u.ID == r.assembler.newest {
+		if _, key, _ := proto.UnpackVideo(u.Data); key {
+			for n := len(queue); n > 0; n-- {
+				select {
+				case <-queue:
+					dropped++
+				default:
+				}
+			}
+		}
+	}
+	item := wrap(u)
+	select {
+	case queue <- item:
+	default:
+		// Favor recent frames. Order detects any gap at decode time.
+		select {
+		case <-queue:
+			dropped++
+		default: // The reader already made room.
+		}
+		// Only this producer can fill the free slot.
+		queue <- item
+	}
+	return valid, true, evicted, dropped
 }
 
 // Order never submits a late access unit to the decoder. After a

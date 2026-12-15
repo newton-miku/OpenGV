@@ -8,7 +8,7 @@ import (
 )
 
 // keyEchoHold is how long a forwarded combination stays on screen. The video
-// keeps redrawing, so the overlay clears itself once no key arrives.
+// can use paint-only updates, so schedule a rebuild to clear the label.
 const keyEchoHold = 1500 * time.Millisecond
 
 var keyEchoNames = map[ui.Key]string{
@@ -92,16 +92,16 @@ func keyEchoLabel(ev ui.InputEvent) string {
 		return ""
 	}
 	var mods []string
-	if ev.Mods&ui.Ctrl != 0 {
+	if ev.Mods&ui.Ctrl != 0 && name != "Ctrl" {
 		mods = append(mods, "Ctrl")
 	}
-	if ev.Mods&ui.Shift != 0 {
+	if ev.Mods&ui.Shift != 0 && name != "Shift" {
 		mods = append(mods, "Shift")
 	}
-	if ev.Mods&ui.Alt != 0 {
+	if ev.Mods&ui.Alt != 0 && name != "Alt" {
 		mods = append(mods, "Alt")
 	}
-	if ev.Mods&ui.Super != 0 {
+	if ev.Mods&ui.Super != 0 && name != "Win" {
 		mods = append(mods, "Win")
 	}
 	if len(mods) == 0 {
@@ -110,9 +110,8 @@ func keyEchoLabel(ev ui.InputEvent) string {
 	return strings.Join(mods, "+") + "+" + name
 }
 
-// echoKey records the combination a forwarded key-down event sends. Only presses
-// that reach the peer are echoed, so the overlay never claims input the session
-// dropped.
+// echoKey records the local combination accepted by the input queue.
+// This is a local hint, not delivery confirmation or the remapped key.
 func (s *Session) echoKey(ev ui.InputEvent) {
 	if !s.KeyEcho || ev.Kind != ui.InputKeyDown {
 		return
@@ -127,13 +126,15 @@ func (s *Session) keyEchoActive(now time.Time) bool {
 	return s.KeyEcho && s.echoText != "" && now.Sub(s.echoAt) < keyEchoHold
 }
 
-// keyEchoLayer draws the last combination the peer received, over the bottom of
+// keyEchoLayer draws the last accepted local combination over the bottom of
 // the video. It passes clicks through to the canvas underneath.
 func (s *Session) keyEchoLayer(c *ui.Context) {
-	if !s.keyEchoActive(time.Now()) {
+	now := time.Now()
+	if !s.keyEchoActive(now) {
 		return
 	}
-	ui.Row(c).Absolute().Left(0).Right(0).Bottom(56).Justify(ui.Center).PassThrough().Children(func() {
+	c.After(s.echoAt.Add(keyEchoHold).Sub(now))
+	ui.Row(c).Absolute().Left(0).Right(0).Bottom(14).Justify(ui.Center).PassThrough().Children(func() {
 		ui.Row(c).Padding(7, 14).Radius(8).Background(colStatLayer).PassThrough().Children(func() {
 			ui.Text(c, s.echoText).FontSize(14).TextColor(colWhite).SingleLine().PassThrough()
 		})

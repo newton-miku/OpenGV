@@ -43,6 +43,15 @@ func TestMyGoDisplaySwitchLoopback(t *testing.T) { runMyGoVideoLoopback(t, true,
 
 func TestMyGoWatchLoopback(t *testing.T) { runMyGoVideoLoopback(t, true, true, false, true) }
 
+func TestMyGoRetainedWatchLoopback(t *testing.T) {
+	exe := os.Getenv("OGV_RETAINED_TEST_CLIENT")
+	if exe == "" {
+		t.Skip("set OGV_RETAINED_TEST_CLIENT to a -RetainedViewer build")
+	}
+	t.Setenv("OGV_MYGO_TEST_CLIENT", exe)
+	runMyGoVideoLoopback(t, false, true, false, true)
+}
+
 func TestMyGoInputLoopback(t *testing.T) { runMyGoVideoLoopback(t, false, false, true, true) }
 
 func runMyGoVideoLoopback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedia bool) {
@@ -128,6 +137,9 @@ func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMe
 			_ = cmd.Process.Kill()
 			<-done
 		}
+		if strings.Contains(output.String(), "cannot create the window controls") {
+			t.Error("Windows rejected the MyGo caption; verify the embedded compatibility manifest")
+		}
 		if t.Failed() {
 			t.Logf("MyGo child output:\n%s", output.String())
 		}
@@ -161,7 +173,7 @@ func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMe
 	peer := ident.PeerInfo{
 		DeviceID: "00000000-0000-4000-8000-000000000001", DeviceName: "Loopback Fixture",
 		Version: "0.0.1-test", OS: "Windows fixture", Encoder: "H.264 · Media Foundation",
-		DisplaySwitchV1: switchDisplays, AppWindowsV1: apps != nil, LimitedAssist: apps != nil, SmartMouseV1: apps != nil,
+		DisplaySwitchV1: switchDisplays, AppWindowsV1: apps != nil, LimitedAssist: true, SmartMouseV1: apps != nil,
 	}
 	peerJSON, err := json.Marshal(peer)
 	if err != nil {
@@ -213,6 +225,9 @@ func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMe
 	defer func() {
 		_ = ctrl.Close()
 		<-controlDone
+		if t.Failed() {
+			t.Logf("fixture control: %v; switch requests=%d", controlErr, switches.requests)
+		}
 	}()
 	if !watchOnly {
 		select {
@@ -225,7 +240,32 @@ func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMe
 			t.Fatal("timed out waiting for measured decode rate")
 		}
 	}
-	if err := waitForMyGoPresentation(&output, done, deadline); err != nil {
+	retained := watchOnly && !switchDisplays && os.Getenv("OGV_RETAINED_TEST_CLIENT") != ""
+	if retained {
+		// One image proves only the initial mount. Require the asynchronous
+		// texture path to have refreshed the same element at least twice.
+		for {
+			log := output.String()
+			if strings.Contains(log, "OpenGV watch: 640 × 480") && strings.Contains(log, "watch frame updates confirmed") {
+				if os.Getenv("OGV_TEST_SHARED") == "1" && (!strings.Contains(log, "OpenGV shared D3D11 video") || !strings.Contains(log, "OpenGV DXGI video presented")) {
+					t.Fatal("missing retained GPU path")
+				}
+				if os.Getenv("OGV_DISABLE_SHARED_VIDEO") == "1" && strings.Contains(log, "OpenGV shared D3D11 video") {
+					t.Fatal("fallback forced but shared path still active")
+				}
+				t.Log(log)
+				break
+			}
+			select {
+			case <-done:
+				t.Fatal("retained viewer exited without video")
+			case <-time.After(20 * time.Millisecond):
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("retained viewer did not refresh")
+			}
+		}
+	} else if err := waitForMyGoPresentation(&output, done, deadline); err != nil {
 		t.Fatal(err)
 	}
 	var hwnd uintptr
@@ -257,7 +297,18 @@ func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMe
 	if probeInput {
 		checkMyGoWindowInput(t, hwnd, cmd.Process.Pid, inputEvents)
 	}
-	if apps != nil {
+	if retained {
+		// Close only the newly created test process, with no global input.
+		out, err := exec.Command("pwsh", "-NoProfile", "-NonInteractive", "-Command",
+			fmt.Sprintf("(Get-Process -Id %d -ErrorAction Stop).MainWindowHandle", cmd.Process.Pid)).Output()
+		h, parseErr := strconv.ParseUint(strings.TrimSpace(string(out)), 10, 64)
+		if err != nil || parseErr != nil || h == 0 || sessionWindowPID(uintptr(h)) != cmd.Process.Pid {
+			t.Fatal("missing retained viewer window")
+		}
+		if err := closeSessionWindow(uintptr(h)); err != nil {
+			t.Fatal(err)
+		}
+	} else if apps != nil {
 		checkDesktopKeys(t, cmd.Process.Pid, hwnd, inputEvents)
 		apps.probe(t, cmd.Process.Pid, hwnd)
 		if !strings.Contains(output.String(), "OpenGV display 2 presented: 1280 × 720") || !strings.Contains(output.String(), "OpenGV display 1 presented: 640 × 480") {

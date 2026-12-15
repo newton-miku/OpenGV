@@ -1,6 +1,11 @@
 package main
 
-import "time"
+import (
+	"slices"
+	"time"
+
+	"opengv/internal/desktopcore"
+)
 
 type qualitySample struct {
 	fps, kbps, ms float64
@@ -23,7 +28,7 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 	m := &p.model
 	q := &m.quality
 	a := &q.adaptive
-	if !q.automatic || !q.autoDone || !q.settings || !q.authorized || q.busy() || m.displayBusy || m.ended || q.deferredManual != nil || q.appliedFPS < 30 || q.applied < 1000 {
+	if !q.automatic || !q.autoDone || !p.automaticQualityAllowedLocked() || q.appliedFPS < 30 || q.applied < 1000 {
 		a.bad, a.good, a.severe = 0, 0, 0
 		return
 	}
@@ -86,8 +91,11 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 		if a.bad < 3 && a.severe < 2 {
 			return
 		}
-		if busy {
-			for _, f := range []int32{165, 144, 120, 90, 60, 30} {
+		// On a constrained link trade one cadence tier for more bits per
+		// picture, or leave extra bandwidth headroom to sustain cadence.
+		// Neither policy can skip the decoder cut or soften the loss budget.
+		if busy || q.policy == policyQuality {
+			for _, f := range slices.Backward(desktopcore.FrameRateTiers()) {
 				if f < fps {
 					fps = f
 					break
@@ -97,6 +105,8 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 		if a.severe >= 2 {
 			// Bound the cut even when a short outage drives goodput to zero.
 			rate = max(1000, max(rate*65/100, min(rate*80/100, int32(a.throughput*.92))))
+		} else if network && q.policy == policyFrameRate {
+			rate = max(1000, rate*80/100)
 		} else {
 			rate = max(1000, rate*85/100)
 		}
@@ -106,8 +116,13 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 		if a.good < 8 {
 			return
 		}
-		if fps < topFPS {
-			for _, f := range []int32{30, 60, 90, 120, 144, 165, 240} {
+		if rate < topRate {
+			rate = min(topRate, rate*115/100)
+		}
+		// Detail first: rebuild the bitrate budget before sharing it across
+		// more frames. The final rate step can carry the FPS change too.
+		if fps < topFPS && (q.policy != policyQuality || rate == topRate) {
+			for _, f := range desktopcore.FrameRateTiers() {
 				if f > fps {
 					// Avoid bouncing between 30 and 60 when the decoder can
 					// sustain 30 comfortably but cannot finish 60 in time.
@@ -118,9 +133,6 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 					break
 				}
 			}
-		}
-		if rate < topRate {
-			rate = min(topRate, rate*115/100)
 		}
 	default:
 		a.bad, a.good, a.severe = 0, 0, 0
@@ -134,6 +146,8 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 		switch {
 		case busy:
 			q.autoReason = "解码或队列持续繁忙，降低画质"
+		case network && q.policy == policyQuality && fps < q.appliedFPS:
+			q.autoReason = "网络持续承压，降低帧率以保留每帧细节"
 		case network && s.loss >= 15:
 			q.autoReason = "持续丢帧，降低码率"
 		case network && queued:

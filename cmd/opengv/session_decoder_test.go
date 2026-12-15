@@ -359,8 +359,13 @@ func TestSessionMediaSampleBeforeFirstAndWhenIdle(t *testing.T) {
 			t.Fatalf("counter-based rates = %+v", s)
 		}
 		sample()
-		if s := decoderModel(p).stats; s.FPS != "0.0 fps" || s.SubmitFPS != "0.0 fps" || s.Bitrate != "0.0 Mbps" || s.FrameInterval != "" || s.Loss != "" || s.RTT != "" {
+		if s := decoderModel(p).stats; s.FPS != "0.0 fps" || s.SubmitFPS != "0.0 fps" || s.Bitrate != "0.0 Kbps" || s.FrameInterval != "" || s.Loss != "" || s.RTT != "" {
 			t.Fatalf("idle observed interval = %+v", s)
+		}
+		l.bytes.Add(79925)
+		sample()
+		if got := decoderModel(p).stats.Bitrate; got != "639.4 Kbps" {
+			t.Fatalf("sub-megabit rate lost precision: %q", got)
 		}
 	})
 }
@@ -399,6 +404,105 @@ func TestDesktopCodecFallback(t *testing.T) {
 				if avc.pops != 1 {
 					t.Fatal("AVC recovery failed")
 				}
+			})
+		})
+	}
+}
+
+func TestSessionDecoderStillPictureRefresh(t *testing.T) {
+	for _, mode := range []string{
+		"startup", "LAN watch", "video only", "incomplete tail", "late tail", "buffered", "fallback",
+		"throttled gap", "off-tick gap", "incomplete replies", "buffered replies", "normal stream",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := decoderSample(4, 4, "system-memory")
+				videoOnly := mode == "video only"
+				r := startDecodeRig(mode == "LAN watch" || videoOnly, videoOnly, false, d.open)
+				defer r.cancel()
+				advance := func(n int) { time.Sleep(time.Duration(n) * liveDisplayIDRInterval); synctest.Wait() }
+				receive := func(id, index, count uint16) {
+					data := liveTestFragment(id, index, count, []byte{0, 0, 1, 0x65})
+					run := r.link.readVideo(context.Background(), func(context.Context) ([]byte, error) {
+						if data == nil {
+							return nil, io.EOF
+						}
+						packet := data
+						data = nil
+						return packet, nil
+					}, r.units)
+					if !errors.Is(run, io.EOF) {
+						t.Fatal(run)
+					}
+					synctest.Wait()
+				}
+				want := 3
+				switch mode {
+				case "video only":
+					want = 0
+				case "incomplete tail", "late tail":
+					receive(65535, 0, 1)
+					receive(0, 0, 2)
+					advance(1)
+					r.wire.keyframesOnly(t, 0)
+					if mode == "late tail" {
+						receive(0, 1, 2)
+						want = 0
+					}
+				case "buffered":
+					r.send(65535, true)
+					d.stall = true
+					r.send(0, true)
+				case "fallback":
+					r.send(0, true)
+					r.link.presenter.fallbackGPU.Store(true)
+				case "throttled gap":
+					advance(1) // The startup request used this interval's allowance.
+					r.send(65532, true)
+					r.send(65534, false)
+					r.wire.keyframesOnly(t, 1)
+					advance(1) // No more packets: the suppressed gap request must survive.
+					r.wire.keyframesOnly(t, 2)
+					r.send(65535, true)
+					want = 2
+				case "off-tick gap":
+					r.send(65532, true)
+					time.Sleep(liveDisplayIDRInterval / 2)
+					r.send(65534, false) // Immediate IDR request between ticker edges.
+					advance(1)
+					r.wire.keyframesOnly(t, 1)
+					want = 4 // One loss request plus three actual idle retries.
+				case "incomplete replies", "buffered replies":
+					receive(65528, 0, 1)
+					receive(65529, 0, 2)
+					advance(2)
+					r.wire.keyframesOnly(t, 1)
+					d.stall = true
+					count := uint16(2)
+					if mode == "buffered replies" {
+						count = 1
+					}
+					for id := 65530; id <= 65535; id++ {
+						receive(uint16(id), 0, count)
+						advance(2)
+					}
+					if d.pops != 1 {
+						t.Fatal("replacement unexpectedly produced pixels")
+					}
+				case "normal stream":
+					for id := 65528; id <= 65535; id++ {
+						r.send(uint16(id), id%4 == 0)
+						advance(1)
+					}
+					want = 0
+				}
+				advance(9)
+				r.wire.keyframesOnly(t, want)
+				d.stall = false
+				receive(1, 0, 1)
+				r.checkPath(t, "system-memory", true)
+				advance(5)
+				r.wire.keyframesOnly(t, want)
 			})
 		})
 	}

@@ -2,8 +2,10 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
+	"opengv/internal/desktopcore"
 	"opengv/internal/desktopui"
 	"opengv/internal/proto"
 )
@@ -133,14 +135,11 @@ func recommendInitialQuality(e initialQualityEvidence) initialQualityChoice {
 		return initialQualityChoice{reason: "等待确认实际编码器，沿用被控端"}
 	}
 	// Round reported display modes, never the negotiated protocol ceiling.
-	limit := e.peerMaxFPS
-	if limit <= 0 {
-		limit = legacyQualityFPS
-	}
+	limit := desktopcore.PeerFPSLimit(e.peerMaxFPS)
 	if limit < 30 {
 		return initialQualityChoice{done: true, reason: "对端帧率上限低于 30，沿用被控端"}
 	}
-	for _, tier := range []int32{240, 165, 144, 120, 90, 60, 30} {
+	for _, tier := range slices.Backward(desktopcore.FrameRateTiers()) {
 		if tier <= limit && tier <= maxFPS {
 			maxFPS = tier
 			break

@@ -132,6 +132,12 @@ func (l *Link) ReadAudioPacket(ctx context.Context) ([]byte, error) {
 	return l.readDatagram(ctx, l.audio)
 }
 
+// Pool only the receive scratch. Each in-flight read needs its own buffer,
+// and the caller keeps an independent copy of the bytes actually received.
+var datagramBuffers = sync.Pool{
+	New: func() any { return new([maxDatagram]byte) },
+}
+
 func (l *Link) readDatagram(ctx context.Context, conn *net.UDPConn) ([]byte, error) {
 	if conn == nil {
 		return nil, nat.ErrDesktopClosed
@@ -142,7 +148,8 @@ func (l *Link) readDatagram(ctx context.Context, conn *net.UDPConn) ([]byte, err
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	buffer := make([]byte, maxDatagram)
+	buffer := datagramBuffers.Get().(*[maxDatagram]byte)
+	defer datagramBuffers.Put(buffer)
 	for {
 		deadline := time.Time{}
 		if d, ok := ctx.Deadline(); ok {
@@ -151,7 +158,7 @@ func (l *Link) readDatagram(ctx context.Context, conn *net.UDPConn) ([]byte, err
 		if err := conn.SetReadDeadline(deadline); err != nil {
 			return nil, err
 		}
-		n, err := conn.Read(buffer)
+		n, err := conn.Read(buffer[:])
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()

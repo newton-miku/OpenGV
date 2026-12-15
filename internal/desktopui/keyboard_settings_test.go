@@ -29,7 +29,7 @@ func TestKeyboardSettingsSaveAndRetry(t *testing.T) {
 	mediaClick(t, w, "键盘")
 
 	// Verify that the keyboard tab was opened and shortcut labels are visible
-	if !w.HasText("切换全屏") || !w.HasText("切换下一个屏幕") || !w.HasText("显示或隐藏控制栏") || !w.HasText("断开连接") {
+	if !w.HasText("切换全屏") || !w.HasText("切换下一个屏幕") || !w.HasText("显示或隐藏标题栏") || !w.HasText("断开连接") {
 		t.Fatal("not all shortcut labels visible")
 	}
 

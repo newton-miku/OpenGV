@@ -35,6 +35,9 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: |
+            go.sum
+            internal/mygobridge/beta13.sum
       - name: Add MinGW to PATH (CGO)
         run: echo "C:\\mingw64\\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
         shell: powershell
@@ -47,19 +50,46 @@ jobs:
           $env:CXX = "g++"
           go build ./cmd/opengv/ ./cmd/benchmark-encode/
         shell: powershell
-      - name: go test (desktop UI and keyboard preferences)
+      - name: go test (desktop UI, session video, quality and keyboard preferences)
+        shell: pwsh
         run: |
           $env:CGO_ENABLED = "1"
           $env:CC = "gcc"
           $env:CXX = "g++"
-          go test ./internal/desktopui/ ./internal/shortcut/ ./internal/mediapref/ ./tools/windows-preview/ github.com/egoist/mygo/opengvbridge
+          go test ./internal/desktopui/ ./internal/desktopcore/ ./internal/streamhud/ ./internal/shortcut/ ./internal/mediapref/ ./tools/windows-preview/ github.com/egoist/mygo/opengvbridge
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test ./cmd/opengv/ -run "^(TestPresenter.*|TestLiveSessionPresenter.*|TestLiveDisplayPresenter.*|TestGuestDisplayBrokerLifecycle|TestGuestDisplayRecovery|TestCanceledGuestDisplayLookupRejectsQueuedResults|TestReuseGuestDeviceKeyRetriesStorageFailure|TestKeyboardPreferencesMainAndSession|TestPartnerWindowNativeFactory.*)$"
-        shell: powershell
+          # Run the client tests once, without launching native window or peer smoke tests.
+          $tests = @(
+            'TestPresenter.*', 'TestLiveSessionPresenter.*', 'TestLiveDisplayPresenter.*', 'TestSessionFitBounds.*'
+            'TestLiveSessionAssemblerWindowAndWrap', 'TestLiveSessionReceiveCounters', 'TestLiveSessionVideoOrderRecoversAtKeyframe'
+            'TestVideoQueueFreshKey', 'TestSessionDecoder.*', 'TestDesktopCodecFallback', 'TestSessionMediaSampleBeforeFirstAndWhenIdle'
+            'TestAdaptive.*', 'TestLiveQuality.*', 'TestLiveAutoQuality.*', 'TestLiveSavedQuality.*'
+            'TestLiveSettingsCommitOnlyAppliedValues', 'TestQualityCeilingNotice', 'TestEasyDefaultQualityWireAndClamp'
+            'TestMainStreamQuality.*', 'TestUnreadableStreamQuality.*'
+            'TestGuestDisplayBrokerLifecycle', 'TestGuestDisplayRecovery', 'TestCanceledGuestDisplayLookupRejectsQueuedResults'
+            'TestReuseGuestDeviceKeyRetriesStorageFailure', 'TestKeyboardPreferencesMainAndSession', 'TestPartnerWindowNativeFactory.*'
+          ) -join '|'
+          go test ./cmd/opengv/ -run "^($tests)$"
       - name: MyGo retained video compatibility (isolated beta)
         working-directory: internal/mygobridge
         shell: pwsh
-        run: go test -mod=readonly "-modfile=beta13.mod" -tags mygo_retained -count=1 ./...
+        run: |
+          # The viewer also needs the beta's transitive x/sys, unlike the standalone bridge.
+          go mod download "-modfile=beta13.mod" github.com/egoist/mygo golang.org/x/sys
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -mod=readonly "-modfile=beta13.mod" -tags mygo_retained -count=1 ./...
+      - name: Test and compile read-only MyGo viewer (beta overlay)
+        shell: pwsh
+        env:
+          CGO_ENABLED: '1'
+          CC: gcc
+          CXX: g++
+          GOPROXY: 'off'
+          GOTOOLCHAIN: local
+        run: |
+          $viewer = Join-Path $env:RUNNER_TEMP 'OpenGV-watch.exe'
+          ./tools/build-video.ps1 -RetainedViewer -Output $viewer
+          Remove-Item -LiteralPath $viewer
       - name: go test (mobile streaming and LAN mouse)
         run: |
           $env:CGO_ENABLED = "1"

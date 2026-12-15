@@ -104,13 +104,14 @@ if (!$ExpectedDeviceId -or !$ExpectedResolution) { throw 'Expected device and re
 $tabs = @('切换到显示屏 1', '切换到显示屏 2')
 $displays = @($ExpectedInitialDisplay, $ExpectedNextDisplay)
 $sizes = @($ExpectedResolution, $ExpectedNextResolution)
-$required = @('连接信息', '关闭')
+$required = @('连接信息', '控制中心', '关闭')
 if ($ExpectWatch) { $required += '观看模式' }
 if ($ExpectedInitialDisplay) {
     if (!$ExpectedNextDisplay -or !$ExpectedNextResolution) { throw 'Incomplete switch expectations' }
     $required += $tabs
 }
 $ui = Wait-Names $required
+if ($ui.ContainsKey('远控选项') -or $ui.ContainsKey('切换显示屏')) { throw 'Unexpected floating session toolbar' }
 if ($ui.ContainsKey('观看模式') -ne $ExpectWatch.IsPresent) { throw 'Wrong watch mode' }
 if ($ExpectedInitialDisplay) {
     for ($i = 0; $i -lt 2; $i++) {

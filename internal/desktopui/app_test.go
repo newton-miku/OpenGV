@@ -30,7 +30,7 @@ func TestTitleBarWindowControls(t *testing.T) {
 }
 
 func TestAboutUsesOpenGVAndCreditsUILibrary(t *testing.T) {
-	a := &App{}
+	a := &App{Version: "0.4.1-beta1"}
 	w := ui.NewTester(a.View, 920, 680)
 	for _, label := range []string{"主菜单", "关于"} {
 		if err := w.Click(label); err != nil {
@@ -38,10 +38,15 @@ func TestAboutUsesOpenGVAndCreditsUILibrary(t *testing.T) {
 		}
 	}
 	texts := w.Texts()
-	for _, want := range []string{"OpenGV 远程", "关于 OpenGV", "OpenGV", "MyGo UI"} {
+	for _, want := range []string{"OpenGV 远程", "关于 OpenGV", "OpenGV", "MyGo UI", "v0.4.1-beta1"} {
 		if !slices.Contains(texts, want) {
 			t.Errorf("missing %q in About: %q", want, texts)
 		}
+	}
+	a.Version = "ci-bdf124"
+	w.Frame()
+	if !w.HasText("ci-bdf124") || w.HasText("v0.4.1-beta1") {
+		t.Fatal("About did not use the build identifier")
 	}
 	labels := strings.Join(texts, "\n")
 	if strings.Count(strings.ToLower(labels), "mygo") != 1 || !strings.Contains(labels, "界面库") {
