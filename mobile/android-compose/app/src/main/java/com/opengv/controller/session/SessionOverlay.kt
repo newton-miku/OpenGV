@@ -7,20 +7,31 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.activity.compose.BackHandler
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.shadow
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -31,9 +42,17 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.opengv.controller.ui.Brand
@@ -123,75 +142,162 @@ private fun stateText(ui: SessionUi): Pair<String, Color> = when (ui.state) {
     else -> "空闲" to OverlayDim
 }
 
-/** 顶部状态胶囊：名称 + 状态 + 可选细节。 */
+private val SessionUi.live: Boolean
+    get() = state == SessionState.STREAMING || state == SessionState.INVALIDATED
+
+private val barTextStyle = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium)
+private val barNoteStyle = TextStyle(fontSize = 11.sp)
+private val barAutoSize = TextAutoSize.StepBased(minFontSize = 6.sp, maxFontSize = 12.sp)
+
+/** 从详到简，只取能完整显示的一项。本机演示有呈现帧率，没有网络码率。 */
+internal fun SessionUi.barStats(): List<String> {
+    if (!showStats || state != SessionState.STREAMING || presented <= 0L) return emptyList()
+    val measured = sample ?: return listOf("采样中")
+    val fps = "${measured.presentedFps} FPS"
+    return if (demo) listOf(fps) else listOf("$fps · ${measured.rate}", fps)
+}
+
+/** 只拿操作和退出量完后剩下的宽度。统计整项取舍，不把截断的数字当作读数。 */
 @Composable
-private fun StatusChip(ui: SessionUi) {
-    val (label, tone) = stateText(ui)
-    Row(
-        modifier = Modifier
-            .background(Scrim, RoundedCornerShape(20.dp))
-            .padding(horizontal = 12.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(Modifier.size(7.dp).background(tone, CircleShape))
-        Spacer(Modifier.width(8.dp))
-        Text(
-            ui.name.ifEmpty { "远程会话" },
-            color = OverlayInk,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-        )
-        Spacer(Modifier.width(8.dp))
-        Text(label, color = tone, fontSize = 12.sp)
-        if (ui.detail.isNotEmpty() && ui.state != SessionState.STREAMING) {
-            Spacer(Modifier.width(8.dp))
-            Text(ui.detail, color = OverlayDim, fontSize = 11.sp)
-        }
-        if (ui.state == SessionState.WAITING_CONSENT && ui.waitSeconds > 0) {
-            Spacer(Modifier.width(6.dp))
-            Text("" + ui.waitSeconds + "s", color = OverlayDim, fontSize = 11.sp)
+private fun StatusChip(
+    label: String,
+    compact: String,
+    tone: Color,
+    stats: List<String>,
+    note: String,
+    modifier: Modifier,
+) {
+    BoxWithConstraints(modifier) {
+        val measurer = rememberTextMeasurer()
+        val density = LocalDensity.current
+        fun width(text: String, style: TextStyle) =
+            measurer.measure(text, style, softWrap = false, maxLines = 1).size.width
+
+        val inset = if (maxWidth < 64.dp) 4.dp else 8.dp
+        val gap = with(density) { 6.dp.roundToPx() }
+        val room = constraints.maxWidth - 2 * with(density) { inset.roundToPx() }
+        val title = if (width(label, barTextStyle) <= room) label else compact
+        val afterTitle = room - width(title, barTextStyle)
+        val dot = afterTitle >= 2 * gap
+        val remaining = afterTitle - if (dot) 2 * gap else 0
+        val metric = stats.firstOrNull { width(it, barNoteStyle) + gap <= remaining }
+        val metricWidth = metric?.let { width(it, barNoteStyle) } ?: 0
+        val extra = remaining - if (metric != null) metricWidth + gap else 0
+
+        Row(
+            Modifier.height(34.dp).background(Scrim, CircleShape).padding(horizontal = inset),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (dot) {
+                Box(Modifier.size(6.dp).background(tone, CircleShape))
+                Spacer(Modifier.width(6.dp))
+            }
+            BasicText(
+                title, style = barTextStyle.copy(color = tone), autoSize = barAutoSize,
+                maxLines = 1, softWrap = false,
+                modifier = Modifier.semantics { contentDescription = label },
+            )
+            if (metric != null) {
+                Spacer(Modifier.width(6.dp))
+                // 段落和绘制节点都只用选中读数的实测宽度，不能把后面留给设备名的空间算进去。
+                BasicText(
+                    metric, modifier = Modifier.width(with(density) { metricWidth.toDp() }),
+                    style = barNoteStyle.copy(color = OverlayInk), maxLines = 1, softWrap = false,
+                )
+            }
+            if (extra >= with(density) { barNoteStyle.fontSize.roundToPx() * 3 } + gap && note.isNotBlank()) {
+                Spacer(Modifier.width(6.dp))
+                BasicText(
+                    note, style = barNoteStyle.copy(color = OverlayDim),
+                    modifier = Modifier.widthIn(max = 160.dp),
+                    maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }
 
-/** 画面事实：分辨率、帧数、呈现数、操作闸门；关掉统计就只剩闸门。 */
 @Composable
-private fun StatsChip(ui: SessionUi, onToggleInput: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .background(Scrim, RoundedCornerShape(20.dp))
-            .padding(horizontal = 12.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
+internal fun SessionTopBar(
+    ui: SessionUi,
+    onToggleInput: () -> Unit,
+    onDisconnect: () -> Unit,
+    modifier: Modifier = Modifier,
+    toolbarInset: Dp = 0.dp,
+    pointerButtonsOn: Boolean = false,
+) {
+    // 键盘贴底，仍保留开关；其它面板、引导和「完成布局」占用自己的操作层。
+    val live = ui.live
+    if ((live && (!ui.overlayOn || ui.vkEditing)) || ui.guidePage >= 0 ||
+        (ui.panel != PANEL_NONE && ui.panel != PANEL_KEYBOARD)) return
+
+    val (state, tone) = stateText(ui)
+    val picture = ui.state == SessionState.STREAMING && ui.presented > 0
+    val ready = picture && ui.videoW > 0 && ui.videoH > 0
+    val inputOn = ui.inputOn
+    val exitLabel = if (ui.demo) "退出演示" else "退出会话"
+    val (label, compact) = when {
+        picture && ui.demo -> state to "演示"
+        picture && inputOn && ui.pointerLocked -> "鼠标已锁定" to "锁鼠"
+        picture -> "已连接" to "在线"
+        ui.state == SessionState.STREAMING -> state to "待帧"
+        ui.state == SessionState.INVALIDATED -> state to "重建"
+        ui.state == SessionState.WAITING_CONSENT -> state to "待同意"
+        else -> state to state
+    }
+    val note = when {
+        ui.state == SessionState.WAITING_CONSENT && ui.waitSeconds > 0 -> "${ui.waitSeconds}s"
+        ui.state != SessionState.STREAMING && ui.detail.isNotBlank() -> ui.detail
+        ui.demo -> ""
+        else -> ui.name
+    }
+    val stats = remember(ui.showStats, picture, ui.demo, ui.sample) { ui.barStats() }
+    // 外层 viewport 已按设置避让挖孔，顶栏只补上尚未避让的系统栏区域。
+    val safe = if (ui.avoidCutout) WindowInsets.systemBars.exclude(WindowInsets.displayCutout)
+        else WindowInsets.systemBars.union(WindowInsets.displayCutout)
+    BoxWithConstraints(
+        modifier.windowInsetsPadding(safe.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+            .fillMaxWidth().padding(top = 4.dp),
     ) {
-        if (ui.showStats) {
-            Text(
-                if (ui.videoW > 0) ui.videoW.toString() + "×" + ui.videoH else "无画面",
-                color = OverlayDim, fontSize = 11.sp,
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(ui.sample?.let { "${it.presentedFps} FPS" } ?: "采样中", color = OverlayDim, fontSize = 11.sp)
-            Spacer(Modifier.width(8.dp))
-            Text(if (ui.demo) "本机演示" else ui.sample?.rate.orEmpty(), color = OverlayDim, fontSize = 11.sp)
-            Spacer(Modifier.width(10.dp))
-        }
-        Box(
-            modifier = Modifier
-                .background(
-                    if (ui.inputOn) Color(0x333FE0B0) else ScrimSoft,
-                    RoundedCornerShape(14.dp),
-                )
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onToggleInput,
-                )
-                .padding(horizontal = 10.dp, vertical = 4.dp),
+        // 矮窗口里，UuPointerButtons 的中键和滚轮（距底 200 + 高 100）也会抵达顶栏。
+        // 它们与右侧工具栏都从屏幕边缘算起，取较宽者，不叠加。
+        val pointerInset = if (pointerButtonsOn && maxHeight < 300.dp + 48.dp) 98.dp else 0.dp
+        val end = maxOf(toolbarInset, pointerInset)
+        // 极窄分屏先让出外边距，给两字状态、四字开关（含内边距 56dp）和退出热区留位。
+        val available = maxWidth - end
+        val margin = if (available < 160.dp) 0.dp else 4.dp
+        val gateMax = ((available - margin * 3 - 48.dp) * .55f).coerceAtLeast(56.dp)
+        Row(
+            Modifier.fillMaxWidth().padding(start = margin * 2, end = end + margin).height(48.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                if (ui.inputOn) "操作已开" else "操作已关",
-                color = if (ui.inputOn) Good else OverlayDim,
-                fontSize = 11.sp,
-            )
+            StatusChip(label, compact, tone, stats, note, Modifier.weight(1f).padding(end = 4.dp))
+            if (live) {
+                Box(
+                    Modifier.widthIn(min = 48.dp, max = gateMax).height(48.dp)
+                        .toggleable(
+                            value = inputOn, enabled = ready, role = Role.Switch,
+                            onValueChange = { onToggleInput() },
+                        )
+                        .padding(vertical = 7.dp)
+                        .background(if (inputOn) Color(0xE609433B) else Scrim, CircleShape)
+                        .padding(horizontal = if (gateMax < 80.dp) 4.dp else 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    BasicText(
+                        if (inputOn) "操作已开" else "操作已关",
+                        style = barTextStyle.copy(color = if (ready) OverlayInk else OverlayDim),
+                        autoSize = barAutoSize, maxLines = 1, softWrap = false,
+                    )
+                }
+            }
+            Box(
+                Modifier.size(48.dp)
+                    .clickable(role = Role.Button, onClick = onDisconnect)
+                    .semantics { contentDescription = exitLabel }
+                    .padding(7.dp).background(Scrim, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) { TinyIcon(IconKind.Power, tint = Color(0xFFFF7373), size = 18) }
         }
     }
 }
@@ -312,7 +418,7 @@ fun SessionOverlay(
     onShowGuide: () -> Unit,
     onCaptureScreenshot: () -> Unit,
 ) {
-    val live = ui.state == SessionState.STREAMING || ui.state == SessionState.INVALIDATED
+    val live = ui.live
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     var annotating by remember { mutableStateOf(false) }
     var annotationColor by remember { mutableStateOf(0) }
@@ -376,34 +482,14 @@ fun SessionOverlay(
                 }
             }
         }
-        // 面板（控制中心等）打开时收起状态行：面板底色半透明，状态行会从后面透出来。
-        if ((ui.overlayOn || !live) && (ui.panel == PANEL_NONE || ui.panel == PANEL_KEYBOARD)) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .padding(start = 16.dp, end = 16.dp, top = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                StatusChip(ui)
-                Spacer(Modifier.weight(1f))
-                if (live) {
-                    StatsChip(ui, onToggleInput)
-                    Spacer(Modifier.width(10.dp))
-                }
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .background(Scrim, CircleShape)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = onDisconnect,
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) { TinyIcon(IconKind.Power, tint = Color(0xFFFC5050), size = 17) }
-            }
-        }
+        val pointerButtonsOn = live && !annotating && ui.showPointerButtons &&
+            ui.mouseMode == MOUSE_TRACKPAD && ui.panel == PANEL_NONE
+        SessionTopBar(
+            ui, onToggleInput, onDisconnect,
+            modifier = Modifier.align(Alignment.TopCenter),
+            toolbarInset = if (landscape) barInset else 0.dp,
+            pointerButtonsOn = pointerButtonsOn,
+        )
         if (ui.state == SessionState.FAILED || ui.state == SessionState.CLOSED) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 EndedCard(ui, onRetry, onNewCode, onDisconnect)
@@ -589,7 +675,7 @@ fun SessionOverlay(
                 )
             }
         }
-        if (live && !annotating && ui.showPointerButtons && ui.mouseMode == MOUSE_TRACKPAD && ui.panel == PANEL_NONE) {
+        if (pointerButtonsOn) {
             UuPointerButtons(onButton = onMouseButton, onWheel = onWheel)
         }
         if (ui.guidePage >= 0) {

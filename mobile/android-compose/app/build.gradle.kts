@@ -41,8 +41,8 @@ android {
         // The mobileapi binding is produced for API 29; the manifest merger enforces it.
         minSdk = 29
         targetSdk = 36
-        versionCode = 14
-        versionName = "0.4.0"
+        versionCode = 15
+        versionName = "0.4.2"
 
         // -PogvAbi=arm64 keeps a device build down to one ABI; emulator builds leave it
         // unset so both ABIs stay installable. gomobile names map onto Android ABI names.

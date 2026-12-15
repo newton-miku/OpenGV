@@ -338,6 +338,7 @@ class SessionSmoke : Instrumentation() {
             home = startActivitySync(Intent(targetContext, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             check(!checkNotNull(home).isFinishing)
+            checkSessionTopBar(checkNotNull(home))
             checkMapping(checkNotNull(home))
             val screen = startActivitySync(Intent(targetContext, SessionActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

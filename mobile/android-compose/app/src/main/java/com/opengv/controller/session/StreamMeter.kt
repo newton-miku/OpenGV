@@ -103,38 +103,75 @@ internal class SaverPolicy(private val mode: Int) {
 
 /** One decision per sampling window. Low-motion desktops are not evidence of congestion. */
 internal class PresentationPolicy {
-    private var slow = 0
+    private companion object {
+        const val SLOW_MS = 85
+        const val SEVERE_TAIL_MS = 120
+        const val RECOVERY_WINDOWS = 15
+    }
+
+    private var pressure = 0
+    private var slowMean = 0
+    private var slowTail = 0
     private var stable = 0
     private var settling = 0
+    private var lastUpgrade = -1
+    private var retryIn = 0
 
     fun reset() {
-        slow = 0
+        lastUpgrade = -1
+        retryIn = 0
+        settle()
+    }
+
+    private fun settle() {
+        pressure = 0
+        slowMean = 0
+        slowTail = 0
         stable = 0
         settling = 2
     }
 
     fun next(sample: StreamSample, current: Int, ceiling: Int, eligible: Boolean): Int {
         if (!eligible) {
-            reset()
+            // A pending quality request also makes us ineligible. Discard observations,
+            // not the retry guard. Manual choices and new decoders call reset() explicitly.
+            settle()
             return current
         }
         if (settling > 0) {
             settling--
             return current
         }
+        if (retryIn > 0) retryIn--
         val received = sample.receivedFps
         val shown = sample.presentedFps
         val delay = sample.localMs
-        val busy = received >= 15 && (shown * 4 < received * 3 || (delay != null && delay >= 85))
-        val smooth = received >= 15 && shown * 10 >= received * 9 && delay != null && delay <= 40
-        slow = if (busy && current > 0) slow + 1 else 0
-        stable = if (smooth && current < ceiling) stable + 1 else 0
+        val p95 = sample.p95Ms
+        val active = received >= 15
+        val canLower = active && current > 0
+        val highMean = delay != null && delay >= SLOW_MS
+        val highTail = p95 != null && p95 >= SLOW_MS
+        // A lone late callback can skew the mean. Only corroborated delay can join
+        // a run of frame loss; a persistently high mean still counts without a P95.
+        val busy = shown * 4 < received * 3 || (highMean && highTail)
+        pressure = if (canLower && busy) pressure + 1 else 0
+        slowMean = if (canLower && highMean) slowMean + 1 else 0
+        // Tail-only warnings block recovery before they justify lowering a tier.
+        slowTail = if (canLower && p95 != null && p95 >= SEVERE_TAIL_MS) slowTail + 1 else 0
+        val smooth = shown * 10 >= received * 9 && delay != null && delay <= 40 && !highTail
+        stable = if (active && current < ceiling && smooth) stable + 1 else 0
         val target = when {
-            slow >= 3 -> current - 1
-            stable >= 15 -> current + 1
+            pressure >= 3 || slowMean >= 3 || slowTail >= 5 -> current - 1
+            // Space out attempts at the same tier after a quick reversal. This never
+            // delays a further downgrade or the next step in a clean 0 -> 1 -> 2 recovery.
+            stable >= RECOVERY_WINDOWS && (retryIn == 0 || lastUpgrade != current + 1) -> {
+                lastUpgrade = current + 1
+                retryIn = 2 * RECOVERY_WINDOWS
+                lastUpgrade
+            }
             else -> return current
         }
-        reset()
+        settle()
         return target
     }
 }

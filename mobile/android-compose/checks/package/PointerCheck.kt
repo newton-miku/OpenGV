@@ -1,6 +1,7 @@
 import com.opengv.controller.session.HeldKeys
 import com.opengv.controller.session.SaverPolicy
 import com.opengv.controller.session.StreamMeter
+import com.opengv.controller.session.StreamSample
 import com.opengv.controller.session.hostRateLabel
 import com.opengv.controller.session.PresentationPolicy
 import com.opengv.desktop.bridge.qualityTarget
@@ -9,6 +10,99 @@ import com.opengv.controller.session.PhysicalMouse
 import com.opengv.controller.session.RelativeMotion
 import com.opengv.desktop.bridge.Edge
 import com.opengv.desktop.bridge.InputOutbox
+
+private fun checkPresentationWindows() {
+    fun window(
+        received: Int, shown: Int = received, late: Int = 0, ms: Long = 160, elapsed: Long = 1000,
+    ): StreamSample {
+        val meter = StreamMeter()
+        meter.reset(0)
+        repeat(received) { meter.receive(1000) }
+        repeat(shown) {
+            meter.submit()
+            meter.decode()
+            meter.present(if (it < late) ms else 12)
+        }
+        return checkNotNull(meter.sample(elapsed))
+    }
+
+    val clear = window(30)
+    val loss = window(60, shown = 24)
+    val spike = window(60, late = 1, ms = 6000)
+    val tail = window(60, late = 4)
+    val still = window(20, late = 2, elapsed = 1500)
+    check(spike.localMs == 112 && spike.p95Ms == 12)
+    check(tail.localMs == 22 && tail.p95Ms == 160)
+    check(still.receivedFps == 13 && still.p95Ms == 160)
+
+    // Feed each decision back as the active tier, as SessionActivity does.
+    val policy = PresentationPolicy()
+    var active = 2
+    fun feed(sample: StreamSample, count: Int = 1, expect: Int = active, eligible: Boolean = true) {
+        repeat(count) {
+            val next = policy.next(sample, active, 2, eligible)
+            check(next == expect) { "Window ${it + 1}/$count: $active -> $next, expected $expect; $sample" }
+            active = next
+        }
+    }
+
+    policy.reset()
+    feed(window(4, shown = 1, late = 1), 30)
+    feed(still, 10) // A stretched window can have a valid P95 even at low FPS.
+    feed(loss, 2)
+    feed(spike) // One old callback can inflate the mean without affecting P95.
+    feed(clear)
+    feed(loss, 2)
+    feed(tail) // One bad tail cannot complete a short run of frame loss.
+    feed(loss, 2)
+    feed(window(0))
+    feed(loss, 2)
+    feed(loss, expect = 1)
+    feed(window(4), 30) // A motionless desktop cannot prove recovery either.
+    feed(clear, 14)
+    feed(window(60, late = 4, ms = 100), 20) // Low mean, but not smooth.
+    feed(tail, 4)
+    feed(tail, 10, eligible = false)
+    feed(tail, 6) // Two settling windows, then four independent tail warnings.
+    feed(tail, expect = 0)
+    feed(loss, 20)
+
+    feed(clear, 14)
+    feed(window(0))
+    feed(clear, 14)
+    feed(clear, 20, eligible = false)
+    feed(clear, 2)
+    feed(window(18), 14) // No P95 with fewer than 20 presentations.
+    feed(window(18), expect = 1)
+    feed(clear, 16)
+    feed(clear, expect = 2)
+
+    // Repeated failed upgrades: require 30 decision windows between attempts at tier 2,
+    // whether qualityReady becomes true before the next sample or stays pending.
+    for (pending in listOf(0, 3, 1)) {
+        feed(loss, pending, eligible = false)
+        feed(loss, 4)
+        feed(loss, expect = 1)
+        feed(clear, pending, eligible = false)
+        feed(clear, 28) // Two settling windows, then 26 good ones after three bad ones.
+        feed(clear, expect = 2)
+    }
+
+    // Explicit resets forget the previous upgrade. A high mean still works without P95.
+    policy.reset()
+    val delayed = window(18, late = 18)
+    feed(delayed, 4)
+    feed(delayed, expect = 1)
+    feed(clear, 16)
+    feed(clear, expect = 2)
+
+    // Zero presentations with active input is a stall, not an idle desktop.
+    val stalled = window(30, shown = 0)
+    feed(stalled, 4)
+    feed(stalled, expect = 1)
+    feed(stalled, 4)
+    feed(window(30, late = 30), expect = 0) // Both mean and P95 confirm continuing pressure.
+}
 
 fun main() {
     val directions = mutableListOf<Int>()
@@ -57,6 +151,8 @@ fun main() {
     check(metered.decide(false, true, true))
     metered.overrideForSession(false)
     check(!metered.decide(true, true, true))
+    cellular.overrideForSession(true)
+    check(cellular.decide(false, false, true) && cellular.decide(false, false, false))
     check(!SaverPolicy(0).decide(true, true, true))
     check(hostRateLabel(1439, 600) == "143.9 / 60.0 FPS")
     check(hostRateLabel(0, 0) == "0.0 / 0.0 FPS")
@@ -90,10 +186,8 @@ fun main() {
     check(policy.next(lag, 2, 2, true) == 1)
     repeat(16) { check(policy.next(clear, 1, 2, true) == 1) }
     check(policy.next(clear, 1, 2, true) == 2)
-    repeat(30) {
-        check(policy.next(lag.copy(receivedFps = 4, presentedFps = 1), 2, 2, true) == 2)
-        check(policy.next(lag, 2, 2, false) == 2)
-    }
+    repeat(30) { check(policy.next(lag.copy(receivedFps = 4, presentedFps = 1), 2, 2, true) == 2) }
+    repeat(30) { check(policy.next(lag, 2, 2, false) == 2) }
     repeat(4) { check(policy.next(clear.copy(localMs = 96), 1, 1, true) == 1) }
     check(policy.next(clear.copy(localMs = 96), 1, 1, true) == 0)
     repeat(25) { check(policy.next(lag, 0, 1, true) == 0) }
@@ -107,6 +201,7 @@ fun main() {
     check(qualityTarget(1, 4, true) == QualityTarget(1000, 15))
     check(qualityTarget(1, 4, false) == QualityTarget(4000, 60))
     check(qualityTarget(0, 0, false) == QualityTarget(2000, 30))
+    checkPresentationWindows()
     println("Stream meter and quality checks passed")
     val seen = mutableListOf<Long>()
     val mouse = PhysicalMouse { button, down -> seen += if (down) button else -button }
