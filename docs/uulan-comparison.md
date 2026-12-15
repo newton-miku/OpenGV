@@ -1,0 +1,21 @@
+# uulan 与 OpenGV：低延迟与进程边界
+
+2026-12-15 静态核对：[uulan 44ba092](https://github.com/jizizr/uulan/tree/44ba092d4e82a19bbf625ad723c210dc8dca3788) 与 OpenGV Windows 桌面端 `7d8617b`（仅已提交源码）。用户截图比较的是 UU 远程与 RustDesk，并非 uulan 的实现说明；未运行 uulan，也未测端到端延迟。下列路径分别相对各仓库。
+
+| 截图中的技术方向 | uulan 源码与限制 | OpenGV 对照 |
+| --- | --- | --- |
+| Mac 用 ScreenCaptureKit / Metal / VT | uulan 也使用其中部分技术。被控端用 ScreenCaptureKit 采集、VideoToolbox 编码；Metal 用于可选的 4:2:0 缩小，控制端显示用 AVSampleBufferDisplayLayer，不能概括为全程 Metal。见 `host/Sources/UulanMac/` 下 Capture、HostAdapters、Scaler、Encoder、ViewerWindow 的 Swift 文件。 | `internal/media/native.cc` 使用 D3D11 / DXGI 桌面复制；可借鉴按需缩放，不照搬 Apple API。 |
+| RTP + FEC | uulan 采用不同方案。[协议](https://github.com/jizizr/uulan/blob/44ba092d4e82a19bbf625ad723c210dc8dca3788/PROTOCOL.md#L118-L189) 定义自有 UDP 视频分片，明确不做 FEC；`crates/core/src/net.rs:2002` 按帧号请求补发缺片。 | `internal/host/host.go` 使用 UDP 媒体；`cmd/opengv/session_video.go:85` 对依赖帧断链有等待 IDR 的保护。补发应与此恢复策略配合。 |
+| 零缓存 | 不能由播放策略推断所有队列深度为零。`Capture.swift:170` 配置队列深度 6，`net.rs` 还需重组分片。容量不代表固定延迟六帧，零拷贝也不等于零排队。 | `internal/host/stream_pacing.go` 已做节奏控制；应测帧龄，不能任意丢弃编码后的参考帧。 |
+| 独立输入通道 | 是按事件分流，不是输入独占连接。`net.rs:618–625` 移动走 UDP，按钮走 TCP；协议中两者还分别承载媒体和其他控制消息。 | `cmd/opengv/session_input.go:92–175` 已合并移动，仍经 CtrlInputEvent 发送。 |
+
+## 落地顺序
+
+1. **P0：先验证进程隔离。** uulan 的 `client/src/host/service.rs:526–575` 是 Windows 服务拉起被控进程，不是每个媒体阶段一个进程。OpenGV 的 `cmd/opengv/session_launch.go` 已能拉起控制端会话子进程。先测双会话中强退一个，确认另一会话和主界面可用、按键释放、资源回收；不先拆采集和编码，避免新增跨进程帧拷贝。
+2. **P1：先测再分流。** 记录输入排队和采集至送出的 P95。若控制消息阻塞明显，协商启用带序号的绝对移动 UDP，丢弃旧坐标；点击携带坐标，按键、相对位移保留可靠路径，旧端回退。验证拖拽、乱序和断连松键。
+3. **P2：限时补发。** 分别在低 RTT、高 RTT 和突发丢包下比较卡顿与帧龄；仅在预计能赶上显示期限时请求缺片，超时走关键帧恢复。不要把局域网重传经验当作公网保证。
+
+## 本轮实现（相对上述基线）
+
+- 参考 uulan 的 `client/src/host/nvenc.rs` 初始化和重配置策略，OpenGV 在 `internal/media/native.cc` 统一 NVENC 单帧 VBV 预算，见[测试范围](uhd-quality.md)。
+- 借鉴积压时优先寻找可解码起点的思路，`internal/webnative/video.go` 在队首受阻时检查后续完整 IDR。仅当该帧自带必要的 SPS/PPS 时提前恢复，保留其后的依赖帧；否则维持原重排等待。这不是全平台零缓冲，也没有新增传输协议。

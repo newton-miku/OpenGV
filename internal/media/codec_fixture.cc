@@ -3,9 +3,36 @@
 // Independent GPU textures. No user capture, host or network required.
 #include "native.cc"
 #include <cstdio>
+#include <cassert>
+
+static NVENCSTATUS NVENCAPI checkRate(void*, NV_ENC_RECONFIGURE_PARAMS* p) {
+    const auto& rc = p->reInitEncodeParams.encodeConfig->rcParams;
+    assert(rc.averageBitRate == 12000000 && rc.maxBitRate == 12000000);
+    assert(rc.vbvBufferSize == 100000 && rc.vbvInitialDelay == 100000);
+    return NV_ENC_SUCCESS;
+}
+
+static int testRate() {
+    NVEnc enc;
+    enc.fps = 120;
+    enc.applyRate(enc.cfg, 20000);
+    const auto& rc = enc.cfg.rcParams;
+    assert(rc.vbvBufferSize == 166666 && rc.vbvInitialDelay == 166666);
+    enc.inited = true;
+    enc.fn.nvEncReconfigureEncoder = checkRate;
+    assert(enc.setBitrate(12000));
+    assert(rc.vbvBufferSize == 100000);
+    enc.fps = 60;
+    enc.applyRate(enc.cfg, 12000);
+    assert(rc.vbvBufferSize == 200000);
+    enc.applyRate(enc.cfg, 500);
+    assert(rc.vbvBufferSize == 16000 && rc.vbvInitialDelay == 16000);
+    return 0;
+}
 
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
+    if (!strcmp(argv[1], "rate-test")) return testRate();
     VideoFormat fmt;
     if (!strcmp(argv[1], "hevc")) fmt = VideoFormat::HEVC;
     else if (!strcmp(argv[1], "av1")) fmt = VideoFormat::AV1;

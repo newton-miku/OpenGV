@@ -29,22 +29,45 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 	}
 	route := classifyInitialQualityRoute(m.conn)
 	if route == qualityUnknown {
+		a.good, a.bad, a.severe = 0, 0, 0
 		return
 	}
-	if a.topFPS == 0 || route != a.route {
+	if route != a.route && a.topFPS != 0 {
+		// Forget path-specific measurements, not the negotiated ceiling.
+		// A temporary relay cap must not become the new direct target.
+		*a = adaptiveQuality{topFPS: a.topFPS, topRate: a.topRate, route: route}
+	} else if a.topFPS == 0 {
 		*a = adaptiveQuality{topFPS: q.appliedFPS, topRate: q.applied, route: route}
 	}
 	previous := a.lastRTT
 	a.observe(s)
-	if now.Before(a.next) {
-		return
-	}
 	fps, rate := q.appliedFPS, q.applied
-	if route == qualityRelay {
+	topFPS, topRate := a.topFPS, a.topRate
+	switch route {
+	case qualityRelay:
 		if q.relayPolicy < 1000 {
+			a.bad, a.good, a.severe = 0, 0, 0
 			return
 		}
-		rate = min(rate, q.relayPolicy)
+		topFPS, topRate = min(topFPS, relayMaxFPS), min(topRate, relayMaxKbps, q.relayPolicy)
+	case qualityDirect:
+		topFPS, topRate = min(topFPS, directMaxFPS), min(topRate, directMaxKbps)
+		if q.negWidth*q.negHeight > 2560*1600 {
+			topFPS = min(topFPS, 60)
+		}
+	}
+	// A tighter path budget takes priority over recovery cooldowns.
+	if rate > topRate || fps > topFPS {
+		if p.queueQualityLocked(min(rate, topRate), min(fps, topFPS), q.color, true) {
+			q.initialInFlight = true
+			q.autoReason = "按当前连接路径上限调整画质"
+			a.good, a.bad, a.severe = 0, 0, 0
+			a.next = now.Add(5 * time.Second)
+		}
+		return
+	}
+	if now.Before(a.next) {
+		return
 	}
 	busy := s.drops > 0 || s.fps >= 10 && s.ms*float64(fps) > 900
 	loaded := s.fps >= 10 && a.throughput >= float64(rate)*.35
@@ -83,25 +106,27 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 		if a.good < 8 {
 			return
 		}
-		if fps < a.topFPS {
+		if fps < topFPS {
 			for _, f := range []int32{30, 60, 90, 120, 144, 165, 240} {
 				if f > fps {
-					fps = min(f, a.topFPS)
+					// Avoid bouncing between 30 and 60 when the decoder can
+					// sustain 30 comfortably but cannot finish 60 in time.
+					candidate := min(f, topFPS)
+					if s.ms*float64(candidate) < 850 {
+						fps = candidate
+					}
 					break
 				}
 			}
 		}
-		if rate < a.topRate {
-			rate = min(a.topRate, rate*115/100)
+		if rate < topRate {
+			rate = min(topRate, rate*115/100)
 		}
 	default:
 		a.bad, a.good, a.severe = 0, 0, 0
 		return
 	}
 	a.bad, a.good, a.severe = 0, 0, 0
-	if route == qualityRelay {
-		rate = min(rate, q.relayPolicy)
-	}
 	fps = q.clampFPS(fps)
 	if (rate != q.applied || fps != q.appliedFPS) && p.queueQualityLocked(rate, fps, q.color, true) {
 		q.initialInFlight = true
@@ -109,6 +134,12 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 		switch {
 		case busy:
 			q.autoReason = "解码或队列持续繁忙，降低画质"
+		case network && s.loss >= 15:
+			q.autoReason = "持续丢帧，降低码率"
+		case network && queued:
+			q.autoReason = "链路排队延迟升高，降低码率"
+		case network && unstable:
+			q.autoReason = "网络抖动增大，降低码率"
 		case network:
 			q.autoReason = "网络持续拥塞，降低码率"
 		default:

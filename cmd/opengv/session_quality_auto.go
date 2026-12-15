@@ -8,8 +8,13 @@ import (
 	"opengv/internal/proto"
 )
 
-// Only facts from our live transport classify a route. In particular a host /
-// host ICE pair proves direct delivery, not that the two devices share a LAN.
+const (
+	directMaxFPS  = 90
+	directMaxKbps = 20000
+	relayMaxFPS   = 30
+	relayMaxKbps  = 12000
+)
+
 type initialQualityRoute uint8
 
 const (
@@ -19,6 +24,8 @@ const (
 	qualityRelay
 )
 
+// Only facts from our live transport classify a route. In particular a host /
+// host ICE pair proves direct delivery, not that the two devices share a LAN.
 func classifyInitialQualityRoute(c desktopui.SessionConnection) initialQualityRoute {
 	if c.ICEPair == "" {
 		if c.IPVersion != "IPv4" && c.IPVersion != "IPv6" {
@@ -103,12 +110,12 @@ func recommendInitialQuality(e initialQualityEvidence) initialQualityChoice {
 	case qualityLAN:
 		path, maxFPS, maxKbps = "局域网直连", 240, 100000
 	case qualityDirect:
-		path, maxFPS, maxKbps = "已确认直连", 90, 20000
+		path, maxFPS, maxKbps = "已确认直连", directMaxFPS, directMaxKbps
 	case qualityRelay:
 		if !proto.ValidQualityKbps(uint32(e.relayCap)) {
 			return initialQualityChoice{reason: "中转上限尚未确认，沿用被控端"}
 		}
-		path, maxFPS, maxKbps = fmt.Sprintf("中转上限 %g Mbps", float64(e.relayCap)/1000), 30, min(12000, e.relayCap)
+		path, maxFPS, maxKbps = fmt.Sprintf("中转上限 %g Mbps", float64(e.relayCap)/1000), relayMaxFPS, min(relayMaxKbps, e.relayCap)
 	default:
 		return initialQualityChoice{reason: "等待确认连接路径，沿用被控端"}
 	}

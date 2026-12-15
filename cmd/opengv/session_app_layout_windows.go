@@ -31,6 +31,7 @@ func (a *appWorkspace) closePreview(key proto.WindowStream) {
 // and useful working space. Programmatic tiling never resizes remote apps.
 type appPlacement struct {
 	bounds               mygo.Rectangle
+	display              mygo.Display
 	minimized, maximized bool
 }
 
@@ -127,6 +128,7 @@ func (a *appWorkspace) toggleLayout() {
 			w.Unmaximize()
 		}
 		saved.bounds = w.Bounds()
+		saved.display = mygo.Screen.DisplayMatching(saved.bounds)
 		a.placements[p.WindowStream] = saved
 		w.SetBounds(panes[i])
 	}
@@ -144,6 +146,13 @@ func (a *appWorkspace) restoreLayout() {
 		return
 	}
 	a.view.Tiled = false
+	displays := mygo.Screen.Displays()
+	var fallback mygo.Display
+	if a.picker != nil && !a.picker.IsDestroyed() {
+		fallback = mygo.Screen.DisplayMatching(a.picker.Bounds())
+	} else if len(displays) > 0 {
+		fallback = displays[0]
+	}
 	for _, item := range a.view.Opened {
 		saved, ok := a.placements[item.WindowStream]
 		if !ok {
@@ -158,15 +167,7 @@ func (a *appWorkspace) restoreLayout() {
 		if w.IsMaximized() {
 			w.Unmaximize()
 		}
-		// A monitor may have been unplugged while the layout was active.
-		r := saved.bounds
-		area := mygo.Screen.DisplayMatching(r).WorkArea
-		if area.Width > 0 && area.Height > 0 {
-			r.Width, r.Height = min(r.Width, area.Width), min(r.Height, area.Height)
-			r.X = min(max(r.X, area.X), area.X+area.Width-r.Width)
-			r.Y = min(max(r.Y, area.Y), area.Y+area.Height-r.Height)
-		}
-		w.SetBounds(r)
+		w.SetBounds(saved.restoreBounds(displays, fallback))
 		if saved.maximized {
 			w.Maximize()
 		}
@@ -176,4 +177,37 @@ func (a *appWorkspace) restoreLayout() {
 	}
 	a.placements = nil
 	a.invalidatePicker()
+}
+
+// Match by monitor handle before coordinates: a moved secondary display may
+// have a completely different work area. Never persist handles across runs.
+func (p appPlacement) restoreBounds(displays []mygo.Display, fallback mygo.Display) mygo.Rectangle {
+	area := fallback.WorkArea
+	for _, d := range displays {
+		if d.ID != 0 && d.ID == p.display.ID && d.WorkArea.Width > 0 && d.WorkArea.Height > 0 {
+			area = d.WorkArea
+			break
+		}
+	}
+	r, old := p.bounds, p.display.WorkArea
+	if area.Width <= 0 || area.Height <= 0 {
+		return r
+	}
+	// Preserve size in DIPs and the fraction of available travel on each
+	// axis. A right-aligned window stays right-aligned when a dock changes.
+	axis := func(pos, size, from, span, to, limit int) (int, int) {
+		newSize := min(size, limit)
+		room := limit - newSize
+		if span <= 0 {
+			return min(max(pos, to), to+room), newSize
+		}
+		if span <= size {
+			return to + room/2, newSize
+		}
+		offset := min(max(pos-from, 0), span-size)
+		return to + int((int64(offset)*int64(room)+int64(span-size)/2)/int64(span-size)), newSize
+	}
+	r.X, r.Width = axis(r.X, r.Width, old.X, old.Width, area.X, area.Width)
+	r.Y, r.Height = axis(r.Y, r.Height, old.Y, old.Height, area.Y, area.Height)
+	return r
 }

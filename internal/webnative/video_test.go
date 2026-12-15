@@ -179,3 +179,63 @@ func TestFragmentLimits(t *testing.T) {
 		t.Fatalf("expired fragments retained: %d bytes", q.bytes)
 	}
 }
+
+func TestBlockedQueueRestartsAtSelfContainedIDR(t *testing.T) {
+	now := time.Unix(100, 0)
+	full := join(testSPS, testPPS, testIDR)
+	delta := []byte{0, 0, 1, 0x41, 1}
+	for _, mode := range []string{"missing", "partial", "startup"} {
+		t.Run(mode, func(t *testing.T) {
+			var q videoQueue
+			var p parameterSets
+			var got []sample
+			put := func(id, count uint16, b []byte) {
+				q.push(datagram(id, 0, count, b), now)
+				if err := q.flush(now, &p, func(k bool, d []byte) error { got = append(got, sample{k, d}); return nil }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode != "startup" {
+				put(65534, 1, full)
+				got = nil
+			}
+			switch mode {
+			case "partial":
+				put(65535, 2, delta)
+			case "startup":
+				put(65535, 1, delta)
+			}
+			put(1, 1, delta)
+			put(0, 1, full)
+			if len(got) != 2 {
+				t.Fatalf("still blocked before late packet: %d frames", len(got))
+			}
+			put(65535, 1, full)
+			if len(got) != 2 || !got[0].key || !bytes.Equal(got[0].data, full) || got[1].key || !bytes.Equal(got[1].data, delta) || q.bytes != 0 || q.next != 2 {
+				t.Fatalf("output=%v pending=%d next=%d", got, q.bytes, q.next)
+			}
+		})
+	}
+}
+
+func TestBlockedQueuePreservesReordering(t *testing.T) {
+	now := time.Unix(100, 0)
+	delta := []byte{0, 0, 1, 0x41, 1}
+	for _, candidate := range [][]byte{delta, testIDR, join(testSPS, testIDR), join(testSPS, testPPS, testIDR, delta)} {
+		var q videoQueue
+		var p parameterSets
+		p.configure(testAVCC)
+		q.push(datagram(10, 0, 1, testIDR), now)
+		flush := func() {
+			if err := q.flush(now, &p, func(bool, []byte) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		flush()
+		q.push(datagram(12, 0, 1, candidate), now)
+		flush()
+		if q.next != 11 || q.bytes != len(candidate) || !q.decodable {
+			t.Fatalf("skipped gap for %x", candidate)
+		}
+	}
+}

@@ -59,3 +59,7 @@ go test ./cmd/opengv -run '^TestMyGoAppWindowLoopback$' -count=1 -v -timeout 65s
 完整桌面的标签切换参考 [网易 UU 远程的多屏协作](https://uuyc.163.com/features/device/) 中的单屏模式。
 
 独立窗口交互参考 [onekb/OpenUU 的单窗口模式](https://github.com/onekb/OpenUU/tree/071426bf692d856df6d3a58b9c14827086526403)（MIT），特别是 `proto/openuu.proto`、Windows 的 `Host/MultiWindowCaptureManager.cs`、`Client/RemotePeerSession.cs` 和 `Client/ProxyWindow.xaml.cs`。借鉴无常驻工具栏的本机任务、顶部悬浮条、本机组词与物理快捷键分流、按 DPI 同步尺寸和切回桌面的交互；不引入其二进制、代码或协议。OpenGV 采用自己的 HWND 采集、许可与按需拉帧实现。
+
+## 平铺期间更改显示器
+
+恢复平铺前的窗口时，优先匹配本次会话保存的显示器句柄，按工作区可移动范围的比例恢复位置，并在屏幕变小时限制尺寸。原屏幕消失时回退到窗口列表所在屏幕。句柄不跨进程保存，系统重新分配句柄后无法保证识别原物理屏幕。这只调整本地窗口，不修改远端分辨率或访问权限。

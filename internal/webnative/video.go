@@ -21,11 +21,11 @@ const (
 )
 
 type partialFrame struct {
-	chunks           [][]byte
-	data             []byte // contiguous only after every fragment is present
-	got, size        int
-	created, touched time.Time
-	idr, bad         bool
+	chunks               [][]byte
+	data                 []byte // contiguous only after every fragment is present
+	got, size            int
+	created, touched     time.Time
+	idr, bad, needsPrior bool
 }
 
 // FrameID is a wrapping uint16. Delay a completed future AU briefly so that
@@ -118,6 +118,27 @@ func (q *videoQueue) push(pkt []byte, now time.Time) {
 	}
 }
 
+// Only bypass a blocked head for an independently packaged IDR. Probe
+// without cached SPS/PPS: skipped frames may have changed either set.
+func (q *videoQueue) restartAtIDR() bool {
+	for d := uint16(frameWindow - 1); d > 0; d-- {
+		id := q.next + d
+		f := q.frames[id]
+		if f == nil || !f.idr || f.bad || f.needsPrior {
+			continue
+		}
+		var probe parameterSets
+		if _, key, ok := probe.prepare(f.data); ok && key {
+			q.advance(id)
+			q.decodable = false
+			return true
+		}
+		// Completed payloads are immutable; avoid rescanning on every fragment.
+		f.needsPrior = true
+	}
+	return false
+}
+
 func (q *videoQueue) flush(now time.Time, codec *parameterSets, emit func(bool, []byte) error) error {
 	for len(q.frames) > 0 {
 		f := q.frames[q.next]
@@ -133,16 +154,21 @@ func (q *videoQueue) flush(now time.Time, codec *parameterSets, emit func(bool, 
 				}
 			}
 			if now.Sub(oldest) < reorderDelay {
+				if q.restartAtIDR() {
+					continue
+				}
 				return nil
 			}
 			q.next += distance
 			q.decodable = false
 			continue
 		}
-		if f.data == nil && !f.bad && now.Sub(f.touched) < reorderDelay && now.Sub(f.created) < maxAssemblyTime {
-			return nil
-		}
-		if f.data != nil && !q.played && !f.idr && now.Sub(f.created) < reorderDelay {
+		waitingFragments := f.data == nil && !f.bad && now.Sub(f.touched) < reorderDelay && now.Sub(f.created) < maxAssemblyTime
+		waitingFirstKey := f.data != nil && !q.played && !f.idr && now.Sub(f.created) < reorderDelay
+		if waitingFragments || waitingFirstKey {
+			if q.restartAtIDR() {
+				continue
+			}
 			return nil
 		}
 		q.remove(q.next)

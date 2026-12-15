@@ -11,14 +11,26 @@ import (
 	"testing"
 )
 
-func TestNVCodecStreams(t *testing.T) {
-	if os.Getenv("OGV_TEST_NV_CODECS") != "1" {
-		t.Skip("requires NVENC, ffmpeg and ffprobe")
-	}
+func buildNVCodecFixture(t *testing.T) string {
+	t.Helper()
 	exe := filepath.Join(t.TempDir(), "codec.exe")
 	if b, err := exec.Command("g++", "-std=c++17", "-O2", "codec_fixture.cc", "-o", exe, "-ld3d11", "-ldxgi", "-lmfplat", "-lmfuuid", "-lmfreadwrite", "-lole32", "-loleaut32", "-luuid", "-luser32", "-lgdi32").CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, b)
 	}
+	return exe
+}
+
+func TestNVEncFrameBudget(t *testing.T) {
+	if b, err := exec.Command(buildNVCodecFixture(t), "rate-test").CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, b)
+	}
+}
+
+func TestNVCodecStreams(t *testing.T) {
+	if os.Getenv("OGV_TEST_NV_CODECS") != "1" {
+		t.Skip("requires NVENC, ffmpeg and ffprobe")
+	}
+	exe := buildNVCodecFixture(t)
 	for _, mode := range []string{"hevc", "av1", "hevc-pq", "av1-pq"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()

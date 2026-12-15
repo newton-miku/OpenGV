@@ -123,3 +123,88 @@ func TestAdaptiveGameLink(t *testing.T) {
 		})
 	}
 }
+
+func TestAdaptiveRecoveryCeiling(t *testing.T) {
+	p, _, _ := autoSessionFixture()
+	q := &p.model.quality
+	p.model.videoReady = true
+	q.automatic, q.autoDone, q.supported, q.settings, q.authorized = true, true, true, true, true
+	q.appliedFPS, q.applied = 60, 12000
+	now := time.Now()
+	step := func(ms float64, n int) {
+		for range n {
+			now = now.Add(time.Second)
+			p.adaptLocked(now, qualitySample{fps: 30, kbps: 7000, fresh: true, rtt: 20 * time.Millisecond, ms: ms})
+		}
+	}
+	step(18, 3)
+	cut := takeAutoSettings(t, p)
+	if cut.FPS != 30 {
+		t.Fatal(cut)
+	}
+	q.acceptSettings(cut)
+	step(18, 12)
+	safe := takeAutoSettings(t, p)
+	if safe.FPS != 30 || safe.Kbps <= cut.Kbps {
+		t.Fatal("decoder oscillation", safe)
+	}
+	q.acceptSettings(safe)
+	p.model.conn.Transport = "UDP relay"
+	p.model.conn.ICEPair = "relay / host"
+	q.relayPolicy = 8000
+	step(18, 1)
+	capped := takeAutoSettings(t, p)
+	if capped.Kbps != 8000 {
+		t.Fatal(capped)
+	}
+	q.acceptSettings(capped)
+	p.model.conn.Transport = "UDP P2P"
+	p.model.conn.ICEPair = "host / host"
+	step(2, 8)
+	up := takeAutoSettings(t, p)
+	if up.FPS != 60 || up.Kbps != 9200 {
+		t.Fatal("relay cap persisted on direct path", up)
+	}
+}
+
+func TestAdaptivePathBudget(t *testing.T) {
+	p, _, _ := autoSessionFixture()
+	q := &p.model.quality
+	p.model.videoReady = true
+	q.automatic, q.autoDone, q.supported, q.settings, q.authorized = true, true, true, true, true
+	q.appliedFPS, q.applied = 144, 60000
+	now := time.Now()
+	p.adaptLocked(now, qualitySample{})
+	p.model.conn.Transport, p.model.conn.ICEPair = "UDP P2P", "host / host"
+	p.adaptLocked(now, qualitySample{})
+	direct := takeAutoSettings(t, p)
+	if direct.FPS != 90 || direct.Kbps != 20000 {
+		t.Fatal(direct)
+	}
+	q.acceptSettings(direct)
+	q.negWidth, q.negHeight = 3840, 2160
+	p.adaptLocked(now, qualitySample{})
+	uhd := takeAutoSettings(t, p)
+	if uhd.FPS != 60 || uhd.Kbps != 20000 {
+		t.Fatal(uhd)
+	}
+	q.acceptSettings(uhd)
+	p.model.conn.Transport, p.model.conn.ICEPair = "UDP relay", "relay / host"
+	q.relayPolicy = 0
+	p.adaptLocked(now, qualitySample{})
+	if q.busy() {
+		t.Fatal("unknown relay budget")
+	}
+	q.relayPolicy = 15000
+	p.adaptLocked(now, qualitySample{})
+	relay := takeAutoSettings(t, p)
+	if relay.FPS != 30 || relay.Kbps != 12000 {
+		t.Fatal(relay)
+	}
+	q.acceptSettings(relay)
+	q.relayPolicy = 6000
+	p.adaptLocked(now, qualitySample{})
+	if req := takeAutoSettings(t, p); req.Kbps != 6000 {
+		t.Fatal(req)
+	}
+}

@@ -223,6 +223,16 @@ static UINT videoGOP(UINT fps) { return 10 * fps; }
 
 enum class VideoFormat { AVC, HEVC, AV1, HEVC_PQ, AV1_PQ };
 struct NVEnc {
+    // Keep the same one-frame CBR budget across adaptive bitrate changes.
+    // NVENC measures VBV in bits; retain a small floor at low rates.
+    void applyRate(NV_ENC_CONFIG& config, unsigned int rateKbps) const {
+        auto& rc = config.rcParams;
+        rc.averageBitRate = rc.maxBitRate = rateKbps * 1000u;
+        const unsigned int frameBits = rc.averageBitRate / (fps ? fps : 60u);
+        rc.vbvBufferSize = frameBits < 16000u ? 16000u : frameBits;
+        rc.vbvInitialDelay = rc.vbvBufferSize;
+    }
+
     VideoFormat format = VideoFormat::AVC;
     HMODULE dll = nullptr;
     NV_ENCODE_API_FUNCTION_LIST fn = {};
@@ -329,10 +339,7 @@ struct NVEnc {
         cfg.gopLength = videoGOP(fps);
         cfg.frameIntervalP = 1;                       // 无 B 帧：最低延迟
         cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-        cfg.rcParams.averageBitRate = kbps * 1000;
-        cfg.rcParams.maxBitRate = kbps * 1000;
-        cfg.rcParams.vbvBufferSize = kbps * 150;       // 150ms VBV
-        cfg.rcParams.vbvInitialDelay = cfg.rcParams.vbvBufferSize;
+        applyRate(cfg, kbps);
         cfg.rcParams.zeroReorderDelay = 1;
         cfg.rcParams.enableMinQP = 0;
         const auto depth = pq ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
@@ -504,10 +511,7 @@ struct NVEnc {
         // Commit the driver-approved config only after success. A rejected
         // reconfigure must not poison later requests or fallback telemetry.
         NV_ENC_CONFIG next = cfg;
-        next.rcParams.averageBitRate = KBPS * 1000;
-        next.rcParams.maxBitRate = KBPS * 1000;
-        next.rcParams.vbvBufferSize = KBPS * 1000;
-        next.rcParams.vbvInitialDelay = next.rcParams.vbvBufferSize;
+        applyRate(next, KBPS);
         NV_ENC_RECONFIGURE_PARAMS rp = {};
         rp.version = NV_ENC_RECONFIGURE_PARAMS_VER;
         rp.reInitEncodeParams = ip;
