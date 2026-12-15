@@ -300,6 +300,7 @@ fun SessionOverlay(
     onVkPress: (VkKey, Boolean) -> Unit,
     onVkShare: () -> String,
     onVkImport: (String) -> Boolean,
+    onVkUndo: () -> Unit,
     onShowOverlay: () -> Unit,
     onAudio: (Boolean) -> Unit,
     onAudioMuted: (Boolean) -> Unit,
@@ -527,6 +528,7 @@ fun SessionOverlay(
                 onRemove = onVkRemove,
                 onShare = onVkShare,
                 onImport = onVkImport,
+                onUndo = onVkUndo,
                 onClose = { onOpenPanel(PANEL_NONE) },
             )
             PANEL_SCREENS -> ScreensPanel(

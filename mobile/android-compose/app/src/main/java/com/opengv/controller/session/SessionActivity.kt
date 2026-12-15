@@ -493,13 +493,19 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                             }
                         },
                         onVkShare = { VkStore.exportCode(ui.value.vkKeys) },
+                        onVkUndo = {
+                            val ctx = this@SessionActivity
+                            resetInput()
+                            if (VkStore.undo(VkStore.workspace(ctx))) {
+                                ui.value = ui.value.copy(vkKeys = VkStore.load(ctx), vkEditing = false, vkOn = VkStore.enabled(ctx))
+                            }
+                        },
                         onVkImport = { raw ->
                             val parsed = VkStore.parseCode(raw)
                             if (parsed != null) {
                                 resetInput()
-                                VkStore.setEnabled(this@SessionActivity, true)
+                                VkStore.replace(VkStore.workspace(this@SessionActivity), parsed)
                                 ui.value = ui.value.copy(vkKeys = parsed, vkEditing = false, vkOn = true)
-                                VkStore.save(this@SessionActivity, parsed)
                             }
                             parsed != null
                         },

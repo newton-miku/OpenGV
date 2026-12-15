@@ -136,6 +136,26 @@ object VkStore {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("keys", raw).apply()
     }
 
+    // A single rollback snapshot survives panel closure, rotation and process exit.
+    // Keep the previous raw layout, including an empty or legacy workspace.
+    internal fun replace(prefs: android.content.SharedPreferences, keys: List<VkKey>) {
+        val raw = if (keys.isEmpty()) "" else exportCode(keys)
+        val old = prefs.getString("keys", "").orEmpty()
+        val enabled = prefs.getBoolean("enabled", true)
+        if (raw == old && enabled) return
+        prefs.edit().putString("undoKeys", old).putBoolean("undoEnabled", enabled)
+            .putString("keys", raw).putBoolean("enabled", true).apply()
+    }
+
+    internal fun workspace(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    internal fun undo(prefs: android.content.SharedPreferences): Boolean {
+        val old = prefs.getString("undoKeys", null) ?: return false
+        prefs.edit().putString("keys", old).putBoolean("enabled", prefs.getBoolean("undoEnabled", true))
+            .remove("undoKeys").remove("undoEnabled").apply()
+        return true
+    }
+
     fun enabled(ctx: Context): Boolean =
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("enabled", true)
 
@@ -362,6 +382,7 @@ fun VkPanel(
     onRemove: (Int) -> Unit,
     onShare: () -> String,
     onImport: (String) -> Boolean,
+    onUndo: () -> Unit,
     onClose: () -> Unit,
 ) {
     var confirm by remember(keys) { mutableStateOf("") }
@@ -384,25 +405,27 @@ fun VkPanel(
         desc = "开启远程操作后，按住持续生效，松手释放。支持多指组合。",
         checked = enabled,
     ) { onToggle(it) }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        QuickTile(if (confirm == "game") "确认替换" else "WASD 游戏", Modifier.weight(1f)) {
-            if (keys.isEmpty() || confirm == "game") {
-                onImport(GAME_LAYOUT)
-                confirm = ""
-            } else confirm = "game"
-        }
-        QuickTile(if (confirm == "office") "确认替换" else "办公快捷键", Modifier.weight(1f)) {
-            if (keys.isEmpty() || confirm == "office") {
-                onImport(OFFICE_LAYOUT)
-                confirm = ""
-            } else confirm = "office"
-        }
+    LayoutLibrary { code ->
+        confirm = ""
+        onImport(code)
     }
-    QuickTile(if (confirm == "touch") "确认替换" else "触屏游戏 · 摇杆 + 视角 + 左右键", Modifier.fillMaxWidth()) {
-        if (keys.isEmpty() || confirm == "touch") {
-            onImport(TOUCH_LAYOUT)
-            confirm = ""
-        } else confirm = "touch"
+    val prefs = remember(context) { VkStore.workspace(context) }
+    var canUndo by remember(prefs) { mutableStateOf(prefs.contains("undoKeys")) }
+    androidx.compose.runtime.DisposableEffect(prefs) {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { store, _ ->
+            canUndo = store.contains("undoKeys")
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+    if (canUndo) {
+        QuickTile(if (confirm == "undo") "确认还原（放弃当前编辑）" else "撤销上次替换", Modifier.fillMaxWidth()) {
+            if (confirm == "undo") {
+                onUndo()
+                confirm = ""
+                profileNote = "已还原替换前的布局和开关"
+            } else confirm = "undo"
+        }
     }
     listOf("摇杆" to VkKind.STICK, "视角" to VkKind.LOOK, "左键" to VkKind.LEFT, "右键" to VkKind.RIGHT)
         .chunked(2).forEach { pair ->

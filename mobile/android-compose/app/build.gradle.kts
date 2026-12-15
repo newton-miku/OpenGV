@@ -1,3 +1,5 @@
+import java.net.URI
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -17,6 +19,18 @@ check(mobileApi.isFile) {
     "MISSING_MOBILEAPI_AAR: build the gomobile binding into app/libs/mobileapi.aar first"
 }
 
+// Public origin only. Never embed account credentials or a token in BuildConfig.
+val previewOrigin = if (providers.gradleProperty("ogvPhonePreview").orNull == "true") {
+    providers.environmentVariable("OGV_ACCOUNT_URL").orNull.orEmpty().trim()
+} else ""
+if (previewOrigin.isNotEmpty()) {
+    val uri = runCatching { URI(previewOrigin) }.getOrNull()
+    require(uri != null && uri.scheme == "https" && uri.host != null &&
+        uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null &&
+        uri.rawPath in listOf("", "/") && '%' !in uri.rawAuthority && !uri.rawAuthority.endsWith(':') &&
+        uri.port in -1..65535 && uri.port != 0) { "Preview requires a public HTTPS origin only" }
+}
+
 android {
     namespace = "com.opengv.controller"
     compileSdk = 36
@@ -27,8 +41,8 @@ android {
         // The mobileapi binding is produced for API 29; the manifest merger enforces it.
         minSdk = 29
         targetSdk = 36
-        versionCode = 13
-        versionName = "0.3.9"
+        versionCode = 14
+        versionName = "0.4.0"
 
         // -PogvAbi=arm64 keeps a device build down to one ABI; emulator builds leave it
         // unset so both ABIs stay installable. gomobile names map onto Android ABI names.
@@ -46,6 +60,15 @@ android {
             .orEmpty()
         if (abis.isNotEmpty()) {
             ndk { abiFilters += abis }
+        }
+    }
+
+    buildTypes {
+        getByName("debug") {
+            buildConfigField("String", "ACCOUNT_ORIGIN", "\"$previewOrigin\"")
+        }
+        getByName("release") {
+            buildConfigField("String", "ACCOUNT_ORIGIN", "\"\"")
         }
     }
 

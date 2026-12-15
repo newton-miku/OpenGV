@@ -52,7 +52,7 @@ fun AccountDirectoryScreen(
         authority.attach(page)
         onDispose { authority.detach(page) }
     }
-    var origin by remember { mutableStateOf("") }
+    var origin by remember { mutableStateOf(com.opengv.controller.BuildConfig.ACCOUNT_ORIGIN) }
     var confirmExit by remember { mutableStateOf<Long?>(null) }
     var fresh by remember(state.validUntil) { mutableStateOf(SystemClock.elapsedRealtime() < state.validUntil) }
     LaunchedEffect(state.validUntil) {

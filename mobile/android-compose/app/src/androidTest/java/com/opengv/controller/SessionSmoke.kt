@@ -22,6 +22,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.SystemClock
 import com.opengv.controller.session.SessionActivity
+import com.opengv.controller.session.layoutTemplates
 import com.opengv.controller.session.SessionState
 import com.opengv.controller.session.TouchMapper
 
@@ -33,6 +34,23 @@ class SessionSmoke : Instrumentation() {
     }
 
     private fun checkMapping(home: Activity) {
+        val workspace = home.getSharedPreferences("test_vk_workspace", 0)
+        workspace.edit().clear().putBoolean("enabled", false).apply()
+        for (template in layoutTemplates) {
+            val normal = template.preview(false)
+            val mirrored = checkNotNull(VkStore.parseCode(VkStore.exportCode(template.preview(true))))
+            check(VkStore.parseCode(VkStore.exportCode(normal)) == normal)
+            check(normal.size == mirrored.size)
+            normal.zip(mirrored).forEach { (a, b) ->
+                check(a.copy(x = b.x) == b && kotlin.math.abs(a.x + b.x - 1f) < .001f)
+            }
+            VkStore.replace(workspace, normal)
+            check(workspace.getBoolean("enabled", false))
+            VkStore.replace(workspace, normal)
+            check(VkStore.undo(workspace) && !VkStore.undo(workspace))
+            check(workspace.getString("keys", null) == "" && !workspace.getBoolean("enabled", true))
+        }
+        workspace.edit().clear().apply()
         val game = checkNotNull(VkStore.parseCode(GAME_LAYOUT))
         check(game.size == 10 && VkStore.parseCode(VkStore.exportCode(game)) == game)
         check(VkStore.parseCode(OFFICE_LAYOUT)?.size == 6)
@@ -243,7 +261,18 @@ class SessionSmoke : Instrumentation() {
                 }
             }
             runOnMainSync { live.toggleInput() }
-            awaitState("auto load") { live.presentationSnapshot().gameKeys == touch }
+            awaitState("auto load") {
+                val state = live.presentationSnapshot()
+                state.gameKeys == touch && state.inputOn && state.pointerLocked && state.vkOn
+            }
+            // Idle does not imply Compose has laid out the new hit targets.
+            val drawn = java.util.concurrent.CountDownLatch(1)
+            runOnMainSync {
+                check(live.hasWindowFocus()) { "Dismiss the emulator's full-screen tutorial before running input tests" }
+                val view = checkNotNull(overlay(live.window.decorView))
+                view.postOnAnimation { view.postOnAnimation { drawn.countDown() } }
+            }
+            check(drawn.await(3, java.util.concurrent.TimeUnit.SECONDS))
             waitForIdleSync()
             val downAt = SystemClock.uptimeMillis()
             fun touchEvent(action: Int, index: Int, dx: Float = 0f) = runOnMainSync {
