@@ -1506,6 +1506,7 @@ struct Dec {
     bool onDevice = false, deviceInputSeen = false, recoveryPending = false;
     HRESULT recoveryHR = S_OK, lastDeviceHR = S_OK;
     ULONGLONG waitingSince = 0;
+    ULONGLONG lastAV1Output = 0;
     unsigned inputsWithoutSurface = 0;
     static constexpr unsigned maxProbeInputs = 32, maxFirstFrameMs = 1500;
 
@@ -1740,7 +1741,8 @@ struct Dec {
         }
     }
 
-    HRESULT submit(const unsigned char* data, int len, ReadbackStep* step = nullptr, NV12Target* target = nullptr) {
+    HRESULT submit(const unsigned char* data, int len, ReadbackStep* step = nullptr,
+                   NV12Target* target = nullptr, bool localDelimiter = false) {
         Cm<IMFMediaBuffer> buf;
         HRESULT hr = MFCreateMemoryBuffer(len, &buf);
         if (FAILED(hr)) return hr;
@@ -1758,10 +1760,13 @@ struct Dec {
             duration = 10000000LL / fps;
             if (!duration) duration = 1;
             stamp = inCount * duration;
+            // This local OBU belongs to the preceding picture, not a new
+            // frame interval. Keep the next real sample's PTS unchanged.
+            if (localDelimiter) { --stamp; duration = 1; }
             if (FAILED(hr = sample->SetSampleTime(stamp)) ||
                 FAILED(hr = sample->SetSampleDuration(duration))) return hr;
         }
-        ++inCount;
+        if (!localDelimiter) ++inCount;
         hr = mft->ProcessInput(0, sample.get(), 0);
         if (step) step->submitted(hr, stamp, duration, hw.readback.stamp);
         if (hr == MF_E_NOTACCEPTING) {
@@ -1769,11 +1774,12 @@ struct Dec {
             hr = mft->ProcessInput(0, sample.get(), 0);
         }
         if (FAILED(hr)) {
+            if (localDelimiter) return S_FALSE; // optional boundary rejected; leave the watchdog armed
             if (inCount <= 3) logf("decoder ProcessInput 0x%lx", (unsigned long)hr);
             if (!onDevice) drainSystemMemory(); // preserve legacy delayed output
             return hr;
         }
-        if (onDevice && !inputsWithoutSurface++) waitingSince = GetTickCount64();
+        if (onDevice && !localDelimiter && !inputsWithoutSurface++) waitingSince = GetTickCount64();
         return drain(step, target);
     }
 
@@ -1805,8 +1811,23 @@ struct Dec {
             if (slot.texture) slot.clear(); // end of a burst of pairs
             if (target && (request != R::Normal || !onDevice || path != OGV_DEC_D3D11 || hw.share ||
                           !frames.empty() || recoveryPending || FAILED(recoveryHR))) target = nullptr;
+            // Some AV1 MFTs buffer the first picture after a quiet desktop
+            // until the next temporal delimiter. Only help an established
+            // D3D11 decoder with no older pending input or output. Do not
+            // add a wire AU, advance frame stats, or wait for another Feed.
+            const bool av1 = onDevice && format == VideoFormat::AV1;
+            const bool wake = av1 && lastAV1Output && GetTickCount64() - lastAV1Output >= 500 &&
+                path == OGV_DEC_D3D11 && !inputsWithoutSurface && frames.empty() && !recoveryPending;
+            const auto prior = outCount;
             HRESULT hr = submit(data, len, nullptr, target);
             if (!onDevice) return R::Plain;
+            if (wake && hr == S_OK && outCount == prior && inputsWithoutSurface == 1 &&
+                path == OGV_DEC_D3D11 && len > 2 && data[0] == 0x12 && data[1] == 0 &&
+                ogv_media::hasAV1Picture(data, size_t(len))) {
+                static const BYTE delimiter[] = {0x12, 0x00}; // sized, empty OBU_TEMPORAL_DELIMITER
+                hr = submit(delimiter, sizeof(delimiter), nullptr, target, true);
+            }
+            if (av1 && outCount != prior) lastAV1Output = GetTickCount64();
             checkProgress(FAILED(hr) ? hr : hw.device->GetDeviceRemovedReason(), GetTickCount64());
             return onDevice ? R::Plain : R::Aborted;
         }
@@ -1866,7 +1887,7 @@ struct Dec {
             }
         }
         mft.reset(); hw.close(); frames.clear(); std::vector<BYTE>().swap(spare); stream = {}; layout = {};
-        waitingSince = 0; inputsWithoutSurface = 0;
+        lastAV1Output = waitingSince = 0; inputsWithoutSurface = 0;
     }
 
     void close() {
