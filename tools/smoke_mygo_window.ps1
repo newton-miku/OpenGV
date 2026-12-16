@@ -7,7 +7,8 @@
     [string]$ExpectedInitialDisplay, [string]$ExpectedNextDisplay,
     [string]$ExpectedNextResolution, [switch]$ExpectWatch,
     [switch]$ExpectNoCandidates, [switch]$ExpectReceiverDisconnect,
-    [switch]$ExpectFirstFrameTimeout, [switch]$ExpectMediaSetupFailure
+    [switch]$ExpectFirstFrameTimeout, [switch]$ExpectMediaSetupFailure,
+    [switch]$CheckPresentation
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -69,13 +70,17 @@ function Find-Name([string]$name) {
 }
 
 function Press-Button($name) {
-    $button = Find-Name $name
+    # A panel heading can have the same name as its trigger.
+    $label = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $name)
+    $role = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
+    $button = (Get-Root).FindFirst([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.AndCondition]::new($label, $role))
     if (!$button -or $button.Current.ProcessId -ne $SessionProcessId -or $process.HasExited) { throw "Missing PID-scoped button: $name" }
     $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     Start-Sleep -Milliseconds 120
 }
 
 function Close-Info {
+    if (!(Find-Name '设备 ID')) { throw 'Connection panel already closed' }
     Press-Button '连接信息'
     for ($i = 0; $i -lt 30; $i++) {
         if (!(Find-Name '设备 ID')) { return }
@@ -136,6 +141,11 @@ if ($ExpectedCodec) { $checks += $ExpectedCodec }
 Press-Button '连接信息'
 $null = Wait-Names $checks
 Write-Output "连接信息 OK: $ExpectedResolution; watch=$($ExpectWatch.IsPresent)"
+if ($CheckPresentation) {
+    # Only check the labels here. A long measurement must not depend on
+    # focus: the session intentionally dismisses its controls on blur.
+    $null = Wait-Names @('呈现帧率','DXGI 呈现帧率','呈现间隔 P95','最长呈现间隔','待提交帧替换')
+}
 Close-Info
 
 if ($ExpectedInitialDisplay) {

@@ -17,6 +17,8 @@ type mygoFixtureSwitch struct {
 	lastRequest        uint32
 	boundary           uint16
 	waiting, retried   bool
+	onKeyframe         func()
+	onHeartbeat        func(net.Conn) error
 }
 
 func (s *mygoFixtureSwitch) respond(c net.Conn, req proto.DisplaySwitchRequest) error {
@@ -70,6 +72,9 @@ func (s *mygoFixtureSwitch) respond(c net.Conn, req proto.DisplaySwitchRequest) 
 }
 
 func (s *mygoFixtureSwitch) keyframe() error {
+	if s.onKeyframe != nil {
+		s.onKeyframe()
+	}
 	if !s.waiting {
 		return nil
 	}

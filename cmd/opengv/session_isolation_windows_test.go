@@ -17,6 +17,8 @@ import (
 	"opengv/internal/proto"
 )
 
+const isolationFixturePassword = "isolation-fixture"
+
 // Two real control windows, but only synthetic video and loopback peers.
 func TestMyGoSessionIsolationLoopback(t *testing.T) {
 	exe := os.Getenv("OGV_ISOLATION_TEST_CLIENT")
@@ -27,17 +29,26 @@ func TestMyGoSessionIsolationLoopback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	profile := t.TempDir()
-	registry := newSessionRegistry()
+	skipRunningOpenGV(t)
+	runIsolationLoopback(t, exe, t.TempDir(), newSessionRegistry(), nil)
+}
+
+// The optional native main window owns this same registry. Check its view of
+// the exact endpoints, not just the number of surviving processes.
+func runIsolationLoopback(t *testing.T, exe, profile string, registry *sessionRegistry, checkMain func(...string)) {
+	t.Helper()
 	idr := encodeMyGoFixture(t, fixtureWidth, fixtureHeight)
 	first := startIsolationSession(t, registry, exe, profile, idr)
 	second := startIsolationSession(t, registry, exe, profile, idr)
 	waitIsolation(t, "both ready windows and decode reports", 25*time.Second, func() bool {
 		return first.ready(t, registry, 1) && second.ready(t, registry, 1)
 	})
+	if checkMain != nil {
+		checkMain(first.addr, second.addr)
+	}
 
 	// No ended event: the registry must reap just this particular child.
-	if err := first.process.Kill(); err != nil {
+	if err := first.crash(registry); err != nil {
 		t.Fatal(err)
 	}
 	waitIsolation(t, "crashed child removal", 5*time.Second, func() bool { return first.stopped(registry) })
@@ -49,6 +60,9 @@ func TestMyGoSessionIsolationLoopback(t *testing.T) {
 	waitIsolation(t, "survivor decoding after crash", 8*time.Second, func() bool {
 		return second.ready(t, registry, want)
 	})
+	if checkMain != nil {
+		checkMain(second.addr)
+	}
 
 	tryIncoming := func() error {
 		release, err := acquireSessionRoleIn(filepath.Join(profile, "OpenGV"), true)
@@ -64,11 +78,9 @@ func TestMyGoSessionIsolationLoopback(t *testing.T) {
 	// A crash on WM_CLOSE would also release the lease. Keep a query-only
 	// handle from this child since the registry owns Wait and closes its handle.
 	var exitHandle windows.Handle
-	if err := second.process.WithHandle(func(h uintptr) {
+	if err := withIsolationChild(second.process, func(h windows.Handle) error {
 		self := windows.CurrentProcess()
-		if err := windows.DuplicateHandle(self, windows.Handle(h), self, &exitHandle, windows.PROCESS_QUERY_LIMITED_INFORMATION, false, 0); err != nil {
-			t.Fatal(err)
-		}
+		return windows.DuplicateHandle(self, h, self, &exitHandle, windows.PROCESS_QUERY_LIMITED_INFORMATION, false, 0)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -84,6 +96,9 @@ func TestMyGoSessionIsolationLoopback(t *testing.T) {
 	if err := tryIncoming(); err != nil {
 		t.Fatalf("incoming role after both children exited: %v", err)
 	}
+	if checkMain != nil {
+		checkMain()
+	}
 }
 
 type isolationSession struct {
@@ -91,6 +106,27 @@ type isolationSession struct {
 	process *os.Process
 	samples atomic.Uint32
 	failed  chan error
+}
+
+// Keep the original Start handle pinned. Never reopen a PID from the desktop
+// or the registry, even for error cleanup before a child reports its HWND.
+func withIsolationChild(p *os.Process, action func(windows.Handle) error) error {
+	if p == nil || p.Pid <= 0 || p.Pid == os.Getpid() {
+		return errors.New("missing isolation child")
+	}
+	var result error
+	if err := p.WithHandle(func(h uintptr) {
+		handle := windows.Handle(h)
+		pid, err := windows.GetProcessId(handle)
+		if err != nil || int(pid) != p.Pid {
+			result = fmt.Errorf("cannot verify isolation child PID %d: got %d (%v)", p.Pid, pid, err)
+			return
+		}
+		result = action(handle)
+	}); err != nil {
+		return err
+	}
+	return result
 }
 
 func waitIsolation(t *testing.T, stage string, timeout time.Duration, ok func() bool) {
@@ -112,6 +148,20 @@ func (s *isolationSession) ready(t *testing.T, r *sessionRegistry, want uint32) 
 	default:
 	}
 	return r.active(s.addr) && s.samples.Load() >= want
+}
+
+func (s *isolationSession) crash(r *sessionRegistry) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rec := r.byAddr[s.addr]
+	if rec == nil || s.process == nil || rec.process != s.process || rec.pid != s.process.Pid {
+		return errors.New("refusing to crash a missing or replaced isolation child")
+	}
+	return r.withWindow(rec, rec.hwnd, func(uintptr) error { return s.kill() })
+}
+
+func (s *isolationSession) kill() error {
+	return withIsolationChild(s.process, func(windows.Handle) error { return s.process.Kill() })
 }
 
 func (s *isolationSession) stopped(r *sessionRegistry) bool {
@@ -144,9 +194,8 @@ func startIsolationSession(t *testing.T, r *sessionRegistry, exe, profile string
 	if err := ln.SetDeadline(deadline); err != nil {
 		t.Fatal(err)
 	}
-	const password = "isolation-fixture"
 	s := &isolationSession{addr: ln.Addr().String(), failed: make(chan error, 2)}
-	cmd, err := newSessionProcessCommand(exe, s.addr, password, false)
+	cmd, err := newSessionProcessCommand(exe, s.addr, isolationFixturePassword, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +207,7 @@ func startIsolationSession(t *testing.T, r *sessionRegistry, exe, profile string
 	s.process = cmd.Process
 	t.Cleanup(func() {
 		if !s.stopped(r) {
-			if err := s.process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			if err := s.kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
 				t.Errorf("clean up %s: %v", s.addr, err)
 			}
 			waitIsolation(t, "fixture child cleanup", 5*time.Second, func() bool { return s.stopped(r) })
@@ -192,7 +241,7 @@ func startIsolationSession(t *testing.T, r *sessionRegistry, exe, profile string
 		AudioPort: uint32(audio.LocalAddr().(*net.UDPAddr).Port),
 		Width:     fixtureWidth, Height: fixtureHeight, FPS: fixtureFPS, BitrateKbps: 1000,
 	}
-	if err := serveConsentFixture(ctrl, password, nil, false, binding, display, server); err != nil {
+	if err := serveConsentFixture(ctrl, isolationFixturePassword, nil, false, binding, display, server); err != nil {
 		t.Fatalf("negotiate %s: %v", s.addr, err)
 	}
 	punch := func(c *net.UDPConn, marker byte) *net.UDPAddr {

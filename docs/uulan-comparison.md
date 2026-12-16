@@ -5,7 +5,7 @@
 | 截图中的技术方向 | uulan 源码与限制 | OpenGV 对照 |
 | --- | --- | --- |
 | Mac 用 ScreenCaptureKit / Metal / VT | uulan 也使用其中部分技术。被控端用 ScreenCaptureKit 采集、VideoToolbox 编码；Metal 用于可选的 4:2:0 缩小，控制端显示用 AVSampleBufferDisplayLayer，不能概括为全程 Metal。见 `host/Sources/UulanMac/` 下 Capture、HostAdapters、Scaler、Encoder、ViewerWindow 的 Swift 文件。 | `internal/media/native.cc` 使用 D3D11 / DXGI 桌面复制；可借鉴按需缩放，不照搬 Apple API。 |
-| RTP + FEC | uulan 采用不同方案。[协议](https://github.com/jizizr/uulan/blob/44ba092d4e82a19bbf625ad723c210dc8dca3788/PROTOCOL.md#L118-L189) 定义自有 UDP 视频分片，明确不做 FEC；`crates/core/src/net.rs:2002` 按帧号请求补发缺片。 | `internal/host/host.go` 使用 UDP 媒体；`cmd/opengv/session_video.go:85` 对依赖帧断链有等待 IDR 的保护。补发应与此恢复策略配合。 |
+| RTP + FEC | uulan 采用不同方案。[协议](https://github.com/jizizr/uulan/blob/44ba092d4e82a19bbf625ad723c210dc8dca3788/PROTOCOL.md#L118-L189) 定义自有 UDP 视频分片，明确不做 FEC；`crates/core/src/net.rs:2002` 按帧号请求补发缺片。 | `internal/host/host.go` 使用 UDP 媒体；[desktopcore.Order](../internal/desktopcore/video.go) 对依赖帧断链有等待 IDR 的保护。补发应与此恢复策略配合。 |
 | 零缓存 | 不能由播放策略推断所有队列深度为零。`Capture.swift:170` 配置队列深度 6，`net.rs` 还需重组分片。容量不代表固定延迟六帧，零拷贝也不等于零排队。 | `internal/host/stream_pacing.go` 已做节奏控制；应测帧龄，不能任意丢弃编码后的参考帧。 |
 | 独立输入通道 | 是按事件分流，不是输入独占连接。`net.rs:618–625` 移动走 UDP，按钮走 TCP；协议中两者还分别承载媒体和其他控制消息。 | `cmd/opengv/session_input.go:92–175` 已合并移动，仍经 CtrlInputEvent 发送。 |
 
@@ -21,7 +21,7 @@
 - 借鉴积压时优先寻找可解码起点的思路，`internal/webnative/video.go` 在队首受阻时检查后续完整 IDR。仅当该帧自带必要的 SPS/PPS 时提前恢复，保留其后的依赖帧；否则维持原重排等待。这不是全平台零缓冲，也没有新增传输协议。
 - Windows 桌面与实验性只读查看器共用 [desktopcore.Receiver](../internal/desktopcore/video.go) 的分片重组和有界接收队列。最新完整关键帧可提前清掉旧链；迟到的关键帧不能清空更晚的画面。局域网收包复用临时缓冲，只交付独立的有效载荷，避免每个小包都保留最大数据报容量。
 - [视频与 UI 分层](mygo-migration.md)在同一窗口内完成。稳定版用单槽合并和纯画面重绘，beta.13 用可刷新的常驻图像源；两者都将统计文字与图像更新分开。没有新增每帧跨进程拷贝或照搬其他项目的传输协议。
-- **P0 部分验证。** Windows 合成视频回环中，强退同一临时 profile 下的一个会话进程，另一个至少再上报两次健康统计。主界面响应、按键释放及完整资源回收仍须另验。
-- **静止画面补帧不等于 P2。** 末帧缺片且没有后续帧时，接收端先等乱序分片，再有限次请求新关键帧，不重传指定分片、不做插帧。若画面已正常输出，之后的末帧整帧丢失且无后续包，则无法凭分片判断丢失。见[补帧与隔离的复现命令及限制](mygo-migration.md#静止画面补帧与双会话故障隔离)。
+- **P0 部分验证。** Windows 合成视频回环中，强退同一临时 profile 下的一个会话进程，另一个至少再上报两次健康统计。在专用临时配置中，主窗口同一 PID 和 HWND 在会话列表 0→2→1→0 时都能响应。未验证真实远端按键释放和系统全部资源回收。
+- **静止画面补帧不等于 P2。** 末帧缺片且没有后续帧时，接收端先等乱序分片，再有限次请求新关键帧，不重传指定分片、不做插帧。新版局域网协助主机还通过已有的 PeerInfo 通报完整写出帧号。即使整个末帧丢失，控制端也有机会请求刷新；旧端、只看或账号会话仍不能仅凭分片推断整帧丢失。详见[起播、末帧、乱序和 GPU 的源码对照](uulan-playback-notes.md)。见[补帧与隔离的复现命令及限制](mygo-migration.md#静止画面补帧与双会话故障隔离)。
 - **停下时别留在倒数第二帧。** [uulan 9a81a40](https://github.com/jizizr/uulan/commit/9a81a402676436323721acc2868e6934c744d1c2) 处理的是 Mac 采集节流的末帧。OpenGV 对应的问题是 Windows 硬件 MFT 可能输出上一次提交的画面。[发送端](../internal/host/stream_pacing.go)核对采集标记和本地写出结果，静止后才有限次补送，不把“提交给编码器”当作“已显示”。
 - **P1 的测量范围。** Windows 的「连接信息」可查看本机输入排队、写出，以及被控端分片写出、可精确匹配时的采集后至写完 P95。数据仅在有足够样本时出现，[各项单独计时](uhd-quality.md)，未测量端到端延迟，也未切换键鼠协议。

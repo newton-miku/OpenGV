@@ -1,0 +1,260 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"runtime"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unsafe"
+
+	"opengv/internal/media"
+	"opengv/internal/proto"
+)
+
+const (
+	uhdWidth        = 3840
+	uhdHeight       = 2160
+	uhdBitsPerFrame = 420 // kilobits, as in the direct LAN UHD recommendation
+)
+
+// This measures the viewer, not the encoder or the monitor. Only generated
+// pixels are sent; the process and the local loopback sockets are test-owned.
+func TestMyGoUHDPlayback(t *testing.T) { runUHD(t, false) }
+
+// TestMyGoUHDRecovery loses the last fragment of two different P pictures,
+// with an explicitly requested IDR and a run of intact pictures in between.
+func TestMyGoUHDRecovery(t *testing.T) { runUHD(t, true) }
+
+func runUHD(t *testing.T, gaps bool) {
+	t.Helper()
+	if os.Getenv("OGV_TEST_UHD_PLAYBACK") != "1" || os.Getenv("OGV_MYGO_TEST_CLIENT") == "" {
+		t.Skip("needs the video build and an interactive Windows GPU desktop")
+	}
+	src := newUHDSource(t)
+	src.gaps = gaps
+	defer func() { t.Logf("UHD: %d keyframe requests including startup", src.requests.Load()) }()
+	runMyGoSource(t, false, false, false, true, nil, src)
+	if gaps {
+		for i, d := range src.latency {
+			if d <= 0 {
+				t.Fatalf("UHD: missing keyframe request after lost fragment %d", i+1)
+			}
+			t.Logf("UHD gap %d: missing P fragment to control request %.2f ms", i+1, float64(d)/float64(time.Millisecond))
+		}
+	}
+}
+
+type uhdSource struct {
+	fps      int
+	gop      [][]byte
+	restart  chan time.Time
+	requests atomic.Uint32
+	gaps     bool
+	latency  [2]time.Duration // written by play; read after the sender exits
+}
+
+func (s *uhdSource) keyframe() {
+	s.requests.Add(1)
+	select {
+	case s.restart <- time.Now():
+	default: // the real host also coalesces multiple pending requests
+	}
+}
+
+// Build a short sequence with a moving luminance bar once; replay from
+// the initial IDR. Unlike a still IDR loop this exercises dependent frames.
+func newUHDSource(t *testing.T) *uhdSource {
+	t.Helper()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := media.Init(); err != nil {
+		t.Fatal(err)
+	}
+	defer media.Shutdown()
+	fps := 144
+	switch os.Getenv("OGV_TEST_UHD_FPS") {
+	case "", "144":
+	case "165":
+		fps = 165
+	case "240":
+		fps = 240
+	default:
+		t.Fatal("OGV_TEST_UHD_FPS must be 144, 165 or 240")
+	}
+	enc, err := media.OpenEncoder(uhdWidth, uhdHeight, fps, fps*uhdBitsPerFrame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+	const area = uhdWidth * uhdHeight
+	pix := bytes.Repeat([]byte{128}, area*3/2)
+	for i := range area {
+		pix[i] = byte(36 + 64*(i/uhdWidth)/uhdHeight)
+	}
+	stride := uhdWidth * min(12, uhdHeight/fps)
+	// A changing, textured stripe creates a fragmented stream rather
+	// than a tiny stream of solid-color skips. No source image is read.
+	rng := uint32(137)
+	src := &uhdSource{fps: fps, restart: make(chan time.Time, 1)}
+	enc.ForceKeyFrame()
+	until := time.Now().Add(8 * time.Second)
+	for step := 0; len(src.gop) < fps && time.Now().Before(until); step++ {
+		pos := step % fps * stride
+		if step > 0 {
+			prev := (step - 1) % fps * stride
+			for i := prev; i < prev+stride; i++ {
+				pix[i] = byte(36 + 64*(i/uhdWidth)/uhdHeight)
+			}
+		}
+		for i := pos; i < pos+stride; i++ {
+			rng = rng*1664525 + 1013904223
+			pix[i] = 16 + byte((rng>>24)*220/256)
+		}
+		au, _ := enc.EncodeNV12(unsafe.Pointer(&pix[0]), len(pix))
+		if len(au) > 0 && (len(src.gop) > 0 || sessionHasIDR(au)) {
+			src.gop = append(src.gop, au)
+		}
+		time.Sleep(time.Second / time.Duration(fps))
+	}
+	if len(src.gop) != fps {
+		t.Fatalf("generated %d AUs", len(src.gop))
+	}
+	var total, dependent int
+	for _, au := range src.gop {
+		total += len(au)
+		if sessionHasNonIDRSlice(au) {
+			dependent++
+		}
+	}
+	if dependent == 0 {
+		t.Fatal("no dependent frames")
+	}
+	t.Logf("fixture: %dx%d, %d fps, %d dependent pictures, %d encoded bytes per loop", uhdWidth, uhdHeight, fps, dependent, total)
+	return src
+}
+
+func (s *uhdSource) play(ctx context.Context, c *net.UDPConn, dst *net.UDPAddr) error {
+	if !dst.IP.IsLoopback() {
+		return fmt.Errorf("fixture requires loopback")
+	}
+	ticker := time.NewTicker(time.Second / time.Duration(s.fps))
+	defer ticker.Stop()
+	var packet [10 + proto.VideoMTU]byte
+	at := 0
+	nGap := 0
+	var lostAt time.Time
+	eligible := time.Now().Add(4 * time.Second)
+	for i := 0; ; i++ {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+		select {
+		case when := <-s.restart:
+			at = 0
+			if !lostAt.IsZero() && when.After(lostAt) {
+				s.latency[nGap] = when.Sub(lostAt)
+				nGap++
+				lostAt = time.Time{}
+				eligible = when.Add(140 * time.Millisecond)
+			} else if nGap == 0 && when.Add(time.Second).After(eligible) {
+				eligible = when.Add(time.Second)
+			}
+		default:
+		}
+		au := s.gop[at]
+		at = (at + 1) % len(s.gop)
+		count := (len(au) + proto.VideoMTU - 1) / proto.VideoMTU
+		if count == 0 || count > sessionMaxFragments {
+			return fmt.Errorf("invalid UHD AU length %d", len(au))
+		}
+		if err := c.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+			return err
+		}
+		// Do not lose an IDR or the frame immediately before one: a
+		// complete successor must reveal the gap to the receiver.
+		drop := s.gaps && nGap < len(s.latency) && lostAt.IsZero() && time.Now().After(eligible) &&
+			count > 1 && !sessionHasIDR(au) && !sessionHasIDR(s.gop[at])
+		for j := 0; j < count; j++ {
+			if drop && j == count-1 {
+				lostAt = time.Now()
+				break
+			}
+			if count > 32 && j > 0 && j%16 == 0 {
+				time.Sleep(time.Millisecond)
+			}
+			n := copy(packet[10:], au[j*proto.VideoMTU:])
+			h := proto.VideoFragHdr{FrameID: uint16(i + 1), FragIdx: uint16(j), FragCount: uint16(count), PayloadLen: uint16(n)}
+			copy(packet[:10], h.Marshal())
+			if _, err := c.WriteToUDP(packet[:10+n], dst); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (l *mygoFixtureLog) loopbackReadings() []loopbackReading {
+	var out []loopbackReading
+	for line := range bytes.Lines([]byte(l.String())) {
+		data, found := bytes.CutPrefix(line, []byte(loopbackPrefix))
+		var r loopbackReading
+		if found && json.Unmarshal(data, &r) == nil {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// Observe the actual viewer without keeping a menu open, polling UIA at
+// video rate or measuring a repaint of the same frame. Include second 4,
+// when the recovery fixture starts losing fragments.
+func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan struct{}, deadline time.Time) {
+	t.Helper()
+	const samples = 7
+	end := time.NewTimer(time.Until(deadline))
+	defer end.Stop()
+	tick := time.NewTicker(60 * time.Millisecond)
+	defer tick.Stop()
+	var data []loopbackReading
+	for len(data) < samples {
+		select {
+		case <-done:
+			t.Fatal("session ended during presentation sampling")
+		case <-end.C:
+			t.Fatalf("only %d/%d loopback readings; check the client build", len(data), samples)
+		case <-tick.C:
+			data = output.loopbackReadings()
+		}
+	}
+	timed := 0
+	prev := data[0]
+	t.Logf("UHD initial %.2fs totals receive/decode/submit/draw/present = %d/%d/%d/%d/%d; queue=%d; replaced=%d",
+		float64(prev.ElapsedMS)/1000, prev.Received, prev.Decoded, prev.Submitted, prev.Drawn, prev.Presented, prev.QueueDrops, prev.Coalesced)
+	t.Logf("UHD startup decoder wait P95/max=%.3f/%.3f ms", float64(prev.QueueP95US)/1000, float64(prev.QueueMaxUS)/1000)
+	for _, cur := range data[1:] {
+		if cur.ElapsedMS <= prev.ElapsedMS || cur.Received < prev.Received || cur.Decoded < prev.Decoded ||
+			cur.Submitted < prev.Submitted || cur.Drawn < prev.Drawn || cur.Presented <= prev.Presented || cur.Coalesced < prev.Coalesced ||
+			cur.QueueP95US < 0 || cur.QueueP95US > cur.QueueMaxUS || cur.HoldMaxUS < 0 || cur.P95US < 0 || cur.P95US > cur.MaxUS {
+			t.Fatalf("missing or invalid presentation: %+v -> %+v", prev, cur)
+		}
+		if cur.P95US > 0 {
+			timed++
+		}
+		scale := 1000 / float64(cur.ElapsedMS-prev.ElapsedMS)
+		rate := func(n uint64) float64 { return float64(n) * scale }
+		t.Logf("UHD %.2fs receive/decode/submit/draw/present = %.1f/%.1f/%.1f/%.1f/%.1f fps; queue=%d; replaced=%.1f/s; P95=%.2f ms; max=%.2f ms",
+			float64(cur.ElapsedMS)/1000, rate(cur.Received-prev.Received), rate(cur.Decoded-prev.Decoded), rate(cur.Submitted-prev.Submitted), rate(cur.Drawn-prev.Drawn), rate(cur.Presented-prev.Presented), cur.QueueDrops, rate(cur.Coalesced-prev.Coalesced), float64(cur.P95US)/1000, float64(cur.MaxUS)/1000)
+		t.Logf("decoder wait P95/max=%.3f/%.3f ms; reorder max=%.3f ms", float64(cur.QueueP95US)/1000, float64(cur.QueueMaxUS)/1000, float64(cur.HoldMaxUS)/1000)
+		prev = cur
+	}
+	if timed == 0 {
+		t.Fatal("no measured DXGI intervals")
+	}
+}

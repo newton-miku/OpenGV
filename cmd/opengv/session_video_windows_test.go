@@ -61,6 +61,11 @@ func runMyGoVideoLoopback(t *testing.T, switchDisplays, watchOnly, probeInput, b
 
 func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedia bool, apps *appLoopback, tagged ...[]byte) {
 	t.Helper()
+	runMyGoSource(t, switchDisplays, watchOnly, probeInput, bindMedia, apps, nil, tagged...)
+}
+
+func runMyGoSource(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedia bool, apps *appLoopback, uhd *uhdSource, tagged ...[]byte) {
+	t.Helper()
 	exe := os.Getenv("OGV_MYGO_TEST_CLIENT")
 	if exe == "" {
 		t.Skip("set OGV_MYGO_TEST_CLIENT to the built OpenGV.exe")
@@ -72,9 +77,16 @@ func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMe
 	if _, err := os.Stat(exe); err != nil {
 		t.Fatal(err)
 	}
-	idr := encodeMyGoFixture(t, fixtureWidth, fixtureHeight)
-	if len(tagged) > 0 {
+	width, height, fps, kbps := fixtureWidth, fixtureHeight, fixtureFPS, 1000
+	var idr []byte
+	switch {
+	case uhd != nil:
+		width, height, fps, kbps = uhdWidth, uhdHeight, uhd.fps, uhd.fps*uhdBitsPerFrame
+		idr = uhd.gop[0]
+	case len(tagged) > 0:
 		idr = tagged[0]
+	default:
+		idr = encodeMyGoFixture(t, width, height)
 	}
 	var alternateIDR []byte
 	if switchDisplays {
@@ -118,6 +130,10 @@ func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMe
 	cmd.Dir = profile
 	cmd.Env = append(cmd.Environ(), "APPDATA="+profile, "LOCALAPPDATA="+profile)
 	var output mygoFixtureLog
+	if uhd != nil {
+		cmd.Env = append(cmd.Env, "OGV_LOOPBACK_METRICS=1")
+		output.start = time.Now()
+	}
 	cmd.Stdout, cmd.Stderr = &output, &output
 	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Start(); err != nil {
@@ -156,9 +172,9 @@ func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMe
 	server := proto.ServerInfo{
 		VideoPort: uint32(video.LocalAddr().(*net.UDPAddr).Port),
 		AudioPort: uint32(audio.LocalAddr().(*net.UDPAddr).Port),
-		Width:     fixtureWidth, Height: fixtureHeight, FPS: fixtureFPS, BitrateKbps: 1000,
+		Width:     uint32(width), Height: uint32(height), FPS: uint32(fps), BitrateKbps: uint32(kbps),
 	}
-	display := proto.DisplayDesc{Name: fixtureDisplayName, Width: fixtureWidth, Height: fixtureHeight}
+	display := proto.DisplayDesc{Name: fixtureDisplayName, Width: uint32(width), Height: uint32(height)}
 	alternate := proto.DisplayDesc{Name: fixtureNextName, Width: fixtureNextWidth, Height: fixtureNextHeight}
 	var binding proto.MediaBinding
 	if bindMedia {
@@ -198,7 +214,11 @@ func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMe
 	var nextID uint16
 	var feedErr error
 	go func() {
-		nextID, feedErr = streamMyGoFixture(ctx, video, vaddr, idr)
+		if uhd != nil {
+			feedErr = uhd.play(ctx, video, vaddr)
+		} else {
+			nextID, feedErr = streamMyGoFixture(ctx, video, vaddr, idr)
+		}
 		close(feedDone)
 	}()
 	defer func() {
@@ -211,6 +231,9 @@ func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMe
 	switches := &mygoFixtureSwitch{
 		video: video, dst: vaddr, initial: idr, alternate: alternateIDR,
 		stopInitial: func() (uint16, error) { cancel(); <-feedDone; return nextID, feedErr },
+	}
+	if uhd != nil {
+		switches.onKeyframe = uhd.keyframe
 	}
 	statsReady, controlDone := make(chan struct{}), make(chan struct{})
 	var inputEvents chan proto.InputEvent
@@ -265,7 +288,7 @@ func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMe
 				t.Fatal("retained viewer did not refresh")
 			}
 		}
-	} else if err := waitForMyGoPresentation(&output, done, deadline); err != nil {
+	} else if err := waitForMyGoPresentationSize(&output, done, deadline, width, height); err != nil {
 		t.Fatal(err)
 	}
 	var hwnd uintptr
@@ -294,6 +317,9 @@ func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMe
 		t.Fatal(err)
 	}
 	t.Log("TCP authorization, UDP media handshake, video decode and NV12 presentation observed")
+	if os.Getenv("OGV_TEST_COMPACT") == "1" && !probeInput && !watchOnly && apps == nil && uhd == nil && !switchDisplays && len(tagged) == 0 {
+		resizeMyGoFixture(t, cmd.Process.Pid, hwnd)
+	}
 	if probeInput {
 		checkMyGoWindowInput(t, hwnd, cmd.Process.Pid, inputEvents)
 	}
@@ -307,6 +333,23 @@ func runMyGoPlayback(t *testing.T, switchDisplays, watchOnly, probeInput, bindMe
 		}
 		if err := closeSessionWindow(uintptr(h)); err != nil {
 			t.Fatal(err)
+		}
+	} else if uhd != nil {
+		checkUHDPresentation(t, &output, done, deadline)
+		if sessionWindowPID(hwnd) != cmd.Process.Pid {
+			t.Fatal("lost UHD session window")
+		}
+		if err := closeSessionWindow(hwnd); err != nil {
+			t.Fatal(err)
+		}
+		output.mu.Lock()
+		t.Logf("UHD: process start to first DXGI %v; first shared surface %v", output.dxgi.Round(time.Millisecond), output.shared.Round(time.Millisecond))
+		output.mu.Unlock()
+		if !strings.Contains(output.String(), "OpenGV DXGI video presented") {
+			t.Fatal("no successful DXGI output")
+		}
+		if shared := strings.Contains(output.String(), "OpenGV shared D3D11 video"); shared != (os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1") {
+			t.Fatal("unexpected GPU sharing path", shared)
 		}
 	} else if apps != nil {
 		checkDesktopKeys(t, cmd.Process.Pid, hwnd, inputEvents)
@@ -468,6 +511,11 @@ func serveMyGoFixtureControl(c net.Conn, statsReady chan<- struct{}, switches *m
 			if err := proto.WriteMsg(c, proto.CtrlPong, nil); err != nil {
 				return err
 			}
+			if switches != nil && switches.onHeartbeat != nil {
+				if err := switches.onHeartbeat(c); err != nil {
+					return err
+				}
+			}
 		case proto.CtrlKeyframe:
 			if err := switches.keyframe(); err != nil {
 				return err
@@ -536,14 +584,25 @@ func serveMyGoFixtureControl(c net.Conn, statsReady chan<- struct{}, switches *m
 }
 
 type mygoFixtureLog struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+	start        time.Time
+	dxgi, shared time.Duration
+	mu           sync.Mutex
+	buf          bytes.Buffer
 }
 
 func (l *mygoFixtureLog) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.buf.Write(p)
+	n, err := l.buf.Write(p)
+	if !l.start.IsZero() {
+		if l.dxgi == 0 && bytes.Contains(l.buf.Bytes(), []byte("OpenGV DXGI video presented")) {
+			l.dxgi = time.Since(l.start)
+		}
+		if l.shared == 0 && bytes.Contains(l.buf.Bytes(), []byte("OpenGV shared D3D11 video")) {
+			l.shared = time.Since(l.start)
+		}
+	}
+	return n, err
 }
 
 func (l *mygoFixtureLog) String() string {
@@ -564,7 +623,11 @@ func (l *mygoFixtureLog) sessionEvent(kind string) (sessionEvent, bool) {
 }
 
 func runMyGoWindowProbe(pid int, peer ident.PeerInfo, switchDisplays, watchOnly bool) ([]byte, error) {
-	return runMyGoWindowProbeKind(pid, peer, switchDisplays, watchOnly, "-ExpectedIPVersion", "IPv4")
+	args := []string{"-ExpectedIPVersion", "IPv4"}
+	if os.Getenv("OGV_TEST_SHARED") == "1" && !watchOnly && !switchDisplays {
+		args = append(args, "-CheckPresentation")
+	}
+	return runMyGoWindowProbeKind(pid, peer, switchDisplays, watchOnly, args...)
 }
 
 func runMyGoAccountWindowProbe(pid int, peer ident.PeerInfo, receiverRoute nat.ProbeResult, width, height int, expected ...string) ([]byte, error) {
@@ -614,6 +677,9 @@ func runMyGoScopedWindowProbe(parent context.Context, pid int, args ...string) (
 	cmd := exec.CommandContext(ctx, "pwsh", "-NoProfile", "-NonInteractive",
 		"-File", script, "-SessionProcessId", strconv.Itoa(pid))
 	cmd.Args = append(cmd.Args, args...)
+	// A console attached after the panel opens would blur the test
+	// window and dismiss the local controls, as designed.
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000} // CREATE_NO_WINDOW
 	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
@@ -671,5 +737,41 @@ func TestMyGoModernLoopback(t *testing.T) {
 			}
 			runMyGoPlayback(t, false, false, false, true, nil, proto.PackVideo(codec, true, au))
 		})
+	}
+}
+
+// Exercise the same title bar and panel on an actual narrow window. Resize
+// only the ready HWND belonging to this fixture; never move or activate it.
+func resizeMyGoFixture(t *testing.T, pid int, hwnd uintptr) {
+	t.Helper()
+	if hwnd == 0 || sessionWindowPID(hwnd) != pid {
+		t.Fatal("invalid test window")
+	}
+	getDPI := sessionUser32.NewProc("GetDpiForWindow")
+	if err := getDPI.Find(); err != nil {
+		t.Skip("needs per-window DPI reporting")
+	}
+	dpi, _, _ := getDPI.Call(hwnd)
+	if dpi < 96 || dpi > 768 {
+		t.Fatalf("invalid window DPI %d", dpi)
+	}
+	const noMoveOrActivate = 0x0002 | 0x0004 | 0x0010 | 0x0200
+	if sessionWindowPID(hwnd) != pid {
+		t.Fatal("lost compact fixture")
+	}
+	if ok, _, err := sessionUser32.NewProc("SetWindowPos").Call(hwnd, 0, 0, 0, sessionMinWidth*dpi/96, sessionMinHeight*dpi/96, noMoveOrActivate); ok == 0 {
+		t.Fatal(err)
+	}
+	var rect struct{ left, top, right, bottom int32 }
+	if ok, _, err := sessionUser32.NewProc("GetClientRect").Call(hwnd, uintptr(unsafe.Pointer(&rect))); ok == 0 {
+		t.Fatal(err)
+	}
+	if sessionWindowPID(hwnd) != pid {
+		t.Fatal("window changed during resize")
+	}
+	w, h := int(rect.right)*96/int(dpi), int(rect.bottom)*96/int(dpi)
+	t.Logf("compact client: %dx%d DIP, window DPI %d", w, h, dpi)
+	if w < 400 || w > 520 || h < 240 || h > 340 {
+		t.Fatalf("unexpected compact bounds: %+v", rect)
 	}
 }
