@@ -217,6 +217,7 @@ struct DecoderDevice {
             if (step->canHold() &&
                 holdPicture(texture.get(), subresource, td, layout, step->expected)) return S_FALSE;
         }
+        if (step && !step->safe) target = nullptr;
         // Hold the output sample and texture until the exact array slice has
         // completed its copy. Never map the previous contents on a bad slice.
         context->CopySubresourceRegion(staging.get(), 0, 0, 0, 0, texture.get(), subresource, nullptr);

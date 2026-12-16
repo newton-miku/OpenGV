@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"os"
 	"runtime"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	"time"
 	"unsafe"
 
+	"opengv/internal/desktopcore"
 	"opengv/internal/media"
 )
 
@@ -238,5 +240,85 @@ func TestSessionReadbackDirectPixels(t *testing.T) {
 		if !bytes.Equal(base[i], actual[i]) {
 			t.Fatalf("pixel mismatch at %d", i)
 		}
+	}
+}
+
+// Feed the exact same moving stripe sequence twice, comparing all Y and UV
+// pixels by digest. The only permitted omission is a verified predecessor.
+func TestSessionReadbackDirectUHDPairs(t *testing.T) {
+	if os.Getenv("OGV_TEST_UHD_READBACK_PIXELS") != "1" {
+		t.Skip("requires UHD D3D11 decoding and a synthetic encoder")
+	}
+	t.Chdir(t.TempDir())
+	t.Setenv("OGV_TEST_UHD_FPS", "144")
+	stream := newUHDSource(t)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := media.Init(); err != nil {
+		t.Fatal(err)
+	}
+	defer media.Shutdown()
+	const w, h = uhdWidth, uhdHeight
+	dst := make([]byte, w*h*3/2)
+	var baseline [][32]byte
+	for _, pair := range []bool{false, true} {
+		d, err := media.OpenDecoderPreferred(w, h, stream.fps, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compared, omitted := 0, 0
+		observe := func(b []byte) {
+			got := sha256.Sum256(b)
+			if !pair {
+				baseline = append(baseline, got)
+			} else if at := compared + omitted; at >= len(baseline) || baseline[at] != got {
+				t.Fatalf("wrong Y/UV digest at picture %d", at)
+			}
+			compared++
+		}
+		finish := false
+		clip := stream.gop[:40]
+		for i, au := range clip {
+			switch {
+			case finish:
+				finish = false
+				result, direct, _ := d.FinishReadbackInto(au, dst, w, h, i%3 == 0)
+				if result == media.ReadbackReplaced {
+					if !direct {
+						t.Fatal("validated successor missed its destination")
+					}
+					omitted++
+					observe(dst)
+				} else if direct || result == media.ReadbackAborted {
+					t.Fatalf("unexpected finish: %d direct=%t", result, direct)
+				}
+			case pair && i+1 < len(clip) && d.Path() == "d3d11" && desktopcore.AVCReadbackPPS(au) >= 0 &&
+				desktopcore.AVCReadbackPPS(au) == desktopcore.AVCReadbackPPS(clip[i+1]):
+				d.FeedReadbackPair(au, true)
+				finish = true
+			default:
+				d.Feed(au)
+			}
+			if d.TakeRecoveryRequest() || d.RecoveryError() != nil {
+				t.Fatal("unexpected recovery")
+			}
+			for {
+				ptr, dw, dh, n, ok := d.NextRawSized()
+				if !ok {
+					break
+				}
+				if dw != w || dh != h || n != len(dst) || ptr == nil {
+					t.Fatal("wrong queued layout")
+				}
+				observe(unsafe.Slice((*byte)(ptr), n))
+				d.Pop()
+			}
+		}
+		if finish || d.Path() != "d3d11" || d.ErrCount() != 0 || int(d.InCount()) != len(clip) || int(d.OutCount()) != compared ||
+			pair && (omitted < 8 || compared+omitted != len(baseline)) {
+			t.Fatalf("in=%d out=%d compared=%d omitted=%d baseline=%d path=%s", d.InCount(), d.OutCount(), compared, omitted, len(baseline), d.Path())
+		}
+		t.Logf("pair=%t input=%d validated outputs=%d retained predecessors replaced=%d", pair, len(clip), compared, omitted)
+		d.Close()
 	}
 }

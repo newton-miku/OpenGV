@@ -1706,6 +1706,19 @@ struct Dec {
             uint64_t(w) * h >= 3840u * 2160u && hw.staging && frames.empty() && !inputsWithoutSurface && !recoveryPending && SUCCEEDED(recoveryHR);
     }
 
+    // A second output can invalidate replacement after we already mapped
+    // the first. Put that picture back ahead of the other outputs before
+    // restoring the older GPU picture. It was already counted once.
+    HRESULT requeueTarget(NV12Target& target) {
+        if (!target.written) return S_OK;
+        try {
+            frames.push_front({target.width, target.height,
+                std::vector<BYTE>(target.data, target.data + target.length)});
+        } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+        target.written = false;
+        return S_OK;
+    }
+
     ReadbackStep::Result feed(const unsigned char* data, int len, ReadbackStep::Request request = ReadbackStep::Normal,
                               NV12Target* target = nullptr) {
         using R = ReadbackStep;
@@ -1725,13 +1738,16 @@ struct Dec {
         // Only an explicit Finish can replace. An ordinary Feed or a second
         // Defer still resolves the slot, without dropping the older frame.
         R step{request, slot.held(), hw.share, w, h};
-        HRESULT hr = submit(data, len, &step);
+        if (target && (!step.finishing || !step.safe || !canDeferReadback())) target = nullptr;
+        HRESULT hr = submit(data, len, &step, target);
         if (SUCCEEDED(hr)) hr = hw.device->GetDeviceRemovedReason();
-        auto result = step.decide(slot.held() && slot.texture, frames.size(), hr);
+        const size_t outputs = frames.size() + (target && target->written);
+        auto result = step.decide(slot.held() && slot.texture, outputs, hr);
         if (result == R::Tail || result == R::Both) {
+            if (target) hr = requeueTarget(*target);
             DecodedNV12 older{};
             older.pixels.swap(spare);
-            hr = hw.restorePicture(older, frames.empty());
+            if (SUCCEEDED(hr)) hr = hw.restorePicture(older, frames.empty());
             if (SUCCEEDED(hr)) hr = queuePicture(std::move(older), true);
         }
         if (result != R::Held) slot.stamp = -1;
@@ -2645,7 +2661,8 @@ OgvReadbackTiming ogv_dec_feed_ex(const unsigned char* au, int len, int request,
     timing.result = gDec.feed(au, len, request == 1 ? ReadbackStep::Defer :
         request == 2 ? ReadbackStep::Finish : ReadbackStep::Normal, dst ? &target : nullptr);
     gDec.hw.timing = nullptr;
-    timing.direct = target.written && timing.result == ReadbackStep::Plain && gDec.path == OGV_DEC_D3D11;
+    timing.direct = target.written && gDec.path == OGV_DEC_D3D11 &&
+        (timing.result == ReadbackStep::Plain || timing.result == ReadbackStep::Replaced);
     return timing;
 }
 
@@ -2739,7 +2756,20 @@ bool ogv_test_readback_queue(unsigned newer) {
         if (d.frames[i].pixels.empty() || d.frames[i].pixels.front() != i + 1) return false;
     }
     d.releaseTransform();
-    return !d.hw.readback.held() && d.frames.empty() && !d.inputsWithoutSurface;
+    if (d.hw.readback.held() || !d.frames.empty() || d.inputsWithoutSurface) return false;
+    // Direct successor followed by unexpected additional output. Materialize
+    // it exactly once before restoring the older retained picture.
+    BYTE pixels[]{2, 3, 4, 5, 6, 7};
+    NV12Target successor{pixels, sizeof(pixels), 2, 2, true};
+    d.outCount = 1;
+    if (FAILED(d.queuePicture(DecodedNV12{4, 4, {3}})) ||
+        FAILED(d.requeueTarget(successor)) || successor.written ||
+        FAILED(d.requeueTarget(successor)) ||
+        FAILED(d.queuePicture(DecodedNV12{2, 2, {1}}, true))) return false;
+    pixels[0] = 0;
+    return d.outCount == 3 && d.w == 4 && d.h == 4 && d.frames.size() == 3 &&
+        d.frames[0].pixels.front() == 1 && d.frames[1].pixels == std::vector<BYTE>({2,3,4,5,6,7}) &&
+        d.frames[2].pixels.front() == 3;
 }
 #endif
 

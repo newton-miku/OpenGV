@@ -38,16 +38,23 @@ func (d *Decoder) FeedTimed(au []byte, pair, head bool) (ReadbackResult, Readbac
 // check recovery before using it, then drain any additional pictures normally.
 // On false, discard dst regardless of its contents. Never resubmit the AU.
 func (d *Decoder) FeedInto(au, dst []byte, w, h int, timed bool) (bool, ReadbackTiming) {
-	if w <= 0 || h <= 0 || w > 8192 || h > 8192 || (w|h)&1 != 0 || len(dst) != w*h*3/2 {
-		dst = nil
-	}
 	_, direct, timing := feedReadback(au, 0, dst, w, h, timed)
 	return direct, timing
+}
+
+// FinishReadbackInto finishes a previously admitted pair. The destination
+// has FeedInto's lifetime, and only a proven replacement can be direct.
+// A restored predecessor and all ambiguous outputs use the ordered queue.
+func (d *Decoder) FinishReadbackInto(au, dst []byte, w, h int, timed bool) (ReadbackResult, bool, ReadbackTiming) {
+	return feedReadback(au, 2, dst, w, h, timed)
 }
 
 func feedReadback(au []byte, request C.int, dst []byte, w, h int, timed bool) (ReadbackResult, bool, ReadbackTiming) {
 	if len(au) == 0 {
 		return ReadbackPlain, false, ReadbackTiming{}
+	}
+	if w <= 0 || h <= 0 || w > 8192 || h > 8192 || (w|h)&1 != 0 || len(dst) != w*h*3/2 {
+		dst = nil
 	}
 	var measure C.int
 	if timed {
