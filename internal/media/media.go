@@ -188,7 +188,7 @@ func (c *Capture) Next(timeoutMs int) (frame []byte, timeout, lost bool) {
 	}
 }
 
-// Frame 指向上一次采集结果的内部缓冲（不拷贝）；NV12 为 true 时是 NV12，
+// Frame 指向上一次采集结果的只读内部缓冲（不拷贝）；NV12 为 true 时是 NV12，
 // 否则是 BGRA。指针只在下次调用前有效。
 type Frame struct {
 	P       unsafe.Pointer
@@ -220,7 +220,7 @@ type FrameActivity struct {
 	Width, Height                     int
 	Known, NewContent, Pointer, Moved bool
 	LocalInput                        bool // recent or indeterminate session input; full priority
-	Identical                         bool // exact equality with the preceding complete NV12 surface
+	Identical                         bool // all visible bytes match the preceding frame in the same format (NV12 or BGRA)
 }
 
 // TinyRect is nonzero only for small, validated, noninteractive content.

@@ -220,9 +220,83 @@ static void pictureEvidence() {
     puts("PICTURE_EVIDENCE=PASS HEVC_AnnexB AV1_low_overhead guard_pages lengths units malformed tails");
 }
 
+// Use the production metadata, mapped-row and CPU conversion paths without a
+// device or a desktop. The same tiny dirty box accompanies every presentation.
+static void bgraEvidence() {
+    constexpr UINT w = 320, h = 192, row = w * 4, size = row * h;
+    FakeRects f; f.dirty = {{140,70,144,74}};
+    DXGI_OUTDUPL_FRAME_INFO fi{};
+    fi.AccumulatedFrames = 1; fi.LastPresentTime.QuadPart = 12; fi.TotalMetadataBufferSize = f.bytes();
+    OgvActivity idle{};
+    Dup::describe(&f, w, h, fi, idle, [] { return false; });
+    assert(idle.known && idle.newContent && !idle.pointer && !idle.moved && !idle.localInput);
+
+    for (UINT pitch : {row, row + 32}) {
+        Dup d; d.w = w; d.h = h;
+        std::vector<BYTE> pixels(pitch * h);
+        for (UINT i = 0; i < pixels.size(); ++i) pixels[i] = BYTE(i * 17 + i / pitch);
+        D3D11_MAPPED_SUBRESOURCE mp{pixels.data(), pitch, 0};
+        auto checkCache = [&] {
+            assert(d.frame.size() == size);
+            for (UINT y = 0; y < h; ++y)
+                assert(!memcmp(d.frame.data() + y * row, pixels.data() + y * pitch, row));
+        };
+        auto store = [&](OgvActivity a, Dup::Layout previous = Dup::BGRA, bool failed = false) {
+            const bool ok = d.storeBGRA(mp, previous, failed, a);
+            assert(ok);
+            checkCache();
+            return a;
+        };
+
+        const auto first = store(idle, Dup::Empty);
+        assert(!first.identical);
+        const BYTE* cached = d.frame.data();
+        Enc enc; enc.w = w; enc.h = h;
+        enc.toNV12(cached);
+        assert(enc.nv12.size() == w * h * 3 / 2);
+        checkCache(); // conversion must not overwrite the next comparison's baseline
+        if (pitch > row) {
+            for (UINT y = 0; y < h; ++y) pixels[y * pitch + row] ^= 0xff;
+        }
+        assert(store(idle).identical && d.frame.data() == cached);
+
+        // Repaints, a single-frame flash, its reversal, then repaints again.
+        BYTE& flash = pixels[70 * pitch + 140 * 4];
+        assert(store(idle).identical);
+        flash ^= 0xff; assert(!store(idle).identical);
+        flash ^= 0xff; assert(!store(idle).identical);
+        assert(store(idle).identical);
+        // Changes outside the reported box still count, including the last alpha.
+        for (UINT pos : {0u, 65535u, 65536u, size-4, size-3, size-2, size-1}) {
+            pixels[(pos / row) * pitch + pos % row] ^= 1;
+            assert(!store(idle).identical && store(idle).identical);
+        }
+
+        for (auto flag : {&OgvActivity::known, &OgvActivity::newContent, &OgvActivity::pointer,
+                          &OgvActivity::moved, &OgvActivity::localInput}) {
+            auto blocked = idle; blocked.*flag ^= 1;
+            assert(!store(blocked).identical);
+        }
+        const auto fallback = store(idle, Dup::BGRA, true);
+        assert(!fallback.known && !fallback.identical);
+        assert(store(idle).identical); // the next trusted repaint can use the fallback pixels
+        assert(!store(idle, Dup::Empty).identical && !store(idle, Dup::NV12).identical);
+        d.frame.push_back(0); // stale allocation with an otherwise identical prefix
+        assert(!store(idle).identical);
+        pixels[0] ^= 1;
+        assert(!store({}).identical && store(idle).identical); // no metadata still updates the cache
+        mp.RowPitch = row - 1;
+        assert(!d.storeBGRA(mp, Dup::BGRA, false, idle));
+        mp.RowPitch = pitch; mp.pData = nullptr;
+        assert(!d.storeBGRA(mp, Dup::BGRA, false, idle));
+    }
+    puts("BGRA_EVIDENCE=PASS packed padded flash last_pixel input fallback layout cache cpu_conversion");
+}
+
 static int evidence() {
     using namespace ogv_media;
     pictureEvidence();
+    bgraEvidence();
     PendingTags ledger;
     ledger.remember(19, 114); ledger.remember(35, 225);
     assert(ledger.take(35) == 225 && ledger.take(27) == 0 && ledger.take(19) == 114);

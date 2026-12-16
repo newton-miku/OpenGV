@@ -52,6 +52,36 @@ void logf(const char* fmt, ...) {
     OutputDebugStringA(buf);
 }
 
+// Update the packed capture cache in place. Only visible bytes count; skip
+// the matching prefix and copy from the first differing block or row.
+static bool storeVisible(std::vector<BYTE>& cache, const BYTE* src, size_t pitch,
+                         size_t row, size_t rows, bool compare) {
+    const size_t size = row * rows;
+    if (cache.size() != size) {
+        compare = false;
+        cache.resize(size);
+    }
+    BYTE* dst = cache.data();
+    if (pitch == row) {
+        // Bound re-reading on a late mismatch; keep a single memcpy for motion.
+        constexpr size_t block = 64 * 1024;
+        size_t offset = 0;
+        while (compare && offset < size) {
+            const size_t n = size - offset < block ? size - offset : block;
+            if (memcmp(dst + offset, src + offset, n)) break;
+            offset += n;
+        }
+        if (offset == size) return compare;
+        memcpy(dst + offset, src + offset, size - offset);
+        return false;
+    }
+    size_t y = 0;
+    while (compare && y < rows && !memcmp(dst + y * row, src + y * pitch, row)) ++y;
+    if (y == rows) return compare;
+    for (; y < rows; ++y) memcpy(dst + y * row, src + y * pitch, row);
+    return false;
+}
+
 // ---------------- GPU BGRA -> NV12（D3D11 VideoProcessor） ----------------
 // 相比 CPU 逐像素转换，这里用显卡的视频处理器做色彩空间转换（BT.601 studio），
 // 再把 NV12（4K 约 12.4 MB）读回内存，避免 33 MB BGRA 的 CPU 运算与拷贝。
@@ -130,34 +160,8 @@ struct Conv {
         return true;
     }
 
-    // Compare against the existing cache only. No extra texture, pixel copy
-    // or hash. Ignore row padding but include every visible Y and UV byte.
     bool storeNV12(const BYTE* src, UINT pitch, bool compare) {
-        const size_t rows = h + h / 2, size = rows * w;
-        compare = compare && out.size() == size;
-        out.resize(size);
-        if (pitch == w) {
-            // Avoid reading and copying a full UHD surface twice when the
-            // first difference is near the end. The prefix is already cached;
-            // copy the entire suffix starting with the first differing block.
-            constexpr size_t block = 64 * 1024;
-            size_t offset = 0;
-            while (compare && offset < size) {
-                const size_t n = size - offset < block ? size - offset : block;
-                if (memcmp(out.data() + offset, src + offset, n)) break;
-                offset += n;
-            }
-            if (offset == size) return compare;
-            memcpy(out.data() + offset, src + offset, size - offset);
-            return false;
-        }
-        for (size_t y = 0; y < rows; ++y) {
-            auto* dst = out.data() + y * w;
-            if (compare && !memcmp(dst, src + y * pitch, w)) continue;
-            compare = false;
-            memcpy(dst, src + y * pitch, w);
-        }
-        return compare;
+        return storeVisible(out, src, pitch, w, h + h / 2, compare);
     }
 
     // 读回 NV12（Y 平面 + 交织 UV 平面）
@@ -681,6 +685,21 @@ struct Dup {
         if (!a.pointer && !a.moved) a.localInput = input();
     }
 
+    static bool canCheckRepaint(const OgvActivity& a) {
+        return a.known && a.newContent && !a.pointer && !a.moved && !a.localInput;
+    }
+
+    bool storeBGRA(const D3D11_MAPPED_SUBRESOURCE& mp, Layout previous, bool conversionFailed, OgvActivity& a) {
+        const UINT row = w * 4;
+        if (!mp.pData || mp.RowPitch < row) return false;
+        // Give the transition full priority even if a raw BGRA call preceded it.
+        if (conversionFailed) a.known = 0;
+        // Enc::toNV12 reads frame and writes its own buffer, never this cache.
+        a.identical = storeVisible(frame, static_cast<const BYTE*>(mp.pData), mp.RowPitch,
+                                   row, h, previous == BGRA && canCheckRepaint(a));
+        return true;
+    }
+
     // Metadata and both pixel paths refer to the same acquisition. A failed
     // conversion must not wait for another presentation on a static desktop.
     int next(int timeoutMs, bool preferGPU, unsigned char** data, int* len, int* nv12, OgvActivity* activity) {
@@ -696,8 +715,7 @@ struct Dup {
         const HRESULT hr = source->AcquireNextFrame(timeoutMs, &fi, &res);
         lastAcquire = hr;
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) return 0; // only timeout preserves the cache
-        const bool previousNV12 = last == NV12;
-        last = Empty;
+        const Layout previous = std::exchange(last, Empty);
         if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) return -1;
         if (FAILED(hr)) return -2;
         Cm<ID3D11Texture2D> tex;
@@ -718,10 +736,7 @@ struct Dup {
         if (FAILED(source->ReleaseFrame())) return -1;
         if (blt) {
             const BYTE* p = nullptr;
-            // Only idle, fully described repaints. Cursor, motion, session
-            // input and uncertain metadata keep the original fast path.
-            const bool compare = previousNV12 && candidate.known && candidate.newContent &&
-                !candidate.pointer && !candidate.moved && !candidate.localInput;
+            const bool compare = previous == NV12 && canCheckRepaint(candidate);
             if (conv.readback(ctx.get(), &p, len, compare ? &candidate.identical : nullptr)) {
                 last = NV12; *data = const_cast<BYTE*>(p); *nv12 = 1;
                 if (activity) *activity = candidate;
@@ -731,16 +746,12 @@ struct Dup {
             // releasing DXGI; it remains valid even though NV12 Map failed.
             ctx->CopyResource(staging.get(), conv.bgraTex.get());
         }
-        if (triedGPU) { useConv = false; candidate.known = 0; }
+        if (triedGPU) useConv = false;
         D3D11_MAPPED_SUBRESOURCE mp{};
         if (FAILED(ctx->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mp))) return -1;
-        const UINT row = w * 4;
-        if (!mp.pData || mp.RowPitch < row) { ctx->Unmap(staging.get(), 0); return -1; }
-        frame.resize((size_t)row * h);
-        const BYTE* src = (const BYTE*)mp.pData;
-        if (mp.RowPitch == row) memcpy(frame.data(), src, frame.size());
-        else for (UINT y = 0; y < h; ++y) memcpy(frame.data() + (size_t)y * row, src + (size_t)y * mp.RowPitch, row);
+        const bool valid = storeBGRA(mp, previous, triedGPU, candidate);
         ctx->Unmap(staging.get(), 0);
+        if (!valid) return -1;
         last = BGRA; *data = frame.data(); *len = (int)frame.size();
         if (activity) *activity = candidate;
         return 1;
