@@ -166,10 +166,17 @@ func buildIsolationFixture(t *testing.T) string {
 	return exe
 }
 
-const isolationUIRestrictions = windows.JOB_OBJECT_UILIMIT_READCLIPBOARD |
-	windows.JOB_OBJECT_UILIMIT_WRITECLIPBOARD | windows.JOB_OBJECT_UILIMIT_HANDLES
+const (
+	isolationClipboard      = windows.JOB_OBJECT_UILIMIT_READCLIPBOARD | windows.JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+	isolationUIRestrictions = isolationClipboard | windows.JOB_OBJECT_UILIMIT_HANDLES
+)
 
 func isolationJob(t *testing.T) windows.Handle {
+	t.Helper()
+	return isolationJobWithUI(t, isolationUIRestrictions)
+}
+
+func isolationJobWithUI(t *testing.T, restrictions uint32) windows.Handle {
 	t.Helper()
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
@@ -178,7 +185,6 @@ func isolationJob(t *testing.T) windows.Handle {
 	var limits windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | windows.JOB_OBJECT_LIMIT_ACTIVE_PROCESS
 	limits.BasicLimitInformation.ActiveProcessLimit = 3 // Main window and its two children.
-	restrictions := uint32(isolationUIRestrictions)
 	if _, err = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
 		uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err == nil {
 		_, err = windows.SetInformationJobObject(job, windows.JobObjectBasicUIRestrictions,

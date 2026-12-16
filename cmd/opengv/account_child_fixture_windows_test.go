@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // Native account tests share exactly the same child entry, private status pipe
@@ -55,8 +57,21 @@ func startMyGoAccountChild(t *testing.T, ctx context.Context, url string) *myGoA
 	}
 	t.Cleanup(func() { _ = r.Close(); _ = w.Close() })
 	c.cmd.Stdout, c.cmd.Stderr = w, &c.output
+	// Keep the real desktop clipboard outside synthetic account sessions.
+	// The UI probe needs cross-process HWND access; block clipboard reads
+	// and writes independently, before any session reaches the stdin pipe.
+	job := isolationJobWithUI(t, isolationClipboard)
+	t.Cleanup(func() { windows.CloseHandle(job) })
 	if err = c.cmd.Start(); err != nil {
 		t.Fatal(err)
+	}
+	if err = withIsolationChild(c.cmd.Process, func(h windows.Handle) error {
+		return windows.AssignProcessToJobObject(job, h)
+	}); err != nil {
+		_ = stdin.Close()
+		_ = c.cmd.Process.Kill()
+		_ = c.cmd.Wait()
+		t.Fatalf("isolate account child clipboard: %v", err)
 	}
 	_ = w.Close() // EOF now describes the child's lifetime, not the parent's.
 	drained := make(chan struct{})

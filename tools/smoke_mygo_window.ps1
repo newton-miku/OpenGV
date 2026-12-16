@@ -5,7 +5,7 @@
     [string]$ExpectedEncryption, [string]$ExpectedTransport, [string]$ExpectedICEPair,
     [string]$ExpectedICEPolicy, [string]$ExpectedPathEvidence,
     [string]$ExpectedInitialDisplay, [string]$ExpectedNextDisplay,
-    [string]$ExpectedNextResolution, [switch]$ExpectWatch,
+    [string]$ExpectedNextResolution, [switch]$ExpectWatch, [switch]$KeepSessionOpen,
     [switch]$ExpectNoCandidates, [switch]$ExpectReceiverDisconnect,
     [switch]$ExpectFirstFrameTimeout, [switch]$ExpectMediaSetupFailure,
     [switch]$CheckPresentation, [switch]$CheckDisplayModes, [switch]$CheckVideoTraffic
@@ -14,6 +14,8 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $process = Get-Process -Id $SessionProcessId
+$sessionWindow = $process.MainWindowHandle
+if ($sessionWindow -eq [IntPtr]::Zero) { throw 'No test window' }
 $timer = [Diagnostics.Stopwatch]::StartNew()
 $cache = [Windows.Automation.CacheRequest]::new()
 $cache.Add([Windows.Automation.AutomationElement]::NameProperty)
@@ -32,9 +34,8 @@ function Read-Window {
 function Get-Root {
     $process.Refresh()
     if ($process.HasExited) { throw 'Test process exited' }
-    $handle = $process.MainWindowHandle
-    if (!$handle) { throw 'No test window' }
-    $root = [Windows.Automation.AutomationElement]::FromHandle($handle)
+    if ($process.MainWindowHandle -ne $sessionWindow) { throw 'Test window changed' }
+    $root = [Windows.Automation.AutomationElement]::FromHandle($sessionWindow)
     if ($root.Current.ProcessId -ne $SessionProcessId) { throw 'Wrong window PID' }
     return $root
 }
@@ -61,7 +62,12 @@ function Wait-Names([string[]]$names) {
         if (!$missing.Count) { return $ui }
         Start-Sleep -Milliseconds 100
     } while ($timer.ElapsedMilliseconds -lt $end)
-    throw "Missing: $($missing -join ', '); found: $($ui.Keys -join '|')"
+    # Do not dump the accessibility tree, which can contain remote text or IDs.
+    $disconnected = $ui.ContainsKey('已断开') -or $ui.ContainsKey('链路已断开') -or $ui.ContainsKey('统计已停止')
+    $labels = foreach ($name in $missing) {
+        if ($name -ceq $ExpectedDeviceId) { '<device ID>' } else { $name }
+    }
+    throw "Missing: $($labels -join ', '); disconnected=$disconnected"
 }
 
 function Find-Name([string]$name) {
@@ -113,11 +119,12 @@ function Close-Info {
         Start-Sleep -Milliseconds 50
     }
     $ui = Read-Window
-    if ($ui.ContainsKey('设备 ID')) { throw "Connection panel did not close: $($ui.Keys -join '|')" }
+    if ($ui.ContainsKey('设备 ID')) { throw 'Connection panel did not close' }
 }
 
 $endModes = @(@($ExpectNoCandidates, $ExpectReceiverDisconnect, $ExpectFirstFrameTimeout, $ExpectMediaSetupFailure) | Where-Object { $_.IsPresent })
 if ($endModes.Count -gt 1) { throw 'Conflicting end states' }
+if ($endModes.Count -and $KeepSessionOpen) { throw 'KeepSessionOpen requires a live session' }
 if ($endModes.Count) {
     $notice = '请关闭会话窗口后，从首页重试'
     if ($ExpectNoCandidates) { $notice = '本机未收集到公网连接所需的网络地址，请检查网络或中继服务后重试。' }
@@ -148,7 +155,7 @@ if ($ui.ContainsKey('观看模式') -ne $ExpectWatch.IsPresent) { throw 'Wrong w
 if ($ExpectedInitialDisplay) {
     for ($i = 0; $i -lt 2; $i++) {
         $help = $ui[$tabs[$i]].Current.HelpText
-        if ($help -cne $displays[$i]) { throw "Unexpected display tooltip: $help" }
+        if ($help -cne $displays[$i]) { throw "Unexpected display tooltip for tab $i" }
     }
 } elseif ($ui.ContainsKey($tabs[1])) { throw 'Unexpected display switch' }
 
@@ -209,4 +216,9 @@ if ($ExpectedInitialDisplay) {
         Close-Info
     }
 }
-Press-Button '关闭'
+if ($KeepSessionOpen) {
+    # The caller exercises input on this same window and disconnects at the receiver.
+    $null = Get-Root
+} else {
+    Press-Button '关闭'
+}
