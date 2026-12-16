@@ -60,17 +60,24 @@ jobs:
           $env:CXX = "g++"
           go test ./cmd/benchmark-encode/ ./internal/frameclock/ ./internal/desktopui/ ./internal/desktopcore/ ./internal/streamhud/ ./internal/shortcut/ ./internal/mediapref/ ./tools/windows-preview/ github.com/egoist/mygo/opengvbridge
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Exercise decoder decisions and compile the synthetic NVENC
+          # fixture, but never require a GPU or acquire the runner desktop.
+          go test -count=1 -tags ogv_readback_test,ogv_traffic_test ./internal/media/ ./internal/host/ -run '^Test(Readback.*|FrameActivityTinyRect)$'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:OGV_TEST_MEDIA_NATIVE = '1'
+          go test -count=1 -run '^TestNativeMediaEvidence$/^metadata$' ./internal/media/
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Run the client tests once, without launching native window or peer smoke tests.
           $tests = @(
             'TestPresenter.*', 'TestLiveSessionPresenter.*', 'TestLiveDisplayPresenter.*', 'TestSessionFitBounds.*', 'TestSessionInitialBounds.*'
             'TestPresentIntervals.*', 'TestSessionReleaseRegression.*', 'TestSessionLAN.*', 'TestSessionTailProbeExpiry'
-            'TestSessionLoopbackMetricsScope', 'TestSessionRepair.*', 'TestUHDRepairFixture.*', 'TestIsolationProfile', 'TestIsolationSessionArgs'
+            'TestSessionLoopbackMetricsScope', 'TestSessionRepair.*', 'TestSessionReadback.*', 'TestUHDRepairFixture.*', 'TestIsolationProfile', 'TestIsolationSessionArgs'
             'TestLiveSessionAssemblerWindowAndWrap', 'TestLiveSessionReceiveCounters', 'TestLiveSessionVideoOrderRecoversAtKeyframe'
             'TestVideoQueueFreshKey', 'TestSessionDecoder.*', 'TestDesktopCodecFallback', 'TestSessionMediaSampleBeforeFirstAndWhenIdle'
-            'TestLiveInputLatency.*', 'TestLiveSignal.*', 'TestAppWindowPixelsOnly', 'TestAppWindowDispatch'
+            'TestLiveInputLatency.*', 'TestLiveSignal.*', 'TestLiveTraffic.*', 'TestAppWindowPixelsOnly', 'TestAppWindowDispatch'
             'TestAdaptive.*', 'TestQualityWindow.*', 'TestQualitySource.*', 'TestLiveQuality.*', 'TestLiveAutoQuality.*', 'TestLiveSavedQuality.*'
             'TestLiveSettingsCommitOnlyAppliedValues', 'TestQualityCeilingNotice', 'TestEasyDefaultQualityWireAndClamp'
-            'TestMainStreamQuality.*', 'TestUnreadableStreamQuality.*'
+            'TestMainStreamQuality.*', 'TestUnreadableStreamQuality.*', 'TestBeginnerMedia.*', 'TestIncompleteMedia.*'
             'TestGuestDisplayBrokerLifecycle', 'TestGuestDisplayRecovery', 'TestCanceledGuestDisplayLookupRejectsQueuedResults'
             'TestReuseGuestDeviceKeyRetriesStorageFailure', 'TestKeyboardPreferencesMainAndSession', 'TestPartnerWindowNativeFactory.*'
           ) -join '|'
@@ -102,7 +109,7 @@ jobs:
           $env:CXX = "g++"
           go test -count=1 ./internal/mobilelive/ ./internal/mobiledial/ ./internal/lanlink/ ./mobile/mobileapi/
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test -count=1 ./internal/host/ -run "SmartMouse|DesktopInput|VideoTiming|TestPreview|TestStill|TestPeerReport|TestAdaptiveHost|TestVideoTail|TestVideoRepair"
+          go test -count=1 ./internal/host/ -run "SmartMouse|DesktopInput|VideoTiming|TestVideoInteraction|TestPreview|TestStill|TestPeerReport|TestAdaptiveHost|TestVideoTail|TestVideoRepair"
         shell: powershell
       - name: go test (non-CGO packages)
         run: |

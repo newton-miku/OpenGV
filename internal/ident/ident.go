@@ -17,7 +17,7 @@ import (
 
 // AppVersion 是当前软件版本号（UU 连接信息里展示双方版本）。
 // Desktop builds may replace it once at entry, before starting any workers.
-var AppVersion = "0.4.4"
+var AppVersion = "0.4.5"
 
 // Info 是本机持久身份：首次运行生成 device.json，之后保持不变。
 type Info struct {
