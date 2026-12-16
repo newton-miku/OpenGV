@@ -40,18 +40,21 @@ type liveFrame struct {
 	pix       []byte
 }
 
-// livePresenter separates the main thread from the decoder. There is at most
-// one pending UI callback: a slower renderer consumes the latest frame, not
-// a growing queue of older ones. The presented backing slice is returned by
-// apply only after the bitmap has stopped referring to it.
+func (f liveFrame) hasImage() bool { return f.pix != nil || f.handle != 0 }
+
 func (f liveFrame) release() {
 	if f.handle != 0 {
 		syscall.CloseHandle(syscall.Handle(f.handle))
 	}
 }
 
+// livePresenter separates the main thread from the decoder. There is at most
+// one pending UI callback: a slower renderer consumes the latest frame, not
+// a growing queue of older ones. The presented backing slice is returned by
+// apply only after the bitmap has stopped referring to it.
 type livePresenter struct {
 	presented        atomic.Uint64
+	presentGaps      livePresentGaps
 	allowGPU         bool
 	fallbackGPU      atomic.Bool
 	drawn            atomic.Uint64
@@ -63,7 +66,9 @@ type livePresenter struct {
 	readWindowHz     func() uint32 // immutable, captures this window’s HWND; queried only on automatic control
 	mu               sync.Mutex
 	closed, queued   bool
-	modelDirty       bool // Sticky until the UI takes both the model and latest pixels.
+	minimized        bool // Defer ordinary desktop frames, not model changes.
+	modelDirty       bool
+	frameWithModel   bool // First frame, resize or display commit; sticky across replacements.
 	applyVideo       func(liveFrame, int) []byte
 	model            liveSessionModel
 	pending          liveFrame
@@ -247,10 +252,12 @@ func (p *livePresenter) deliver(f liveFrame, commit *liveDisplayCommit) {
 	}
 	if first || resized || commit != nil {
 		p.tryInitialQualityLocked()
-		p.modelDirty = true
+		p.modelDirty, p.frameWithModel = true, true
 	}
-	if p.pending.pix != nil || p.pending.handle != 0 {
-		p.coalesced++
+	if p.pending.hasImage() {
+		if !p.minimized {
+			p.coalesced++ // Deliberately parked frames are not UI backlog.
+		}
 		p.pending.release()
 		p.recycleLocked(p.pending.pix)
 	}
@@ -258,15 +265,32 @@ func (p *livePresenter) deliver(f liveFrame, commit *liveDisplayCommit) {
 	p.postLocked()
 }
 
-// afterChangeLocked unlocks before posting. A test scheduler may run the
-// callback synchronously; production uses Window.Update on the UI thread.
+// Keep decoding and replacing pending even when minimized. A still desktop
+// may send nothing after restore, so wake the same mailbox without waiting
+// for another frame or duplicating a callback already in flight.
+func (p *livePresenter) setMinimized(minimized bool) {
+	p.mu.Lock()
+	if p.closed || p.minimized == minimized {
+		p.mu.Unlock()
+		return
+	}
+	p.minimized = minimized
+	p.presentGaps.reset() // Never measure an interval across a visibility change.
+	p.postLocked()
+}
+
 func (p *livePresenter) afterChangeLocked() {
 	p.modelDirty = true
 	p.postLocked()
 }
 
+func (p *livePresenter) needsFlushLocked() bool {
+	return p.modelDirty || !p.minimized && p.pending.hasImage()
+}
+
+// Always unlock before posting: a test scheduler can drain synchronously.
 func (p *livePresenter) postLocked() {
-	if p.queued {
+	if p.queued || !p.needsFlushLocked() {
 		p.mu.Unlock()
 		return
 	}
@@ -284,18 +308,26 @@ func (p *livePresenter) postLocked() {
 // that changed. An intervening model update always wins, even on a busy UI.
 func (p *livePresenter) flush() bool {
 	p.mu.Lock()
-	if p.closed {
+	p.queued = false
+	// The window may have been minimized after a video post.
+	if p.closed || !p.needsFlushLocked() {
 		p.mu.Unlock()
 		return false
 	}
-	next, index := p.pending, p.model.displayIndex
-	videoOnly := !p.modelDirty && !p.model.ended && p.applyVideo != nil && (next.pix != nil || next.handle != 0)
+	// A stats or control update must not consume the last parked image.
+	// Disconnect still hands pending to apply for release, never presentation.
+	var next liveFrame
+	if !p.minimized || p.frameWithModel || p.model.ended {
+		next, p.pending = p.pending, liveFrame{}
+	}
+	index := p.model.displayIndex
+	submit := next.hasImage() && !p.model.ended
+	videoOnly := submit && !p.modelDirty && p.applyVideo != nil
 	var model liveSessionModel
 	if !videoOnly {
 		model = p.model
 	}
-	p.pending = liveFrame{}
-	p.queued, p.modelDirty = false, false
+	p.modelDirty, p.frameWithModel = false, false
 	p.mu.Unlock()
 
 	var old []byte
@@ -304,9 +336,9 @@ func (p *livePresenter) flush() bool {
 	} else {
 		old = p.apply(model, next)
 	}
-	if old != nil || ((next.pix != nil || next.handle != 0) && !model.ended) {
+	if old != nil || submit {
 		p.mu.Lock()
-		if (next.pix != nil || next.handle != 0) && !model.ended {
+		if submit {
 			p.submitted++ // Bitmap update only; this is not a monitor scan-out.
 		}
 		p.recycleLocked(old)

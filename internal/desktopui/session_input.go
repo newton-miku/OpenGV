@@ -185,6 +185,18 @@ func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element, app *AppWindowVi
 					s.ResetInput()
 					return true
 				}
+				// ResetInput clears the canvas's physical presses. Match tails
+				// before remapping: a late Ctrl up must not release a new
+				// CapsLock mapped to Ctrl after the next picture click.
+				if ev.Repeat && !s.appKeys.pressed[keyID(ev)] {
+					return true
+				}
+			case ui.InputKeyUp:
+				id := keyID(ev)
+				if !s.appKeys.pressed[id] {
+					return true
+				}
+				delete(s.appKeys.pressed, id)
 			case ui.InputPointerMove, ui.InputPointerDown, ui.InputPointerUp, ui.InputScroll:
 				if ev.Kind != ui.InputScroll && ev.Pointer != ui.PointerMouse {
 					break
@@ -226,6 +238,12 @@ func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element, app *AppWindowVi
 		}
 		accepted := s.OnInput(SessionInput{Event: ev, X: x, Y: y, Inside: inside, Rel: relative})
 		if accepted {
+			if ev.Kind == ui.InputKeyDown && !ev.Repeat {
+				if s.appKeys.pressed == nil {
+					s.appKeys.pressed = make(map[shortcutKeyID]bool)
+				}
+				s.appKeys.pressed[keyID(ev)] = true
+			}
 			s.echoKey(ev)
 		}
 		// MyGo builds the entire view after each consumed input. Ordinary

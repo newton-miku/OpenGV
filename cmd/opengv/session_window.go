@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-
 	"log"
 	"os"
 	"sync"
@@ -12,8 +11,10 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"opengv/internal/desktopui"
+	"opengv/internal/frameclock"
 	"opengv/internal/ident"
 	"opengv/internal/keymap"
+	"opengv/internal/media"
 	"opengv/internal/mediapref"
 	"opengv/internal/power"
 	"opengv/internal/proto"
@@ -36,12 +37,22 @@ func runSessionWindow(addr, password string, viewOnly bool) error {
 // runReportedSessionWindow opens one control window. tool names the tool that
 // window opens once its control channel is ready; "" opens none.
 func runReportedSessionWindow(addr, password string, viewOnly, report bool, tool string) error {
-	return runLiveWindow(context.Background(), addr, viewOnly, report && !viewOnly, false, tool, func(ctx context.Context, p *livePresenter, input *liveInputQueue) error {
-		return runLiveSession(ctx, addr, password, viewOnly, p, input)
+	// Probe only the LAN control child. Opening the private transforms
+	// overlaps window creation; negotiation still waits for the exact result.
+	var probe func() byte
+	if !viewOnly {
+		probe = sync.OnceValue(media.DesktopDecoderMask)
+	}
+	return runLiveWindow(context.Background(), addr, viewOnly, report && !viewOnly, false, tool, probe, func(ctx context.Context, p *livePresenter, input *liveInputQueue) error {
+		var mask byte
+		if probe != nil {
+			mask = probe()
+		}
+		return runLiveSession(ctx, addr, password, viewOnly, p, input, mask)
 	})
 }
 
-func runLiveWindow(parent context.Context, label string, viewOnly, report, directoryPreview bool, tool string, run func(context.Context, *livePresenter, *liveInputQueue) error) error {
+func runLiveWindow(parent context.Context, label string, viewOnly, report, directoryPreview bool, tool string, probe func() byte, run func(context.Context, *livePresenter, *liveInputQueue) error) error {
 	if err := parent.Err(); err != nil {
 		return err
 	}
@@ -60,6 +71,9 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		tool = "" // A watching session has no control channel, so no tool window.
 	}
 	var worker sync.WaitGroup
+	if probe != nil {
+		worker.Go(func() { probe() })
+	}
 	mygo.App.WhenReady(func() {
 		s := &desktopui.Session{PeerName: label, Status: "正在连接…", ShowStats: mediapref.SessionStatsVisible(), ViewOnly: viewOnly}
 		s.OnStatsChanged = func(visible bool) {
@@ -125,6 +139,8 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		})
 
 		var pool bridge.Pool
+		presentClock := frameclock.New()
+		pool.OnPresented = func() { p.presentGaps.record(presentClock.Now()) }
 		var displayedIndex int
 		var presented, sharedLogged bool
 		selectDisplay := func(index int) {
@@ -219,6 +235,9 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 				} else {
 					source = pool.NV12(next.w, next.h, next.pix, &p.drawn, &p.presented)
 				}
+				if displayedIndex != index || s.FrameWidth != next.w || s.FrameHeight != next.h {
+					p.presentGaps.reset()
+				}
 				if s.FrameWidth != next.w || s.FrameHeight != next.h {
 					s.ResetInput()
 				}
@@ -242,6 +261,9 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		if !viewOnly {
 			p.apps = newAppWorkspace(w, s, input)
 		}
+		// Blur still releases input, but only minimizing this desktop defers video.
+		w.OnMinimize(func() { p.setMinimized(true) })
+		w.OnRestore(func() { p.setMinimized(false) })
 		s.OnAudioMute = p.audioMuted.Store
 		// Interaction switches travel over the live transport; the panel shows the
 		// peer's confirmation and stays disabled until a transport exists.
@@ -368,12 +390,16 @@ func newSessionWindow(title string, s *desktopui.Session) *mygo.Window {
 func newSessionWindowWithView(title string, s *desktopui.Session, view func(*ui.Context)) *mygo.Window {
 	w := mygo.NewWindow(mygo.WindowOptions{
 		Title: title,
-		Width: 1280, Height: 720, UseContentSize: true,
-		MinWidth: 800, MinHeight: 480,
+		Width: sessionInitialWidth, Height: sessionInitialHeight, UseContentSize: true,
+		MinWidth: sessionMinWidth, MinHeight: sessionMinHeight,
 		TitleBarStyle: mygo.TitleBarHidden, HideWindowButtons: true,
 		TitleBarHeight: desktopui.SessionTitleBarHeight,
+		Hidden:         true,
 		Content:        ui.View(view),
 	})
+	// Bounds would flush MyGo's deferred Show. Measure while hidden, on the
+	// next UI turn so the view and its callbacks are ready before a resize.
+	w.Update(func() { showInitialSessionWindow(w, s) })
 	s.Window = desktopui.WindowControls{
 		Minimize:       w.Minimize,
 		ToggleMaximize: w.ToggleMaximize,

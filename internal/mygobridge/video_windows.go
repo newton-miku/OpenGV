@@ -30,8 +30,11 @@ func (v *Video) Frame(any, func()) *scene.Image {
 // Pool belongs to a single producer and video element. It bounds open
 // handles even when GPU-only frames create little Go heap pressure.
 type Pool struct {
-	cached [4]*scene.Surface
-	planes *scene.Image // pristine texture identity, never handed to a renderer
+	// Optional, sampled once per frame after a successful DXGI Present, not
+	// per redraw. Set before publishing; the callback must not call the UI.
+	OnPresented func()
+	cached      [4]*scene.Surface
+	planes      *scene.Image // pristine texture identity, never handed to a renderer
 }
 
 func (pool *Pool) New(w, h int, handle uintptr, id uint64, drawn, presented *atomic.Uint64, fallback func()) *Video {
@@ -48,12 +51,12 @@ func (pool *Pool) New(w, h int, handle uintptr, id uint64, drawn, presented *ato
 	}
 	img := scene.NewImageRGBA(w, h, nil)
 	img.Surface = s
-	attach(img, presented, fallback)
+	attach(img, presented, fallback, pool.OnPresented)
 	img.Restore = func() []byte { fallback(); return make([]byte, w*h*4) }
 	return &Video{img: img, drawn: drawn}
 }
 
-func attach(img *scene.Image, presented *atomic.Uint64, fallback func()) {
+func attach(img *scene.Image, presented *atomic.Uint64, fallback, onPresented func()) {
 	var once atomic.Bool
 	callback := func(ok bool) {
 		if !ok {
@@ -61,6 +64,9 @@ func attach(img *scene.Image, presented *atomic.Uint64, fallback func()) {
 			return
 		}
 		if once.CompareAndSwap(false, true) {
+			if onPresented != nil {
+				onPresented()
+			}
 			if presented.Add(1) == 1 {
 				log.Print("OpenGV DXGI video presented")
 			}
@@ -93,7 +99,7 @@ func (pool *Pool) NV12(w, h int, pix []byte, drawn, presented *atomic.Uint64) *V
 	s := &scene.Surface{Format: scene.SurfaceNV12, Matrix: matrix, Planes: [2]scene.Plane{{Pix: pix[:y:y], Stride: w}, {Pix: pix[y:], Stride: w}}}
 	img := &frame
 	img.Surface = s
-	attach(img, presented, func() {})
+	attach(img, presented, func() {}, pool.OnPresented)
 	img.Restore = func() []byte { return s.RGBA(nil, w, h) }
 	return &Video{img: img, drawn: drawn}
 }

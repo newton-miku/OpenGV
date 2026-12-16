@@ -19,7 +19,8 @@ func TestPoolSharedSurfaceLifetime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var pool Pool
+	var observed atomic.Uint64
+	pool := Pool{OnPresented: func() { observed.Add(1) }}
 	var drawn, presented atomic.Uint64
 	frame := func(id uint64) (*Video, syscall.Handle) {
 		var h syscall.Handle
@@ -45,10 +46,14 @@ func TestPoolSharedSurfaceLifetime(t *testing.T) {
 	if field := reflect.ValueOf(old).Elem().FieldByName("VideoPresent"); field.IsValid() {
 		first := field.Interface().(func(bool))
 		second := reflect.ValueOf(b.img).Elem().FieldByName("VideoPresent").Interface().(func(bool))
+		first(false)
+		if observed.Load() != 0 {
+			t.Fatal("failed presentation sampled")
+		}
 		first(true)
 		first(true)
 		second(true)
-		if presented.Load() != 2 {
+		if presented.Load() != 2 || observed.Load() != 2 {
 			t.Fatal("present callbacks were shared or double counted")
 		}
 	}
@@ -65,6 +70,8 @@ func TestPoolSharedSurfaceLifetime(t *testing.T) {
 
 func TestPoolNV12TextureLifetime(t *testing.T) {
 	var a, b Pool
+	var observed atomic.Uint64
+	a.OnPresented = func() { observed.Add(1) }
 	var drawn, presented atomic.Uint64
 	next := func(pool *Pool, w int, y byte) *Video {
 		pix := make([]byte, w*3)
@@ -100,7 +107,8 @@ func TestPoolNV12TextureLifetime(t *testing.T) {
 	if present := reflect.ValueOf(first).Elem().FieldByName("VideoPresent"); present.IsValid() {
 		present.Interface().(func(bool))(true)
 		reflect.ValueOf(last).Elem().FieldByName("VideoPresent").Interface().(func(bool))(true)
-		if presented.Load() != 2 {
+		present.Interface().(func(bool))(true)
+		if presented.Load() != 2 || observed.Load() != 2 {
 			t.Fatal("per-frame presents lost")
 		}
 	}

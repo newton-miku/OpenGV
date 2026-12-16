@@ -228,6 +228,163 @@ func TestSessionDecoderIdleRecoveryByPermission(t *testing.T) {
 	}
 }
 
+func TestSessionDecoderLANReorderDeadline(t *testing.T) {
+	for _, mode := range []string{"repair", "idle loss", "late older frame", "key overtakes", "video only"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := decoderSample(4, 4, "d3d11")
+				r := startDecodeRig(false, mode == "video only", true, d.open, func(l *liveLink) {
+					l.gapTimer = time.NewTimer(time.Hour)
+					l.gapTimer.Stop()
+				})
+				defer r.cancel()
+				defer r.link.gapTimer.Stop()
+				r.send(65534, true)
+				r.receive(t, liveTestFragment(65535, 0, 2, []byte{0, 0}),
+					liveTestFragment(0, 0, 1, []byte{0, 0, 1, 0x41}))
+				time.Sleep(lanReorderGrace - time.Millisecond)
+				synctest.Wait()
+				r.wire.keyframesOnly(t, 0)
+				if d.feeds != 1 {
+					t.Fatal("submitted dependent before reference")
+				}
+				tail := liveTestFragment(65535, 1, 2, []byte{1, 0x41})
+				want, feeds := 0, 1
+				switch mode {
+				case "repair":
+					r.receive(t, tail)
+					feeds = 3
+				case "idle loss":
+					want = 1
+				case "late older frame":
+					// This stale completion at +2ms must not restart the
+					// original grace period or release the held picture.
+					r.receive(t, liveTestFragment(65533, 0, 1, []byte{0, 0, 1, 0x41}))
+					time.Sleep(time.Millisecond)
+					synctest.Wait()
+					r.wire.keyframesOnly(t, 1)
+					want = 1
+				case "key overtakes":
+					r.receive(t, liveTestFragment(1, 0, 1, []byte{0, 0, 1, 0x65}))
+					feeds = 2
+				}
+				time.Sleep(2 * lanReorderGrace)
+				synctest.Wait()
+				r.wire.keyframesOnly(t, want)
+				if d.feeds != feeds {
+					t.Fatalf("feeds=%d want %d", d.feeds, feeds)
+				}
+				if mode == "idle loss" {
+					r.receive(t, tail)
+					if d.feeds != 3 {
+						t.Fatal("request broke recoverable reference chain")
+					}
+					decoderTicks(2)
+					r.wire.keyframesOnly(t, 1)
+				}
+			})
+		})
+	}
+}
+
+func TestSessionDecoderSecondIndependentGap(t *testing.T) {
+	for _, mode := range []string{"fast LAN", "WAN", "slow", "unmeasured", "stale", "watch", "video only", "no output", "too soon"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := decoderSample(4, 4, "d3d11")
+				r := startDecodeRig(mode == "watch", mode == "video only", true, d.open, func(l *liveLink) {
+					ip := net.IPv4(192, 168, 0, 23)
+					if mode == "WAN" {
+						ip = net.IPv4(203, 0, 113, 23)
+					}
+					l.presenter.model.conn = directSessionConnection(&net.TCPAddr{IP: ip})
+					l.rtt, l.lastPong = 4*time.Millisecond, time.Now()
+					switch mode {
+					case "slow":
+						l.rtt = 80 * time.Millisecond
+					case "unmeasured":
+						l.lastPong = time.Time{}
+					case "stale":
+						l.lastPong = l.lastPong.Add(-liveRTTFreshness)
+					}
+				})
+				defer r.cancel()
+				r.send(1, true)
+				r.send(3, false) // a gap requests a new reference immediately
+				d.stall = mode == "no output"
+				r.send(4, true)
+				for id := uint16(5); id <= 12; id++ {
+					r.send(id, false)
+				}
+				delay := 140 * time.Millisecond
+				if mode == "too soon" {
+					delay = 99 * time.Millisecond
+				}
+				time.Sleep(delay)
+				r.send(14, false) // a second, independent gap
+				want := 1
+				if mode == "fast LAN" {
+					want = 2
+				}
+				if mode == "video only" {
+					want = 0
+				}
+				r.wire.keyframesOnly(t, want)
+				if r.link.rttUsed {
+					t.Fatal("consumed the quality sampler's RTT")
+				}
+				if mode != "fast LAN" {
+					return
+				}
+				for id := uint16(15); id <= 25; id++ {
+					r.send(id, false)
+				}
+				if d.feeds != 10 {
+					t.Fatalf("submitted a dependent after a gap: %d", d.feeds)
+				}
+				// Even a successful second recovery cannot start a rapid loop.
+				r.send(26, true)
+				for id := uint16(27); id <= 34; id++ {
+					r.send(id, false)
+				}
+				time.Sleep(140 * time.Millisecond)
+				r.send(36, false)
+				r.wire.keyframesOnly(t, 2)
+				time.Sleep(360 * time.Millisecond)
+				r.send(37, false)
+				r.wire.keyframesOnly(t, 3)
+			})
+		})
+	}
+}
+
+func TestSessionDecoderEarlyRequestBudget(t *testing.T) {
+	l := &liveLink{presenter: &livePresenter{}}
+	l.presenter.model.conn = directSessionConnection(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	now := time.Now()
+	l.rtt, l.lastPong = 0, now // a measured same-tick reply
+	b := liveKeyframeBudget{last: now, pictures: fastRecoveryPictures - 1}
+	now = now.Add(100 * time.Millisecond)
+	if b.admit(l, now, true) {
+		t.Fatal("insufficient confirmed outputs")
+	}
+	b.pictures++
+	if b.admit(l, now, false) || !b.admit(l, now, true) {
+		t.Fatal("only gaps can use the early budget")
+	}
+	if b.admit(l, now.Add(200*time.Millisecond), true) {
+		t.Fatal("unanswered request repeated")
+	}
+	if !b.admit(l, now.Add(liveDisplayIDRInterval), false) {
+		t.Fatal("ordinary retries must still work")
+	}
+	b.last = now.Add(1850 * time.Millisecond)
+	b.pictures = fastRecoveryPictures
+	if b.admit(l, now.Add(1999*time.Millisecond), true) || !b.admit(l, now.Add(2*time.Second), true) {
+		t.Fatal("early budget must replenish once per two seconds")
+	}
+}
+
 func TestSessionDecoderRetriesThrottledIDRWithoutMoreInput(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		d := decoderSample(4, 4, "d3d11")
@@ -604,6 +761,41 @@ func TestSessionDecoderStillPictureRefresh(t *testing.T) {
 				r.checkPath(t, "system-memory", true)
 				advance(5)
 				r.wire.keyframesOnly(t, want)
+			})
+		})
+	}
+}
+
+func TestSessionLANBoundedDecoderWarmup(t *testing.T) {
+	for _, mode := range []string{"started", "timeout", "cancel", "off"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				l := &liveLink{}
+				if mode != "off" {
+					l.decoderReady = make(chan struct{})
+				}
+				started := time.Now()
+				want := time.Duration(0)
+				switch mode {
+				case "timeout":
+					want = 120 * time.Millisecond
+				case "started":
+					d := decoderSample(4, 4, "d3d11")
+					want = 15 * time.Millisecond
+					go func() {
+						time.Sleep(want)
+						link := startDecodeRig(false, false, true, d.open, func(b *liveLink) { b.decoderReady = l.decoderReady })
+						defer link.cancel()
+					}()
+				case "cancel":
+					cancel()
+				}
+				err := l.waitDecoderReady(ctx)
+				if (mode == "cancel") != errors.Is(err, context.Canceled) || time.Since(started) != want {
+					t.Fatalf("registration waited %v, want %v: %v", time.Since(started), want, err)
+				}
 			})
 		})
 	}

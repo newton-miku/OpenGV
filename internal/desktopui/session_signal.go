@@ -61,9 +61,14 @@ func (s *Session) signalBars(c *ui.Context) {
 // for a long display name or a detailed ICE route. Only details scroll.
 func (s *Session) signalPanel(c *ui.Context, anchor ui.Element) {
 	panel := ui.PopoverBase(c, anchor, &s.open, func(p ui.Element) {
-		p.Width(312).Height(380).Radius(10).Background(colWhite).Border(1, colLine).
+		w, h := c.Size()
+		pad, space, strip, toggle := float32(14), float32(9), float32(54), float32(40)
+		if h < 350 {
+			pad, space, strip, toggle = 9, 4, 44, 32
+		}
+		p.Width(min(312, max(1, w-12))).Height(min(380, max(1, h-SessionTitleBarHeight-8))).Radius(10).Background(colWhite).Border(1, colLine).
 			Shadow(0, 12, 30, -10, colMenuShade).Children(func() {
-			ui.Column(c).Fill().Padding(14).AlignItems(ui.Stretch).Children(func() {
+			ui.Column(c).Fill().Padding(pad).AlignItems(ui.Stretch).Children(func() {
 				stats := s.currentStats()
 				label, tone, _ := s.signalStatus()
 				ui.Row(c).FillWidth().Height(20).Shrink(0).AlignItems(ui.Center).Gap(6).Children(func() {
@@ -72,8 +77,8 @@ func (s *Session) signalPanel(c *ui.Context, anchor ui.Element) {
 					ui.Box(c).Size(6, 6).Radius(3).Background(tone)
 					ui.Text(c, label).FontSize(11).TextColor(tone).SingleLine()
 				})
-				ui.Box(c).Height(9).Shrink(0)
-				ui.Row(c).FillWidth().Height(54).Shrink(0).AlignItems(ui.Center).Radius(6).Background(colField).Children(func() {
+				ui.Box(c).Height(space).Shrink(0)
+				ui.Row(c).FillWidth().Height(strip).Shrink(0).AlignItems(ui.Center).Radius(6).Background(colField).Children(func() {
 					signalNumber(c, "往返延迟", stats.RTT)
 					if stats.PresentFPS != "" {
 						signalNumber(c, "呈现帧率", stats.PresentFPS)
@@ -83,7 +88,7 @@ func (s *Session) signalPanel(c *ui.Context, anchor ui.Element) {
 					signalNumber(c, "接收码率", stats.Bitrate)
 				})
 				if !s.Ended {
-					ui.Row(c).FillWidth().Height(40).Shrink(0).AlignItems(ui.Center).Children(func() {
+					ui.Row(c).FillWidth().Height(toggle).Shrink(0).AlignItems(ui.Center).Children(func() {
 						ui.Text(c, "显示网络状态").FontSize(11).TextColor(colTxt).SingleLine()
 						ui.Spacer(c)
 						switchControl(c, "切换网络状态显示", s.ShowStats, func() { s.setStatsVisible(!s.ShowStats) })
@@ -108,16 +113,23 @@ func (s *Session) signalPanel(c *ui.Context, anchor ui.Element) {
 						sessInfoRow(c, "采集 / 编码", sessDash(stats.CaptureFPS)+" / "+sessDash(stats.EncodeFPS))
 						sessInfoRow(c, "接收帧率", stats.ReceiveFPS)
 						sessInfoRow(c, "解码帧率", stats.FPS)
+						if stats.DecodeQueueP95 != "" {
+							sessInfoRow(c, "解码排队 P95", stats.DecodeQueueP95)
+						}
 						sessInfoRow(c, "解码耗时", stats.DecodeMS)
 						sessInfoRow(c, "绘制帧率", stats.DrawFPS)
 						sessInfoRow(c, "DXGI 呈现帧率", stats.PresentFPS)
+						if stats.PresentFPS != "" && !s.Preview {
+							sessInfoRow(c, "呈现间隔 P95", stats.PresentGapP95)
+							sessInfoRow(c, "最长呈现间隔", stats.PresentGapMax)
+						}
 						sessInfoRow(c, "队列丢弃", stats.QueueDrops)
 						sessInfoRow(c, "画面提交帧率", stats.SubmitFPS)
 						sessInfoRow(c, "待提交帧替换", stats.CoalescedFPS)
 						for _, f := range stats.qualityFields() {
 							sessInfoRow(c, f[0], f[1])
 						}
-						ui.Text(c, "画面提交指位图更新，不代表屏幕刷新率。").FontSize(10).TextColor(colTxt2).SingleLine()
+						ui.Text(c, "提交指位图更新，呈现不代表屏幕刷新率。").FontSize(10).TextColor(colTxt2).SingleLine()
 						if !s.Preview && !s.Ended && stats.VideoWriteP95 != "" {
 							ui.Box(c).Height(10).Shrink(0)
 							sessSection(c, "被控端视频 · 近 3 秒")
@@ -130,8 +142,8 @@ func (s *Session) signalPanel(c *ui.Context, anchor ui.Element) {
 						if !s.ViewOnly && !s.Preview && !s.Ended && s.panelInputWait != "" && s.panelInputWrite != "" {
 							ui.Box(c).Height(10).Shrink(0)
 							sessSection(c, "本机输入 · 打开前的 3 秒采样")
-							sessInfoRow(c, "排队 P95", s.panelInputWait)
-							sessInfoRow(c, "写出 P95", s.panelInputWrite)
+							sessInfoRow(c, "输入排队 P95", s.panelInputWait)
+							sessInfoRow(c, "输入写出 P95", s.panelInputWrite)
 							ui.Text(c, "仅统计本机发送，不含远端响应。").FontSize(10).TextColor(colTxt2).SingleLine()
 						}
 					})

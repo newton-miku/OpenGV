@@ -293,7 +293,7 @@ func runAccountDesktopChild(in *os.File, devHTTP, report bool) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() { _, _ = reader.ReadByte(); cancel() }()
-	return runLiveWindow(ctx, req.Label, req.ViewOnly, report, req.Access == account.DesktopDirectory, req.Tool, func(ctx context.Context, p *livePresenter, input *liveInputQueue) error {
+	return runLiveWindow(ctx, req.Label, req.ViewOnly, report, req.Access == account.DesktopDirectory, req.Tool, nil, func(ctx context.Context, p *livePresenter, input *liveInputQueue) error {
 		if req.ViewOnly {
 			options, err := req.ICE.options()
 			if err != nil {

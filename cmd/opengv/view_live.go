@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"opengv/internal/account"
+	"opengv/internal/frameclock"
 	"opengv/internal/nat"
 	"opengv/internal/proto"
 )
@@ -36,7 +37,7 @@ func playAccountView(parent context.Context, g account.ViewGrant, peer *nat.View
 	if display == "" {
 		display = "共享显示屏"
 	}
-	l := &liveLink{presenter: p, watchOnly: true, videoOnly: true, started: time.Now(), displayCount: 1}
+	l := &liveLink{frameClock: frameclock.New(), presenter: p, watchOnly: true, videoOnly: true, started: time.Now(), displayCount: 1}
 	p.update(func(m *liveSessionModel) {
 		m.peerName, m.displayName, m.displays = livePeerText(g.Receiver.Name, 96), display, []string{display}
 		m.conn, m.status = conn, "已同意仅观看，等待首帧…"

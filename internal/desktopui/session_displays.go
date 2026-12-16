@@ -31,11 +31,20 @@ func (s *Session) displayChoices(m *ui.Menu) {
 }
 
 // Leave room for the peer, app picker, duration and native title buttons.
-func displayTabCapacity(width float32) int { return min(6, max(2, int((width-620)/85))) }
+func displayTabCapacity(width float32) int {
+	if width < 560 {
+		return 0
+	} // use one picker, including for just two screens
+	return min(6, max(2, int((width-620)/85)))
+}
 
 func (s *Session) displayTabs(c *ui.Context) {
 	width, _ := c.Size()
 	count := min(len(s.Displays), displayTabCapacity(width))
+	if count == 0 {
+		s.displayPickerButton(c.Key("more-displays"))
+		return
+	}
 	start := min(max(0, s.DisplayIndex-count/2), len(s.Displays)-count)
 	tabWidth := min(float32(144), max(float32(72), (width-620)/float32(count)-3))
 	ui.Row(c).Height(34).AlignSelf(ui.End).AlignItems(ui.Center).Shrink(0).Gap(3).Children(func() {

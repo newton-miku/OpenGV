@@ -38,9 +38,11 @@ type SessionConnection struct {
 
 // SessionStats is the live quality readout of a remote session.
 type SessionStats struct {
+	DecodeQueueP95                                                               string // Local queue admission to decoder input, not transport latency.
 	Duration                                                                     string
 	Network                                                                      NetworkSignal
 	InputWaitP95, InputWriteP95                                                  string
+	PresentGapP95, PresentGapMax                                                 string // DXGI acceptance gaps between distinct pictures.
 	VideoWriteP95, CaptureWriteP95                                               string
 	FPS                                                                          string // Decoder output rate.
 	PresentFPS, CaptureFPS, EncodeFPS, ReceiveFPS, DrawFPS, DecodeMS, QueueDrops string
@@ -267,11 +269,26 @@ func (s *Session) View(c *ui.Context) {
 	})
 }
 
+// Fullscreen and high desktop scaling can leave less usable space than
+// the normal window minimum. Reserve the local buttons before screen tabs.
+func sessionWindowButtonWidth(width float32) float32 {
+	if width < 480 {
+		return 32
+	}
+	return 46
+}
+
 func (s *Session) titleBar(c *ui.Context) {
 	var signal ui.Element
+	width, _ := c.Size()
+	compact := width < 640
+	gap, pad := float32(8), float32(14)
+	if compact {
+		gap, pad = 4, 8
+	}
 
 	full := s.IsFullscreen != nil && s.IsFullscreen()
-	bar := ui.Row(c).FillWidth().Height(SessionTitleBarHeight).Shrink(0).Padding(0, 0, 0, 14).
+	bar := ui.Row(c).FillWidth().Height(SessionTitleBarHeight).Shrink(0).Padding(0, 0, 0, pad).
 		AlignItems(ui.Center).Background(colSessBar).Cache()
 	if full {
 		// A recalled full-screen header is not a draggable window. Its
@@ -281,22 +298,32 @@ func (s *Session) titleBar(c *ui.Context) {
 		bar.DragWindow()
 	}
 	bar.Children(func() {
-		ui.Row(c).Height(SessionTitleBarHeight).Shrink(1).MinWidth(0).Gap(8).
+		ui.Row(c).Height(SessionTitleBarHeight).Shrink(1).MinWidth(0).Gap(gap).
 			AlignItems(ui.Center).Children(func() {
-			brandMark(c, 22)
-			ui.Text(c, s.peerLabel()).MaxWidth(132).MinWidth(0).Shrink(1).
-				SingleLine().FontSize(12).TextColor(colSessTitle).Tooltip(s.peerLabel())
+			if width >= 400 {
+				brandMark(c, 22)
+				ui.Text(c, s.peerLabel()).MaxWidth(132).MinWidth(0).Shrink(1).
+					SingleLine().FontSize(12).TextColor(colSessTitle).Tooltip(s.peerLabel())
+			}
 			label, shield := s.protectionBadge()
-			ui.Image(c, shield).Size(16, 16).Shrink(0).Label(label).Tooltip(label)
+			tip := label
+			if width < 400 {
+				tip = s.peerLabel() + " · " + label
+			}
+			ui.Image(c, shield).Size(16, 16).Shrink(0).Label(label).Tooltip(tip)
 			if s.ViewOnly {
 				ui.Row(c).Height(20).Shrink(0).Radius(4).PaddingX(6).Gap(4).AlignItems(ui.Center).Background(colSessOn).Children(func() {
 					chromeIcon(c, iconWatch, 13, colSessTitle)
-					ui.Text(c, "观看模式").FontSize(10).TextColor(colSessTitle).NoWrap()
+					if width >= 320 {
+						ui.Text(c, "观看模式").FontSize(10).TextColor(colSessTitle).NoWrap()
+					} else {
+						ui.Text(c, "观看").Label("观看模式").FontSize(10).TextColor(colSessTitle).NoWrap()
+					}
 				})
 			}
 			if s.canChooseDisplay() {
 				s.displayTabs(c)
-			} else {
+			} else if width >= 400 {
 				ui.Row(c).Width(224).MinWidth(0).Height(34).AlignSelf(ui.End).Shrink(1).
 					PaddingX(10).Gap(7).AlignItems(ui.Center).Radius(10, 10, 0, 0).Background(colWhite).Children(func() {
 					chromeIcon(c, iconMonitor, 17, colSessTitle)
@@ -305,10 +332,16 @@ func (s *Session) titleBar(c *ui.Context) {
 				})
 			}
 			if s.OnAppWindows != nil && !s.ViewOnly && !s.Ended {
-				s.titleButton(c, "独立窗口", 88, 28, false, s.OnAppWindows, func() {
+				appWidth := float32(88)
+				if compact {
+					appWidth = 28
+				}
+				s.titleButton(c, "独立窗口", appWidth, 28, false, s.OnAppWindows, func() {
 					ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
 						chromeIcon(c, appWindowIcon, 16, colSessTitle)
-						ui.Text(c, "独立窗口").SingleLine().FontSize(12).TextColor(colSessTitle)
+						if !compact {
+							ui.Text(c, "独立窗口").SingleLine().FontSize(12).TextColor(colSessTitle)
+						}
 					})
 				})
 			}
@@ -317,7 +350,9 @@ func (s *Session) titleBar(c *ui.Context) {
 					s.signalBars(c)
 				})
 			})
-			ui.Text(c, sessDash(s.Stats.Duration)).MinWidth(48).Shrink(0).FontSize(12).TextColor(colSessTime).SingleLine()
+			if !compact {
+				ui.Text(c, sessDash(s.Stats.Duration)).MinWidth(48).Shrink(0).FontSize(12).TextColor(colSessTime).SingleLine()
+			}
 		})
 		ui.Spacer(c)
 		ui.Row(c).Height(SessionTitleBarHeight).Shrink(0).AlignItems(ui.Center).Children(func() {
@@ -358,7 +393,8 @@ func (s *Session) titleButton(c *ui.Context, label string, width, height float32
 
 // windowButton builds a min/max/close button sized for the 40 DIP title bar.
 func (s *Session) windowButton(c *ui.Context, label string, icon *ui.SVG, action func(), closeButton bool) {
-	btn := ui.ButtonBase(c).Size(46, SessionTitleBarHeight).Shrink(0).
+	width, _ := c.Size()
+	btn := ui.ButtonBase(c).Size(sessionWindowButtonWidth(width), SessionTitleBarHeight).Shrink(0).
 		Label(label).Tooltip(label).Disabled(action == nil)
 	color := colSessTitle
 	if action != nil {
@@ -663,7 +699,7 @@ func (s *Session) statsRows(compact bool) []string {
 
 func (stats SessionStats) qualityFields() [][2]string {
 	return [][2]string{
-		{"帧间隔", stats.FrameInterval},
+		{"解码帧间隔", stats.FrameInterval},
 		{"组帧丢失率", stats.Loss},
 		{"分辨率", stats.Resolution},
 	}

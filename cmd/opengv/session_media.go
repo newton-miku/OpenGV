@@ -30,13 +30,58 @@ func datagramReader(conn *net.UDPConn) sessionPacketReader {
 	}
 }
 
+// The normal path never waits for this timer. Give an overtaken reference
+// a short grace period, not another full frame interval (or the idle tick
+// when the very last picture on a still desktop was the dependent).
+const lanReorderGrace = 3 * time.Millisecond
+
+const (
+	liveQueueDepth   = 3
+	liveWarmupWindow = 80 * time.Millisecond
+)
+
+// Opening the MFT alone does not initialize its output surfaces. The first
+// Feed can still take 35–55ms. Cover 60ms plus one output setup frame,
+// capped at sixteen, without delaying delivery to the decoder.
+func (l *liveLink) queueCapacity(fps uint32) int {
+	if l.decoderReady == nil {
+		return liveQueueDepth
+	}
+	const warmMS = 60
+	return max(liveQueueDepth, 1+int((min(fps, 240)*warmMS+999)/1000))
+}
+
 func (l *liveLink) readVideo(ctx context.Context, read sessionPacketReader, units chan sessionAccessUnit) error {
+	warming := l.decoderReady != nil && cap(units) > liveQueueDepth
+	heldSince := l.receiver.ReferenceWaitStart()
+	var until time.Time
 	for ctx.Err() == nil {
 		packet, err := read(ctx)
 		if err != nil {
 			return fmt.Errorf("读取视频：%w", err)
 		}
-		valid, completed, evicted, dropped := desktopcore.PushAs(&l.receiver, packet, units, asSessionUnit)
+		if warming {
+			now := time.Now()
+			if until.IsZero() {
+				until = now.Add(liveWarmupWindow)
+			} else if !now.Before(until) {
+				l.receiver.QueueLimit = liveQueueDepth
+				warming = false
+			}
+		}
+		valid, completed, evicted, dropped := desktopcore.PushAs(&l.receiver, packet, units, l.asSessionUnit)
+		if l.gapTimer != nil && (completed || evicted != 0) {
+			// A stale completion must neither postpone the existing
+			// deadline nor re-arm it after the decoder received it.
+			if start := l.receiver.ReferenceWaitStart(); start != heldSince {
+				heldSince = start
+				if start.IsZero() {
+					l.gapTimer.Stop()
+				} else {
+					l.gapTimer.Reset(time.Until(start.Add(lanReorderGrace)))
+				}
+			}
+		}
 		if valid {
 			l.bytes.Add(uint64(len(packet)))
 		}
@@ -97,12 +142,54 @@ func (l *liveLink) decodeVideo(ctx context.Context, server proto.ServerInfo, uni
 	})
 }
 
+// Recover a second, independent loss without freezing a healthy LAN
+// stream for the rest of the 500 ms idle/rebuild retry interval. Never
+// accelerate retries for an unanswered request, even if more P frames arrive.
+const fastRecoveryPictures = 4
+
+type liveKeyframeBudget struct {
+	last, early time.Time
+	pictures    int
+}
+
+func (b *liveKeyframeBudget) admit(l *liveLink, now time.Time, gap bool) bool {
+	if elapsed := now.Sub(b.last); elapsed < liveDisplayIDRInterval {
+		if !gap || b.pictures < fastRecoveryPictures || elapsed < 100*time.Millisecond ||
+			now.Sub(b.early) < 2*time.Second || l.videoOnly || l.watchOnly || l.desktop != nil {
+			return false
+		}
+		// Use only local route evidence and a recent measured round trip.
+		// Do not consume a sample meant for the automatic quality controller.
+		l.pingMu.Lock()
+		age := now.Sub(l.lastPong)
+		// A local pong can arrive in the same clock tick. Its timestamp
+		// distinguishes a measured zero from a missing observation.
+		fast := !l.lastPong.IsZero() && age >= 0 && age <= liveRTTFreshness && l.rtt >= 0 && l.rtt <= 35*time.Millisecond
+		l.pingMu.Unlock()
+		if !fast {
+			return false
+		}
+		l.presenter.mu.Lock()
+		local := classifyInitialQualityRoute(l.presenter.model.conn) == qualityLAN
+		l.presenter.mu.Unlock()
+		if !local {
+			return false
+		}
+		b.early = now
+	}
+	b.last, b.pictures = now, 0
+	return true
+}
+
 func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, units <-chan sessionAccessUnit, first chan<- struct{}, preferD3D11 bool, open openLiveDecoder) error {
 	dec, err := open(int(server.Width), int(server.Height), int(server.FPS), preferD3D11)
 	if err != nil {
 		return fmt.Errorf("打开视频解码器：%w", err)
 	}
 	defer func() { dec.Close() }()
+	if l.decoderReady != nil {
+		close(l.decoderReady)
+	}
 
 	var lastPath string
 	reportPath := func(path string) {
@@ -112,6 +199,10 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		}
 	}
 	reportPath("pending") // An open decoder or a GPU renderer is not output evidence.
+	var gapDeadline <-chan time.Time
+	if l.gapTimer != nil {
+		gapDeadline = l.gapTimer.C
+	}
 	var recoveryTick <-chan time.Time
 	if !l.videoOnly || preferD3D11 || l.codecMask != 0 {
 		tick := time.NewTicker(liveDisplayIDRInterval)
@@ -120,7 +211,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 	}
 
 	var order desktopcore.Order
-	var requested time.Time
+	var requests liveKeyframeBudget
 	shown := false
 	active := l.initialDisplay
 	var requestID uint32
@@ -144,16 +235,13 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 	}
 	var recoveryIDRPending bool
 	var refresh desktopcore.IdleRefresh
+	var tail liveTailProbe
 	var waitingForPicture, fallbackSeen bool
 	var bufferedP time.Time
-	requestKeyframe := func() error {
-		if l.videoOnly {
-			return nil // Recover at the sender’s next periodic IDR.
+	requestKeyframe := func(gap bool) error {
+		if l.videoOnly || !requests.admit(l, time.Now(), gap && transition == nil) {
+			return nil // Video-only viewers wait for a periodic IDR.
 		}
-		if time.Since(requested) < liveDisplayIDRInterval {
-			return nil
-		}
-		requested = time.Now()
 		if err := l.send(proto.CtrlKeyframe, nil); err != nil {
 			return fmt.Errorf("请求视频关键帧：%w", err)
 		}
@@ -177,6 +265,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		failed = true
 		waiting = time.Time{}
 		order.Lost()
+		requests.pictures = 0
 		if err := l.send(proto.CtrlVideoAVC, nil); err != nil {
 			return err
 		}
@@ -206,6 +295,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			reportPath("pending")
 		}
 		if rebuilt {
+			requests.pictures = 0
 			order.Lost() // Keep the sequence high-water mark; late IDRs remain stale.
 			reportPath("pending")
 			// The rebuilt decoder owns the outstanding request, including
@@ -217,7 +307,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		if recoveryIDRPending {
 			// A recent loss/switch request may throttle this one. The idle tick
 			// retries it without adding a control channel or requesting input.
-			return rebuilt, requestKeyframe()
+			return rebuilt, requestKeyframe(false)
 		}
 		return rebuilt, nil
 	}
@@ -245,7 +335,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			// A preceding request may still be inside the rate limit.
 			// Keep recovery armed even if no further packets arrive.
 			waitingForPicture = true
-			return requestKeyframe()
+			return requestKeyframe(true)
 		}
 		if !decode {
 			return nil
@@ -255,10 +345,11 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			bufferedP = time.Time{}
 		}
 		if current != codec {
+			requests.pictures = 0
 			if !key {
 				order.Lost()
 				waitingForPicture = true
-				return requestKeyframe()
+				return requestKeyframe(false)
 			}
 			if codec == 0 {
 				next, err := open(width, height, int(server.FPS), preferD3D11)
@@ -284,11 +375,11 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		if gpu != nil && l.presenter.allowGPU {
 			gpu.ShareFrames(shown && !l.presenter.fallbackGPU.Load())
 		}
-		startDecode := time.Now()
+		startDecode := l.frameClock.Now()
 		dec.Feed(u.data)
-		feedTime := time.Since(startDecode)
+		feedTime := max(0, l.frameClock.Now().Sub(startDecode))
 		var outputs uint64
-		defer func() { l.decodeStats.add(outputs, feedTime) }()
+		defer func() { l.decodeStats.recordFeed(outputs, feedTime, u, startDecode) }()
 		if rebuilt, err := checkRecovery(); rebuilt || err != nil {
 			return err
 		}
@@ -333,6 +424,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			path := dec.Path() // Native evidence for validated NV12, never the bitmap backend.
 			waiting = time.Time{}
 			outputs++
+			tail = liveTailProbe{}
 			waitingForPicture = false
 			refresh = desktopcore.IdleRefresh{}
 			if texture.handle == 0 && l.presenter.fallbackGPU.Load() {
@@ -352,6 +444,11 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			}
 		}
 		if outputs != 0 {
+			// A single drain can produce buffered pictures. Count distinct
+			// submissions yielding validated output, not the number of pops.
+			if requests.pictures < fastRecoveryPictures {
+				requests.pictures++
+			}
 			bufferedP = time.Time{}
 		} else if current == 0 && !waitingForPicture && !l.videoOnly && sessionHasNonIDRSlice(u.data) {
 			// A dependent picture may legitimately be buffered until the next
@@ -386,6 +483,9 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			if err := l.send(proto.CtrlDisplaySwitch, req.Marshal()); err != nil {
 				return fmt.Errorf("发送切屏请求：%w", err)
 			}
+			requests.pictures = 0
+			tail = liveTailProbe{}
+			l.hostTail.Store(nil)
 			transition = &liveDisplayTransition{request: req}
 			deadline.Reset(liveDisplayAckTimeout)
 			wait = deadline.C
@@ -421,6 +521,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				refresh = desktopcore.IdleRefresh{}
 				from = r.FirstFrame
 				order.BeginAt(from)
+				l.hostTail.Store(nil)
 				deadline.Reset(liveDisplayFrameTimeout)
 				retry.Reset(liveDisplayIDRInterval)
 				retryIDR = retry.C
@@ -435,6 +536,14 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				return fmt.Errorf("未收到切屏结果，会话已结束，请重新连接")
 			}
 			return fmt.Errorf("等待切屏后的首帧超时，会话已结束，请重新连接")
+		case <-gapDeadline:
+			// A later completion may already be queued. Never flush the
+			// decoder here: a late fragment can still repair the chain.
+			if shown && !waitingForPicture && transition == nil && len(units) == 0 {
+				if err := requestKeyframe(true); err != nil {
+					return err
+				}
+			}
 		case now := <-recoveryTick:
 			rebuilt, err := checkRecovery()
 			if err != nil {
@@ -450,14 +559,17 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			}
 			// Leave queued successors and the decoder's reference chain intact.
 			idleP := !bufferedP.IsZero() && len(units) == 0 && now.Sub(bufferedP) >= liveDisplayIDRInterval
+			// A completely lost final picture leaves no UDP fragment to
+			// detect. Confirm an unchanged local and host watermark first.
+			tailLost := tail.missing(now, l.hostTail.Load(), order.Last(), shown && len(units) == 0)
 			// A tick just inside the send throttle must not consume a retry.
-			if time.Since(requested) >= liveDisplayIDRInterval && refresh.Due(&l.receiver, !shown || waitingForPicture || idleP) {
-				if err := requestKeyframe(); err != nil {
+			if time.Since(requests.last) >= liveDisplayIDRInterval && refresh.Due(&l.receiver, !shown || waitingForPicture || idleP || tailLost) {
+				if err := requestKeyframe(false); err != nil {
 					return err
 				}
 			}
 		case <-retryIDR:
-			if err := requestKeyframe(); err != nil {
+			if err := requestKeyframe(false); err != nil {
 				return err
 			}
 		case u := <-units:

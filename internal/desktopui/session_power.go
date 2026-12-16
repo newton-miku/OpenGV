@@ -99,12 +99,16 @@ func (s *Session) powerDialog(c *ui.Context) {
 		back.Background(ui.RGBA(0, 0, 0, .32))
 		panel.Label(action.Label()+"被控端").Size(min(420, max(1, w-32)), min(296, max(1, h-32))).Radius(8).Clip().Background(colWhite)
 		ui.Column(c).Fill().Padding(16).Gap(10).AlignItems(ui.Stretch).Children(func() {
-			ui.Text(c, action.Label()+" · "+s.peerLabel()).FontSize(18).Bold().TextColor(colTxt).FillWidth()
-			ui.Text(c, "被控端将在 "+power.DelayText()+"后"+action.Label()+"，远控连接会立即中断，本次会话到此结束。").FontSize(12).TextColor(colTxt2).FillWidth()
-			ui.Text(c, "连接断开后不会再有回执，所以本机不会显示「已"+action.Label()+"」；OpenGV 只如实显示被控端「已受理」或「已拒绝」。").FontSize(12).TextColor(colTxt2).FillWidth()
-			ui.Text(c, power.AbortHint).FontSize(12).TextColor(colTxt2).FillWidth()
-			ui.Spacer(c)
-			ui.Row(c).FillWidth().Justify(ui.End).AlignItems(ui.Center).Gap(8).Children(func() {
+			peer := s.peerLabel()
+			ui.Text(c, action.Label()+" · "+peer).FontSize(18).Bold().TextColor(colTxt).FillWidth().Shrink(0).
+				SingleLine().TruncateMiddle().Tooltip(peer)
+			body := ui.Scroll(c.Key("power-body")).FillWidth().Grow(1).MinHeight(0).KeepScrollbars(true)
+			body.PaddingRight(12).Gap(10).Children(func() {
+				ui.Text(c, "被控端将在 "+power.DelayText()+"后"+action.Label()+"，远控连接会立即中断，本次会话到此结束。").FontSize(12).TextColor(colTxt2).FillWidth()
+				ui.Text(c, "连接断开后不会再有回执，所以本机不会显示「已"+action.Label()+"」；OpenGV 只如实显示被控端「已受理」或「已拒绝」。").FontSize(12).TextColor(colTxt2).FillWidth()
+				ui.Text(c, power.AbortHint).FontSize(12).TextColor(colTxt2).FillWidth()
+			})
+			ui.Row(c).FillWidth().Shrink(0).Justify(ui.End).AlignItems(ui.Center).Gap(8).Children(func() {
 				accountButton(c.Key("power-cancel"), "取消", func() { s.closePower() }, false)
 				// A press on one action must not carry over to its replacement.
 				accountButton(c.Key(action), "确认"+action.Label(), func() { s.confirmPower(action) }, true)

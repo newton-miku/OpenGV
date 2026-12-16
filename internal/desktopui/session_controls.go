@@ -10,7 +10,11 @@ import (
 	"opengv/internal/shortcut"
 )
 
-const sessionControlWidth = 260
+const (
+	sessionControlWidth = 260
+	sessionControlPad   = 4
+	sessionControlIcon  = 16 // MyGo menu icon or check mark
+)
 
 var sessionControlTheme = func() *ui.Theme {
 	t := ui.LightTheme()
@@ -49,18 +53,87 @@ var (
 	menuExit       = sessionMenuIcon(iconDisconnect)
 )
 
+type sessionControlLayout struct {
+	width, maxHeight, shift        float32
+	rowHeight, gap, padY           float32
+	displaySeparator, actionsFirst bool
+}
+
+func (s *Session) controlLayout(w, h float32) sessionControlLayout {
+	// A submenu flips sides but can't slide across its parent. Shift the
+	// root just far enough to fit a second panel on the left, narrowing
+	// both only when they no longer fit even side by side.
+	const edge = 4
+	afterButton := 8 + 3*sessionWindowButtonWidth(w) // gap and window buttons in titleBar
+	width := min(sessionControlWidth, max(1, w/2-edge))
+	layout := sessionControlLayout{
+		width:     width,
+		maxHeight: max(1, h-2*edge),
+		shift:     max(0, 2*width+edge+afterButton-w),
+		gap:       10,
+		padY:      sessionControlPad,
+	}
+	if width < sessionControlWidth {
+		layout.gap = 5
+	}
+
+	// The main menu has 11 fixed rows plus up to two display commands.
+	// Give up the extra divider and padding before moving the exit group.
+	const baseRows, minRow = 11, 20
+	rows := float32(baseRows)
+	if s.canChooseDisplay() {
+		rows++
+	}
+	if !s.Ended && s.OnSwitchDisplay != nil {
+		rows++
+	}
+	separator := 1 + 2*sessionControlTheme.Space(1)
+	room := h - SessionTitleBarHeight - edge - 2 - separator // border and final divider
+	if rows > baseRows && room-2*layout.padY-separator >= rows*minRow {
+		layout.displaySeparator = true
+		room -= separator
+	}
+	if room-2*layout.padY < rows*minRow {
+		layout.padY = 2
+	}
+	room -= 2 * layout.padY
+	layout.actionsFirst = room < rows*minRow
+
+	// The longest quality menu has 12 rows and three dividers. Unlike
+	// the main menu it can use the full height beside its parent.
+	qualityRoom := layout.maxHeight - 2 - 2*layout.padY - 3*separator
+	layout.rowHeight = max(minRow, min(30, room/rows, qualityRoom/12))
+	return layout
+}
+
 func (s *Session) controlCenterButton(c *ui.Context) {
-	ui.Themed(c, sessionControlTheme).Background(colSessBar).Size(84, 30).Shrink(0).Children(func() {
+	w, h := c.Size()
+	// The display tabs don't shrink. Leave room for the connection button
+	// beside them; keep the same label, tooltip and menu anchor.
+	buttonWidth := float32(84)
+	compact := w < 480 || w <= 640 && s.canChooseDisplay()
+	if compact {
+		buttonWidth = 24
+	}
+	ui.Themed(c, sessionControlTheme).Background(colSessBar).Size(buttonWidth, 30).Shrink(0).Children(func() {
 		btn := ui.ButtonBase(c).Fill().Radius(5).Disabled(s.modalOpen()).Label("控制中心").Tooltip("控制中心")
 		wasOpen := s.menuOpen
-		btn.PopoverMenuButton(func(m *ui.Menu) { s.controlCenterMenu(c, m) }, ui.PopoverMenuButtonOptions{
-			At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd, Open: &s.menuOpen,
+		layout := s.controlLayout(w, h)
+		btn.PopoverMenuButton(func(m *ui.Menu) { s.controlCenterMenu(c, m, layout) }, ui.PopoverMenuButtonOptions{
+			At: ui.AnchorBottomEnd, Self: ui.AnchorTop, Open: &s.menuOpen,
 			Panel: func(p ui.Element) {
-				p.Width(sessionControlWidth).MinWidth(0).Padding(4).Radius(8).
+				// Anchor by the center so MyGo doesn't flip the root before
+				// we align its right edge. Leave side-attached submenus alone.
+				if _, self := p.AttachedAnchors(); self == ui.AnchorTop {
+					p.Left(layout.shift - layout.width/2)
+				}
+				p.Width(layout.width).MinWidth(0).MaxHeight(layout.maxHeight).
+					Padding(layout.padY, sessionControlPad).Radius(8).KeepScrollbars(true).
 					NoShadow().Shadow(0, 12, 30, -8, colMenuShade)
 			},
 			Item: func(row ui.Element) {
-				row.Height(30).Padding(4, 10).Gap(10).Radius(4)
+				pad := min(sessionControlPad, (layout.rowHeight-sessionControlIcon)/2)
+				row.Height(layout.rowHeight).Padding(pad, layout.gap).Gap(layout.gap).Radius(4)
 			},
 		})
 		if s.menuOpen && !wasOpen {
@@ -75,31 +148,54 @@ func (s *Session) controlCenterButton(c *ui.Context) {
 		btn.Children(func() {
 			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
 				chromeIcon(c, iconControl, 18, colSessTitle)
-				ui.Text(c, "控制中心").FontSize(12).TextColor(colSessTitle).SingleLine()
+				if !compact {
+					ui.Text(c, "控制中心").FontSize(12).TextColor(colSessTitle).SingleLine()
+				}
 			})
 		})
 	})
 }
 
-func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
+func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu, layout sessionControlLayout) {
 	bindings := s.Shortcuts.OrDefaults()
-	m.MaxWidth(sessionControlWidth)
+	// Trailing text doesn't shrink. Prefer the command to its shortcut
+	// if the two would compete for space in a narrow column.
+	textWidth := layout.width - 2*(1+sessionControlPad) - sessionControlIcon
+	textWidth -= 4*layout.gap + sessionControlTheme.Space(4) // row padding, two gaps and trailing margin
+	hint := func(label string, action shortcut.Action) string {
+		raw := bindings.Get(action)
+		if raw == shortcut.Unbound {
+			return ""
+		}
+		key := displayedBinding(raw)
+		text, _ := c.MeasureText(0, ui.Span{Text: label + key, Size: sessionControlTheme.FontSize})
+		if text > textWidth {
+			return ""
+		}
+		return key
+	}
+	m.MaxWidth(layout.width)
+	// Keep options, fullscreen and exit visible without scrolling.
+	if layout.actionsFirst {
+		s.controlCenterActions(m, hint)
+		m.Separator()
+	}
 	// The application picker already has a dedicated title button. Avoid
 	// duplicating it here, or offering screen switching to a single display.
-	if s.canChooseDisplay() || !s.Ended && s.OnSwitchDisplay != nil {
-		if s.canChooseDisplay() {
-			m.Submenu(s.screenLabel(), s.displayChoices).ID("current-display").Icon(menuDisplay)
+	if s.canChooseDisplay() {
+		m.Submenu(s.screenLabel(), s.displayChoices).ID("current-display").Icon(menuDisplay)
+	}
+	if !s.Ended && s.OnSwitchDisplay != nil {
+		const label = "切换下一个屏幕"
+		next := m.Item(label).Icon(menuSwitch).Trailing(hint(label, shortcut.NextDisplay)).Disabled(s.DisplayBusy)
+		if s.DisplayBusy {
+			next.Tooltip("正在等待新显示屏的首帧")
 		}
-		if s.OnSwitchDisplay != nil {
-			next := m.Item("切换下一个屏幕").Icon(menuSwitch).Trailing(sessionShortcutLabel(bindings.NextDisplay)).
-				Disabled(s.DisplayBusy)
-			if s.DisplayBusy {
-				next.Tooltip("正在等待新显示屏的首帧")
-			}
-			if next.Chosen() && !s.DisplayBusy && !s.Ended {
-				s.OnSwitchDisplay()
-			}
+		if next.Chosen() && !s.DisplayBusy && !s.Ended {
+			s.OnSwitchDisplay()
 		}
+	}
+	if layout.displaySeparator {
 		m.Separator()
 	}
 	m.Submenu("分辨率", func(sub *ui.Menu) {
@@ -116,7 +212,8 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
 			s.ResetInput()
 			s.OnFitWindow()
 		}
-		if sub.Item("显示标题栏").Checked(!s.controlBarHidden).Trailing(sessionShortcutLabel(bindings.ControlBar)).
+		const label = "显示标题栏"
+		if sub.Item(label).Checked(!s.controlBarHidden).Trailing(hint(label, shortcut.ControlBar)).
 			Tooltip("窗口模式生效；隐藏时将指针停在屏幕顶部中央可临时查看").Chosen() {
 			s.ToggleControlBar()
 		}
@@ -201,6 +298,12 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
 		tool("端口映射", s.OnOpenPortMap)
 		tool("文件传输", s.OnOpenFiles)
 	}).Icon(menuTools)
+	if !layout.actionsFirst {
+		s.controlCenterActions(m, hint)
+	}
+}
+
+func (s *Session) controlCenterActions(m *ui.Menu, hint func(string, shortcut.Action) string) {
 	if m.Item("远控选项").Icon(menuOptions).Chosen() {
 		s.openOptionsPanel()
 	}
@@ -209,7 +312,7 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
 	if s.IsFullscreen != nil && s.IsFullscreen() {
 		full = "退出全屏"
 	}
-	if m.Item(full).ID("fullscreen").Icon(menuFull).Tooltip("全屏时将指针停在屏幕顶部中央可临时查看标题栏").Trailing(sessionShortcutLabel(bindings.Fullscreen)).
+	if m.Item(full).ID("fullscreen").Icon(menuFull).Tooltip("全屏时将指针停在屏幕顶部中央可临时查看标题栏").Trailing(hint(full, shortcut.Fullscreen)).
 		Disabled(s.OnFullscreen == nil).Chosen() {
 		s.toggleFullscreen()
 	}
@@ -217,7 +320,7 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu) {
 	if s.ViewOnly {
 		exit = "退出观看"
 	}
-	if m.Item(exit).ID("exit-session").Icon(menuExit).Trailing(sessionShortcutLabel(bindings.Disconnect)).Danger().Disabled(s.OnDisconnect == nil).Chosen() && s.OnDisconnect != nil {
+	if m.Item(exit).ID("exit-session").Icon(menuExit).Trailing(hint(exit, shortcut.Disconnect)).Danger().Disabled(s.OnDisconnect == nil).Chosen() && s.OnDisconnect != nil {
 		s.OnDisconnect()
 	}
 }
@@ -227,13 +330,6 @@ func (s *Session) openConnectionInfo() {
 	// pre-open aggregate readable until this instance of the panel closes.
 	s.panelInputWait, s.panelInputWrite = s.Stats.InputWaitP95, s.Stats.InputWriteP95
 	s.menuOpen, s.displayMenu, s.open = false, false, true
-}
-
-func sessionShortcutLabel(raw string) string {
-	if raw == shortcut.Unbound {
-		return ""
-	}
-	return displayedBinding(raw)
 }
 
 type sessionChord struct {

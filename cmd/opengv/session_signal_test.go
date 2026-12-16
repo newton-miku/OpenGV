@@ -275,6 +275,10 @@ func TestLiveSignalHostTimingsAfterPathChange(t *testing.T) {
 	}
 }
 
+func (s *liveDecodeStats) add(outputs uint64, feed time.Duration) {
+	s.recordFeed(outputs, feed, sessionAccessUnit{}, time.Time{})
+}
+
 func TestLiveSignalConcurrentDecoderSnapshot(t *testing.T) {
 	var s liveDecodeStats
 	done := make(chan struct{})
@@ -286,7 +290,7 @@ func TestLiveSignalConcurrentDecoderSnapshot(t *testing.T) {
 	}()
 	var previous uint64
 	for previous < 20000 {
-		count, elapsed := s.sample()
+		count, elapsed, _ := s.sample()
 		if elapsed != time.Duration(count-previous)*8*time.Millisecond {
 			t.Fatalf("split sample %d -> %d took %v", previous, count, elapsed)
 		}

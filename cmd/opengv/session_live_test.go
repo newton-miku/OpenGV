@@ -320,7 +320,7 @@ type sessionAssembler struct{ desktopcore.Assembler }
 
 func (a *sessionAssembler) push(packet []byte) (sessionAccessUnit, uint64, bool) {
 	u, evicted, valid := a.Push(packet)
-	return asSessionUnit(u), evicted, valid
+	return sessionAccessUnit{id: u.ID, data: u.Data}, evicted, valid
 }
 
 func TestLiveSessionAssemblerWindowAndWrap(t *testing.T) {

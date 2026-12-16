@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,8 +16,8 @@ import (
 
 	"opengv/internal/desktopcore"
 	"opengv/internal/desktopui"
+	"opengv/internal/frameclock"
 	"opengv/internal/ident"
-	"opengv/internal/media"
 	"opengv/internal/nat"
 	"opengv/internal/power"
 	"opengv/internal/proto"
@@ -29,7 +30,7 @@ var errDesktopFirstFrameTimeout = errors.New("等待首帧超时，请检查对�
 
 // Each live window runs in its own process because the native decoder and
 // renderer are process-wide. The worker never calls UI code synchronously.
-func runLiveSession(parent context.Context, addr, password string, watchOnly bool, p *livePresenter, input *liveInputQueue) error {
+func runLiveSession(parent context.Context, addr, password string, watchOnly bool, p *livePresenter, input *liveInputQueue, codecMask byte) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	dialer := net.Dialer{Timeout: 8 * time.Second}
@@ -43,7 +44,7 @@ func runLiveSession(parent context.Context, addr, password string, watchOnly boo
 	self := ident.SelfPeer()
 	self.DisplaySwitchV1 = true
 	if !watchOnly {
-		self.DesktopCodecsV1 = media.DesktopDecoderMask()
+		self.DesktopCodecsV1 = codecMask
 	}
 	self.SmartMouseV1 = !watchOnly && input != nil
 	self.MediaBindingV1 = true
@@ -88,6 +89,7 @@ func runLiveSession(parent context.Context, addr, password string, watchOnly boo
 func (l *liveLink) play(parent context.Context, neg sessionNegotiated, conn desktopui.SessionConnection, closeTransport func(),
 	register func(context.Context, <-chan struct{}) error, video, audio sessionPacketReader) error {
 	ctx, cancel := context.WithCancel(parent)
+	l.frameClock = frameclock.New()
 	l.started, l.displayCount, l.initialDisplay = time.Now(), len(neg.displays), neg.displayIndex
 	l.displayResults = make(chan proto.DisplaySwitchResult, 2)
 	if l.watchOnly {
@@ -112,7 +114,18 @@ func (l *liveLink) play(parent context.Context, neg sessionNegotiated, conn desk
 		m.conn.DecoderPath = "pending"
 		m.status = "已获授权，等待首帧…"
 	})
-	units := make(chan sessionAccessUnit, 3)
+	if l.desktop == nil && !l.videoOnly && !l.watchOnly && classifyInitialQualityRoute(conn) == qualityLAN {
+		l.gapTimer = time.NewTimer(time.Hour)
+		l.gapTimer.Stop()
+		defer l.gapTimer.Stop() // after workers have joined
+	}
+	// Delay registration only for fast local sessions. The host can fill
+	// the three-frame queue in ~21ms at 144Hz while the MFT is opening.
+	// Never gate account presence, WAN negotiation, or a low-rate session.
+	if register != nil && l.gapTimer != nil && neg.server.FPS >= 90 {
+		l.decoderReady = make(chan struct{})
+	}
+	units := make(chan sessionAccessUnit, l.queueCapacity(neg.server.FPS))
 	first := make(chan struct{})
 	failed := make(chan error, 1)
 	var workers sync.WaitGroup
@@ -145,11 +158,16 @@ func (l *liveLink) play(parent context.Context, neg sessionNegotiated, conn desk
 	}
 	start(func() error { return l.syncClipboard(ctx) })
 	start(func() error { return l.sample(ctx, units) })
-	if register != nil {
-		start(func() error { return register(ctx, first) })
-	}
 	start(func() error { return l.readVideo(ctx, video, units) })
 	start(func() error { return l.decodeVideo(ctx, neg.server, units, first) })
+	if register != nil {
+		start(func() error {
+			if err := l.waitDecoderReady(ctx); err != nil {
+				return err
+			}
+			return register(ctx, first)
+		})
+	}
 	start(func() error { playSessionAudio(ctx, audio, l.presenter); return nil })
 
 	startup := time.NewTimer(18 * time.Second)
@@ -194,6 +212,17 @@ func dialSessionUDP(peer net.Addr, port uint32) (*net.UDPConn, error) {
 	return conn, err
 }
 
+func (l *liveLink) waitDecoderReady(ctx context.Context) error {
+	if l.decoderReady != nil {
+		select {
+		case <-l.decoderReady:
+		case <-ctx.Done():
+		case <-time.After(120 * time.Millisecond): // registration cannot depend on the first packet
+		}
+	}
+	return ctx.Err()
+}
+
 func punchSessionMedia(ctx context.Context, video, audio *net.UDPConn, binding proto.MediaBinding, first <-chan struct{}) error {
 	// Retransmit endpoint registration until the first frame or the deadline.
 	v, a := binding.Punch(proto.PunchVideo), binding.Punch(proto.PunchAudio)
@@ -221,7 +250,11 @@ func punchSessionMedia(ctx context.Context, video, audio *net.UDPConn, binding p
 }
 
 type liveLink struct {
+	frameClock                   frameclock.Clock
 	receiver                     desktopcore.Receiver
+	decoderReady                 chan struct{}
+	gapTimer                     *time.Timer // producer arms it, decoder receives; LAN control only
+	hostTail                     atomic.Pointer[liveHostTail]
 	queueDrops                   atomic.Uint64
 	decodeStats                  liveDecodeStats
 	openModern                   func(int, int, int, bool, byte) (liveVideoDecoder, error)
@@ -400,7 +433,17 @@ func (l *liveLink) applyPeerInfo(b []byte) {
 		return
 	}
 	l.presenter.update(func(m *liveSessionModel) {
-		m.updateHostReadings(pi, time.Now())
+		now := time.Now()
+		m.updateHostReadings(pi, now)
+		if l.gapTimer != nil && m.quality.authorized && !l.videoOnly && !l.watchOnly && l.desktop == nil {
+			// This optional write watermark is advisory. Only the decoder
+			// may turn it into a budgeted request, never the control reader.
+			if n := pi.VideoTailV1; n > 0 && n <= 1<<16 {
+				l.hostTail.Store(&liveHostTail{id: uint16(n - 1), at: now})
+			} else {
+				l.hostTail.Store(nil)
+			}
+		}
 		m.displaySwitchV1 = m.displaySwitchV1 || pi.DisplaySwitchV1
 		q := &m.quality
 		controlling := q.authorized && !l.watchOnly && !l.videoOnly
@@ -575,30 +618,69 @@ func (w *liveFrameLoss) observe(now time.Time, completed, missing uint64) (uint3
 // The sampler must never take a feed duration from one interval and count
 // its frames in the next. No decoder or UI work runs under this lock.
 type liveDecodeStats struct {
-	mu      sync.Mutex
-	total   uint64
-	elapsed time.Duration
+	mu          sync.Mutex
+	total       uint64
+	elapsed     time.Duration
+	queued      liveTimeWindow
+	longestHold time.Duration
 }
 
-func (s *liveDecodeStats) add(outputs uint64, feed time.Duration) {
+// Only submitted AUs enter the queue statistics. Neither interval
+// includes the actual Feed call or the subsequent output drain.
+func (s *liveDecodeStats) recordFeed(outputs uint64, feed time.Duration, u sessionAccessUnit, start time.Time) {
 	s.mu.Lock()
+	if !u.queuedAt.IsZero() && !start.Before(u.queuedAt) {
+		s.queued.push(start.Sub(u.queuedAt))
+		s.longestHold = max(s.longestHold, u.held)
+	}
 	s.total += outputs
 	s.elapsed += feed
 	s.mu.Unlock()
 }
 
-func (s *liveDecodeStats) sample() (uint64, time.Duration) {
+type liveDecoderDelays struct {
+	count                       int
+	queueP95, queueMax, holdMax time.Duration
+}
+
+func (s *liveDecodeStats) sample() (uint64, time.Duration, liveDecoderDelays) {
+	var waits [len(s.queued.values)]time.Duration
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	elapsed := s.elapsed
-	s.elapsed = 0
-	return s.total, elapsed
+	queued := s.queued.take(waits[:])
+	total, elapsed, held := s.total, s.elapsed, s.longestHold
+	s.elapsed, s.longestHold = 0, 0
+	s.mu.Unlock()
+	p95, longest := liveTimePercentile(queued)
+	return total, elapsed, liveDecoderDelays{len(queued), p95, longest, held}
+}
+
+const loopbackPrefix = "OpenGV loopback: "
+
+// All frame counters are cumulative except QueueDrops (per sample).
+type loopbackReading struct {
+	QueueP95US, QueueMaxUS, HoldMaxUS                         int64
+	ElapsedMS                                                 int64
+	Received, Decoded, Submitted, Coalesced, Drawn, Presented uint64
+	QueueDrops                                                uint64
+	P95US, MaxUS                                              int64
+}
+
+func (l *liveLink) traceLoopback() bool {
+	if l.ctrl == nil || l.desktop != nil || l.watchOnly || l.videoOnly || os.Getenv("OGV_LOOPBACK_METRICS") != "1" {
+		return false
+	}
+	peer, ok := l.ctrl.RemoteAddr().(*net.TCPAddr)
+	return ok && peer != nil && peer.IP.IsLoopback()
 }
 
 func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) error {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	last := l.started
+	// A diagnostic parent can sample its own synthetic stream even if
+	// Windows deactivates the connection popover. Never send this record
+	// over the wire or include any account/peer/input fields.
+	trace := l.traceLoopback()
 	var losses liveFrameLoss
 	var lastBytes, lastDecoded, lastCompleted, lastLost uint64
 	var lastSubmitted, lastCoalesced, lastDrawn, lastPresented uint64
@@ -625,28 +707,45 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 			continue
 		}
 		b, c, f := l.bytes.Load(), l.completed.Load(), l.lost.Load()
-		d, decodeTime := l.decodeStats.sample()
+		d, decodeTime, delays := l.decodeStats.sample()
 		fps := float64(d-lastDecoded) / dt
 		kbps := float64(b-lastBytes) * 8 / (1000 * dt)
 		completed, lost := c-lastCompleted, f-lastLost
 		submitted, coalesced := l.presenter.frameCounts()
 		drops, drawn := l.queueDrops.Swap(0), l.presenter.drawn.Load()
 		ms := float64(decodeTime) / float64(time.Millisecond) / float64(max(1, d-lastDecoded))
+		var p95, longest time.Duration
 		stats := desktopui.SessionStats{Duration: liveDuration(now.Sub(l.started))}
 		if d > 0 { // Only measure output rates after the first validated decoded frame.
 			stats.ReceiveFPS = fmt.Sprintf("%.1f fps", float64(completed)/dt)
 			if count := l.presenter.presented.Load(); count > 0 {
 				stats.PresentFPS = fmt.Sprintf("%.1f fps", float64(count-lastPresented)/dt)
 				lastPresented = count
+				if p95, longest = l.presenter.presentGaps.sample(); longest > 0 {
+					stats.PresentGapP95 = fmt.Sprintf("%.2f ms", float64(p95)/float64(time.Millisecond))
+					stats.PresentGapMax = fmt.Sprintf("%.2f ms", float64(longest)/float64(time.Millisecond))
+				}
 			}
 			stats.DrawFPS = fmt.Sprintf("%.1f fps", float64(drawn-lastDrawn)/dt)
 			stats.QueueDrops = fmt.Sprintf("%d 帧", drops)
+			if delays.count >= 20 {
+				stats.DecodeQueueP95 = liveLatency(delays.queueP95)
+			}
 			if d > lastDecoded {
 				stats.DecodeMS = fmt.Sprintf("%.2f ms", ms)
 			}
 			stats.FPS = fmt.Sprintf("%.1f fps", fps)
 			stats.SubmitFPS = fmt.Sprintf("%.1f fps", float64(submitted-lastSubmitted)/dt)
 			stats.CoalescedFPS = fmt.Sprintf("%.1f 帧/秒", float64(coalesced-lastCoalesced)/dt)
+		}
+		if trace {
+			r := loopbackReading{
+				ElapsedMS: now.Sub(l.started).Milliseconds(), Received: c, Decoded: d, Submitted: submitted, Coalesced: coalesced, Drawn: drawn, Presented: lastPresented,
+				QueueP95US: delays.queueP95.Microseconds(), QueueMaxUS: delays.queueMax.Microseconds(), HoldMaxUS: delays.holdMax.Microseconds(),
+				QueueDrops: drops, P95US: p95.Microseconds(), MaxUS: longest.Microseconds(),
+			}
+			data, _ := json.Marshal(r)
+			_, _ = fmt.Fprintf(os.Stderr, "%s%s\n", loopbackPrefix, data)
 		}
 		if b > 0 {
 			stats.Bitrate = streamhud.Bitrate(kbps)
@@ -666,7 +765,7 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 		if valid {
 			stats.RTT = fmt.Sprintf("%d ms", rtt.Milliseconds())
 		}
-		sample := qualitySample{fps: fps, kbps: kbps, ms: ms, loss: lossPerMille, lossPending: lossFrames == 0, rtt: rtt, fresh: valid, drops: drops}
+		sample := qualitySample{fps: fps, kbps: kbps, ms: ms, loss: lossPerMille, lossPending: lossFrames == 0, rtt: rtt, fresh: valid, drops: l.receiver.TakePressureDrops()}
 		stats.Network = sample.signal(lossFrames)
 		sample.fresh = fresh
 		if !l.watchOnly && !l.videoOnly {

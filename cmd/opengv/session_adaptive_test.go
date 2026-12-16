@@ -80,7 +80,7 @@ func TestVideoQueueFreshKey(t *testing.T) {
 		return liveTestFragment(id, 0, 1, []byte{0, 0, 1, nal}), nil
 	}
 	_ = l.readVideo(context.Background(), read, units)
-	if len(units) != 2 || (<-units).id != 5 || (<-units).id != 6 || l.queueDrops.Load() != 4 || l.lost.Load() != 0 {
+	if len(units) != 2 || (<-units).id != 5 || (<-units).id != 6 || l.queueDrops.Load() != 4 || l.receiver.TakePressureDrops() != 1 || l.lost.Load() != 0 {
 		t.Fatal("stale reference chain or local drops recorded as loss")
 	}
 }

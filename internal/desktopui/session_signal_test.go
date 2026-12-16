@@ -81,8 +81,10 @@ func TestSessionSignalQuickStats(t *testing.T) {
 	s.Stats.Network = SignalElevatedDelay
 	s.Stats.RTT = "95 ms"
 	s.Stats.PresentFPS = "57.2 fps"
+	s.Stats.PresentGapP95, s.Stats.PresentGapMax = "18.37 ms", "29.10 ms"
 	s.Stats.InputWaitP95, s.Stats.InputWriteP95 = "0.11 ms", "1.23 ms"
 	s.Stats.DecodeMS = "3.19 ms"
+	s.Stats.DecodeQueueP95 = "0.23 ms"
 	s.Stats.VideoWriteP95, s.Stats.CaptureWriteP95 = "0.35 ms", "5.60 ms"
 	s.PeerName = "Studio-PC · 演示"
 	s.Frame, s.FrameWidth, s.FrameHeight = sampleWindowFrame(true), 1080, 792
@@ -107,6 +109,17 @@ func TestSessionSignalQuickStats(t *testing.T) {
 	}
 	workspacePreview(t, "OGV_SIGNAL_PREVIEW", w.Image())
 	click("切换网络状态显示")
+	if !w.HasText("解码排队 P95") || !w.HasText("0.23 ms") {
+		t.Fatal("missing decode queue sample")
+	}
+	if !w.HasText("呈现间隔 P95") || !w.HasText("18.37 ms") || !w.HasText("最长呈现间隔") || !w.HasText("29.10 ms") {
+		t.Fatal("missing DXGI interval diagnostics")
+	}
+	for _, value := range s.statFields() {
+		if value == "18.37 ms" || value == "29.10 ms" || value == "0.23 ms" {
+			t.Fatal("diagnostics should not expand the HUD")
+		}
+	}
 	if !s.open || !s.ShowStats || len(saved) != 1 || !saved[0] {
 		t.Fatal("switch", s.open, saved)
 	}
@@ -121,14 +134,14 @@ func TestSessionSignalQuickStats(t *testing.T) {
 	box, _ := w.Find("设备 ID")
 	w.Scroll(box.X+10, box.Y+5, 0, 1800)
 	w.Frame()
-	for _, label := range []string{"排队 P95", "写出 P95", "1.23 ms", "0.11 ms", "切换网络状态显示"} {
+	for _, label := range []string{"输入排队 P95", "输入写出 P95", "1.23 ms", "0.11 ms", "切换网络状态显示"} {
 		if r, ok := w.Find(label); !ok || r.Y < 0 || r.Y+r.H > 463 || r.H < 9 {
 			t.Fatalf("not reachable %s: %v", label, r)
 		}
 	}
 	w.Key(0, ui.KeyEscape)
 	click("连接信息")
-	if w.HasText("排队 P95") || w.HasText("写出 P95") {
+	if w.HasText("输入排队 P95") || w.HasText("输入写出 P95") || w.HasText("0.11 ms") || w.HasText("1.23 ms") {
 		t.Fatal("stale input")
 	}
 	s.Conn.Transport = SessionTransportUnavailable
@@ -138,7 +151,7 @@ func TestSessionSignalQuickStats(t *testing.T) {
 	}
 	s.Ended = true
 	w.Frame()
-	if w.HasText("8 ms") || w.HasText("切换网络状态显示") || !w.HasText("已断开") {
+	if w.HasText("8 ms") || w.HasText("18.37 ms") || w.HasText("29.10 ms") || w.HasText("切换网络状态显示") || !w.HasText("已断开") {
 		t.Fatal(w.Texts())
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 	"unsafe"
 
+	"opengv/internal/frameclock"
 	"opengv/internal/media"
 	"opengv/internal/proto"
 )
@@ -128,7 +129,7 @@ func roundTrip(c config) error {
 	// merely enqueue GPU work. This still excludes window presentation.
 	var decodedBatches int
 	decodeToOutput := make([]time.Duration, 0, c.frames)
-	freq := qpcFrequency()
+	freq := frameclock.Frequency()
 	start := time.Now()
 	next := start
 	for i := range c.frames {
@@ -152,9 +153,9 @@ func roundTrip(c config) error {
 			enc.ForceKeyFrame()
 		}
 		before, requestShared := pictures, c.sharedVideo && dark
-		t := qpcTick()
+		t := frameclock.Ticks()
 		au, _ := enc.EncodeNV12(unsafe.Pointer(&nv[0]), len(nv))
-		encCalls = recordCall(encCalls, t, qpcTick(), freq)
+		encCalls = recordCall(encCalls, t, frameclock.Ticks(), freq)
 		if len(au) != 0 {
 			nonempty++
 			bytes += uint64(len(au))
@@ -166,9 +167,9 @@ func roundTrip(c config) error {
 				if c.sharedVideo {
 					dec.ShareFrames(requestShared)
 				}
-				t = qpcTick()
+				t = frameclock.Ticks()
 				dec.Feed(au)
-				decCalls = recordCall(decCalls, t, qpcTick(), freq)
+				decCalls = recordCall(decCalls, t, frameclock.Ticks(), freq)
 				fed++
 			}
 		}
@@ -225,7 +226,7 @@ func roundTrip(c config) error {
 		}
 		if pictures != before {
 			decodedBatches++
-			decodeToOutput = recordCall(decodeToOutput, t, qpcTick(), freq)
+			decodeToOutput = recordCall(decodeToOutput, t, frameclock.Ticks(), freq)
 		}
 	}
 	elapsed := time.Since(start)
