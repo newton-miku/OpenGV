@@ -482,7 +482,7 @@ func TestSessionReadbackWarmupIDRFlush(t *testing.T) {
 }
 
 func TestSessionReadbackWarmupPairGuards(t *testing.T) {
-	for _, mode := range []string{"shallow", "held head", "held next", "missing time", "reversed time", "future next", "B slice", "IDR"} {
+	for _, mode := range []string{"shallow", "held head", "held next", "same tick head", "same tick next", "missing time", "reversed time", "future next", "B slice", "IDR"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				units := readbackBurst(1, "IABCD")
@@ -493,6 +493,10 @@ func TestSessionReadbackWarmupPairGuards(t *testing.T) {
 					units[1].held = time.Millisecond
 				case "held next":
 					units[2].held = time.Millisecond
+				case "same tick head":
+					units[1].reordered = true
+				case "same tick next":
+					units[2].reordered = true
 				case "missing time":
 					units[1].queuedAt = time.Time{}
 				case "reversed time":

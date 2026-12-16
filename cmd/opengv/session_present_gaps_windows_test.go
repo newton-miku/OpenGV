@@ -46,6 +46,22 @@ func TestSessionDecoderSeparatesReorderAndQueue(t *testing.T) {
 	})
 }
 
+func TestSessionDecoderSameTickReorder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		l := liveLink{holdStart: start}
+		u := desktopcore.AccessUnit{ID: 3, HeldAt: start}
+		if a := l.asSessionUnit(u); !a.reordered || a.held != 0 || !a.queuedAt.Equal(start) {
+			t.Fatalf("same-tick hold must remain distinct from ordinary queueing: %+v", a)
+		}
+		l.holdStart = time.Time{}
+		time.Sleep(200 * time.Microsecond)
+		if a := l.asSessionUnit(u); !a.reordered || a.held != 200*time.Microsecond || !a.queuedAt.Equal(time.Now()) {
+			t.Fatalf("failed to fall back to Go interval: %+v", a)
+		}
+	})
+}
+
 func TestPresentIntervals(t *testing.T) {
 	var g livePresentGaps
 	at := time.Now()

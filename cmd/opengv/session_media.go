@@ -90,7 +90,7 @@ func (l *liveLink) readVideo(ctx context.Context, read sessionPacketReader, unit
 					l.holdStart = time.Time{}
 					l.gapTimer.Stop()
 				} else {
-					l.holdStart = l.frameClock.Now()
+					l.holdStart = l.frameClock.Stamp(start)
 					l.gapTimer.Reset(time.Until(start.Add(lanReorderGrace)))
 				}
 				if l.repair != nil {
@@ -560,11 +560,23 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				requests.pictures++
 			}
 		}
-		if !key && !waitingForPicture && !l.videoOnly {
-			// Never infer a delayed picture from a sparse software transform.
+		if !l.videoOnly && (!waitingForPicture || key || buffered.unmatched != 0) {
+			// A pending first key can emerge on a later P submission.
+			// Keep the count provisional until the first validated surface;
+			// never infer a delayed picture from a sparse software transform.
 			track := outputs == 0 && (part == readHead ||
-				lastPath == "d3d11" && l.repair != nil && l.repair.enabled.Load() && !l.watchOnly && l.desktop == nil)
-			buffered.drain(result, outputs, track, current, u.data)
+				(lastPath == "d3d11" || lastPath == "pending" && preferD3D11) &&
+					l.repair != nil && l.repair.enabled.Load() && !l.watchOnly && l.desktop == nil)
+			if key {
+				if track && result == media.ReadbackPlain {
+					buffered.unmatched = 1 // waitingForPicture owns the initial retry
+				}
+			} else {
+				if outputs > 0 && lastPath != "d3d11" {
+					buffered.unmatched = 0
+				}
+				buffered.drain(result, outputs, track, current, u.data)
+			}
 		}
 		return nil
 	}

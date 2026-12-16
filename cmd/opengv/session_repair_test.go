@@ -244,6 +244,15 @@ func TestSessionLANRepairSameTickBudget(t *testing.T) {
 		if _, reason := l.repairWindow(&o, now); reason != "budget" || o.deadline != deadline {
 			t.Fatal("extended absolute deadline", reason, o.deadline)
 		}
+		// A missing start stamp must not be paired with a later
+		// high-resolution reading. Only the original Go deadline counts.
+		o = repairOffer{deadline: now.Add(lanReorderGrace)}
+		if _, reason := l.repairWindow(&o, now.Add(200*time.Microsecond)); reason != "" || o.deadline != now.Add(lanReorderGrace) {
+			t.Fatal("incomplete counter pair shortened the budget", reason, o.deadline)
+		}
+		if _, reason := l.repairWindow(&o, now.Add(limit+1)); reason != "budget" {
+			t.Fatal("missing counter bypassed the Go deadline", reason)
+		}
 	})
 }
 

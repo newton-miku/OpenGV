@@ -662,6 +662,30 @@ func TestSessionDecoderIdlePFrameRefresh(t *testing.T) {
 	}
 }
 
+func startDelayedLANFixture(codec byte, mode string) (*decodeRig, func(uint16, bool, bool)) {
+	d := decoderSample(4, 4, "d3d11")
+	if mode == "software" {
+		d.path = "system-memory"
+	}
+	r := startDecodeRig(false, false, true, d.open, func(l *liveLink) {
+		if mode != "legacy" {
+			l.repair = newLANRepair()
+			l.repair.enabled.Store(mode != "unnegotiated")
+		}
+		l.codecMask = codec
+		l.openModern = func(int, int, int, bool, byte) (liveVideoDecoder, error) { return d, nil }
+	})
+	return r, func(id uint16, key, stall bool) {
+		d.stall = stall
+		if codec == 0 {
+			r.send(id, key)
+		} else {
+			r.units <- sessionAccessUnit{id: id, data: proto.PackVideo(codec, key, []byte{42})}
+			synctest.Wait()
+		}
+	}
+}
+
 // With a delayed transform, receipt of P3 and display of P2 can happen in
 // the same call. Neither the local sequence nor the host watermark can
 // distinguish this from a completed static desktop.
@@ -670,28 +694,8 @@ func TestSessionDecoderDelayedLANUpdate(t *testing.T) {
 		for _, mode := range []string{"delayed", "regular", "legacy", "software", "unnegotiated"} {
 			t.Run(fmt.Sprintf("%d/%s", codec, mode), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					d := decoderSample(4, 4, "d3d11")
-					if mode == "software" {
-						d.path = "system-memory"
-					}
-					r := startDecodeRig(false, false, true, d.open, func(l *liveLink) {
-						if mode != "legacy" {
-							l.repair = newLANRepair()
-							l.repair.enabled.Store(mode != "unnegotiated")
-						}
-						l.codecMask = codec
-						l.openModern = func(int, int, int, bool, byte) (liveVideoDecoder, error) { return d, nil }
-					})
+					r, send := startDelayedLANFixture(codec, mode)
 					defer r.cancel()
-					send := func(id uint16, key, stall bool) {
-						d.stall = stall
-						if codec == 0 {
-							r.send(id, key)
-						} else {
-							r.units <- sessionAccessUnit{id: id, data: proto.PackVideo(codec, key, []byte{42})}
-							synctest.Wait()
-						}
-					}
 					send(65534, true, false)
 					send(65535, false, mode != "regular")
 					send(0, false, false)
@@ -710,6 +714,71 @@ func TestSessionDecoderDelayedLANUpdate(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+func TestSessionDecoderBufferedKeyTail(t *testing.T) {
+	for _, codec := range []byte{0, proto.HEVC, proto.AV1} {
+		for _, mode := range []string{"first", "refresh", "key and dependent", "software", "legacy", "unnegotiated"} {
+			t.Run(fmt.Sprintf("%d/%s", codec, mode), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r, send := startDelayedLANFixture(codec, mode)
+					defer r.cancel()
+					if mode == "refresh" {
+						send(65534, true, false)
+					}
+					// The first output after this IDR may be the key itself,
+					// not the final dependent picture submitted to drain it.
+					send(65535, true, true)
+					send(0, false, mode == "key and dependent")
+					send(1, false, false)
+					r.link.hostTail.Store(&liveHostTail{at: time.Now(), id: 1})
+					r.wire.keyframesOnly(t, 0)
+					decoderTicks(1)
+					want := 0
+					if mode == "first" || mode == "refresh" || mode == "key and dependent" {
+						want = 1
+					}
+					r.wire.keyframesOnly(t, want)
+					send(2, true, false)
+					decoderTicks(6)
+					r.wire.keyframesOnly(t, want)
+				})
+			})
+		}
+	}
+}
+
+func TestSessionDecoderDelimiterDrainsDelayedPicture(t *testing.T) {
+	for _, mode := range []string{"caught up", "two owed", "still buffered", "delimiter and slice"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := decoderSample(4, 4, "d3d11")
+				r := startDecodeRig(false, false, true, d.open, func(l *liveLink) {
+					l.repair = newLANRepair()
+					l.repair.enabled.Store(true)
+				})
+				defer r.cancel()
+				r.send(1, true)
+				d.stall = mode == "two owed"
+				r.send(2, false)
+				d.stall = true
+				r.send(3, false)
+				aud := []byte{0, 0, 1, 9, 0xf0}
+				if mode == "delimiter and slice" {
+					aud = append(aud, 0, 0, 0, 1, 0x41, 0xe0)
+				}
+				d.stall = mode == "still buffered"
+				r.units <- sessionAccessUnit{id: 4, data: aud}
+				synctest.Wait()
+				decoderTicks(8)
+				n := 3
+				if mode == "caught up" {
+					n = 0
+				}
+				r.wire.keyframesOnly(t, n)
+			})
+		})
 	}
 }
 

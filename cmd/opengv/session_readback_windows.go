@@ -89,7 +89,7 @@ func (l *liveLink) newReadbackPlan(s proto.ServerInfo, prefer bool) readbackPlan
 // Spend up to four credits on a burst, earning one per four frame periods.
 // Neither budget permits waiting for a successor or skipping a compressed AU.
 func (r *readbackPlan) admit(now time.Time, u sessionAccessUnit, remaining int, requests liveKeyframeBudget) bool {
-	if r.minAge == 0 || remaining < liveQueueDepth-1 || u.held != 0 || u.queuedAt.IsZero() {
+	if r.minAge == 0 || remaining < liveQueueDepth-1 || u.reordered || u.held != 0 || u.queuedAt.IsZero() {
 		return false
 	}
 	r.steady = !now.Before(r.until)
@@ -232,7 +232,7 @@ func (r *readbackPlan) dispatch(now time.Time, u sessionAccessUnit, q <-chan ses
 				break
 			}
 			head, next := readNormally, readNormally
-			if v.id == u.id+1 && !v.queuedAt.Before(u.queuedAt) && !v.queuedAt.After(now) && v.held == 0 && pps == desktopcore.AVCReadbackPPS(v.data) {
+			if v.id == u.id+1 && !v.queuedAt.Before(u.queuedAt) && !v.queuedAt.After(now) && !v.reordered && v.held == 0 && pps == desktopcore.AVCReadbackPPS(v.data) {
 				head, next = readHead, readNext
 				if r.steady {
 					r.credits--

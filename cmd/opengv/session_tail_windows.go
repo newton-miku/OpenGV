@@ -22,19 +22,34 @@ func (t *liveDecodeTail) pending() bool { return t.restored || !t.since.IsZero()
 // calls return one each. A second output catches up one such picture.
 // A restored predecessor is ambiguous until the next keyframe.
 func (t *liveDecodeTail) drain(result media.ReadbackResult, outputs uint64, trackLag bool, codec byte, au []byte) {
-	if outputs == 0 && result == media.ReadbackPlain && trackLag && (codec != 0 || sessionHasNonIDRSlice(au)) {
-		t.unmatched++
-	} else if outputs > 1 {
-		t.unmatched -= min(t.unmatched, outputs-1)
-	}
 	if result == media.ReadbackTail {
 		t.restored = true
 	}
+	uncertain := t.restored || result == media.ReadbackBoth || result == media.ReadbackAborted
 	if outputs != 0 {
 		t.since = time.Time{}
+		if !uncertain && t.unmatched == 0 {
+			return // ordinary picture: no need to scan the AU
+		}
 	}
-	uncertain := t.restored || result == media.ReadbackBoth || result == media.ReadbackAborted
-	if t.unmatched > 0 || codec == 0 && (outputs == 0 || uncertain) && sessionHasNonIDRSlice(au) {
+	picture := codec != 0 || sessionHasNonIDRSlice(au)
+	if outputs == 0 {
+		if !picture {
+			return // metadata cannot postpone an existing quiet deadline
+		}
+		if trackLag && result == media.ReadbackPlain {
+			t.unmatched++
+		}
+	} else {
+		// An AVC delimiter or parameter set does not consume an output:
+		// even a single picture can now settle a previous submission.
+		extra := outputs
+		if picture {
+			extra--
+		}
+		t.unmatched -= min(t.unmatched, extra)
+	}
+	if t.unmatched > 0 || codec == 0 && picture && (outputs == 0 || uncertain) {
 		// Restart the quiet interval, not the idle retry budget.
 		t.since = time.Now()
 	}
