@@ -136,7 +136,7 @@ func TestPreviewHardwareTailAfterNVFallback(t *testing.T) {
 		var s session
 		p := &s.pacing
 		p.start(false, !allowed, false)
-		p.useNVENC(true)
+		p.useNVENC()
 		s.nvenc = true
 		s.encoderBoundary()
 		if p.tracking() {
@@ -153,7 +153,7 @@ func TestPreviewHardwareTailAfterNVFallback(t *testing.T) {
 				t.Fatal("no tag after fallback")
 			}
 			p.disable()
-			p.choose(time.Now(), true, false, tinyFixture, false, false, false)
+			p.choose(time.Now(), true, false, frameDamage{tiny: tinyFixture}, false, false, false)
 			if p.tracking() {
 				t.Fatal("broken backend automatically retried")
 			}

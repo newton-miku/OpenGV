@@ -178,10 +178,18 @@ func TestPeerReportAVCRestart(t *testing.T) {
 		if s.prepareAVCRestart() || !s.ratesReady {
 			t.Fatal("unrequested restart")
 		}
+		s.pacing, _ = primeStream(t)
+		before := s.pacing.latest
+		s.codecKey = true
 		s.onlyAVC.Store(true)
 		if !s.prepareAVCRestart() || !s.needsIDR || s.nvenc || s.nvencTried || s.lastEncoder != "" ||
 			s.ratesReady || s.captureFPS10 != 0 || s.encodeFPS10 != 0 || *s.videoTiming != (videoTiming{}) {
 			t.Fatalf("codec %d: previous encoder survived the AVC boundary", codec)
+		}
+		stale := s.pacing
+		if s.codecKey || !s.pacing.enabled || s.pacing.verified || !s.pacing.pending ||
+			s.pacing.latest == before || stale.written(before) || !s.pacing.written(s.pacing.latest) || s.pacing.pending {
+			t.Fatal("AVC restart reused an old stream receipt or lost the new picture")
 		}
 		s.nvenc, s.activeCodec = true, 0 // H.264 opened, onlyAVC remains set
 		now := time.Now()

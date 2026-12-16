@@ -966,6 +966,18 @@ func (s *session) closePipeline() {
 	}
 }
 
+// New LAN controllers have both the final-frame watermark and the
+// negotiated repair capability. Without that evidence (including on ICE)
+// do not collapse actual pixel changes into a single unreliable datagram.
+// Exact repaints can still be suppressed after full-speed refinement.
+func (s *session) pacingDamage(activity media.FrameActivity) frameDamage {
+	damage := frameDamage{identical: activity.Identical}
+	if s.repair != nil && s.allowVideoTail() {
+		damage.tiny = activity.TinyRect()
+	}
+	return damage
+}
+
 func (s *session) videoLoop() {
 	s.runVideoLoop(s.configureEncoder, s.restartAtLimit)
 }
@@ -1004,6 +1016,7 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 	var lastSwaps uint64
 	lastIDR := time.Now()
 	var requestedIDR bool
+	var invalidCaptures int
 	var cadence captureCadence
 	var captured, coalesced, replayed, in, out, bytes, sent uint64
 	for !s.stop.Load() {
@@ -1049,12 +1062,12 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 			time.Sleep(d)
 		}
 		var fr media.Frame
-		var area [4]int32
+		var damage frameDamage
 		wait := s.pacing.captureWaitMS(s.needsIDR || requestedIDR || s.requestIDR.Load())
 		if s.pacing.enabled {
 			var activity media.FrameActivity
 			fr, activity = s.cap.NextActivityFrame(wait)
-			area = activity.TinyRect()
+			damage = s.pacingDamage(activity)
 		} else {
 			fr = s.cap.NextFrame(wait)
 		}
@@ -1081,14 +1094,20 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 			captured++
 		}
 		if s.pacing.tracking() && !fresh && !fr.Timeout {
-			log.Printf("Video tail tracking disabled: invalid capture; using original path")
-			s.pacing.disable()
+			// A non-timeout failure invalidates LastFrame. An owed update
+			// cannot wait for a repaint that might never come. Recreate
+			// duplication and obtain a fresh IDR, never replay stale pixels.
+			invalidCaptures++
+			if invalidCaptures > 2 || !s.reopenCapture(s.devName, 3, 100*time.Millisecond) {
+				log.Printf("Capture could not restore the final picture")
+				return
+			}
 			requestedIDR = true
 			continue
 		}
 		forceKey := needKey || periodic
-		choice := s.pacing.choose(now, fresh, fr.Timeout, area, s.videoInput.Swap(false), needKey, periodic)
-		if fresh && s.pacing.tracking() && s.videoTiming != nil {
+		choice := s.pacing.choose(now, fresh, fr.Timeout, damage, s.videoInteraction(damage), needKey, periodic)
+		if fresh && s.pacing.pending && s.pacing.tracking() && s.videoTiming != nil {
 			s.videoTiming.capture(s.pacing.latest, now)
 		}
 		switch choice {
@@ -1158,6 +1177,7 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 			s.encBytes.Add(uint64(len(nal)))
 			if key {
 				s.needsIDR, requestedIDR = false, false
+				invalidCaptures = 0
 				lastIDR = time.Now()
 				if !s.idrSeen {
 					s.idrSeen = true
@@ -1185,7 +1205,12 @@ func (s *session) prepareAVCRestart() bool {
 	if !s.nvenc || s.activeCodec == 0 || !s.onlyAVC.Load() {
 		return false
 	}
-	s.nvenc, s.nvencTried, s.needsIDR = false, false, true
+	s.nvenc, s.nvencTried, s.needsIDR, s.codecKey = false, false, true, false
+	// This frame was already acquired before onlyAVC was observed. Give
+	// it a fresh tag; neither the old stream's receipt nor the old pending
+	// tail may qualify the new encoder.
+	s.pacing.newSource()
+	s.pacing.cached(time.Now())
 	s.lastEncoder = ""
 	s.videoTailV1 = 0
 	s.resetRepair()
@@ -1214,7 +1239,7 @@ func (s *session) encodeVideo(fr media.Frame, forceKey bool) ([]byte, uint64) {
 			}
 			if media.NvencOpenFormat(int(s.h.fps.Load()), int(s.h.bitrate.Load()), codec) {
 				s.nvenc, s.activeCodec = true, codec
-				s.pacing.useNVENC(codec == 0)
+				s.pacing.useNVENC()
 				break
 			}
 		}
@@ -1226,14 +1251,12 @@ func (s *session) encodeVideo(fr media.Frame, forceKey bool) ([]byte, uint64) {
 	}
 	if s.nvenc {
 		if fr.NV12 {
-			var nal []byte
-			var status int
-			var seq uint64
+			var tag uint64
 			if s.pacing.enabled {
-				nal, _, status, seq = media.NvencEncodeTracked(forceKey, s.pacing.latest)
-			} else {
-				nal, s.codecKey, status = media.NvencEncode(forceKey)
+				tag = s.pacing.latest
 			}
+			nal, key, status, seq := media.NvencEncodeTracked(forceKey, tag)
+			s.codecKey = key
 			if status >= 0 {
 				return nal, seq
 			}

@@ -8,7 +8,7 @@ import (
 
 func TestAutoMediaDoesNotTreatExplicitOffAsMissing(t *testing.T) {
 	s := Store{Path: filepath.Join(t.TempDir(), "media.json")}
-	if got, e := s.ReadRecommended(); e != nil || got != (Prefs{PreferHardwareDecode: true}) {
+	if got, e := s.ReadRecommended(); e != nil || got != (Prefs{StillPacing: true, PreferHardwareDecode: true}) {
 		t.Fatalf("missing: %+v %v", got, e)
 	}
 	if _, e := os.Stat(s.Path); !os.IsNotExist(e) {

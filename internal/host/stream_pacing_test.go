@@ -11,7 +11,7 @@ func primeStream(t *testing.T) (streamPacing, time.Time) {
 	start := time.Unix(1, 0)
 	for i := 0; i < 100; i++ {
 		now := start.Add(time.Duration(i) * 16 * time.Millisecond)
-		if p.choose(now, true, false, tinyFixture, false, false, false) == skipFrame {
+		if p.choose(now, true, false, frameDamage{tiny: tinyFixture}, false, false, false) == skipFrame {
 			if now.Sub(start) < stillArm {
 				t.Fatal("early coalescing")
 			}
@@ -27,16 +27,16 @@ func TestPreviewSoftwareMFTUsesLegacyCadence(t *testing.T) {
 	var p streamPacing
 	p.enabled = true
 	at := time.Unix(1, 0)
-	if p.choose(at, true, false, tinyFixture, false, true, false) != offerFrame || !p.useLegacyMFT(false) || p.enabled || p.pending {
+	if p.choose(at, true, false, frameDamage{tiny: tinyFixture}, false, true, false) != offerFrame || !p.useLegacyMFT(false) || p.enabled || p.pending {
 		t.Fatal("software MFT did not revert on its first submission")
 	}
 	for i := 0; i < 160; i++ {
 		at = at.Add(16 * time.Millisecond)
-		if p.choose(at, true, false, tinyFixture, false, false, false) != offerFrame {
+		if p.choose(at, true, false, frameDamage{tiny: tinyFixture}, false, false, false) != offerFrame {
 			t.Fatal("software stream was coalesced")
 		}
 	}
-	if p.choose(at.Add(time.Second), false, true, tinyFixture, false, false, true) != skipFrame {
+	if p.choose(at.Add(time.Second), false, true, frameDamage{tiny: tinyFixture}, false, false, true) != skipFrame {
 		t.Fatal("software idle fabricated a frame")
 	}
 	p.enabled = true
@@ -57,11 +57,11 @@ func TestPreviewDefaultTailEligibility(t *testing.T) {
 	}
 	p.start(false, false, false)
 	at := time.Unix(1, 0)
-	if p.enabled || p.choose(at, true, false, tinyFixture, true, false, false) != offerFrame || !p.pending {
+	if p.enabled || p.choose(at, true, false, frameDamage{tiny: tinyFixture}, true, false, false) != offerFrame || !p.pending {
 		t.Fatal("default stream must track, not coalesce, the first capture")
 	}
 	soft, nv, unknown := p, p, p
-	nv.useNVENC(true)
+	nv.useNVENC()
 	if !soft.useLegacyMFT(false) || soft.tracking() || soft.pending || nv.tracking() || nv.pending {
 		t.Fatal("software MFT or default NVENC retained a tail")
 	}
@@ -73,21 +73,23 @@ func TestPreviewDefaultTailEligibility(t *testing.T) {
 	}
 	for i := 1; i <= maxTailRetries; i++ {
 		at = at.Add(stillPoll)
-		if p.choose(at, false, true, [4]int32{}, false, false, false) != replayFrame {
+		if p.choose(at, false, true, frameDamage{}, false, false, false) != replayFrame {
 			t.Fatal("empty output lost the tail")
 		}
 	}
-	if p.choose(at.Add(stillPoll), false, true, [4]int32{}, false, false, false) != recoverFrame || p.tracking() || p.pending {
+	if p.choose(at.Add(stillPoll), false, true, frameDamage{}, false, false, false) != recoverFrame || p.tracking() || p.pending {
 		t.Fatal("unconfirmed default tail did not return to legacy cadence")
 	}
 	p.start(true, false, false)
-	p.useNVENC(true)
-	if !p.enabled {
-		t.Fatal("opt-in AVC NVENC lost coalescing")
+	p.useNVENC()
+	if !p.enabled || p.verified || p.written(0) || p.tracking() {
+		t.Fatal("NVENC must qualify on attributable output alone")
 	}
-	p.useNVENC(false)
-	if p.tracking() {
-		t.Fatal("non-AVC NVENC cannot attribute output")
+	for _, session := range [][2]bool{{true, false}, {false, true}, {true, true}} {
+		p.start(true, session[0], session[1])
+		if p.tracking() {
+			t.Fatal("watch-only or web stream opted into coalescing")
+		}
 	}
 }
 
@@ -98,14 +100,14 @@ func TestPreviewRecoveryWaitIsBounded(t *testing.T) {
 	if p.captureWaitMS(true) != 200 {
 		t.Fatal("polled before the first capture")
 	}
-	p.choose(at, true, false, tinyFixture, false, false, false)
+	p.choose(at, true, false, frameDamage{tiny: tinyFixture}, false, false, false)
 	p.written(p.latest)
 	if p.captureWaitMS(false) != 200 || p.captureWaitMS(true) != 32 {
 		t.Fatal("only a known key request should shorten the idle wait")
 	}
 	for range maxTailRetries {
 		at = at.Add(stillPoll)
-		if p.choose(at, false, true, [4]int32{}, false, true, false) != replayFrame || p.pending {
+		if p.choose(at, false, true, frameDamage{}, false, true, false) != replayFrame || p.pending {
 			t.Fatal("an explicit key request manufactured a tail")
 		}
 	}
@@ -119,12 +121,12 @@ func TestPreviewCachedKeyAfterEncoderRestart(t *testing.T) {
 		var p streamPacing
 		p.start(preferred, false, false)
 		at := time.Unix(1, 0)
-		p.choose(at, true, false, tinyFixture, false, false, false)
+		p.choose(at, true, false, frameDamage{tiny: tinyFixture}, false, false, false)
 		old := p.latest
 		p.written(old)
 		p.newSource()
 		at = at.Add(stillPoll)
-		if p.choose(at, false, true, [4]int32{}, false, true, false) != replayFrame || p.pending || p.latest != old {
+		if p.choose(at, false, true, frameDamage{}, false, true, false) != replayFrame || p.pending || p.latest != old {
 			t.Fatal("an IDR request alone cannot prove a cache hit")
 		}
 		p.cached(at)
@@ -133,7 +135,7 @@ func TestPreviewCachedKeyAfterEncoderRestart(t *testing.T) {
 			t.Fatal("cached picture reused the old encoder's tag or receipt")
 		}
 		at = at.Add(stillPoll)
-		if p.choose(at, false, true, [4]int32{}, false, true, false) != replayFrame {
+		if p.choose(at, false, true, frameDamage{}, false, true, false) != replayFrame {
 			t.Fatal("buffered IDR stalled")
 		}
 		p.cached(at)
@@ -152,14 +154,14 @@ func TestPreviewAdmissionAndIdle(t *testing.T) {
 	now := time.Now()
 	for _, en := range []bool{false, true} {
 		p := streamPacing{enabled: en}
-		if p.choose(now, false, true, [4]int32{}, true, false, true) != skipFrame {
+		if p.choose(now, false, true, frameDamage{}, true, false, true) != skipFrame {
 			t.Fatal("idle periodic/input made a frame")
 		}
-		if p.choose(now, false, true, [4]int32{}, false, true, false) != replayFrame {
+		if p.choose(now, false, true, frameDamage{}, false, true, false) != replayFrame {
 			t.Fatal("explicit IDR stalled on idle desktop")
 		}
 		for i := 0; i < 100; i++ {
-			if p.choose(now.Add(time.Duration(i)*16*time.Millisecond), true, false, tinyFixture, false, false, false) != offerFrame {
+			if p.choose(now.Add(time.Duration(i)*16*time.Millisecond), true, false, frameDamage{tiny: tinyFixture}, false, false, false) != offerFrame {
 				t.Fatal("coalesced before attributable output")
 			}
 		}
@@ -182,17 +184,17 @@ func TestPreviewInteractionAndKeyBypass(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, now := primeStream(t)
-			if p.choose(now.Add(tc.gap), true, false, tc.rect, tc.input, tc.key, tc.periodic) != offerFrame {
+			if p.choose(now.Add(tc.gap), true, false, frameDamage{tiny: tc.rect}, tc.input, tc.key, tc.periodic) != offerFrame {
 				t.Fatal("first interactive frame missed")
 			}
 		})
 	}
 	p, now := primeStream(t)
-	if p.choose(now, false, true, [4]int32{}, true, false, false) != replayFrame {
+	if p.choose(now, false, true, frameDamage{}, true, false, false) != replayFrame {
 		t.Fatal("input failed to wake a pending tail")
 	}
 	for i := 1; i <= 12; i++ {
-		if p.choose(now.Add(time.Duration(i)*16*time.Millisecond), true, false, tinyFixture, false, false, false) != offerFrame {
+		if p.choose(now.Add(time.Duration(i)*16*time.Millisecond), true, false, frameDamage{tiny: tinyFixture}, false, false, false) != offerFrame {
 			t.Fatal("lost the input protection window")
 		}
 	}
@@ -206,24 +208,24 @@ func TestPreviewTailBoundAndReset(t *testing.T) {
 		t.Fatal("late output erased the pending tail")
 	}
 	for i := 1; i <= maxTailRetries; i++ {
-		if p.choose(at.Add(time.Duration(i)*stillPoll), false, true, [4]int32{}, false, false, false) != replayFrame || p.latest != last {
+		if p.choose(at.Add(time.Duration(i)*stillPoll), false, true, frameDamage{}, false, false, false) != replayFrame || p.latest != last {
 			t.Fatal("retry changed capture tag")
 		}
 	}
-	if got := p.choose(at.Add(time.Second), false, true, [4]int32{}, false, false, false); got != recoverFrame || p.enabled || p.pending {
+	if got := p.choose(at.Add(time.Second), false, true, frameDamage{}, false, false, false); got != recoverFrame || p.enabled || p.pending {
 		t.Fatal("unconfirmed driver kept replaying")
 	}
-	if p.choose(at, false, true, [4]int32{}, false, false, false) != skipFrame || p.choose(at, true, false, tinyFixture, false, false, false) != offerFrame {
+	if p.choose(at, false, true, frameDamage{}, false, false, false) != skipFrame || p.choose(at, true, false, frameDamage{tiny: tinyFixture}, false, false, false) != offerFrame {
 		t.Fatal("legacy capture not restored")
 	}
 	p, at = primeStream(t)
 	p.written(p.latest)
-	if p.choose(at.Add(time.Hour), false, true, [4]int32{}, false, false, true) != skipFrame {
+	if p.choose(at.Add(time.Hour), false, true, frameDamage{}, false, false, true) != skipFrame {
 		t.Fatal("confirmed tail drained more than once")
 	}
 	old := p.latest
 	p.newSource()
-	if !p.enabled || p.verified || p.pending || p.choose(at, true, false, tinyFixture, false, false, false) != offerFrame || p.latest == old {
+	if !p.enabled || p.verified || p.pending || p.choose(at, true, false, frameDamage{tiny: tinyFixture}, false, false, false) != offerFrame || p.latest == old {
 		t.Fatal("stale display state")
 	}
 	for _, bad := range []uint64{old, old - 1, p.latest + 1} {
@@ -234,5 +236,126 @@ func TestPreviewTailBoundAndReset(t *testing.T) {
 	}
 	if p.written(0) || p.enabled || p.pending {
 		t.Fatal("unattributed output made pacing trustworthy")
+	}
+}
+
+func TestPreviewExactRepeats(t *testing.T) {
+	var p streamPacing
+	p.start(true, false, false)
+	start := time.Unix(1, 0)
+	p.choose(start, true, false, frameDamage{}, false, true, false)
+	p.useNVENC()
+	p.written(p.latest)
+	same := frameDamage{identical: true}
+	at := start
+	var reduced int
+	for i := 1; i <= 200; i++ {
+		at = start.Add(time.Duration(i) * 10 * time.Millisecond)
+		prev := p.latest
+		switch p.choose(at, true, false, same, false, false, false) {
+		case offerFrame:
+			if i > 76 && i != 125 && i != 175 {
+				t.Fatal("unexpected refresh", i)
+			}
+			p.written(p.latest)
+		case skipFrame:
+			if at.Sub(start) < stillArm || p.latest != prev || p.pending || p.captureWaitMS(false) != 200 {
+				t.Fatal("duplicate was treated as a pending capture", i)
+			}
+			reduced++
+		default:
+			t.Fatal("unexpected replay during repeats")
+		}
+	}
+	if reduced != 123 {
+		t.Fatalf("unexpected number of suppressed duplicates: %d", reduced)
+	}
+	for _, tc := range []struct {
+		name                 string
+		damage               frameDamage
+		input, key, periodic bool
+		gap                  time.Duration
+	}{
+		{"first changed pixel", frameDamage{}, false, false, false, time.Millisecond},
+		{"keyboard", same, true, false, false, time.Millisecond},
+		{"requested key", same, false, true, false, time.Millisecond},
+		{"periodic key", same, false, false, true, time.Millisecond},
+		{"sparse repaint", same, false, false, false, stillGap + time.Millisecond},
+	} {
+		q := p
+		if q.choose(at.Add(tc.gap), true, false, tc.damage, tc.input, tc.key, tc.periodic) != offerFrame || !q.pending {
+			t.Error(tc.name)
+		}
+	}
+	for _, change := range []func(*streamPacing){
+		func(q *streamPacing) { q.newSource() },
+		func(q *streamPacing) { q.pending = true },
+		func(q *streamPacing) { q.disable() },
+		func(q *streamPacing) { q.verified = false },
+	} {
+		q := p
+		change(&q)
+		if q.choose(at.Add(time.Millisecond), true, false, same, false, false, false) != offerFrame {
+			t.Fatal("coalesced without a confirmed matching previous picture")
+		}
+	}
+	if p.choose(at.Add(time.Second), false, true, frameDamage{}, false, false, true) != skipFrame || p.pending {
+		t.Fatal("static timeouts may not generate pictures")
+	}
+}
+
+func TestPreviewSourceTimeline(t *testing.T) {
+	for _, hz := range []int{60, 120, 144, 165, 240} {
+		for _, mode := range []string{"patch", "idle", "repaint", "motion", "interactive"} {
+			var p streamPacing
+			p.start(true, false, false)
+			start := time.Unix(1, 0)
+			var second int
+			for i := 0; i <= hz*2; i++ {
+				at := start.Add(time.Duration(i) * time.Second / time.Duration(hz))
+				fresh := i == 0 || mode != "idle"
+				damage := frameDamage{identical: i > 0 && mode == "repaint"}
+				if i > 0 && (mode == "patch" || mode == "interactive") {
+					damage.tiny = tinyFixture
+				}
+				choice := p.choose(at, fresh, !fresh, damage, mode == "interactive", i == 0, false)
+				if choice == offerFrame {
+					if i > hz {
+						second++
+					}
+					if i == 0 {
+						p.useNVENC()
+					}
+					if !p.written(p.latest) {
+						t.Fatal("tag", mode, i)
+					}
+				} else if choice != skipFrame {
+					t.Fatal("unexpected frame", mode, i)
+				}
+			}
+			switch mode {
+			case "patch":
+				if second < 4 || second > 6 {
+					t.Fatalf("%d Hz: %d updates", hz, second)
+				}
+			case "idle":
+				if second != 0 || p.pending {
+					t.Fatal("idle")
+				}
+			case "repaint":
+				if second < 1 || second > 3 || p.pending {
+					t.Fatal("repeat", hz, second)
+				}
+			default:
+				if second != hz {
+					t.Fatalf("%s: %d/%d", mode, second, hz)
+				}
+			}
+			if p.pending {
+				if mode != "patch" || p.choose(start.Add(2*time.Second+stillPoll), false, true, frameDamage{}, false, false, false) != replayFrame || !p.written(p.latest) || p.pending {
+					t.Fatal("missing final update", hz, mode)
+				}
+			}
+		}
 	}
 }

@@ -4,7 +4,7 @@ import "github.com/egoist/mygo/ui"
 
 const (
 	stillPacingTitle  = "静态画面省流"
-	stillPacingHint   = "预览 · 本机被控且使用硬件编码时，减少持续小范围变化的发送，优先响应键鼠和滚动。下次会话生效。"
+	stillPacingHint   = "本机被控时少发重复画面。新版本局域网直连还会合并持续的小块变化。操作键鼠时恢复，不改变最高帧率。需硬件编码支持，下次连接生效。"
 	decodeTitle       = "优先硬件解码"
 	decodeHint        = "预览 · 本机观看远端画面时，下次会话优先尝试硬件解码；失败时自动回退到兼容解码。"
 	displayCheckTitle = "显示输出检查"

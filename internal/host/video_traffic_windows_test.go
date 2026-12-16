@@ -1,0 +1,186 @@
+//go:build ogv_traffic_test
+
+package host
+
+import (
+	"bytes"
+	"context"
+	"net"
+	"os"
+	"os/exec"
+	"runtime"
+	"testing"
+	"time"
+
+	"opengv/internal/media"
+	"opengv/internal/proto"
+)
+
+// Opt-in. Capture events and source time are synthetic. The scheduler,
+// NVENC, capture receipts, codec envelope and UDP packetizer are real.
+// Packets go to a byte counter, never a socket. The encoder process has
+// no access to a duplication surface.
+func TestNVTraffic(t *testing.T) {
+	if os.Getenv("OGV_TEST_NV_TRAFFIC") != "1" {
+		t.Skip("set OGV_TEST_NV_TRAFFIC=1 for the private-texture NVENC matrix")
+	}
+	uhd := os.Getenv("OGV_TEST_NV_TRAFFIC_4K") == "1"
+	for _, codec := range []string{"h264", "hevc", "av1"} {
+		for _, scene := range []string{"idle", "repeat", "patch", "motion", "input"} {
+			t.Run(codec+"/"+scene, func(t *testing.T) {
+				base := measureTraffic(t, codec, scene, uhd, false)
+				paced := measureTraffic(t, codec, scene, uhd, true)
+				switch scene {
+				case "repeat", "patch":
+					if paced.frames >= base.frames || paced.sent >= base.sent {
+						t.Fatalf("no reduction: %+v vs %+v", paced, base)
+					}
+				case "idle":
+					if base.frames+paced.frames != 0 {
+						t.Fatal("idle timeouts manufactured pictures")
+					}
+				default:
+					if base.frames != paced.frames || base.frames == 0 {
+						t.Fatal("lost interactive frames")
+					}
+				}
+			})
+		}
+	}
+}
+
+type trafficTotals struct {
+	frames, encoded, sent, lastSecond, lastFrames int
+}
+
+func measureTraffic(t *testing.T, codec, scene string, uhd, enabled bool) trafficTotals {
+	t.Helper()
+	const seconds = 4
+	w, h, fps, kbps := 1920, 1080, 60, 15000
+	texture := map[string]string{"idle": "still", "repeat": "still", "motion": "motion", "patch": "patch", "input": "patch"}[scene]
+	sceneID := map[string]int{"patch": 1, "motion": 2}[texture]
+	id := map[string]byte{"hevc": proto.HEVC, "av1": proto.AV1}[codec]
+	if uhd {
+		w, h, fps, kbps = 3840, 2160, 144, 60000
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	capture := &media.Capture{}
+	defer capture.Close()
+	var totals trafficTotals
+	var stream bytes.Buffer
+	verify := os.Getenv("OGV_TEST_NV_VERIFY") == "1"
+	s := session{h: &Host{localAssistance: true}, limitedAssist: true, cap: capture, enc: &media.Encoder{}, vidAddr: &net.UDPAddr{}, codecMask: id, repair: &videoRepairSender{}}
+	s.h.fps.Store(int32(fps))
+	s.h.bitrate.Store(int32(kbps))
+	p := &s.pacing
+	p.start(enabled, false, false)
+	p.latest = 1 << 32
+	activity := media.FrameActivity{Width: w, Height: h, Known: true, NewContent: true, Bounds: [4]int32{0, 0, int32(w), int32(h)}}
+	if texture == "patch" {
+		x, y := int32(w/2), int32(h/2)
+		activity.Bounds = [4]int32{x - 32, y - 12, x + 32, y + 12}
+	}
+	var firstBytes int
+	submit := func(i int) {
+		t.Helper()
+		frame := capture.LastFrame()
+		if !frame.NV12 || frame.Len != w*h*3/2 {
+			t.Fatal("invalid cached NV12 surface")
+		}
+		data, receipt := s.encodeVideo(frame, i == 0)
+		key := s.codecKey
+		if s.activeCodec != id || !s.nvenc || len(data) == 0 || enabled != p.enabled || enabled && receipt != p.latest || !enabled && receipt != 0 || (i == 0 && !key) {
+			t.Fatalf("frame %d: codec=%d bytes=%d key=%t receipt=%d current=%d err=%s", i, s.activeCodec, len(data), key, receipt, p.latest, media.NvencErr())
+		}
+		if verify {
+			stream.Write(data)
+		}
+		packed := proto.PackVideo(id, key, data)
+		if got, k, body := proto.UnpackVideo(packed); got != id || k != key || len(body) != len(data) {
+			t.Fatalf("frame %d: wrong codec or key", i)
+		}
+		sent := 0
+		ok := s.sendUDPFragments(packed, func(d []byte, _ *net.UDPAddr) (int, error) { sent += len(d); return len(d), nil })
+		if !ok || !p.written(receipt) {
+			t.Fatalf("frame %d not credited", i)
+		}
+		if i == 0 {
+			firstBytes = sent
+			return
+		}
+		totals.frames++
+		totals.encoded += len(data)
+		totals.sent += sent
+		if i > (seconds-1)*fps {
+			totals.lastSecond += sent
+			totals.lastFrames++
+		}
+	}
+	start := time.Unix(1, 0)
+	for i := 0; i <= seconds*fps; i++ {
+		at := start.Add(time.Duration(i) * time.Second / time.Duration(fps))
+		fresh := i == 0 || scene != "idle"
+		var change frameDamage
+		if fresh {
+			identical, ok := media.TestRepaint(uhd, sceneID, i, enabled)
+			if !ok || identical != (i > 0 && enabled && scene == "repeat") {
+				t.Fatalf("texture evidence at %d: ok=%t identical=%t", i, ok, identical)
+			}
+			activity.Identical = identical
+			change = s.pacingDamage(activity)
+		}
+		if scene == "input" {
+			s.videoInput.Store(true)
+		}
+		switch p.choose(at, fresh, !fresh, change, s.videoInteraction(change), i == 0, false) {
+		case offerFrame:
+			submit(i)
+		case skipFrame:
+			if fresh && (!enabled || scene == "motion" || scene == "input" || i == 0) {
+				t.Fatalf("lost frame %d", i)
+			}
+		default:
+			t.Fatalf("unexpected replay at %d", i)
+		}
+	}
+	// Charge a trailing update to the last second, even if replayed just
+	// outside the window. The patch is dark only on this last capture.
+	tail := p.pending
+	if tail {
+		if scene != "patch" || p.choose(start.Add(seconds*time.Second+stillPoll), false, true, frameDamage{}, false, false, false) != replayFrame {
+			t.Fatal("tail was not replayed")
+		}
+		submit(seconds * fps)
+	}
+	if p.pending || p.choose(start.Add(20*time.Second), false, true, frameDamage{}, false, false, true) != skipFrame {
+		t.Fatal("extra idle frame")
+	}
+	// Use the last committed surface for an in-session AVC restart.
+	if enabled && id != 0 && scene == "patch" {
+		before := p.latest
+		s.onlyAVC.Store(true)
+		data, receipt := s.encodeVideo(capture.LastFrame(), false)
+		if !s.nvenc || s.activeCodec != 0 || !proto.HasAnnexBIDR(data) || receipt == before || receipt != p.latest || !p.written(receipt) || p.pending {
+			t.Fatal("fallback did not produce an independent, attributable AVC IDR")
+		}
+	}
+	if verify {
+		format := map[string]string{"h264": "h264", "hevc": "hevc", "av1": "obu"}[codec]
+		decode := exec.CommandContext(ctx, "ffmpeg", "-v", "error", "-xerror", "-f", format, "-i", "pipe:0", "-vf", "crop=16:8,settb=1/25,setpts=N", "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1")
+		decode.Stdin = &stream
+		decode.Stderr = os.Stderr
+		pixels, err := decode.Output()
+		if err != nil || len(pixels) != (1+totals.frames)*128 {
+			t.Fatalf("decoded %d frames, want %d: %v", len(pixels)/128, 1+totals.frames, err)
+		}
+		if texture == "patch" && (pixels[len(pixels)-1] > 65 || pixels[len(pixels)-129] < 95) {
+			t.Fatal("final changed pixels did not arrive")
+		}
+	}
+	t.Logf("NV_TRAFFIC codec=%s scene=%s fps=%d target_kbps=%d paced=%t first_B=%d seconds=%d frames=%d encoded_kbps=%.3f sent_kbps=%.3f final_kbps=%.3f final_frames=%d tail=%t decoded=%t",
+		codec, scene, fps, kbps, enabled, firstBytes, seconds, totals.frames, float64(totals.encoded)*.008/seconds, float64(totals.sent)*.008/seconds, float64(totals.lastSecond)*.008, totals.lastFrames, tail, verify)
+	return totals
+}

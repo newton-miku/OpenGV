@@ -60,11 +60,11 @@ func (s Store) Read() (Prefs, error) {
 	return s.readOr(Prefs{})
 }
 
-// Missing media preferences allow a D3D11 decode attempt only after opening a real
-// viewing session. The decoder validates the actual device/output and falls back
-// to the system-memory path. Existing explicit choices, even false, remain intact.
+// ReadRecommended only supplies defaults when the file is absent, never for
+// missing fields or explicit opt-outs. The sender checks whether it can pace
+// near-static updates; the viewer tries D3D11 with a system-memory fallback.
 func (s Store) ReadRecommended() (Prefs, error) {
-	return s.readOr(Prefs{PreferHardwareDecode: true})
+	return s.readOr(Prefs{StillPacing: true, PreferHardwareDecode: true})
 }
 
 func (s Store) readOr(missing Prefs) (Prefs, error) {

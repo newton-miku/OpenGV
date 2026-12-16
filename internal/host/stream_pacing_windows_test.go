@@ -82,7 +82,7 @@ func TestPreviewBusyCaptureAndDelayedTail(t *testing.T) {
 				t.Fatalf("%d FPS: unexpected gap %v", fps, next.Sub(now))
 			}
 			now = next
-			if p.choose(now, true, false, tinyFixture, false, false, false) != offerFrame {
+			if p.choose(now, true, false, frameDamage{tiny: tinyFixture}, false, false, false) != offerFrame {
 				t.Fatalf("%d FPS: default path dropped fresh capture %d", fps, i)
 			}
 			if i > 0 && (!p.written(old) || !p.pending) {
@@ -91,11 +91,11 @@ func TestPreviewBusyCaptureAndDelayedTail(t *testing.T) {
 		}
 		last := p.latest
 		at := now.Add(cadence.reserve(now, fps)).Add(time.Duration(p.captureWaitMS(false)) * time.Millisecond)
-		if at.Sub(now) > step+stillPoll || p.choose(at, false, true, [4]int32{}, false, false, false) != replayFrame {
+		if at.Sub(now) > step+stillPoll || p.choose(at, false, true, frameDamage{}, false, false, false) != replayFrame {
 			t.Fatalf("%d FPS: missing or late tail after %v", fps, at.Sub(now))
 		}
 		p.cached(at)
-		if p.latest != last || !p.written(last) || p.choose(at.Add(time.Second), false, true, [4]int32{}, false, false, true) != skipFrame {
+		if p.latest != last || !p.written(last) || p.choose(at.Add(time.Second), false, true, frameDamage{}, false, false, true) != skipFrame {
 			t.Fatal("confirmed frozen picture was retagged or replayed again")
 		}
 	}
@@ -158,7 +158,7 @@ func verifyPacedFrozenPixels(t *testing.T, preferD3D11, preview bool) {
 	}
 	fr := media.Frame{P: unsafe.Pointer(&pix[0]), Len: len(pix), NV12: true}
 	if !enc.HardwareMFT() {
-		s.pacing.choose(time.Now(), true, false, tinyFixture, false, true, false)
+		s.pacing.choose(time.Now(), true, false, frameDamage{tiny: tinyFixture}, false, true, false)
 		_, seq := s.encodeVideo(fr, true)
 		if seq != 0 || s.pacing.tracking() || s.pacing.pending {
 			t.Fatal("software MFT produced a preview receipt")
@@ -215,7 +215,7 @@ func verifyPacedFrozenPixels(t *testing.T, preferD3D11, preview bool) {
 	step := time.Second / fps
 	for i := 0; i < 180; i++ {
 		now = now.Add(step)
-		if s.pacing.choose(now, true, false, rect, false, s.needsIDR, false) == skipFrame {
+		if s.pacing.choose(now, true, false, frameDamage{tiny: rect}, false, s.needsIDR, false) == skipFrame {
 			break
 		}
 		submit()
@@ -234,7 +234,7 @@ func verifyPacedFrozenPixels(t *testing.T, preferD3D11, preview bool) {
 			wait := time.Duration(s.pacing.captureWaitMS(false)) * time.Millisecond
 			now = now.Add(wait)
 			time.Sleep(wait)
-			if s.pacing.choose(now, false, true, [4]int32{}, false, false, false) != replayFrame {
+			if s.pacing.choose(now, false, true, frameDamage{}, false, false, false) != replayFrame {
 				t.Fatal("missed owed tail")
 			}
 			s.pacing.cached(now)
@@ -247,7 +247,7 @@ func verifyPacedFrozenPixels(t *testing.T, preferD3D11, preview bool) {
 		// Let the old picture settle, then make exactly one change.
 		drain()
 		now = now.Add(time.Second)
-		if bright || s.pacing.pending || s.pacing.choose(now, false, true, [4]int32{}, false, false, false) != skipFrame {
+		if bright || s.pacing.pending || s.pacing.choose(now, false, true, frameDamage{}, false, false, false) != skipFrame {
 			t.Fatal("baseline did not settle")
 		}
 	}
@@ -257,7 +257,7 @@ func verifyPacedFrozenPixels(t *testing.T, preferD3D11, preview bool) {
 		}
 	}
 	now = now.Add(step)
-	choice := s.pacing.choose(now, true, false, rect, !preview, false, false)
+	choice := s.pacing.choose(now, true, false, frameDamage{tiny: rect}, !preview, false, false)
 	if !preview {
 		if choice != offerFrame {
 			t.Fatal("single interactive update was not offered immediately")
@@ -267,11 +267,78 @@ func verifyPacedFrozenPixels(t *testing.T, preferD3D11, preview bool) {
 		t.Fatal("fixture did not coalesce the final capture")
 	}
 	tail := drain()
-	if s.pacing.pending || !bright || dec.ErrCount() != 0 || s.pacing.choose(now.Add(time.Minute), false, true, [4]int32{}, false, false, true) != skipFrame {
+	if s.pacing.pending || !bright || dec.ErrCount() != 0 || s.pacing.choose(now.Add(time.Minute), false, true, frameDamage{}, false, false, true) != skipFrame {
 		t.Fatalf("final pixels: bright=%t pending=%t decoderErrors=%d tail=%d", bright, s.pacing.pending, dec.ErrCount(), tail)
 	}
 	if preferD3D11 && dec.Path() != "d3d11" {
 		t.Fatalf("missing device-surface evidence: %s", dec.Path())
 	}
 	t.Logf("HOST_PACING_PIXELS=PASS hardwareMFT=%t rx=%s patch=8x6 tailOffers=%d offers=%d decoded=%d", enc.HardwareMFT(), dec.Path(), tail, offers, decoded)
+}
+
+func TestPreviewWatermarkRequiredForChangedPixels(t *testing.T) {
+	a := media.FrameActivity{Known: true, NewContent: true, Width: 1920, Height: 1080, Bounds: [4]int32{0, 0, 64, 24}}
+	for _, mode := range []string{"lan", "account", "legacy", "web", "watch"} {
+		s := session{h: &Host{localAssistance: true}, limitedAssist: true, repair: &videoRepairSender{}}
+		switch mode {
+		case "account":
+			s.desktop = &desktopMediaLink{}
+		case "legacy":
+			s.repair = nil
+		case "watch":
+			s.watchOnly = true
+		case "web":
+			s.h.webInvite = true
+		}
+		s.pacing.start(true, s.watchOnly, s.h.webInvite)
+		s.pacing.useNVENC()
+		d := s.pacingDamage(a)
+		var omitted int
+		at := time.Unix(1, 0)
+		for i := 0; i < 90; i++ {
+			if s.pacing.choose(at, true, false, d, false, i == 0, false) == skipFrame {
+				omitted++
+			} else {
+				s.pacing.written(s.pacing.latest)
+			}
+			at = at.Add(time.Second / 30)
+		}
+		if (omitted > 0) != (mode == "lan") {
+			t.Fatalf("%s: %d omitted", mode, omitted)
+		}
+		a.Identical = true
+		if mode == "account" && !s.pacingDamage(a).identical {
+			t.Fatal("lost exact-repeat evidence")
+		}
+		a.Identical = false
+	}
+}
+
+func TestPreviewPacedNVENCFallbackRetainsDelayedMFTTail(t *testing.T) {
+	for _, preferred := range []bool{true, false} {
+		var s session
+		p := &s.pacing
+		p.start(preferred, false, false)
+		now := time.Unix(1, 0)
+		p.choose(now, true, false, frameDamage{}, false, true, false)
+		p.useNVENC()
+		p.written(p.latest)
+		p.disable() // NVENC failed; exclude this stream from further coalescing
+		s.encoderBoundary()
+		p.cached(now)
+		if !p.tailOnly || p.enabled || p.useLegacyMFT(true) {
+			t.Fatal("no MF tail after fallback")
+		}
+		a := p.latest
+		now = now.Add(16 * time.Millisecond)
+		p.choose(now, true, false, frameDamage{}, false, true, false)
+		b := p.latest
+		if b == a || !p.written(a) || !p.pending || p.choose(now.Add(stillPoll), false, true, frameDamage{}, false, false, false) != replayFrame || !p.written(b) || p.pending {
+			t.Fatal("hardware fallback lost a delayed final picture")
+		}
+		s.encoderBoundary()
+		if !p.useLegacyMFT(false) || p.tracking() {
+			t.Fatal("software fallback must use legacy cadence")
+		}
+	}
 }

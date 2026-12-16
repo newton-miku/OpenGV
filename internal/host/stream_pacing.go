@@ -8,6 +8,11 @@ func stillPreviewEnabled(preferred, watchOnly bool) bool {
 	return preferred && !watchOnly
 }
 
+type frameDamage struct {
+	tiny      [4]int32
+	identical bool // full surface compared, never inferred from damage bounds
+}
+
 type frameChoice uint8
 
 const (
@@ -19,6 +24,7 @@ const (
 
 const (
 	inputHold      = 250 * time.Millisecond
+	repeatRefresh  = 500 * time.Millisecond
 	maxTailRetries = 8
 )
 
@@ -26,20 +32,23 @@ const (
 // with a real capture tag, not by opening an encoder or offering pixels.
 type streamPacing struct {
 	stillPacer
-	sourceBase        uint64 // last tag before this source opened (zero is reserved)
-	enabled, verified bool
-	allowTail         bool // the session may re-evaluate eligibility on a real backend change
-	tailOnly          bool // hardware MFT can return the previous picture even without coalescing
-	interactiveUntil  time.Time
-	retries           int // timeout replays since the last fresh capture
+	sourceBase            uint64 // last tag before this source opened (zero is reserved)
+	enabled, verified     bool
+	allowTail             bool // the session may re-evaluate eligibility on a real backend change
+	tailOnly              bool // hardware MFT can return the previous picture even without coalescing
+	interactiveUntil      time.Time
+	repeatSince, repeatAt time.Time
+	retries               int // timeout replays since the last fresh capture
 }
 
 func (p *streamPacing) start(preferred, watchOnly, webInvite bool) {
-	p.enabled = stillPreviewEnabled(preferred, watchOnly)
+	p.enabled = stillPreviewEnabled(preferred, watchOnly) && !webInvite
 	// Resolve the actual encoder on the first offer, before any write. No
-	// DXGI activity metadata or frame suppression on the default path.
-	p.allowTail = !preferred && !watchOnly && !webInvite
-	p.tailOnly = p.allowTail
+	// DXGI activity metadata or frame suppression when pacing is off.
+	// A future switch to a hardware MFT must protect its delayed final
+	// output even after pacing was disabled by a failed NVENC session.
+	p.allowTail = !watchOnly && !webInvite
+	p.tailOnly = p.allowTail && !p.enabled
 }
 
 func (p *streamPacing) tracking() bool { return p.enabled || p.tailOnly }
@@ -57,13 +66,14 @@ func (p *streamPacing) newSource() {
 	p.sourceBase = p.latest
 	p.resetSource() // never reuse tags across a display or encoder reopen
 	p.verified, p.retries, p.interactiveUntil = false, 0, time.Time{}
+	p.repeatSince, p.repeatAt = time.Time{}, time.Time{}
 }
 
 // Re-evaluate the default policy only for a new backend. Reconfiguration
 // on the same uncorrelated driver must not reset an exhausted retry budget.
 func (p *streamPacing) backendChanged() {
 	p.newSource()
-	p.tailOnly = p.allowTail
+	p.tailOnly = p.allowTail && !p.enabled
 }
 
 func (p *streamPacing) disable() {
@@ -71,8 +81,9 @@ func (p *streamPacing) disable() {
 	p.newSource()
 }
 
-func (p *streamPacing) useNVENC(avc bool) {
-	if !avc || p.tailOnly {
+// All negotiated SDR codecs must still earn verified via a written picture.
+func (p *streamPacing) useNVENC() {
+	if p.tailOnly {
 		p.disable()
 	}
 }
@@ -90,7 +101,7 @@ func (p *streamPacing) useLegacyMFT(hardware bool) bool {
 
 // Every fresh frame is classified; a periodic keyframe is a priority only
 // when there are pixels to send. It must not manufacture ordinary idle frames.
-func (p *streamPacing) choose(now time.Time, fresh, timeout bool, area [4]int32, input, needKey, periodic bool) frameChoice {
+func (p *streamPacing) choose(now time.Time, fresh, timeout bool, damage frameDamage, input, needKey, periodic bool) frameChoice {
 	if !p.tracking() {
 		if fresh {
 			return offerFrame
@@ -104,9 +115,25 @@ func (p *streamPacing) choose(now time.Time, fresh, timeout bool, area [4]int32,
 		p.interactiveUntil = now.Add(inputHold)
 	}
 	hot := now.Before(p.interactiveUntil)
+	priority := !p.enabled || !p.verified || hot || needKey || periodic
+	if !fresh || !damage.identical || priority || p.pending {
+		p.repeatSince = time.Time{}
+	}
 	if fresh {
 		p.retries = 0
-		if p.encode(now, area, !p.enabled || !p.verified || hot || needKey || periodic) {
+		// Let the encoder refine new detail at full cadence first. Suppress
+		// only byte-identical repaints of an already confirmed frame. Do not
+		// invent an unsent tag or a timeout replay for such a duplicate.
+		if !priority && !p.pending && damage.identical {
+			if p.repeatSince.IsZero() || now.Sub(p.repeatAt) > stillGap {
+				p.repeatSince = now
+			}
+			p.repeatAt = now
+			if now.Sub(p.repeatSince) >= stillArm && now.Sub(p.lastOffer) < repeatRefresh {
+				return skipFrame
+			}
+		}
+		if p.encode(now, damage.tiny, priority) {
 			return offerFrame
 		}
 	} else if timeout && (needKey || p.flush(now, hot)) {

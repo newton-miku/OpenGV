@@ -18,27 +18,55 @@ func TestBeginnerMediaSetupHonorsExplicitOptOutAndEnvironment(t *testing.T) {
 	}
 	noEnv := func(string) (string, bool) { return "", false }
 	a := bind(noEnv)
-	if !a.Settings.PreferHardwareDecode || a.Settings.StillPacing || a.MediaDecodeLocked {
-		t.Fatal("new install should try HW decode but not enable experimental pacing")
+	if !a.Settings.StillPacing || !a.Settings.PreferHardwareDecode || a.MediaStillLocked || a.MediaDecodeLocked || a.OnMediaPreferences == nil {
+		t.Fatal("new install should recommend both media options and allow opting out")
 	}
 	if _, e := os.Stat(s.Path); !os.IsNotExist(e) {
 		t.Fatal("main window wrote defaults")
 	}
+	a = bind(func(k string) (string, bool) { return "0", k == mediapref.StillEnv })
+	if a.Settings.StillPacing || !a.MediaStillLocked || !a.Settings.PreferHardwareDecode || a.MediaDecodeLocked {
+		t.Fatal("still pacing override should lock only that option")
+	}
 	if e := a.OnMediaPreferences(false, false); e != nil {
 		t.Fatal(e)
 	}
-	if bind(noEnv).Settings.PreferHardwareDecode {
+	a = bind(noEnv)
+	if !a.Settings.StillPacing || a.Settings.PreferHardwareDecode {
+		t.Fatal("changing decode under an override lost the underlying pacing recommendation")
+	}
+	if e := a.OnMediaPreferences(false, false); e != nil {
+		t.Fatal(e)
+	}
+	a = bind(noEnv)
+	if a.Settings.StillPacing || a.Settings.PreferHardwareDecode {
 		t.Fatal("user opt-out ignored on launch")
 	}
 	a = bind(func(k string) (string, bool) { return "1", k == mediapref.DecodeEnv })
-	if !a.Settings.PreferHardwareDecode || !a.MediaDecodeLocked {
-		t.Fatal("override lost")
+	if a.Settings.StillPacing || a.MediaStillLocked || !a.Settings.PreferHardwareDecode || !a.MediaDecodeLocked {
+		t.Fatal("decode override should lock only that option")
 	}
 	if e := a.OnMediaPreferences(true, true); e != nil {
 		t.Fatal(e)
 	}
 	if saved, e := s.Read(); e != nil || !saved.StillPacing || saved.PreferHardwareDecode {
 		t.Fatal("launch override leaked to disk", saved, e)
+	}
+}
+
+func TestIncompleteMediaPreferencesStayReadOnlyWithOverride(t *testing.T) {
+	s := mediapref.Store{Path: filepath.Join(t.TempDir(), "media.json")}
+	const incomplete = `{"version":1,"prefer_hardware_decode":true}`
+	if e := os.WriteFile(s.Path, []byte(incomplete), 0600); e != nil {
+		t.Fatal(e)
+	}
+	a := new(desktopui.App)
+	bindLocalMediaChoices(a, recommendedMediaStore{s}, func(k string) (string, bool) { return "1", k == mediapref.StillEnv })
+	if !a.Settings.StillPacing || a.Settings.PreferHardwareDecode || !a.MediaStillLocked || !a.MediaDecodeLocked || a.OnMediaPreferences != nil {
+		t.Fatal("incomplete preferences should honor only explicit overrides and stay read-only")
+	}
+	if b, e := os.ReadFile(s.Path); e != nil || string(b) != incomplete {
+		t.Fatal("incomplete preferences rewritten", e)
 	}
 }
 

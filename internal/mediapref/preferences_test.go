@@ -32,12 +32,24 @@ func TestMissingAndRoundTrip(t *testing.T) {
 
 func TestUnexpectedFormatStaysUntouched(t *testing.T) {
 	s := Store{filepath.Join(t.TempDir(), "media.json")}
-	for _, damaged := range []string{`null`, `{}`, `{"version":2,"still_pacing":true,"prefer_hardware_decode":true}`, `{"version":1,"still_pacing":true}`, `{"version":1,"still_pacing":true,"prefer_hardware_decode":false} 0`, `{"version":1,"still_pacing":true,"prefer_hardware_decode":true,"peer":"other"}`, strings.Repeat(" ", maxSize+1)} {
+	for _, damaged := range []string{
+		`null`, `{}`, `{"version":1,`,
+		`{"version":2,"still_pacing":true,"prefer_hardware_decode":true}`,
+		`{"version":1,"still_pacing":true}`,
+		`{"version":1,"prefer_hardware_decode":true}`,
+		`{"version":1,"still_pacing":null,"prefer_hardware_decode":true}`,
+		`{"version":1,"still_pacing":true,"prefer_hardware_decode":false} 0`,
+		`{"version":1,"still_pacing":true,"prefer_hardware_decode":true,"peer":"other"}`,
+		strings.Repeat(" ", maxSize+1),
+	} {
 		if err := os.WriteFile(s.Path, []byte(damaged), 0600); err != nil {
 			t.Fatal(err)
 		}
 		if v, e := s.Read(); e == nil || v != (Prefs{}) {
 			t.Fatalf("broken settings became %+v", v)
+		}
+		if v, e := s.ReadRecommended(); e == nil || v != (Prefs{}) {
+			t.Fatalf("invalid record inherited recommendations: %+v %v", v, e)
 		}
 		if e := s.Save(Prefs{StillPacing: true}); e == nil {
 			t.Fatal("overwrote unknown document")
@@ -82,17 +94,23 @@ func TestWindowsPreferencesReadByFollowingSessions(t *testing.T) {
 	if s.Path != filepath.Join(root, "OpenGV", "media-preferences.json") {
 		t.Fatal(s.Path)
 	}
-	if StillPacing() || !PreferHardwareDecode() {
-		t.Fatal("fresh session should try accelerated decode but leave experimental pacing off")
+	if !StillPacing() || !PreferHardwareDecode() {
+		t.Fatal("fresh session should allow automatic still pacing and accelerated decode")
 	}
-	if e := s.Save(Prefs{true, true}); e != nil {
+	t.Run("override fresh recommendation", func(t *testing.T) {
+		t.Setenv(StillEnv, "0")
+		if StillPacing() || !PreferHardwareDecode() {
+			t.Fatal("explicit off must override only still pacing")
+		}
+	})
+	if e := s.Save(Prefs{PreferHardwareDecode: true}); e != nil {
 		t.Fatal(e)
 	}
-	if !StillPacing() || !PreferHardwareDecode() {
+	if StillPacing() || !PreferHardwareDecode() {
 		t.Fatal("next session ignored saved choices")
 	}
-	t.Setenv(StillEnv, "0")
-	if StillPacing() || !PreferHardwareDecode() {
-		t.Fatal("compatibility override affected both directions")
+	t.Setenv(StillEnv, "1")
+	if !StillPacing() || !PreferHardwareDecode() {
+		t.Fatal("explicit on did not override the saved opt-out")
 	}
 }
