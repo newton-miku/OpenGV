@@ -17,7 +17,7 @@ import (
 
 // AppVersion 是当前软件版本号（UU 连接信息里展示双方版本）。
 // Desktop builds may replace it once at entry, before starting any workers.
-var AppVersion = "0.4.2"
+var AppVersion = "0.4.3"
 
 // Info 是本机持久身份：首次运行生成 device.json，之后保持不变。
 type Info struct {
@@ -66,6 +66,10 @@ type PeerInfo struct {
 	// before 4K240 leaves it absent and still enforces the original 144 FPS
 	// ceiling, so a controller must not send more than that without it.
 	MaxQualityFPS uint32 `json:"maxQualityFps,omitempty"`
+
+	// VideoTailV1 is the last fully written LAN control video frame ID + 1
+	// (1..65536; zero means unknown). It does not imply peer receipt.
+	VideoTailV1 uint32 `json:"videoTailV1,omitempty"`
 }
 
 var (

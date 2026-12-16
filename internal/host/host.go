@@ -119,6 +119,7 @@ type session struct {
 	vidAddr                *net.UDPAddr
 	audAddr                *net.UDPAddr
 	frameID                uint16
+	videoTailV1            uint32 // video worker only; last complete local UDP write, not an ACK
 	seq                    uint16
 	stop                   atomic.Bool
 	modeCh                 chan [3]uint32
@@ -267,6 +268,12 @@ func transportOf(a net.Addr) string {
 	return "UDP 直连"
 }
 
+// limitedAssist is set after control admission. The browser uses the same
+// listener implementation, but is not a LAN desktop controller.
+func (s *session) allowVideoTail() bool {
+	return s.desktop == nil && s.limitedAssist && !s.watchOnly && s.h != nil && s.h.localAssistance && !s.h.webInvite
+}
+
 // Snapshot on the handshake/video worker: timing, pacing and mouse state
 // must never be read by the asynchronous writer.
 func (s *session) encoderReport(name string) (payload []byte, profile videoProfile, relativeDisplay uint32) {
@@ -281,6 +288,10 @@ func (s *session) encoderReport(name string) (payload []byte, profile videoProfi
 		pi.Transport = transportOf(s.c.RemoteAddr())
 		pi.Encryption = "无"
 	}
+	return s.marshalEncoderReport(name, pi)
+}
+
+func (s *session) marshalEncoderReport(name string, pi ident.PeerInfo) ([]byte, videoProfile, uint32) {
 	p := s.activeProfile()
 	pi.ActiveVideoFPS, pi.ActiveVideoKbps = uint32(p.fps), uint32(p.kbps)
 	pi.DisplayRefreshHz = s.displayRefreshHz
@@ -291,6 +302,12 @@ func (s *session) encoderReport(name string) (payload []byte, profile videoProfi
 		pi.RelayMaxKbps = s.desktop.relayMaxKbps
 	}
 	pi.Encoder = name
+	// Never inherit a tail from the identity. Every encoder restart sets
+	// needsIDR until a complete new keyframe has replaced the previous tail.
+	pi.VideoTailV1 = 0
+	if s.allowVideoTail() && !s.needsIDR {
+		pi.VideoTailV1 = s.videoTailV1
+	}
 	pi.VideoRatesV1, pi.CaptureFPS10, pi.EncodeFPS10 = s.ratesReady, s.captureFPS10, s.encodeFPS10
 	if s.ratesReady && s.videoTiming != nil {
 		pi.VideoWriteP95US = s.videoTiming.writeP95
@@ -918,6 +935,7 @@ func (s *session) openPipeline(device string) error {
 }
 
 func (s *session) closePipeline() {
+	s.videoTailV1 = 0 // display switch, restore or capture loss; keep frameID continuous
 	if s.inviteFrames != nil {
 		clear(s.inviteFrames.scratch)
 		s.inviteFrames = nil
@@ -1103,6 +1121,7 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 			}
 		}
 		if name != s.lastEncoder {
+			s.videoTailV1 = 0
 			s.lastEncoder = name
 			log.Printf("Video encoder producing frames: %s", name)
 			s.reportEncoder(name)
@@ -1150,6 +1169,7 @@ func (s *session) prepareAVCRestart() bool {
 	}
 	s.nvenc, s.nvencTried, s.needsIDR = false, false, true
 	s.lastEncoder = ""
+	s.videoTailV1 = 0
 	s.resetVideoRates()
 	return true
 }
@@ -1246,9 +1266,20 @@ func (s *session) sendFragments(nal []byte) bool {
 	if s.desktop != nil {
 		return s.desktop.sendVideo(s, nal)
 	}
+	var write func([]byte, *net.UDPAddr) (int, error)
+	if s.h != nil && s.h.vid != nil {
+		write = s.h.vid.WriteToUDP
+	}
+	return s.sendUDPFragments(nal, write)
+}
+
+func (s *session) sendUDPFragments(nal []byte, write func([]byte, *net.UDPAddr) (int, error)) bool {
+	if len(nal) == 0 || len(nal) > 65535*proto.VideoMTU { // FragCount is uint16
+		return false
+	}
 	id := s.frameID
 	s.frameID++
-	if s.vidAddr == nil || s.h == nil || s.h.vid == nil {
+	if s.vidAddr == nil || write == nil {
 		return false
 	}
 	hdr := make([]byte, 10)
@@ -1276,9 +1307,12 @@ func (s *session) sendFragments(nal []byte) bool {
 		binary.LittleEndian.PutUint16(hdr[8:], uint16(chunk))
 		copy(bin[:10], hdr)
 		copy(bin[10:10+chunk], nal[off:off+chunk])
-		if n, err := s.h.vid.WriteToUDP(bin[:10+chunk], s.vidAddr); err != nil || n != 10+chunk {
+		if n, err := write(bin[:10+chunk], s.vidAddr); err != nil || n != 10+chunk {
 			return false
 		}
+	}
+	if s.allowVideoTail() {
+		s.videoTailV1 = uint32(id) + 1 // widen before adding: 65535 maps to 65536
 	}
 	return true
 }

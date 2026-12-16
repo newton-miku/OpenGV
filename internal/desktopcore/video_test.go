@@ -254,6 +254,146 @@ func TestReceiverFullQueueLateCompletion(t *testing.T) {
 	}
 }
 
+func TestReceiverLateCompletionAfterRecovery(t *testing.T) {
+	idr := []byte{0, 0, 1, 0x65}
+	delta := []byte{0, 0, 1, 0x41}
+	for _, old := range [][]byte{delta, idr} {
+		var r Receiver
+		queue := make(chan AccessUnit, 3)
+		// The old frame finishes while there is still room. It must not
+		// consume the slot needed for the last dependent of the new IDR.
+		r.Push(frag(65535, 1, 2, old[2:]), queue)
+		r.Push(frag(0, 0, 1, idr), queue)
+		head := frag(65535, 0, 2, old[:2])
+		for i, wantDrops := range []uint64{1, 0} {
+			v, c, e, d := r.Push(head, queue)
+			if !v || c != (i == 0) || e != 0 || d != wantDrops {
+				t.Errorf("old %x, copy %d: valid=%t complete=%t evicted=%d dropped=%d", old, i, v, c, e, d)
+			}
+		}
+		for _, id := range []uint16{1, 2} {
+			if _, c, e, d := r.Push(frag(id, 0, 1, delta), queue); !c || e != 0 || d != 0 {
+				t.Errorf("frame %d: complete=%t evicted=%d dropped=%d", id, c, e, d)
+			}
+		}
+		var order Order
+		for id := range uint16(3) {
+			if len(queue) == 0 {
+				t.Fatalf("missing frame %d", id)
+			}
+			u := <-queue
+			_, key, _ := proto.UnpackVideo(u.Data)
+			if decode, request := order.Accept(u.ID, key); u.ID != id || !decode || request {
+				t.Fatalf("want decodable frame %d, got %d: decode=%t request=%t", id, u.ID, decode, request)
+			}
+		}
+	}
+}
+
+func TestReceiverOvertakenReferenceAcrossWrap(t *testing.T) {
+	for _, ref := range [][]byte{{0, 0, 1, 0x41}, {0, 0, 1, 0x65}, proto.PackVideo(proto.HEVC, true, []byte{1})} {
+		var r Receiver
+		var order Order
+		queue := make(chan AccessUnit, 3)
+		codec, key, _ := proto.UnpackVideo(ref)
+		delta := proto.PackVideo(codec, false, []byte{0, 0, 1, 0x41})
+		if !key {
+			order.Accept(65534, true)
+		}
+		r.Push(frag(65535, 0, 2, ref[:2]), queue)
+		next := frag(0, 0, 1, delta)
+		for i := range 2 {
+			if v, c, e, d := r.Push(next, queue); !v || c != (i == 0) || e != 0 || d != 0 {
+				t.Fatalf("successor copy %d: valid=%t complete=%t evicted=%d dropped=%d", i, v, c, e, d)
+			}
+		}
+		clear(next)
+		if v, c, e, d := r.Push(frag(65535, 1, 2, ref[2:]), queue); !v || !c || e != 0 || d != 0 || len(queue) != 2 {
+			t.Fatalf("reference %x: valid=%t complete=%t evicted=%d dropped=%d queued=%d", ref, v, c, e, d, len(queue))
+		}
+		for i, want := range [][]byte{ref, delta} {
+			u := <-queue
+			_, key, _ := proto.UnpackVideo(u.Data)
+			if decode, request := order.Accept(u.ID, key); !decode || request || u.ID != uint16(65535+i) || !bytes.Equal(u.Data, want) {
+				t.Fatalf("reference %x: got %d (%x) decode=%t request=%t", ref, u.ID, u.Data, decode, request)
+			}
+		}
+		var refresh IdleRefresh
+		if refresh.Due(&r, false) || refresh.Due(&r, false) {
+			t.Fatal("a repaired chain still triggered a refresh")
+		}
+	}
+}
+
+func TestPushAsOvertakenKeyBeforePartialTail(t *testing.T) {
+	key := proto.PackVideo(proto.AV1, true, []byte{1})
+	delta := proto.PackVideo(proto.AV1, false, []byte{2})
+	for _, backlog := range []int{2, 3} {
+		var r Receiver
+		queue := make(chan uint16, 3)
+		push := func(id, idx, count uint16, data []byte, wantDrops uint64) {
+			t.Helper()
+			v, _, e, d := PushAs(&r, frag(id, idx, count, data), queue, func(u AccessUnit) uint16 { return u.ID })
+			if !v || e != 0 || d != wantDrops {
+				t.Fatalf("backlog %d, frame %d: valid=%t evicted=%d dropped=%d, want %d drops", backlog, id, v, e, d, wantDrops)
+			}
+		}
+		for i := range backlog {
+			push(uint16(65535-backlog+i), 0, 1, delta, 0)
+		}
+		push(65535, 0, 2, key[:3], 0)
+		push(1, 0, 2, delta[:3], 0)
+		var refresh IdleRefresh
+		if refresh.Due(&r, false) {
+			t.Fatal("missing reorder grace")
+		}
+		// Charge only the held unit's slot now. The key frees the rest.
+		push(0, 0, 1, delta, uint64(backlog-2))
+		push(65535, 1, 2, key[3:], 2)
+		if !refresh.Due(&r, false) {
+			t.Fatal("repair hid the newer incomplete tail")
+		}
+		push(1, 1, 2, delta[3:], 0)
+		if len(queue) != 3 || <-queue != 65535 || <-queue != 0 || <-queue != 1 {
+			t.Fatal("the recovered key and both dependents should be queued in order")
+		}
+	}
+}
+
+func TestReceiverMissingReferenceRecovery(t *testing.T) {
+	delta := []byte{0, 0, 1, 0x41}
+	idr := []byte{0, 0, 1, 0x65}
+	for _, mode := range []string{"new key", "next dependent", "window eviction"} {
+		t.Run(mode, func(t *testing.T) {
+			var r Receiver
+			queue := make(chan AccessUnit, 3)
+			r.Push(frag(65535, 0, 2, delta[:2]), queue)
+			r.Push(frag(0, 0, 1, delta), queue)
+			var refresh IdleRefresh
+			if len(queue) != 0 || refresh.Due(&r, false) || !refresh.Due(&r, false) {
+				t.Fatal("an idle, blocked tail must still trigger bounded recovery")
+			}
+			switch mode {
+			case "new key":
+				_, c, e, d := r.Push(frag(1, 0, 1, idr), queue)
+				if !c || e != 0 || d != 1 || len(queue) != 1 || (<-queue).ID != 1 {
+					t.Fatal("key must replace the held unit exactly once")
+				}
+			case "next dependent":
+				_, c, e, d := r.Push(frag(1, 0, 1, delta), queue)
+				if !c || e != 0 || d != 0 || len(queue) != 2 || (<-queue).ID != 0 || (<-queue).ID != 1 {
+					t.Fatal("a true gap must reach Order, not grow the hold")
+				}
+			case "window eviction":
+				_, c, e, d := r.Push(frag(frameWindow, 0, 2, idr[:2]), queue)
+				if c || e != 1 || d != 0 || len(queue) != 1 || (<-queue).ID != 0 {
+					t.Fatal("evicting the reference must release the dependent without recounting it")
+				}
+			}
+		})
+	}
+}
+
 func TestReceiverLatestCompleteKeyBeforePartial(t *testing.T) {
 	var r Receiver
 	queue := make(chan AccessUnit, 3)
@@ -319,6 +459,57 @@ func TestReceiverConcurrentReader(t *testing.T) {
 	}
 	if dropped := <-done; read+dropped != frames || last != (65530+frames-1)%65536 {
 		t.Fatalf("read=%d dropped=%d last=%d", read, dropped, last)
+	}
+}
+
+func TestReceiverConcurrentReorderedBursts(t *testing.T) {
+	const bursts = 256
+	keyID := func(i int) uint16 { return uint16(65534 + 4*i) }
+	var r Receiver
+	queue := make(chan AccessUnit, 3)
+	var completed, dropped uint64
+	go func() {
+		defer close(queue)
+		idr := []byte{0, 0, 1, 0x65}
+		delta := []byte{0, 0, 1, 0x41}
+		for i := range bursts {
+			id := keyID(i)
+			old := frag(id-1, 1, 2, delta[2:])
+			for _, packet := range [][]byte{
+				frag(id-1, 0, 2, delta[:2]), frag(id, 0, 1, idr),
+				frag(id+1, 0, 2, delta[:2]), frag(id+2, 0, 1, delta),
+				old, old, // Neither a superseded unit nor its duplicate releases the hold.
+				frag(id+1, 1, 2, delta[2:]),
+			} {
+				v, c, e, d := r.Push(packet, queue)
+				if !v || e != 0 {
+					t.Errorf("burst %d: valid=%t evicted=%d", i, v, e)
+				}
+				if c {
+					completed++
+				}
+				dropped += d
+			}
+		}
+	}()
+	var read uint64
+	var order Order
+	var intact bool
+	for u := range queue {
+		if (u.ID-keyID(0))%4 == 3 || read > 0 && int16(u.ID-order.Last()) <= 0 {
+			t.Errorf("superseded or reordered frame %d after %d", u.ID, order.Last())
+		}
+		// The reader may win a suffix while the next key flushes an
+		// older burst's prefix. Only intact chains should reach decode.
+		_, key, _ := proto.UnpackVideo(u.Data)
+		intact = key || intact && u.ID == order.Last()+1
+		if decode, request := order.Accept(u.ID, key); decode != intact || request == intact {
+			t.Errorf("frame %d: intact=%t decode=%t request=%t", u.ID, intact, decode, request)
+		}
+		read++
+	}
+	if completed != 4*bursts || read+dropped != completed || !intact || order.Last() != keyID(bursts-1)+2 {
+		t.Fatalf("completed=%d read=%d dropped=%d last=%d", completed, read, dropped, order.Last())
 	}
 }
 
