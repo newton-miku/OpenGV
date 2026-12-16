@@ -37,22 +37,21 @@ func runSessionWindow(addr, password string, viewOnly bool) error {
 // runReportedSessionWindow opens one control window. tool names the tool that
 // window opens once its control channel is ready; "" opens none.
 func runReportedSessionWindow(addr, password string, viewOnly, report bool, tool string) error {
-	// Probe only the LAN control child. Opening the private transforms
-	// overlaps window creation; negotiation still waits for the exact result.
-	var probe func() byte
+	// Only the LAN control child probes. Overlap window creation, but
+	// start the wait budget only when the session worker is ready.
+	var probe *sessionDecoderProbe
 	if !viewOnly {
-		probe = sync.OnceValue(media.DesktopDecoderMask)
+		probe = newSessionDecoderProbe(media.DesktopDecoderMask)
 	}
+
 	return runLiveWindow(context.Background(), addr, viewOnly, report && !viewOnly, false, tool, probe, func(ctx context.Context, p *livePresenter, input *liveInputQueue) error {
-		var mask byte
-		if probe != nil {
-			mask = probe()
-		}
-		return runLiveSession(ctx, addr, password, viewOnly, p, input, mask)
+		return probe.connect(ctx, func(mask byte) error {
+			return runLiveSession(ctx, addr, password, viewOnly, p, input, mask)
+		})
 	})
 }
 
-func runLiveWindow(parent context.Context, label string, viewOnly, report, directoryPreview bool, tool string, probe func() byte, run func(context.Context, *livePresenter, *liveInputQueue) error) error {
+func runLiveWindow(parent context.Context, label string, viewOnly, report, directoryPreview bool, tool string, probe *sessionDecoderProbe, run func(context.Context, *livePresenter, *liveInputQueue) error) error {
 	if err := parent.Err(); err != nil {
 		return err
 	}
@@ -72,7 +71,8 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 	}
 	var worker sync.WaitGroup
 	if probe != nil {
-		worker.Go(func() { probe() })
+		// A private native probe must not hold the session role on close.
+		probe.start(ctx)
 	}
 	mygo.App.WhenReady(func() {
 		s := &desktopui.Session{PeerName: label, Status: "正在连接…", ShowStats: mediapref.SessionStatsVisible(), ViewOnly: viewOnly}
