@@ -17,7 +17,7 @@ import (
 
 // AppVersion 是当前软件版本号（UU 连接信息里展示双方版本）。
 // Desktop builds may replace it once at entry, before starting any workers.
-var AppVersion = "0.4.3"
+var AppVersion = "0.4.4"
 
 // Info 是本机持久身份：首次运行生成 device.json，之后保持不变。
 type Info struct {
@@ -61,6 +61,10 @@ type PeerInfo struct {
 	ActiveVideoKbps  uint32 `json:"activeVideoKbps,omitempty"`  // confirmed encoder target, not measured traffic
 	ActiveVideoFPS   uint32 `json:"activeVideoFps,omitempty"`   // configured cadence, not rendered frames/s
 	DisplayRefreshHz uint32 `json:"displayRefreshHz,omitempty"` // current selected output mode, not measured FPS
+
+	// Last applied or restored V1 switch and its actual one-based capture slot.
+	DisplaySwitchID uint32 `json:"displaySwitchId,omitempty"`
+	CaptureDisplay  uint32 `json:"captureDisplay,omitempty"`
 
 	// MaxQualityFPS is the highest cadence this host accepts. A host built
 	// before 4K240 leaves it absent and still enforces the original 144 FPS

@@ -415,7 +415,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 					return fmt.Errorf("切屏后的画面尺寸与被控端回执不一致：%d × %d", w, h)
 				}
 				active = int(r.Index)
-				committed = &liveDisplayCommit{index: active}
+				committed = &liveDisplayCommit{index: active, id: r.ID}
 				if r.Status == proto.DisplaySwitchRestored {
 					committed.notice = "切换失败，已恢复原显示屏"
 				}

@@ -119,5 +119,6 @@ func (t *liveDisplayTransition) accepts(id uint16) bool {
 
 type liveDisplayCommit struct {
 	index  int
+	id     uint32 // validated DisplaySwitchResult; never inferred from dimensions
 	notice string
 }

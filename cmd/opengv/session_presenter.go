@@ -170,11 +170,7 @@ func (p *livePresenter) requestDisplay(index int) bool {
 	}
 	select {
 	case p.displayRequests <- index:
-		// PeerInfo Hz has no display epoch. If a user switches before the initial
-		// choice, never assign an old monitor’s high refresh to the new frame.
-		if q := &m.quality; q.automatic && !q.autoDone {
-			q.autoDone, q.autoReason = true, "已手动切换显示屏，沿用被控端"
-		}
+		m.quality.pendingSource = qualitySourceReport{}
 		m.displayBusy, m.displayNotice = true, "正在切换显示屏…"
 		m.relativeDisplay, m.relativeUntil = 0, time.Time{}
 		m.displayNoticeUntil = time.Time{}
@@ -195,6 +191,7 @@ func (m *liveSessionModel) mouseDeadline() time.Time {
 
 func (m *liveSessionModel) displaySettled(notice string) {
 	m.displayBusy, m.displayNotice = false, notice
+	m.quality.pendingSource = qualitySourceReport{}
 	m.displayNoticeUntil = time.Time{}
 	if notice != "" {
 		m.displayNoticeUntil = time.Now().Add(5 * time.Second)
@@ -243,6 +240,7 @@ func (p *livePresenter) deliver(f liveFrame, commit *liveDisplayCommit) {
 	if commit != nil && commit.index >= 0 && commit.index < len(p.model.displays) {
 		p.model.displayIndex = commit.index
 		p.model.displayName = p.model.displays[commit.index]
+		p.model.commitSource(commit.id, w, h)
 		p.model.displaySettled(commit.notice)
 	}
 	resized := p.frameW != w || p.frameH != h
@@ -275,6 +273,9 @@ func (p *livePresenter) setMinimized(minimized bool) {
 		return
 	}
 	p.minimized = minimized
+	if p.readWindowHz != nil {
+		p.invalidateQualityWindowLocked()
+	}
 	p.presentGaps.reset() // Never measure an interval across a visibility change.
 	p.postLocked()
 }

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"opengv/internal/desktopcore"
+	"opengv/internal/proto"
 )
 
 const (
@@ -69,22 +70,24 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 	previous := a.lastRTT
 	a.observe(s)
 	fps, rate := q.appliedFPS, q.applied
-	topFPS, topRate := a.topFPS, a.topRate
+	// Keep transport limits separate from an advisory window change.
+	// A tighter route still wins even if the monitor is being moved.
+	maxFPS, maxRate := int32(proto.MaxQualityFPS), int32(proto.MaxQualityKbps)
 	switch route {
 	case qualityRelay:
 		if q.relayPolicy < 1000 {
 			a.bad, a.good, a.severe = 0, 0, 0
 			return
 		}
-		topFPS, topRate = min(topFPS, relayMaxFPS), min(topRate, relayMaxKbps, q.relayPolicy)
+		maxFPS, maxRate = relayMaxFPS, min(relayMaxKbps, q.relayPolicy)
 	case qualityDirect:
-		topFPS, topRate = min(topFPS, directMaxFPS), min(topRate, directMaxKbps)
+		maxFPS, maxRate = directMaxFPS, directMaxKbps
 		if q.negWidth*q.negHeight > 2560*1600 {
-			topFPS = min(topFPS, 60)
+			maxFPS = 60
 		}
 	}
-	// A tighter path budget takes priority over recovery cooldowns.
-	if rate > topRate || fps > topFPS {
+	topFPS, topRate := min(a.topFPS, maxFPS), min(a.topRate, maxRate)
+	if rate > maxRate || fps > maxFPS || !q.window.managed && (rate > topRate || fps > topFPS) {
 		if p.queueQualityLocked(min(rate, topRate), min(fps, topFPS), q.color, true) {
 			q.initialInFlight = true
 			q.autoReason = "按当前连接路径上限调整画质"
@@ -93,9 +96,10 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 		}
 		return
 	}
-	if now.Before(a.next) {
+	if now.Before(a.next) || p.applyWindowTarget(now, route) {
 		return
 	}
+	topFPS, topRate = min(a.topFPS, maxFPS), min(a.topRate, maxRate)
 	busy := s.drops > 0 || s.fps >= 10 && s.ms*float64(fps) > 900
 	loaded := s.fps >= 10 && a.throughput >= float64(rate)*.35
 	queued := s.fresh && s.rtt-a.base >= 35*time.Millisecond
@@ -115,6 +119,10 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 	} else {
 		a.severe = 0
 	}
+	// A move cannot erase congestion evidence, but don't raise a target
+	// while its display limit is uncertain.
+	canRecover := !p.minimized && !q.displaySwitched && q.window.due.IsZero() && (!q.window.retarget || route == qualityRelay) &&
+		(!q.probeReady || qualityRefreshTier(q.localHz) != 0)
 	switch {
 	case busy || network:
 		a.lastPressure = now
@@ -142,7 +150,7 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 		} else {
 			rate = max(1000, rate*85/100)
 		}
-	case !queued && a.jitter < 8*time.Millisecond && s.fresh && s.rtt < qualityRTTElevated && s.loss < 3 && s.fps >= float64(fps)*.65 && s.ms*float64(fps) < 650 && s.kbps >= float64(rate)*.45:
+	case canRecover && !queued && a.jitter < 8*time.Millisecond && s.fresh && s.rtt < qualityRTTElevated && s.loss < 3 && s.fps >= float64(fps)*.65 && s.ms*float64(fps) < 650 && s.kbps >= float64(rate)*.45:
 		a.bad = 0
 		a.good++
 		if a.good < 8 {
@@ -174,6 +182,7 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 	fps = q.clampFPS(fps)
 	if (rate != q.applied || fps != q.appliedFPS) && p.queueQualityLocked(rate, fps, q.color, true) {
 		q.initialInFlight = true
+		q.window.adjusting = q.window.managed && (fps > q.appliedFPS || rate > q.applied)
 		a.next = now.Add(5 * time.Second)
 		switch {
 		case busy:

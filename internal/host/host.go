@@ -126,6 +126,8 @@ type session struct {
 	dispCh                 chan proto.DisplaySwitchRequest
 	displays               []media.Display // immutable selection list sent during negotiation
 	displaySwitchV1        bool
+	ackedSwitchID          uint32 // video worker only; zero before a V1 switch or after a legacy switch
+	ackedDisplay           int    // actual session index at that boundary, including restores
 	gameLayout             atomic.Bool
 	smartMouse             bool
 	mouseScene             desktopMouseScene // video worker only
@@ -318,6 +320,11 @@ func (s *session) marshalEncoderReport(name string, pi ident.PeerInfo) ([]byte, 
 	pi.QualityControlV1 = !s.watchOnly
 	pi.QualitySettingsV1 = !s.watchOnly
 	pi.DisplaySwitchV1 = s.displaySwitchV1
+	// Never inherit a binding from the identity or label another output with it.
+	pi.DisplaySwitchID, pi.CaptureDisplay = 0, 0
+	if s.displaySwitchV1 && s.ackedSwitchID != 0 && s.ackedDisplay == s.dispIdx {
+		pi.DisplaySwitchID, pi.CaptureDisplay = s.ackedSwitchID, uint32(s.dispIdx+1)
+	}
 	pi.SmartMouseV1 = s.smartMouse && !s.watchOnly
 	pi.TextInputV1 = !s.watchOnly && (s.h == nil || !s.h.webInvite)
 	pi.GameLayoutV1 = pi.SmartMouseV1 && s.desktop != nil
@@ -1482,20 +1489,36 @@ func (s *session) switchDisplay(req proto.DisplaySwitchRequest) bool {
 			break
 		}
 	}
+	return s.replyDisplaySwitch(req.ID, status)
+}
+
+// The video worker publishes the new binding only after the reply is written.
+// Rejected requests leave the previous stream and its binding intact.
+func (s *session) replyDisplaySwitch(id, status uint32) bool {
 	result := proto.DisplaySwitchResult{
-		ID: req.ID, Index: uint32(s.dispIdx), Status: status,
+		ID: id, Index: uint32(s.dispIdx), Status: status,
 		Width: uint32(s.capW), Height: uint32(s.capH), FirstFrame: s.frameID,
 	}
-	if req.ID != 0 {
-		return s.send(proto.CtrlDisplaySwitched, result.Marshal()) == nil
+	if id != 0 {
+		if s.send(proto.CtrlDisplaySwitched, result.Marshal()) != nil {
+			return false
+		}
+	} else if status != proto.DisplaySwitchRejected {
+		var legacy [16]byte
+		binary.LittleEndian.PutUint32(legacy[4:], result.Width)
+		binary.LittleEndian.PutUint32(legacy[8:], result.Height)
+		if s.send(proto.CtrlDisplayModeOK, legacy[:]) != nil {
+			return false
+		}
 	}
-	if status == proto.DisplaySwitchRejected {
-		return true // untouched legacy response behavior
+	if status == proto.DisplaySwitchApplied || status == proto.DisplaySwitchRestored {
+		if s.displaySwitchV1 && id != 0 {
+			s.ackedSwitchID, s.ackedDisplay = result.ID, int(result.Index)
+		} else {
+			s.ackedSwitchID, s.ackedDisplay = 0, 0
+		}
 	}
-	var legacy [16]byte
-	binary.LittleEndian.PutUint32(legacy[4:], result.Width)
-	binary.LittleEndian.PutUint32(legacy[8:], result.Height)
-	return s.send(proto.CtrlDisplayModeOK, legacy[:]) == nil
+	return true
 }
 
 func (s *session) reopenCapture(device string, attempts int, delay time.Duration) bool {

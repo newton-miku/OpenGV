@@ -466,16 +466,7 @@ func (l *liveLink) applyPeerInfo(b []byte) {
 		if controlling && l.desktop != nil && proto.ValidQualityKbps(pi.RelayMaxKbps) {
 			q.relayPolicy = int32(pi.RelayMaxKbps)
 		}
-		if proto.ValidQualityKbps(pi.ActiveVideoKbps) {
-			q.applied = int32(pi.ActiveVideoKbps)
-		}
-		if pi.ActiveVideoFPS != 0 && proto.ValidQualityFPS(pi.ActiveVideoFPS) {
-			q.appliedFPS = int32(pi.ActiveVideoFPS)
-		}
-		q.peerHz = pi.DisplayRefreshHz // selected physical mode or zero, never infer it from FPS
-		if qualityRefreshTier(q.peerHz) < 0 {
-			q.peerHz = 0
-		}
+		m.observeSource(pi)
 		// A peer that never declared a ceiling keeps the legacy 144 FPS limit.
 		if pi.MaxQualityFPS != 0 && proto.ValidQualityFPS(pi.MaxQualityFPS) {
 			q.peerMaxFPS = int32(pi.MaxQualityFPS)
@@ -494,9 +485,6 @@ func (l *liveLink) applyPeerInfo(b []byte) {
 		}
 		if osName := livePeerText(pi.OS, 128); osName != "" {
 			m.conn.OS = osName
-		}
-		if enc := livePeerText(pi.Encoder, 80); enc != "" {
-			m.conn.Codec = enc
 		}
 		l.presenter.tryInitialQualityLocked()
 	})
@@ -791,7 +779,7 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 				m.displaySettled("")
 			}
 		})
-		l.presenter.probeQualityWindow() // one admitted, mode-specific read, outside the UI lock
+		l.presenter.scheduleWindowProbe() // never wait for the OS on the heartbeat worker
 		last, lastBytes, lastDecoded, lastCompleted, lastLost = now, b, d, c, f
 		lastSubmitted, lastCoalesced, lastDrawn = submitted, coalesced, drawn
 		if l.videoOnly || l.watchOnly || l.desktop != nil || lossFrames == 0 {

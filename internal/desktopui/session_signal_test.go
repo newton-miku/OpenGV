@@ -4,6 +4,7 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
+	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -76,6 +77,9 @@ func TestSessionStatsAvoidsPointer(t *testing.T) {
 
 func TestSessionSignalQuickStats(t *testing.T) {
 	s := sampleSession()
+	s.QualityAutomatic, s.QualityControl = true, true
+	s.LocalDisplayHz, s.HostDisplayHz = 165, 144
+	s.QualityAppliedKbps, s.QualityAppliedFPS = 18750, 90
 	s.Conn.Transport = "UDP P2P"
 	s.Conn.PathEvidence = "IPv4 反射候选直连"
 	s.Stats.Network = SignalElevatedDelay
@@ -108,6 +112,9 @@ func TestSessionSignalQuickStats(t *testing.T) {
 		}
 	}
 	workspacePreview(t, "OGV_SIGNAL_PREVIEW", w.Image())
+	if !w.HasText("编码目标") || !w.HasText("18.75 Mbps · 90 FPS") || !w.HasText("本机 165 Hz / 对端 144 Hz") {
+		t.Fatal("missing display modes or confirmed target")
+	}
 	click("切换网络状态显示")
 	if !w.HasText("解码排队 P95") || !w.HasText("0.23 ms") {
 		t.Fatal("missing decode queue sample")
@@ -231,5 +238,38 @@ func TestSessionHUDUsesLetterbox(t *testing.T) {
 				t.Fatalf("wrong corner %v: %v", mode, r)
 			}
 		}
+	}
+}
+
+func TestSessionSignalDisplayModes(t *testing.T) {
+	s := sampleSession()
+	s.QualityAutomatic, s.LocalDisplayHz, s.HostDisplayHz = true, 165, 144
+	has := func(label string) bool {
+		for _, field := range s.connectionFields() {
+			if field[0] == "屏幕刷新率" {
+				return field[1] == label
+			}
+		}
+		return label == ""
+	}
+	if !has("本机 165 Hz / 对端 144 Hz") {
+		t.Fatal(s.connectionFields())
+	}
+	for _, row := range s.statFields() {
+		if strings.Contains(row, "Hz") {
+			t.Fatalf("screen mode leaked into HUD: %s", row)
+		}
+	}
+	s.HostDisplayHz = 0
+	if !has("本机 165 Hz") {
+		t.Fatal(s.connectionFields())
+	}
+	s.ViewOnly = true
+	if !has("") {
+		t.Fatal("viewer claimed a measurement")
+	}
+	s.ViewOnly, s.Ended = false, true
+	if !has("") {
+		t.Fatal("ended session retained a display reading")
 	}
 }

@@ -33,12 +33,15 @@ type liveQualityState struct {
 	relayPolicy              int32 // authorized desktop peer's broker policy, independent of route
 	savedPending             bool  // consumed on first enqueue, never on a capability/metric alone
 	automatic, autoDone      bool  // connection-local; never written to preferences
+	window                   qualityWindowProbe
 	probeStarted, probeReady bool
 	localHz, peerHz          uint32
-	peerMaxFPS               int32 // declared cadence ceiling; zero keeps the legacy 144 limit
-	negWidth, negHeight      int   // selected source at handshake or a matching display commit
-	lastDisplay              int   // one-based; zero before first pixels
-	displaySwitched          bool  // untagged PeerInfo Hz can no longer be tied to the display
+	peerMaxFPS               int32  // declared cadence ceiling; zero keeps the legacy 144 limit
+	negWidth, negHeight      int    // selected source at handshake or a matching display commit
+	lastDisplay              int    // one-based; zero before first pixels
+	displaySwitched          bool   // switched, but no matching tagged capture report yet
+	sourceID                 uint32 // committed V1 request; old reports cannot describe its mode
+	pendingSource            qualitySourceReport
 	autoReason               string
 	initialInFlight          bool // initial request in flight may yield to a manual click
 	deferredManual           *liveQualityIntent
@@ -117,64 +120,26 @@ func (p *livePresenter) requestAutomaticQuality(policy string) bool {
 	if resume {
 		q.automatic, q.autoDone = true, false
 		q.adaptive = adaptiveQuality{}
+		if !q.window.due.IsZero() || p.minimized {
+			q.probeReady = false // the last reading predates a window event
+		}
+		q.window.retarget, q.window.managed, q.window.newSource = false, false, false
 		q.desiredKbps, q.desiredFPS, q.notice = 0, 0, ""
 		p.tryInitialQualityLocked()
 	}
 	probe := resume && !q.probeReady && !q.probeStarted
 	p.afterChangeLocked()
 	if probe {
-		go p.probeQualityWindow() // UI callback: neither wait for the OS nor hold p.mu
+		p.scheduleWindowProbe()
 	}
 	return true
 }
 
-// The sampler and the UI share one in-flight read. A manual request changes
-// nextID even if it is acknowledged and auto is re-enabled before the read ends.
-func (p *livePresenter) probeQualityWindow() {
-	p.mu.Lock()
-	q := &p.model.quality
-	if !p.automaticQualityAllowedLocked() || !q.automatic || q.autoDone || q.probeReady || q.probeStarted {
-		p.mu.Unlock()
-		return
-	}
-	q.probeStarted = true
-	for {
-		id, read := q.nextID, p.readWindowHz
-		p.mu.Unlock()
-		var hz uint32
-		if read != nil {
-			hz = read()
-		}
-		p.mu.Lock()
-		if !p.automaticQualityAllowedLocked() || !q.automatic || q.autoDone {
-			if !p.closed && !p.model.ended {
-				q.probeStarted = false // a later manual-to-auto transition can try again
-			}
-			p.mu.Unlock()
-			return
-		}
-		if id != q.nextID {
-			continue // still automatic, but only a fresh reading can serve this intent
-		}
-		q.localHz, q.probeReady = hz, true
-		p.tryInitialQualityLocked()
-		p.afterChangeLocked()
-		return
-	}
-}
-
-// The decoder commits an index only with pixels matching the switch reply.
-// That proves dimensions, not Hz: two outputs can have identical dimensions
-// and even a later PeerInfo has no display ID. Keep this guard in manual mode
-// and during pending requests, not just when making a recommendation.
+// Untagged hosts cannot establish the new mode even if two displays
+// have identical dimensions. Guard before any manual or automatic request.
 func (q *liveQualityState) observeDisplay(index, w, h int) {
 	if q.lastDisplay != 0 && q.lastDisplay != index+1 {
-		q.displaySwitched = true
-		q.negWidth, q.negHeight = w, h
-		q.adaptive = adaptiveQuality{}
-		if q.automatic {
-			q.autoReason = "已切换显示屏，沿用被控端"
-		}
+		q.beginSource(0, index, w, h)
 	}
 	q.lastDisplay = index + 1
 	if q.displaySwitched || w != q.negWidth || h != q.negHeight {
@@ -211,7 +176,7 @@ func (p *livePresenter) tryInitialQualityLocked() {
 		}
 		return
 	}
-	if !q.automatic || q.autoDone || m.displayBusy {
+	if !q.automatic || q.autoDone || m.displayBusy || p.minimized {
 		return
 	}
 	if !q.supported || !q.settings {
@@ -288,6 +253,7 @@ func (p *livePresenter) manualQualityLocked(kbps, fps int32, color uint32, combi
 		return false
 	}
 	q.automatic, q.autoReason = false, ""
+	q.window.candidate = 0
 	return true
 }
 
@@ -340,6 +306,19 @@ func (p *livePresenter) queueQualityLocked(kbps, fps int32, color uint32, combin
 }
 
 func (q *liveQualityState) settle(notice string) {
+	if q.window.adjusting {
+		// A refused or partially applied display recommendation is not
+		// grounds to keep reopening the encoder on the same monitor.
+		if q.automatic && q.window.managed {
+			if q.appliedFPS < int32(q.pendingSettings.FPS) {
+				q.adaptive.topFPS = min(q.adaptive.topFPS, q.appliedFPS)
+			}
+			if q.applied < int32(q.pendingSettings.Kbps) {
+				q.adaptive.topRate = min(q.adaptive.topRate, q.applied)
+			}
+		}
+		q.window.adjusting = false
+	}
 	q.pending, q.pendingSettings, q.deadline, q.notice = proto.QualityChange{}, proto.QualitySettings{}, time.Time{}, notice
 	q.legacyCombo, q.initialInFlight, q.ceilingNote = false, false, ""
 }
@@ -502,9 +481,22 @@ func (m *liveSessionModel) projectQuality(s *desktopui.Session, viewOnly bool) {
 		s.AdaptationPolicy = q.policy
 	}
 	s.QualityAutomatic = q.automatic && !viewOnly
-	s.QualityAutoReason = ""
+	s.QualityAutoReason, s.LocalDisplayHz = "", 0
 	if s.QualityAutomatic {
 		s.QualityAutoReason = q.autoReason
+		if q.probeReady && !m.ended && !m.displayBusy && !q.displaySwitched && q.authorized {
+			switch {
+			case q.window.failures > 0:
+				s.QualityAutoReason = "暂时无法确认本机屏幕刷新率，沿用保守档位或上次确认值"
+			case !q.window.due.IsZero() || q.probeStarted:
+				s.QualityAutoReason = "正在确认会话窗口所在屏幕"
+			default:
+				s.LocalDisplayHz = q.localHz
+				if q.window.retarget {
+					s.QualityAutoReason = fmt.Sprintf("本机屏幕 %d Hz，按当前线路和设备能力调整", q.localHz)
+				}
+			}
+		}
 	}
 	s.QualityControl = q.authorized && q.supported && m.videoReady && !m.ended && !viewOnly
 	s.QualitySettings = s.QualityControl && q.settings

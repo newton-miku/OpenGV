@@ -319,6 +319,13 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		if !viewOnly {
 			hwnd := w.NativeHandle()
 			p.readWindowHz = func() uint32 { return winapi.WindowRefreshHz(hwnd) }
+			// Events invalidate a cached mode; they never query Win32 or
+			// change the encoder directly during dragging or transitions.
+			w.OnMove(p.invalidateQualityWindow)
+			w.OnResize(p.invalidateQualityWindow)
+			w.OnEnterFullScreen(p.invalidateQualityWindow)
+			w.OnLeaveFullScreen(p.invalidateQualityWindow)
+			w.OnClosed(mygo.Screen.OnDisplaysChanged(p.invalidateQualityWindow))
 		}
 		worker.Go(func() {
 			p.prepareSessionQuality(viewOnly, mediapref.SessionStreamQuality)

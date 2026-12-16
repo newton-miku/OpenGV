@@ -1,6 +1,7 @@
 package desktopui
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
@@ -107,6 +108,7 @@ type Session struct {
 	// "not declared": the legacy 144 FPS ceiling and an unknown capture size.
 	HostMaxFPS     int32
 	HostDisplayHz  uint32
+	LocalDisplayHz uint32 // stable mode of the local window; not observed FPS
 	HostWidth      int32
 	HostHeight     int32
 	OnFullscreen   func()
@@ -633,7 +635,19 @@ func (s *Session) connectionFields() [][2]string {
 	if !s.Ended && !s.Preview && conn.Codec != "" && conn.Codec != paths[0][1] {
 		fields = append(fields, [2]string{"视频信息", conn.Codec}) // Keep older reports verbatim.
 	}
-	fields = append(fields, paths[0], paths[1], [2]string{"加密方式", conn.Encryption})
+	fields = append(fields, paths[0], paths[1])
+	if !s.Ended && !s.Preview && !s.ViewOnly && s.QualityControl && !s.DisplayBusy && s.QualityAppliedKbps > 0 && s.QualityAppliedFPS > 0 {
+		_, target, _, _ := s.qualityReadings()
+		fields = append(fields, [2]string{"编码目标", target})
+	}
+	if !s.Ended && !s.Preview && !s.ViewOnly && s.QualityAutomatic && s.LocalDisplayHz != 0 {
+		hz := fmt.Sprintf("本机 %d Hz", s.LocalDisplayHz)
+		if s.HostDisplayHz != 0 {
+			hz += fmt.Sprintf(" / 对端 %d Hz", s.HostDisplayHz)
+		}
+		fields = append(fields, [2]string{"屏幕刷新率", hz})
+	}
+	fields = append(fields, [2]string{"加密方式", conn.Encryption})
 	if conn.ICEPolicy != "" {
 		fields = append(fields, [2]string{"连接策略", conn.ICEPolicy})
 	}
