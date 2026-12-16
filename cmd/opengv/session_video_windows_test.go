@@ -659,6 +659,9 @@ func (l *mygoFixtureLog) sessionEvent(kind string) (sessionEvent, bool) {
 
 func runMyGoWindowProbe(pid int, peer ident.PeerInfo, switchDisplays, watchOnly bool) ([]byte, error) {
 	args := []string{"-ExpectedIPVersion", "IPv4"}
+	if os.Getenv("OGV_TEST_VIDEO_TRAFFIC") == "1" {
+		args = append(args, "-CheckVideoTraffic")
+	}
 	if os.Getenv("OGV_TEST_SHARED") == "1" && !watchOnly && !switchDisplays {
 		args = append(args, "-CheckPresentation")
 	}

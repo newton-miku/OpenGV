@@ -8,7 +8,7 @@
     [string]$ExpectedNextResolution, [switch]$ExpectWatch,
     [switch]$ExpectNoCandidates, [switch]$ExpectReceiverDisconnect,
     [switch]$ExpectFirstFrameTimeout, [switch]$ExpectMediaSetupFailure,
-    [switch]$CheckPresentation, [switch]$CheckDisplayModes
+    [switch]$CheckPresentation, [switch]$CheckDisplayModes, [switch]$CheckVideoTraffic
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -85,6 +85,26 @@ function Check-Source($ui, [int]$hz, [string]$target) {
     Write-Output "Display modes: $($modes[0]); target: $target"
 }
 
+# Continuous synthetic LAN stream only. The bytes and bits must agree in
+# the same UIA snapshot, within their respective display rounding units.
+function Read-VideoTraffic($ui) {
+    $rate = @($ui.Keys | Where-Object { $_ -cmatch '^\d+\.\d [KM]bps$' })
+    $rx = @($ui.Keys | Where-Object { $_ -cmatch '^\d+(\.\d+)? [kMG]?B/s · 共 \d+(\.\d+)? [kMG]?B$' })
+    if ($rate.Count -ne 1 -or $rx.Count -ne 1) { throw "Missing or ambiguous rates: $rate / $rx" }
+    $bits = $rate[0] -split ' '
+    $bytes = $rx[0] -split ' '
+    $unit = @{ 'Kbps'=125; 'Mbps'=125000; 'B/s'=1; 'kB/s'=1000; 'MB/s'=1e6; 'GB/s'=1e9; 'B'=1; 'kB'=1000; 'MB'=1e6; 'GB'=1e9 }
+    $actual = [double]$bytes[0] * $unit[$bytes[1]]
+    $expected = [double]$bits[0] * $unit[$bits[1]]
+    $precision = if ($bytes[1] -eq 'B/s') { 0.5 } elseif ($bytes[0] -match '\.\d\d$') { 0.005 } else { 0.05 }
+    $tolerance = 0.05 * $unit[$bits[1]] + $precision * $unit[$bytes[1]]
+    if ($actual -le 0 -or [Math]::Abs($actual - $expected) -gt $tolerance + 0.001) {
+        throw "Inconsistent video rate: $rate / $rx"
+    }
+    Write-Host "Live video: $rate / $rx"
+    return [double]$bytes[4] * $unit[$bytes[5]]
+}
+
 function Close-Info {
     if (!(Find-Name '设备 ID')) { throw 'Connection panel already closed' }
     Press-Button '连接信息'
@@ -147,7 +167,14 @@ foreach ($field in $fields.Keys) {
 if ($ExpectedCodec) { $checks += $ExpectedCodec }
 Press-Button '连接信息'
 if ($CheckDisplayModes) { $checks += @('屏幕刷新率', '编码目标', '3.75 Mbps · 60 FPS') }
+if ($CheckVideoTraffic) { $checks += @('接收码率', '视频接收', '延迟趋势 · 近 30 秒') }
 $info = Wait-Names $checks
+if ($CheckVideoTraffic) {
+    $total = Read-VideoTraffic $info
+    Start-Sleep -Milliseconds 1300
+    $info = Wait-Names $checks
+    if ((Read-VideoTraffic $info) -le $total) { throw 'Session video bytes did not advance' }
+}
 Write-Output "连接信息 OK: $ExpectedResolution; watch=$($ExpectWatch.IsPresent)"
 if ($CheckDisplayModes) { Check-Source $info 60 '3.75 Mbps · 60 FPS' }
 if ($CheckPresentation) {
