@@ -112,6 +112,7 @@ data class SessionUi(
     val audioMuted: Boolean = false,
     val audioNote: String = "",
     val clipOn: Boolean = false,
+    val clipCanChange: Boolean = false,
     val clipNote: String = "",
     /** 被控端实际生效的帧率与码率（来自状态快照）；空串表示尚未拿到。 */
     val adaptiveTier: Int? = null,

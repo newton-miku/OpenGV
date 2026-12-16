@@ -48,12 +48,13 @@ type audioView struct {
 // clipView is the clipboard row's evidence: opt-in state, queue depth and
 // counters. Pending is what the client has not yet written to its clipboard.
 type clipView struct {
-	Enabled  bool  `json:"enabled"`
-	Pending  int   `json:"pending"`
-	Sent     int64 `json:"sent"`
-	Received int64 `json:"received"`
-	Rejected int64 `json:"rejected"`
-	Limit    int   `json:"limit"`
+	Available bool  `json:"available"`
+	Enabled   bool  `json:"enabled"`
+	Pending   int   `json:"pending"`
+	Sent      int64 `json:"sent"`
+	Received  int64 `json:"received"`
+	Rejected  int64 `json:"rejected"`
+	Limit     int   `json:"limit"`
 }
 
 // No renderer or caller can obtain a liveStream before the grant + desktop handshake.
@@ -72,8 +73,8 @@ type liveStream interface {
 	// SendText types text on the host as Unicode input. It is control input, so
 	// it needs the same grant as the keyboard and a presented epoch.
 	SendText(int64, string) bool
-	// Audio and clipboard are local surfaces: the host only sends, and neither
-	// is on until the user turns it on for this exact grant.
+	// Audio playback and bidirectional clipboard sync are independent opt-ins
+	// for this exact grant.
 	audioState() audioView
 	clipState() clipView
 	setAudio(int64, bool) bool
@@ -449,7 +450,8 @@ func (c *Client) NextAudioPCM(id int64) []byte {
 	return nil
 }
 
-// ClipboardStatus mirrors the opt-in switch, queue and counters.
+// ClipboardStatus reports whether sync can be enabled, the user's switch,
+// the UTF-8 byte limit for this transport, and the queue and counters.
 func (c *Client) ClipboardStatus(id int64) string {
 	v := clipView{Limit: mobilelive.MaxClipboardBytes}
 	if l := c.stream(id); l != nil {
@@ -459,8 +461,8 @@ func (c *Client) ClipboardStatus(id int64) string {
 	return string(b)
 }
 
-// SetClipboardSync is the user's consent to sync clipboard text. Off clears
-// anything already queued, so revoking it cannot surface earlier text.
+// SetClipboardSync requires a current presented epoch to opt in. The same
+// live attempt can always opt out, even while a new display is loading.
 func (c *Client) SetClipboardSync(id, epoch int64, on bool) bool {
 	l := c.stream(id)
 	return l != nil && l.setClipboard(epoch, on)

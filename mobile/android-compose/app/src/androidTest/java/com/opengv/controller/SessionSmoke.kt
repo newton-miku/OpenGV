@@ -245,7 +245,20 @@ class SessionSmoke : Instrumentation() {
             }
             check(test()) { "$stage events=${peer.events}, input=${live.presentationSnapshot().inputOn}" }
         }
+        fun awaitWindowFocus() {
+            val until = SystemClock.elapsedRealtime() + 6000
+            var focused = false
+            do {
+                peer.error?.let { throw it }
+                runOnMainSync { focused = live.hasWindowFocus() }
+                if (focused) return
+                SystemClock.sleep(100)
+            } while (SystemClock.elapsedRealtime() < until)
+            error("Window focus timed out after 6 s. " +
+                "Manually confirm the emulator's full-screen tutorial and rerun SessionSmoke.")
+        }
         try {
+            awaitWindowFocus()
             bindings.bind(tag, name)
             peer.game = tag
             repeat(3) {
@@ -265,13 +278,16 @@ class SessionSmoke : Instrumentation() {
                 val state = live.presentationSnapshot()
                 state.gameKeys == touch && state.inputOn && state.pointerLocked && state.vkOn
             }
+            awaitWindowFocus()
             // Idle does not imply Compose has laid out the new hit targets.
             val drawn = java.util.concurrent.CountDownLatch(1)
+            var drawPosted = false
             runOnMainSync {
-                check(live.hasWindowFocus()) { "Dismiss the emulator's full-screen tutorial before running input tests" }
-                val view = checkNotNull(overlay(live.window.decorView))
+                val view = overlay(live.window.decorView) ?: return@runOnMainSync
                 view.postOnAnimation { view.postOnAnimation { drawn.countDown() } }
+                drawPosted = true
             }
+            check(drawPosted) { "Missing session overlay" }
             check(drawn.await(3, java.util.concurrent.TimeUnit.SECONDS))
             waitForIdleSync()
             val downAt = SystemClock.uptimeMillis()
@@ -322,6 +338,8 @@ class SessionSmoke : Instrumentation() {
 
     override fun onStart() {
         val result = Bundle()
+        // Finish the isolated AAR probe before starting any Activity, even on failure.
+        val clipboardPassed = checkSessionClipboard(result)
         var home: Activity? = null
         var demo: SessionActivity? = null
         val outcome = runCatching {
@@ -451,6 +469,6 @@ class SessionSmoke : Instrumentation() {
         }
         runOnMainSync { demo?.finish(); home?.finish() }
         outcome.exceptionOrNull()?.let { result.putString("stream", it.stackTraceToString()) }
-        finish(if (outcome.isSuccess) Activity.RESULT_OK else Activity.RESULT_CANCELED, result)
+        finish(if (outcome.isSuccess && clipboardPassed) Activity.RESULT_OK else Activity.RESULT_CANCELED, result)
     }
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"time"
+	"unicode/utf8"
 
 	"opengv/internal/desktopcore"
 	"opengv/internal/proto"
@@ -27,6 +28,8 @@ type qualityRequest struct {
 // peerQuality is the subset of ident.PeerInfo this session consumes. Every field is
 // optional: a host built before 4K240 omits them and keeps the legacy 144 fps ceiling.
 type peerQuality struct {
+	LimitedAssist proto.AssistRestriction `json:"limitedAssist"`
+
 	VideoRatesV1     bool   `json:"videoRatesV1"`
 	CaptureFPS10     uint32 `json:"captureFPS10"`
 	EncodeFPS10      uint32 `json:"encodeFPS10"`
@@ -50,12 +53,23 @@ func (s *Session) peerInfo(payload []byte) bool {
 	if len(payload) < 4 || len(payload) > 8196 || binary.LittleEndian.Uint32(payload) != uint32(len(payload)-4) {
 		return false
 	}
-	var peer peerQuality
-	if json.Unmarshal(payload[4:], &peer) != nil {
+	var peer *peerQuality // reject JSON null, unlike a valid legacy {}
+	err := json.Unmarshal(payload[4:], &peer)
+	if peer == nil {
 		return false
 	}
+	valid := err == nil && !peer.LimitedAssist.Invalid && utf8.Valid(payload[4:])
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Honor an explicit denial even when a different, optional reading
+	// failed to decode. Never infer permission from a broken first report.
+	if peer.LimitedAssist.Denied {
+		s.clip.restrict()
+	}
+	if !valid {
+		return false
+	}
+	s.clip.reported = true
 	s.ratesAt = time.Time{}
 	// Tolerate short bursts above the negotiated limit, not bogus counters.
 	if peer.VideoRatesV1 && s.pending == nil && peer.CaptureFPS10 <= 10000 && peer.EncodeFPS10 <= 10000 {

@@ -34,8 +34,7 @@ func (s sessionAdapter) nextFrame() *Frame {
 	return &Frame{epoch: f.Epoch, pts: f.TimeUs, width: int64(f.Width), height: int64(f.Height), key: f.Key, data: f.Data, sps: f.SPS, pps: f.PPS}
 }
 
-// Audio and clipboard access is scoped to the presented epoch, exactly like
-// input: a stale grant cannot turn on a microphone-path surface.
+// Audio and clipboard opt-ins are scoped to the presented epoch.
 func (s sessionAdapter) audioState() audioView {
 	v := s.Audio()
 	return audioView{Enabled: v.Enabled, Ready: v.Ready, Muted: v.Muted, Rate: v.Rate,
@@ -44,7 +43,7 @@ func (s sessionAdapter) audioState() audioView {
 
 func (s sessionAdapter) clipState() clipView {
 	v := s.ClipboardSync()
-	return clipView{Enabled: v.Enabled, Pending: v.Pending, Sent: v.Sent,
+	return clipView{Available: v.Available, Enabled: v.Enabled, Pending: v.Pending, Sent: v.Sent,
 		Received: v.Received, Rejected: v.Rejected, Limit: v.Limit}
 }
 
@@ -65,19 +64,13 @@ func (s sessionAdapter) muteAudio(epoch int64, muted bool) bool {
 func (s sessionAdapter) nextAudio() []byte { return s.NextAudio() }
 
 func (s sessionAdapter) setClipboard(epoch int64, on bool) bool {
-	if s.State().Epoch != epoch || !s.State().Presented {
-		return false
-	}
-	return s.SetClipboardSync(on)
+	return s.SetClipboardSyncAt(epoch, on)
 }
 
 func (s sessionAdapter) nextClipboard() string { return s.NextClipboard() }
 
 func (s sessionAdapter) sendClipboard(epoch int64, text string) bool {
-	if s.State().Epoch != epoch || !s.State().Presented {
-		return false
-	}
-	return s.SendClipboard(text)
+	return s.SendClipboardAt(epoch, text)
 }
 
 func (s sessionAdapter) SendText(epoch int64, text string) bool {

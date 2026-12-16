@@ -14,7 +14,7 @@ import java.util.concurrent.CountDownLatch
 import kotlin.concurrent.thread
 
 /** Test-only peer. No external routes, real host, saved device or control grant. */
-internal class LoopbackStream : Closeable {
+internal class LoopbackStream(private val clipboardOnly: Boolean = false) : Closeable {
     private val local = InetAddress.getByName("127.0.0.1")
     private val listener = ServerSocket(0, 1, local)
     private val stop = CountDownLatch(1)
@@ -26,6 +26,8 @@ internal class LoopbackStream : Closeable {
     @Volatile var reportRates = true
     @Volatile var skipNext = false
     @Volatile var error: Throwable? = null
+        private set
+    @Volatile var clipboard: ClipboardChannel? = null
         private set
 
     private val worker = thread(name = "OpenGV-test-peer", isDaemon = true) {
@@ -56,13 +58,16 @@ internal class LoopbackStream : Closeable {
                 check(read() == 31)
                 val identity = org.json.JSONObject(blob().decodeToString())
                 check(identity.getBoolean("mediaBindingV1") && identity.getBoolean("smartMouseV1") && identity.getBoolean("gameLayoutV1"))
+                if (clipboardOnly) check(identity.getBoolean("clipboardTextOnly"))
+                val width = if (clipboardOnly) ClipboardChannel.WIDTH else SyntheticSource.WIDTH
+                val height = if (clipboardOnly) ClipboardChannel.HEIGHT else SyntheticSource.HEIGHT
                 text(30, "Loopback")
-                send(8, 1, 0, 0, 0, 1280, 720, 0, 1)
+                send(8, 1, 0, 0, 0, width, height, 0, 1)
                 output.write(ByteArray(32))
                 check(read() == 9 && read() == 0)
                 DatagramSocket(0, local).use { video ->
                     DatagramSocket(0, local).use { audio ->
-                        send(2, video.localPort, audio.localPort, 1280, 720, 30, 4000)
+                        send(2, video.localPort, audio.localPort, width, height, 30, 4000)
                         val binding = ByteArray(32).also { SecureRandom().nextBytes(it) }
                         send(37)
                         output.write(binding)
@@ -73,7 +78,7 @@ internal class LoopbackStream : Closeable {
                         check(registration.address == local && registration.length == 33)
                         check(registration.data[0] == 86.toByte() && binding.contentEquals(registration.data.copyOfRange(1, 33)))
                         var frame = 0
-                        val source = SyntheticSource { au ->
+                        val sendFrame: (ByteArray) -> Unit = { au ->
                             runCatching {
                                 if (skipNext) {
                                     frame++
@@ -91,6 +96,15 @@ internal class LoopbackStream : Closeable {
                                 frame++
                             }.onFailure { error = it }
                         }
+                        if (clipboardOnly) {
+                            // Hand off both control directions before sending the single scripted AU.
+                            // No competing reader, periodic reports, encoder or Activity in this mode.
+                            clipboard = ClipboardChannel(::text, ::read, ::blob) { check(input.read() == -1) }
+                            sendFrame(ClipboardChannel.accessUnit)
+                            check(stop.await(15, java.util.concurrent.TimeUnit.SECONDS))
+                            return@thread
+                        }
+                        val source = SyntheticSource(sendFrame)
                         try {
                             source.start()
                             while (stop.count > 0) {

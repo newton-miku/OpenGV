@@ -48,12 +48,13 @@ func validLANPassword(s string) bool {
 // controller cannot import that package: it is bound for Android, where its
 // Windows-only syscall helpers do not compile.
 type lanPeerInfo struct {
-	DeviceName     string `json:"deviceName"`
-	OS             string `json:"os"`
-	Version        string `json:"version"`
-	GameLayoutV1   bool   `json:"gameLayoutV1,omitempty"`
-	SmartMouseV1   bool   `json:"smartMouseV1,omitempty"`
-	MediaBindingV1 bool   `json:"mediaBindingV1"`
+	DeviceName        string `json:"deviceName"`
+	OS                string `json:"os"`
+	Version           string `json:"version"`
+	GameLayoutV1      bool   `json:"gameLayoutV1,omitempty"`
+	SmartMouseV1      bool   `json:"smartMouseV1,omitempty"`
+	MediaBindingV1    bool   `json:"mediaBindingV1"`
+	ClipboardTextOnly bool   `json:"clipboardTextOnly,omitempty"`
 }
 
 // lanIdentity is the label the host shows beside its consent prompt. It never
@@ -92,7 +93,10 @@ func platformIdentity(name string, watchOnly bool, goos string) []byte {
 	if name == "" {
 		name = osName + " 控制端"
 	}
-	b, _ := json.Marshal(lanPeerInfo{DeviceName: name, OS: osName, Version: "0.1", MediaBindingV1: true, SmartMouseV1: !watchOnly, GameLayoutV1: !watchOnly})
+	b, _ := json.Marshal(lanPeerInfo{
+		DeviceName: name, OS: osName, Version: "0.1", MediaBindingV1: true,
+		SmartMouseV1: !watchOnly, GameLayoutV1: !watchOnly, ClipboardTextOnly: !watchOnly,
+	})
 	return b
 }
 
@@ -152,6 +156,10 @@ func (c *Client) runLAN(a *attempt, endpoint, password, deviceName string, watch
 		return
 	}
 	defer stream.Close()
+	if watchOnly {
+		// Fix the local scope before publishing the session or reading peer reports.
+		stream.RestrictClipboard()
+	}
 	c.mu.Lock()
 	if c.attempt != a || a.ctx.Err() != nil || a.state != "connecting" {
 		c.mu.Unlock()

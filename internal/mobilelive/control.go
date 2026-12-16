@@ -2,8 +2,10 @@ package mobilelive
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"sort"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -12,46 +14,89 @@ import (
 	"opengv/internal/proto"
 )
 
-// MaxClipboardBytes matches the desktop client, the host publisher and the
-// transport blob limit, so oversized text is refused before it is framed.
+// MaxClipboardBytes is the legacy LAN TCP limit, in UTF-8 bytes. Account
+// sessions must also fit an ICE control message, even on a direct route.
 const MaxClipboardBytes = 1 << 20
 
-// clipboardQueue keeps at most four remote texts. The oldest is dropped: stale
-// clipboard content is worse than none, and a queue is a privacy liability.
 const clipboardQueue = 4
 
-// clipboardState is read and written only while Session.mu is held.
+// All fields are protected by Session.mu. A restriction is permanent for
+// this session; an ordinary peer report can never undo it or opt the user in.
 type clipboardState struct {
-	enabled  bool
-	pending  []string
-	last     string // last remote text accepted, for echo suppression
-	sent     int64
-	received int64
-	rejected int64
+	reported   bool
+	restricted bool
+	enabled    bool
+	revision   uint64 // invalidates work waiting on the wire, including off -> on
+	pending    []string
+	last       string // last text handed to the local consumer, not the queue tail
+	sent       int64
+	received   int64
+	rejected   int64
 }
 
-// ClipboardStatus reports the opt-in switch, its queue and its counters.
+// ClipboardStatus separates current eligibility from the session's opt-in.
 type ClipboardStatus struct {
-	Enabled  bool
-	Pending  int
-	Sent     int64
-	Received int64
-	Rejected int64
-	Limit    int
+	Available bool  `json:"available"`
+	Enabled   bool  `json:"enabled"`
+	Pending   int   `json:"pending"`
+	Sent      int64 `json:"sent"`
+	Received  int64 `json:"received"`
+	Rejected  int64 `json:"rejected"`
+	Limit     int   `json:"limit"`
 }
 
-// SetClipboardSync is the only way clipboard handling changes. Off is the
-// default and is terminal for queued text: after it nothing is read, stored,
-// queued or sent, and no earlier remote text can reach the Android clipboard.
-func (s *Session) SetClipboardSync(on bool) bool {
+func (s *Session) clipboardLimit() int {
+	if s.account {
+		return proto.DesktopClipboardBytes
+	}
+	return MaxClipboardBytes
+}
+
+func (c *clipboardState) discard() {
+	c.revision++
+	c.pending, c.last = nil, ""
+}
+
+func (c *clipboardState) restrict() {
+	c.restricted, c.enabled = true, false
+	c.discard()
+}
+
+// RestrictClipboard binds a watch-only LAN admission before the session
+// is published. Unlike opting out, no later request can reverse it.
+func (s *Session) RestrictClipboard() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.aliveLocked() {
+	s.clip.restrict()
+}
+
+// A presented frame is not a scope report. LAN must have both. Account
+// control already has its grant; neither route needs a mouse/keyboard opt-in.
+func (s *Session) clipboardReadyLocked() bool {
+	return !s.clip.restricted && (s.account || s.clip.reported) &&
+		s.state.Epoch > 0 && s.state.Presented && s.pending == nil
+}
+
+func (s *Session) clipboardActiveLocked() bool {
+	return s.clip.enabled && s.clipboardReadyLocked() && s.aliveLocked()
+}
+
+// SetClipboardSync changes the user's opt-in for the current presentation.
+func (s *Session) SetClipboardSync(on bool) bool {
+	return s.SetClipboardSyncAt(s.State().Epoch, on)
+}
+
+// SetClipboardSyncAt checks the caller's presentation and changes consent
+// under the same lock. Revoking this session never requires a fresh frame.
+func (s *Session) SetClipboardSyncAt(epoch int64, on bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.aliveLocked() || on && (epoch != s.state.Epoch || !s.clipboardReadyLocked()) {
 		return false
 	}
 	s.clip.enabled = on
 	if !on {
-		s.clip.pending, s.clip.last = nil, ""
+		s.clip.discard()
 	}
 	return true
 }
@@ -61,46 +106,59 @@ func (s *Session) ClipboardSync() ClipboardStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.aliveLocked() {
-		return ClipboardStatus{Limit: MaxClipboardBytes}
+		return ClipboardStatus{Limit: s.clipboardLimit()}
 	}
 	return ClipboardStatus{
-		Enabled: s.clip.enabled, Pending: len(s.clip.pending), Sent: s.clip.sent,
-		Received: s.clip.received, Rejected: s.clip.rejected, Limit: MaxClipboardBytes,
+		Available: s.clipboardReadyLocked(), Enabled: s.clip.enabled, Pending: len(s.clip.pending),
+		Sent: s.clip.sent, Received: s.clip.received, Rejected: s.clip.rejected, Limit: s.clipboardLimit(),
 	}
 }
 
-// NextClipboard pops the oldest remote text. Only an enabled session queues
-// text and disabling clears the queue, so a read after the switch is off can
-// never write a clipboard the user already closed.
+// NextClipboard pops the oldest remote text for the current presentation.
 func (s *Session) NextClipboard() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.clip.enabled || !s.aliveLocked() || len(s.clip.pending) == 0 {
-		s.clip.pending = nil
+	if !s.clipboardActiveLocked() || len(s.clip.pending) == 0 {
 		return ""
 	}
-	text := s.clip.pending[0]
+	s.clip.last = s.clip.pending[0]
+	s.clip.pending[0] = ""
 	s.clip.pending = s.clip.pending[1:]
-	return text
+	return s.clip.last
 }
 
-// SendClipboard publishes local text to the peer. Text identical to the last
-// accepted remote value is suppressed: applying remote text changes the local
-// clipboard, and echoing it back would ping-pong the two machines forever.
+// SendClipboard publishes local text for the current presentation.
 func (s *Session) SendClipboard(text string) bool {
-	if text == "" || len(text) > MaxClipboardBytes || !utf8.ValidString(text) {
+	return s.SendClipboardAt(s.State().Epoch, text)
+}
+
+// SendClipboardAt rechecks consent and presentation after any earlier control
+// writes. Oversized or stale text is a local refusal, not a transport failure.
+func (s *Session) SendClipboardAt(epoch int64, text string) bool {
+	if text == "" || len(text) > s.clipboardLimit() {
 		return false
 	}
+	s.mu.Lock()
+	revision := s.clip.revision
+	allowed := epoch == s.state.Epoch && s.clipboardActiveLocked()
+	s.mu.Unlock()
+	if !allowed || strings.IndexByte(text, 0) >= 0 || !utf8.ValidString(text) {
+		return false
+	}
+	body := proto.Blob([]byte(text))
 	s.wire.Lock()
 	defer s.wire.Unlock()
 	s.mu.Lock()
-	allowed := s.aliveLocked() && s.clip.enabled
-	echo := allowed && text == s.clip.last
+	allowed = revision == s.clip.revision && epoch == s.state.Epoch && s.clipboardActiveLocked()
+	echo := text == s.clip.last
+	if allowed && !echo {
+		s.clip.last = "" // a different local copy ends echo suppression
+	}
 	s.mu.Unlock()
 	if !allowed || echo {
 		return allowed
 	}
-	if err := s.write(proto.CtrlClipText, proto.Blob([]byte(text))); err != nil {
+	if err := s.write(proto.CtrlClipText, body); err != nil {
 		return false
 	}
 	s.mu.Lock()
@@ -109,32 +167,42 @@ func (s *Session) SendClipboard(text string) bool {
 	return true
 }
 
-// receiveClipboard stores one remote clipboard text. Clipboard is optional
-// traffic, so a malformed or disabled message is counted and dropped instead of
-// breaking media that is already flowing.
+// The transport delivers a complete length-prefixed blob. Do not allocate a
+// string while disabled, or publish work validated across a consent change.
 func (s *Session) receiveClipboard(payload []byte) {
-	text, ok := "", false
-	if b, err := proto.ReadBlob(bytes.NewReader(payload), MaxClipboardBytes); err == nil && len(b) > 0 && utf8.Valid(b) {
-		text, ok = string(b), true
+	s.mu.Lock()
+	if !s.clipboardActiveLocked() {
+		s.mu.Unlock()
+		return
+	}
+	revision := s.clip.revision
+	s.mu.Unlock()
+
+	text := ""
+	if n := len(payload) - 4; n > 0 && n <= s.clipboardLimit() &&
+		binary.LittleEndian.Uint32(payload) == uint32(n) &&
+		bytes.IndexByte(payload[4:], 0) < 0 && utf8.Valid(payload[4:]) {
+		text = string(payload[4:])
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.aliveLocked() || !s.clip.enabled {
+	if revision != s.clip.revision || !s.clipboardActiveLocked() {
 		return
 	}
-	if !ok {
+	if text == "" {
 		s.clip.rejected++
 		return
 	}
-	if text == s.clip.last {
-		return // an echo of the text this session just sent
+	q := s.clip.pending
+	if len(q) == 0 && text == s.clip.last || len(q) > 0 && text == q[len(q)-1] {
+		return
 	}
-	s.clip.last = text
 	s.clip.received++
-	s.clip.pending = append(s.clip.pending, text)
-	if len(s.clip.pending) > clipboardQueue {
-		s.clip.pending = s.clip.pending[len(s.clip.pending)-clipboardQueue:]
+	if len(q) == clipboardQueue {
+		q[0] = ""
+		q = q[1:]
 	}
+	s.clip.pending = append(q, text)
 }
 
 type displayChange struct {
@@ -235,8 +303,7 @@ func (s *Session) readControl() error {
 				return err
 			}
 		case proto.CtrlPeerInfo:
-			// Optional peer metadata cannot grant access or identify a user; only its
-			// advertised capability and running profile are consumed.
+			// Reports can narrow the admitted scope, never grant user consent.
 			if s.peerInfo(m.Payload) && s.account {
 				s.wire.Lock()
 				s.requestGameLayoutLocked()

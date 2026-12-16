@@ -246,48 +246,64 @@ class Client private constructor(
         ""
     }
 
-    /** The user's consent to sync clipboard text; off clears whatever was queued. */
-    fun setClipboardSync(on: Boolean) {
-        val a = api ?: return
-        val e = epoch
-        if (e <= 0L) return
-        control.execute {
-            val ok = try {
-                a.setClipboardSync(attempt, e, on)
-            } catch (t: Throwable) {
-                android.util.Log.w("OgvBridge", "setClipboardSync threw: " + t.message)
-                false
+    internal fun clipboardReady(e: Long) =
+        api != null && running && e > 0L && epoch == e && presented
+
+    /** Enabling is picture-bound. Revocation only needs this live attempt, even during a switch. */
+    internal fun setClipboardSync(request: ClipboardRequest, completed: (Boolean) -> Unit) {
+        val a = api
+        if (a == null || !running) { completed(false); return }
+        try {
+            control.execute {
+                val ok = try {
+                    val status = if (request.on) clipboardStatus() else null
+                    running && request.canApply(clipboardReady(request.epoch), status) &&
+                        a.setClipboardSync(attempt, request.epoch, request.on)
+                } catch (_: Throwable) { false }
+                completed(ok && running)
             }
-            android.util.Log.i("OgvBridge", "setClipboardSync on=$on epoch=$e ok=$ok")
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            completed(false)
         }
     }
 
-    fun sendClipboard(text: String) {
+    internal fun sendClipboard(request: ClipboardRequest, text: String) {
         val a = api ?: return
-        if (text.isEmpty()) return
-        val e = epoch
-        if (e <= 0L) return
-        control.execute {
-            val ok = try {
-                a.sendClipboard(attempt, e, text)
-            } catch (t: Throwable) {
-                android.util.Log.w("OgvBridge", "sendClipboard threw: " + t.message)
-                false
+        if (!clipboardReady(request.epoch) || !request.offer(text)) return
+        try {
+            control.execute {
+                val latest = request.take() ?: return@execute
+                // Encode off the UI thread and recheck the grant/byte ceiling at delivery.
+                if (!clipboardStatus().accepts(latest)) return@execute
+                if (!clipboardReady(request.epoch) || request.cancelled) return@execute
+                try {
+                    a.sendClipboard(attempt, request.epoch, latest)
+                } catch (_: Throwable) {
+                    // Never retry a copy or log its contents.
+                }
             }
-            android.util.Log.i("OgvBridge", "sendClipboard len=" + text.length + " ok=$ok")
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            request.cancel()
         }
     }
 
-    fun nextClipboard(): String = try {
-        api?.nextClipboard(attempt) ?: ""
+    internal fun nextClipboard(): String = try {
+        if (running) api?.nextClipboard(attempt).orEmpty() else ""
     } catch (_: Throwable) {
         ""
     }
 
-    fun clipboardStatus(): String = try {
-        api?.clipboardStatus(attempt) ?: ""
-    } catch (_: Throwable) {
-        ""
+    internal fun clipboardStatus(): ClipboardStatus {
+        val a = api ?: return ClipboardStatus()
+        if (!running) return ClipboardStatus()
+        return try {
+            val o = JSONObject(a.clipboardStatus(attempt))
+            ClipboardStatus(
+                o.opt("available") as? Boolean, o.opt("enabled") as? Boolean,
+                o.opt("limit") as? Int ?: 0, o.optLong("sent", 0L),
+                o.optLong("received", 0L), o.optLong("rejected", 0L),
+            )
+        } catch (_: Throwable) { ClipboardStatus() }
     }
 
     @Synchronized

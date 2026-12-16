@@ -55,12 +55,16 @@ func TestLANConnectRejectsBadAddressOrPassword(t *testing.T) {
 func TestLANIdentityIsBoundedAndPrintable(t *testing.T) {
 	b := lanIdentity("  Pixel\t9  ", false)
 	var peer struct {
-		Binding bool `json:"mediaBindingV1"`
-		Smart   bool `json:"smartMouseV1"`
-		Layout  bool `json:"gameLayoutV1"`
+		Binding  bool `json:"mediaBindingV1"`
+		Smart    bool `json:"smartMouseV1"`
+		Layout   bool `json:"gameLayoutV1"`
+		TextOnly bool `json:"clipboardTextOnly"`
 	}
 	if err := json.Unmarshal(b, &peer); err != nil || !peer.Binding || !peer.Smart || !peer.Layout || strings.Contains(string(lanIdentity("viewer", true)), "gameLayoutV1") || strings.Contains(string(lanIdentity("viewer", true)), "smartMouseV1") {
 		t.Fatal("LAN controller must advertise media binding to the desktop host")
+	}
+	if !peer.TextOnly || strings.Contains(string(lanIdentity("viewer", true)), "clipboardTextOnly") {
+		t.Fatal("only the LAN controller should request text instead of images")
 	}
 	text := string(b)
 	if !strings.Contains(text, "Pixel9") || strings.Contains(text, "\t") {

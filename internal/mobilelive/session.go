@@ -440,7 +440,7 @@ func (s *Session) shutdown(cause error) {
 		s.pending = nil
 		s.pendingQuality = nil
 		s.audio.queue = nil
-		s.clip.pending, s.clip.last = nil, ""
+		s.clip.restrict()
 		s.mu.Unlock()
 		if alive {
 			if err := s.releaseHeld(); err != nil || pong == nil || s.write(proto.CtrlPing, nil) != nil {

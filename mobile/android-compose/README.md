@@ -69,9 +69,11 @@ Android 10（API 29）及以上的 ARM64 手机或平板可通过本客户端连
 4. 升级 Windows 被控端和手机端，开启远程操作，在游戏锁定鼠标后打开映射面板，点已保存方案旁的「绑定」。同一台主机再次识别该游戏时临时加载方案；切回桌面、提示过期或解绑后恢复手动布局。面板编辑与分享始终针对手动布局，修改已绑定的方案需以同名保存覆盖。
 5. 主机仅在锁定场景用本机随机盐和可执行文件路径计算标识，不传输路径、程序名或窗口标题。路径变化需重新绑定，共用可执行文件的游戏无法分开识别。旧主机、无法读取程序信息或不锁鼠标的游戏可使用手动方案。自动切换不会开启远程操作或按键映射。
 
-当前预览为 `com.opengv.controller` 0.4.2（15），调试签名，`arm64-v8a`、minSdk 29 / targetSdk 36。同一份双架构 mobileapi 绑定可按 ABI 分别打包。旧包若是不同签名，Android 不支持直接覆盖，先核对签名及本地收藏再决定是否迁移。
+当前预览为 `com.opengv.controller` 0.4.6（16），调试签名，`arm64-v8a`、minSdk 29 / targetSdk 36。同一份双架构 mobileapi 绑定可按 ABI 分别打包。旧包若是不同签名，Android 不支持直接覆盖，先核对签名及本地收藏再决定是否迁移。
 
-离线回归：在仓库根目录运行 `python mobile/android-compose/checks/check-device-home --jdk <JDK目录> --gradle <Gradle目录>` 检查本机收藏、实体鼠标和输入队列。模拟器构建 `:app:assembleDebug :app:assembleDebugAndroidTest` 并安装两个测试包后，运行 `adb shell am instrument -w com.opengv.controller.test/com.opengv.controller.SessionSmoke`。该测试只启动首页和本机演示会话，检查黑边、帧呈现及默认关闭输入，不连接真实主机。
+**控制中心 → 安全 → 同步剪贴板** 默认关闭。仅完整控制会话、远端允许且当前画面已呈现时可开。开启成功后只监听前台新复制的纯文本，不读取手机原有内容。切屏、失去窗口焦点或离开会话后停止本机监听并请求关闭；再次进入须重新开启。开关不代表远端系统已经写入成功。文本上限按 UTF-8 字节计算，局域网直连 1 MiB，账号通道 8 KiB，超限不截断。仅观看、受限协助和演示会话不可用。不支持图片或文件剪贴板。
+
+离线回归：在仓库根目录运行 `python mobile/android-compose/checks/check-device-home --jdk <JDK目录> --gradle <Gradle目录>` 检查本机收藏、实体鼠标、输入队列、剪贴板开关和过期请求处理。模拟器请另按下方步骤运行 `SessionSmoke`；除本机演示外还会使用测试进程内的局域网回环，不依赖真实电脑、账号或公网。
 
 离线构建可传 `-PogvPhonePreview=true -PogvAbi=arm64 -PogvMobileApi=<经验证的本地 ARM64 AAR 绝对路径>` 运行 `:app:assembleDebug`。结构和签名验证不能代替经授权的真机首次呈现、输入和跨公网连接实测。
 
@@ -91,4 +93,24 @@ gradle -PogvMobileApi="$AAR" -PogvAbi=amd64 :app:assembleDebug :app:assembleDebu
 gradle -PogvMobileApi="$AAR" -PogvAbi=arm64 -PogvPhonePreview=true :app:assembleDebug
 ~~~
 
-模拟器产物位于 app/build/outputs/apk/，手机产物位于 app/build-cross-device/outputs/apk/。仪器测试先检查本地演示流和 Surface 重建，再启动仅监听 127.0.0.1 的测试端，验证 TCP 协商、UDP 媒体绑定、真实分片解码、主机数据过期、跳帧恢复和断开后界面清理。测试端发送的 29.9 / 28.7 FPS 是固定测试值，不代表硬件性能。运行 `adb shell am instrument -w com.opengv.controller.test/com.opengv.controller.SessionSmoke`，以输出包含 `PASS: LAN loopback` 为通过标准，不要只看 adb 的退出码。不要将 AAR、APK、密钥或私有部署参数放进仓库。
+模拟器产物位于 app/build/outputs/apk/，手机产物位于 app/build-cross-device/outputs/apk/。不要将 AAR、APK、密钥或私有部署参数放进仓库。
+
+### 模拟器仪器测试
+
+`SessionSmoke` 在启动任何 Activity 前先独立检查剪贴板接口，再检查本地演示流和 Surface 重建，随后启动仅监听 127.0.0.1 的测试端，验证 TCP 协商、UDP 媒体绑定、真实分片解码、主机数据过期、跳帧恢复和断开后界面清理。测试端发送的 29.9 / 28.7 FPS 是固定测试值，不代表硬件性能。
+
+新模拟器首次进入全屏时，若系统显示全屏操作教学，请手动确认并让会话窗口回到前台。测试每次等待窗口焦点最多 6 秒，不会自动关闭系统提示。若等待超时，请确认教学后重新运行。
+
+使用 `-w` 等待测试结束，`-r` 显示原始结果（raw）：
+
+~~~sh
+adb shell am instrument -w -r com.opengv.controller.test/com.opengv.controller.SessionSmoke
+~~~
+
+同一次运行的输出必须同时包含以下三项（`stream` 行后面还有回环统计），缺一不可。不能仅凭 adb 退出码或单项 PASS 判定通过。
+
+~~~text
+INSTRUMENTATION_RESULT: clipboard=PASS
+INSTRUMENTATION_RESULT: stream=PASS: LAN loopback
+INSTRUMENTATION_CODE: -1
+~~~

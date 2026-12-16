@@ -10,11 +10,23 @@ import (
 // blob frames a clipboard text exactly as the desktop publisher does.
 func clipBlob(text string) []byte { return proto.Blob([]byte(text)) }
 
+func presentClipboard(t *testing.T, s *Session) int64 {
+	t.Helper()
+	feed(t, s, 1, join(sps, pps, idr))
+	f := issued(t, s)
+	confirm(t, s, f)
+	return f.Epoch
+}
+
 func TestClipboardIsOffByDefault(t *testing.T) {
 	s, _ := openScript(t, join(sps, pps))
+	if s.ClipboardSync().Available || s.SetClipboardSync(true) {
+		t.Fatal("account admission without presentation enabled sync")
+	}
+	presentClipboard(t, s)
 	s.receiveClipboard(clipBlob("secret"))
 	st := s.ClipboardSync()
-	if st.Enabled || st.Received != 0 || st.Pending != 0 || st.Limit != MaxClipboardBytes {
+	if !st.Available || st.Enabled || st.Received != 0 || st.Pending != 0 || st.Limit != proto.DesktopClipboardBytes {
 		t.Fatalf("clipboard off status = %+v", st)
 	}
 	if s.NextClipboard() != "" {
@@ -24,6 +36,7 @@ func TestClipboardIsOffByDefault(t *testing.T) {
 
 func TestClipboardQueueKeepsNewestTexts(t *testing.T) {
 	s, _ := openScript(t, join(sps, pps))
+	presentClipboard(t, s)
 	if !s.SetClipboardSync(true) {
 		t.Fatal("clipboard switch refused on a live session")
 	}
@@ -49,8 +62,10 @@ func TestClipboardQueueKeepsNewestTexts(t *testing.T) {
 
 func TestClipboardSuppressesItsOwnEcho(t *testing.T) {
 	s, l := openScript(t, join(sps, pps))
+	presentClipboard(t, s)
 	s.SetClipboardSync(true)
 	s.receiveClipboard(clipBlob("copy"))
+	s.receiveClipboard(clipBlob("second"))
 	if s.NextClipboard() != "copy" {
 		t.Fatal("remote text never reached the Android reader")
 	}
@@ -59,6 +74,9 @@ func TestClipboardSuppressesItsOwnEcho(t *testing.T) {
 	}
 	if st := s.ClipboardSync(); st.Sent != 0 {
 		t.Fatalf("echo counted as a send: %+v", st)
+	}
+	if s.NextClipboard() != "second" || !s.SendClipboard("second") || len(l.sent) != 0 {
+		t.Fatal("suppressed the queue tail instead of the text actually delivered")
 	}
 	if !s.SendClipboard("local") {
 		t.Fatal("local text was not sent")
@@ -75,24 +93,32 @@ func TestClipboardSuppressesItsOwnEcho(t *testing.T) {
 	if st := s.ClipboardSync(); st.Sent != 1 {
 		t.Fatalf("send counter = %+v", st)
 	}
+	s.receiveClipboard(clipBlob("second"))
+	if s.NextClipboard() != "second" {
+		t.Fatal("an intervening local copy did not release echo suppression")
+	}
 }
 
 func TestClipboardRejectsUnusableText(t *testing.T) {
 	s, _ := openScript(t, join(sps, pps))
+	presentClipboard(t, s)
 	s.SetClipboardSync(true)
-	if s.SendClipboard("") || s.SendClipboard(strings.Repeat("x", MaxClipboardBytes+1)) || s.SendClipboard("\xff\xfe") {
+	if s.SendClipboard("") || s.SendClipboard(strings.Repeat("x", MaxClipboardBytes+1)) || s.SendClipboard("\xff\xfe") || s.SendClipboard("a\x00b") {
 		t.Fatal("empty, oversized or invalid UTF-8 text was published")
 	}
 	s.receiveClipboard([]byte{0xff, 0xff, 0xff}) // not a readable blob
 	s.receiveClipboard(clipBlob("\xff\xfe"))     // framed, but not UTF-8
 	s.receiveClipboard(clipBlob(""))             // empty text is not a clipboard
-	if st := s.ClipboardSync(); st.Rejected != 3 || st.Received != 0 || st.Pending != 0 {
+	s.receiveClipboard(clipBlob("a\x00b"))
+	s.receiveClipboard(append(clipBlob("valid prefix"), 'x'))
+	if st := s.ClipboardSync(); st.Rejected != 5 || st.Received != 0 || st.Pending != 0 {
 		t.Fatalf("rejection counters = %+v", st)
 	}
 }
 
 func TestClipboardSwitchOffDropsQueuedText(t *testing.T) {
 	s, _ := openScript(t, join(sps, pps))
+	presentClipboard(t, s)
 	s.SetClipboardSync(true)
 	s.receiveClipboard(clipBlob("pending"))
 	if s.ClipboardSync().Pending != 1 {

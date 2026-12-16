@@ -599,8 +599,9 @@ private fun CcSafetyPage(
         CcSwitchRow(
             OgvIcons.icRemoteSyncClipboard,
             "同步剪贴板",
-            if (ui.clipOn) ui.clipNote else "开启后可与被控端互传文字",
+            ui.clipNote.ifEmpty { "当前会话不可用" },
             checked = ui.clipOn,
+            enabled = ui.clipCanChange,
             onChange = onClip,
         )
     }

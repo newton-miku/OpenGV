@@ -3,6 +3,7 @@ package com.opengv.controller.session
 import com.opengv.desktop.bridge.Mods
 import android.app.PictureInPictureParams
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -36,6 +37,8 @@ import com.opengv.controller.data.normalizeAddress
 import com.opengv.controller.ui.OgvTheme
 import com.opengv.desktop.bridge.Bridge
 import com.opengv.desktop.bridge.Client
+import com.opengv.desktop.bridge.ClipboardRequest
+import com.opengv.desktop.bridge.ClipboardStatus
 import com.opengv.desktop.bridge.DisplaySnapshot
 import com.opengv.desktop.bridge.Listener
 import kotlin.math.abs
@@ -183,8 +186,8 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
 
     private val tickRunnable = Runnable { tick() }
     private val clipManager by lazy { getSystemService(ClipboardManager::class.java) }
+    private var clipRequest: ClipboardRequest? = null
     private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
-    private var lastClipSent = ""
     private var lastClipApplied = ""
 
     private fun listenerFor(attemptGen: Int): Listener = object : Listener {
@@ -193,6 +196,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                 if (!current(attemptGen) || terminal()) return@runOnUiThread
                 val s = state.toInt()
                 ui.value = ui.value.copy(state = s, detail = detail.orEmpty(), failureReason = reason)
+                if (s != SessionState.STREAMING) revokeClipboard()
                 if (terminal()) {
                     resetSampling()
                     resetInput()
@@ -217,6 +221,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                 if (client == null) client = source
                 if (client !== source) return@runOnUiThread
                 if (epoch != decoderEpoch) {
+                    revokeClipboard()
                     android.util.Log.i("OgvSession", "frame epoch " + decoderEpoch + " -> " + epoch)
                     // The first frame of a new live epoch carries fresh SPS/PPS and IDR.
                     // Drop old Surface callbacks and format state even at identical dimensions.
@@ -377,6 +382,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                         },
                         onCcPage = { page ->
                             ui.value = ui.value.copy(ccPage = page)
+                            if (page == CC_SAFETY) refreshClipboard()
                             bumpOverlay()
                         },
                         onRotate = {
@@ -537,6 +543,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
     }
 
     override fun onUserLeaveHint() {
+        revokeClipboard()
         super.onUserLeaveHint()
         if (isFinishing || !inputReady()) return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -633,6 +640,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
 
     // Losing the surface or explicitly replacing its decoder invalidates the same evidence.
     private fun discardPicture(reason: String) {
+        revokeClipboard()
         resetSampling()
         inputRearm = false
         displayRestoreInput = false
@@ -647,6 +655,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
 
     private fun endAttempt() {
         if (closed) return
+        clearClipboard()
         resetInput()
         closed = true
         currentGen++
@@ -670,8 +679,6 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
             root.removeCallbacks(hideRunnable)
             root.removeCallbacks(tickRunnable)
         }
-        clipListener?.let { clipManager.removePrimaryClipChangedListener(it) }
-        clipListener = null
         getSystemService(android.hardware.input.InputManager::class.java)
             ?.unregisterInputDeviceListener(deviceListener)
         super.onDestroy()
@@ -741,13 +748,17 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
     }
 
     override fun onPause() {
+        revokeClipboard()
         resetInput()
         super.onPause()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) goImmersive() else resetInput()
+        if (hasFocus) goImmersive() else {
+            revokeClipboard()
+            resetInput()
+        }
     }
 
     private fun requestKey() {
@@ -815,6 +826,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
     private fun retry() {
         resetInput()
         if (directory || closed || isFinishing) return
+        clearClipboard()
         currentGen++
         retainedFrame = null
         decoderEpoch = -1L
@@ -833,7 +845,6 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         displaySwitchEpoch = -1L
         cursorX = 0.5f
         cursorY = 0.5f
-        setClipSync(false)
         ui.value = ui.value.copy(
             state = SessionState.IDLE,
             detail = "",
@@ -853,7 +864,6 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
             audioOn = false,
             audioMuted = false,
             audioNote = "",
-            clipNote = "",
             displays = emptyList(),
             activeDisplay = -1,
             switchSupported = false,
@@ -1520,11 +1530,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
             val note = audioNote(client?.audioStatus() ?: "")
             if (note != s.audioNote) ui.value = ui.value.copy(audioNote = note)
         }
-        if (s.clipOn) {
-            pullClipboard()
-            val note = clipNote(client?.clipboardStatus() ?: "")
-            if (note != s.clipNote) ui.value = ui.value.copy(clipNote = note)
-        }
+        if (clipRequest != null || (s.panel == PANEL_CONTROL && s.ccPage == CC_SAFETY)) refreshClipboard()
         meter.sample(android.os.SystemClock.elapsedRealtime())?.let {
             ui.value = ui.value.copy(sample = it)
             refreshNetwork()
@@ -1550,6 +1556,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         if (!snapshot.switchSupported || !snapshot.presented || !inputReady() ||
             snapshot.displays.none { it.first == index } || index == snapshot.activeDisplay || displaySwitchTarget != null) return
         resetInput()
+        revokeClipboard()
         displaySwitchTarget = index
         displaySwitchEpoch = snapshot.epoch
         displayRestoreInput = ui.value.inputOn
@@ -1649,61 +1656,150 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         return if (o.optBoolean("muted", false)) text + " · 已静音" else text
     }
 
-    private fun clipNote(raw: String): String {
-        if (raw.isEmpty()) return ""
-        val o = try {
-            JSONObject(raw)
-        } catch (t: Throwable) {
-            return ""
+    private fun clipReady(link: Client, epoch: Long) =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && client === link &&
+            current(link.generation) && !ui.value.demo && inputReady() &&
+            surface?.isValid == true && decoderEpoch == epoch && displaySwitchTarget == null &&
+            hasWindowFocus() && !isInPictureInPictureMode && link.clipboardReady(epoch)
+
+    private fun clipRow(on: Boolean = false, canChange: Boolean = false, note: String = "") {
+        val s = ui.value
+        if (s.clipOn != on || s.clipCanChange != canChange || s.clipNote != note) {
+            ui.value = s.copy(clipOn = on, clipCanChange = canChange, clipNote = note)
         }
-        if (!o.optBoolean("enabled", false)) return "未开启"
-        val text = "已发送 " + o.optLong("sent", 0L) + " · 已接收 " + o.optLong("received", 0L)
-        return if (o.optLong("rejected", 0L) > 0L) text + " · 被拒 " + o.optLong("rejected", 0L) else text
+    }
+
+    private fun showClipStatus(link: Client, status: ClipboardStatus) {
+        if (!status.available) return clipRow()
+        val ready = clipReady(link, decoderEpoch)
+        val limit = if (status.limit == 8192) "8 KiB" else "1 MiB"
+        val note = when {
+            status.enabled && clipListener == null -> "本机已停止，请重试关闭同步"
+            !ready -> "等待当前画面呈现"
+            !status.enabled -> "仅同步新复制的文字 · 离开会话自动关闭 · $limit"
+            else -> "已发送 ${status.sent} · 已接收 ${status.received}" +
+                (if (status.rejected > 0) " · 被拒 ${status.rejected}" else "") + " · $limit"
+        }
+        clipRow(status.enabled, status.enabled || ready, note)
+    }
+
+    private fun clearClipboard() {
+        clipRequest?.cancel()
+        clipRequest = null
+        lastClipApplied = ""
+        val listener = clipListener
+        clipListener = null
+        if (listener != null) runCatching { clipManager?.removePrimaryClipChangedListener(listener) }
+        clipRow()
+    }
+
+    private fun revokeClipboard() {
+        if (terminal() || client == null) clearClipboard()
+        else if (clipRequest?.on == true || ui.value.clipOn) setClipSync(false)
+        else if (clipRequest == null) clipRow()
     }
 
     private fun setClipSync(on: Boolean) {
-        ui.value = ui.value.copy(clipOn = on)
-        client?.setClipboardSync(on)
+        val link = client ?: return clearClipboard()
+        val wasOn = ui.value.clipOn
         if (on) {
-            if (clipListener == null) {
-                val l = ClipboardManager.OnPrimaryClipChangedListener {
-                    val text = currentClipText()
-                    if (text.isNotEmpty() && text != lastClipSent && text != lastClipApplied) {
-                        lastClipSent = text
-                        client?.sendClipboard(text)
-                    }
-                }
-                clipManager.addPrimaryClipChangedListener(l)
-                clipListener = l
-            }
-            val text = currentClipText()
-            if (text.isNotEmpty() && text != lastClipApplied) {
-                lastClipSent = text
-                client?.sendClipboard(text)
+            if (clipRequest != null || wasOn || !ui.value.clipCanChange) return
+            val status = link.clipboardStatus()
+            if (status.available && status.enabled) return setClipSync(false)
+            if (!clipReady(link, decoderEpoch) || !status.available) {
+                return showClipStatus(link, status)
             }
         } else {
-            clipListener?.let { clipManager.removePrimaryClipChangedListener(it) }
-            clipListener = null
+            if (clipRequest?.on == false) return
+            clearClipboard() // Revoke locally before waiting for the control queue.
         }
-        if (::root.isInitialized) tick()
+        val request = ClipboardRequest(on, decoderEpoch)
+        clipRequest = request
+        clipRow(wasOn, false, if (on) "正在开启…" else "正在关闭…")
+        link.setClipboardSync(request) { accepted ->
+            runOnUiThread {
+                if (clipRequest !== request || client !== link || !current(link.generation)) return@runOnUiThread
+                val status = link.clipboardStatus()
+                if (!on) {
+                    clipRequest = null
+                    if (!accepted && !status.available) {
+                        clipRow(note = "本机已停止，未能确认会话状态")
+                        return@runOnUiThread
+                    }
+                } else if (!clipReady(link, request.epoch) ||
+                    !request.confirm(accepted, status, System.currentTimeMillis()) ||
+                    !listenForCopies(link, request)) {
+                    if (accepted || status.enabled) setClipSync(false) else {
+                        clearClipboard()
+                        showClipStatus(link, status)
+                    }
+                    Toast.makeText(this, "未能开启剪贴板同步", Toast.LENGTH_SHORT).show()
+                    return@runOnUiThread
+                }
+                showClipStatus(link, status)
+            }
+        }
     }
 
-    private fun currentClipText(): String = try {
-        val clip = clipManager.primaryClip
-        if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(this)?.toString() ?: "" else ""
-    } catch (t: Throwable) {
-        ""
+    private fun activeClipStatus(link: Client, request: ClipboardRequest): ClipboardStatus? {
+        if (clipRequest !== request || client !== link) return null
+        val status = link.clipboardStatus()
+        if (request.cancelled || !clipReady(link, request.epoch) || !status.available || !status.enabled) {
+            setClipSync(false)
+            return null
+        }
+        return status
     }
 
-    private fun pullClipboard() {
-        val text = client?.nextClipboard() ?: return
-        if (text.isEmpty() || text == lastClipApplied) return
+    private fun listenForCopies(link: Client, request: ClipboardRequest): Boolean {
+        val manager = clipManager ?: return false
+        if (clipListener != null) return false
+        val listener = ClipboardManager.OnPrimaryClipChangedListener {
+            val status = activeClipStatus(link, request) ?: return@OnPrimaryClipChangedListener
+            val text = newClipText(manager, request, status.limit) ?: return@OnPrimaryClipChangedListener
+            if (text != lastClipApplied) {
+                // A different local copy breaks the echo chain. The same
+                // remote text may legitimately be copied again later.
+                lastClipApplied = ""
+                link.sendClipboard(request, text)
+            }
+        }
+        clipListener = listener
+        return runCatching { manager.addPrimaryClipChangedListener(listener) }.isSuccess
+    }
+
+    // Only read plain text from a new notification. Never resolve URIs or sample on enable.
+    private fun newClipText(manager: ClipboardManager, request: ClipboardRequest, limit: Int): String? {
+        return try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
+            val description = manager.primaryClipDescription ?: return null
+            if (!request.newCopy(description.timestamp) ||
+                !description.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN)) return null
+            val clip = manager.primaryClip ?: return null
+            if (clip.description.timestamp != description.timestamp || clip.itemCount == 0) return null
+            clip.getItemAt(0).text?.takeIf { it.length in 1..limit }?.toString()
+        } catch (_: Exception) { null }
+    }
+
+    private fun refreshClipboard() {
+        val link = client ?: return clearClipboard()
+        val request = clipRequest
+        if (request == null) {
+            val status = link.clipboardStatus()
+            // An unexpected native grant is never permission to attach or drain a previous queue.
+            if (status.available && status.enabled && !ui.value.clipOn) return setClipSync(false)
+            return showClipStatus(link, status)
+        }
+        if (clipListener == null) return // Pending toggle; polling is not consent.
+        val status = activeClipStatus(link, request) ?: return
+        showClipStatus(link, status)
+        val text = link.nextClipboard()
+        if (text == lastClipApplied || !status.accepts(text) || !clipReady(link, request.epoch)) return
         lastClipApplied = text
-        lastClipSent = text
         try {
-            clipManager.setPrimaryClip(ClipData.newPlainText("OpenGV", text))
-        } catch (t: Throwable) {
-            android.util.Log.w("OgvSession", "clipboard write failed: " + t.message)
+            clipManager?.setPrimaryClip(ClipData.newPlainText("OpenGV", text))
+        } catch (_: Exception) {
+            lastClipApplied = ""
         }
     }
 

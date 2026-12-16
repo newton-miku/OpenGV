@@ -46,6 +46,9 @@ func (s *Session) rotateLocked() {
 	s.state.RelativeDisplay, s.state.GameTag = 0, ""
 	s.ratesAt = time.Time{}
 	s.state.Presented, s.state.InputEnabled = false, false
+	// Preserve this session's opt-in, but never carry old text or delayed
+	// sends across a display change or decoder reset.
+	s.clip.discard()
 	s.video.discard()
 	s.video.needKey = true
 	if s.deadline.IsZero() {

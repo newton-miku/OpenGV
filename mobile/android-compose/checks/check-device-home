@@ -25,8 +25,11 @@ with tempfile.TemporaryDirectory(prefix="opengv-favorite-check-", dir=args.temp_
                     str(data / "AccountDirectoryRecords.kt"), str(data / "AccountDirectoryPolicy.kt"),
                     str(session / "StreamMeter.kt"), str(bridge / "QualityTarget.kt"),
                     str(session / "PhysicalMouse.kt"), str(bridge / "InputOutbox.kt"),
-                    str(here / "package/PointerCheck.kt")], check=True)
+                    str(here / "package/PointerCheck.kt"), str(bridge / "ClipboardSync.kt"),
+                    str(here / "package/ClipboardCheck.kt")], check=True)
     subprocess.run([str(java), "-cp", temp + os.pathsep + str(stdlib), "PointerCheckKt"], check=True)
+    subprocess.run([str(java), "-cp", temp + os.pathsep + str(stdlib),
+                    "com.opengv.desktop.bridge.ClipboardCheckKt"], check=True)
     subprocess.run([str(java), "-cp", temp + os.pathsep + str(stdlib),
                     str(here / "package/FavoriteDirectoryCheck.java")], check=True)
     for test in ("AccountDirectoryCheck.java", "ConnectionFeedbackCheck.java"):
