@@ -190,6 +190,7 @@ func runMyGoSource(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedi
 		DeviceID: "00000000-0000-4000-8000-000000000001", DeviceName: "Loopback Fixture",
 		Version: "0.0.1-test", OS: "Windows fixture", Encoder: "H.264 · Media Foundation",
 		DisplaySwitchV1: switchDisplays, AppWindowsV1: apps != nil, LimitedAssist: true, SmartMouseV1: apps != nil,
+		VideoRepairV1: uhd != nil && uhd.repair != nil,
 	}
 	modeTest := switchDisplays && !watchOnly && apps == nil && os.Getenv("OGV_TEST_SOURCE_HZ") == "1"
 	if modeTest {
@@ -240,6 +241,7 @@ func runMyGoSource(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedi
 	}
 	if uhd != nil {
 		switches.onKeyframe = uhd.keyframe
+		switches.repair = uhd.repair
 	}
 	if modeTest {
 		source := peer
@@ -345,7 +347,7 @@ func runMyGoSource(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedi
 			t.Fatal(err)
 		}
 	} else if uhd != nil {
-		checkUHDPresentation(t, &output, done, deadline)
+		checkUHDPresentation(t, &output, done, deadline, uhd.repair)
 		if sessionWindowPID(hwnd) != cmd.Process.Pid {
 			t.Fatal("lost UHD session window")
 		}
@@ -533,6 +535,16 @@ func serveMyGoFixtureControl(c net.Conn, statsReady chan<- struct{}, switches *m
 			if err := switches.keyframe(); err != nil {
 				return err
 			}
+		case proto.CtrlVideoRepair:
+			if switches == nil || switches.repair == nil {
+				return errors.New("video repair request without negotiated capability")
+			}
+			if err := switches.repair.respond(c, func(packet []byte) error {
+				_, err := switches.video.WriteToUDP(packet, switches.dst)
+				return err
+			}); err != nil {
+				return err
+			}
 		case proto.CtrlAppWindowRequest:
 			if apps == nil {
 				return errors.New("app request without capability")
@@ -592,6 +604,9 @@ func serveMyGoFixtureControl(c net.Conn, statsReady chan<- struct{}, switches *m
 			stats, err := proto.ParseStats(b)
 			if err != nil {
 				return err
+			}
+			if switches != nil && switches.repair != nil && stats.RTTMs != 0 {
+				switches.repair.rttMS.Store(stats.RTTMs)
 			}
 			if statsReady != nil && stats.FPSx10 > 0 && stats.RecvKbps > 0 {
 				close(statsReady)

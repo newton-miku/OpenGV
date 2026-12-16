@@ -43,6 +43,8 @@ func runLiveSession(parent context.Context, addr, password string, watchOnly boo
 	defer stopClose()
 	self := ident.SelfPeer()
 	self.DisplaySwitchV1 = true
+	conn := directSessionConnection(ctrl.RemoteAddr())
+	self.VideoRepairV1 = !watchOnly && classifyInitialQualityRoute(conn) == qualityLAN
 	if !watchOnly {
 		self.DesktopCodecsV1 = codecMask
 	}
@@ -72,12 +74,15 @@ func runLiveSession(parent context.Context, addr, password string, watchOnly boo
 	defer audio.Close()
 
 	link := &liveLink{codecMask: self.DesktopCodecsV1, ctrl: ctrl, presenter: p, input: input, watchOnly: watchOnly}
+	if self.VideoRepairV1 && neg.mediaBinding != (proto.MediaBinding{}) {
+		link.repair = newLANRepair()
+	}
 	// A new LAN receiver advertises its permission scope just after codec
 	// negotiation. Never forward a local copy before that first peer report.
 	link.blockClipboard.Store(true)
 	p.setControl(link.send)
 	p.setToolControl(link.sendTool)
-	return link.play(ctx, neg, directSessionConnection(ctrl.RemoteAddr()),
+	return link.play(ctx, neg, conn,
 		func() { _ = ctrl.Close(); _ = video.Close(); _ = audio.Close() },
 		func(ctx context.Context, first <-chan struct{}) error {
 			return punchSessionMedia(ctx, video, audio, neg.mediaBinding, first)
@@ -146,6 +151,9 @@ func (l *liveLink) play(parent context.Context, neg sessionNegotiated, conn desk
 		start(func() error { return l.readDesktopControl(ctx) })
 	} else {
 		start(l.readControl)
+		if l.gapTimer != nil && l.repair != nil {
+			start(func() error { return l.sendRepairs(ctx) })
+		}
 		if !l.watchOnly && !l.videoOnly && l.presenter.apps != nil {
 			start(func() error { return l.runAppWindows(ctx) })
 		}
@@ -251,9 +259,11 @@ func punchSessionMedia(ctx context.Context, video, audio *net.UDPConn, binding p
 
 type liveLink struct {
 	frameClock                   frameclock.Clock
+	holdStart                    time.Time // video producer only, QPC for sub-ms repair measurements
 	receiver                     desktopcore.Receiver
 	decoderReady                 chan struct{}
 	gapTimer                     *time.Timer // producer arms it, decoder receives; LAN control only
+	repair                       *lanRepair  // nil outside bound LAN control sessions
 	hostTail                     atomic.Pointer[liveHostTail]
 	queueDrops                   atomic.Uint64
 	decodeStats                  liveDecodeStats
@@ -435,6 +445,13 @@ func (l *liveLink) applyPeerInfo(b []byte) {
 	l.presenter.update(func(m *liveSessionModel) {
 		now := time.Now()
 		m.updateHostReadings(pi, now)
+		if l.repair != nil {
+			enabled := pi.VideoRepairV1 && pi.LimitedAssist && l.gapTimer != nil &&
+				m.quality.authorized && !m.ended && !l.videoOnly && !l.watchOnly && l.desktop == nil
+			if l.repair.enabled.Swap(enabled) && !enabled {
+				l.repair.epoch.Add(1)
+			}
+		}
 		if l.gapTimer != nil && m.quality.authorized && !l.videoOnly && !l.watchOnly && l.desktop == nil {
 			// This optional write watermark is advisory. Only the decoder
 			// may turn it into a budgeted request, never the control reader.

@@ -20,8 +20,13 @@ type sessionAccessUnit struct {
 func (l *liveLink) asSessionUnit(u desktopcore.AccessUnit) sessionAccessUnit {
 	a := sessionAccessUnit{id: u.ID, data: u.Data, queuedAt: l.frameClock.Now()}
 	if !u.HeldAt.IsZero() {
-		// Receiver uses the Go clock to arm the repair deadline.
-		a.held = time.Since(u.HeldAt)
+		// The receiver's Go deadline must not mix clock bases with
+		// sub-millisecond measurements of the LAN reorder window.
+		if !l.holdStart.IsZero() {
+			a.held = max(0, a.queuedAt.Sub(l.holdStart))
+		} else {
+			a.held = time.Since(u.HeldAt)
+		}
 	}
 	return a
 }

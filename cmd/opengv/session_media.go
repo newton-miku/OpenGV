@@ -53,7 +53,7 @@ func (l *liveLink) queueCapacity(fps uint32) int {
 
 func (l *liveLink) readVideo(ctx context.Context, read sessionPacketReader, units chan sessionAccessUnit) error {
 	warming := l.decoderReady != nil && cap(units) > liveQueueDepth
-	heldSince := l.receiver.ReferenceWaitStart()
+	heldSince, heldID := l.receiver.ReferenceWaitStart(), l.receiver.ReferenceWaitID()
 	var until time.Time
 	for ctx.Err() == nil {
 		packet, err := read(ctx)
@@ -73,12 +73,17 @@ func (l *liveLink) readVideo(ctx context.Context, read sessionPacketReader, unit
 		if l.gapTimer != nil && (completed || evicted != 0) {
 			// A stale completion must neither postpone the existing
 			// deadline nor re-arm it after the decoder received it.
-			if start := l.receiver.ReferenceWaitStart(); start != heldSince {
-				heldSince = start
+			if start, id := l.receiver.ReferenceWaitStart(), l.receiver.ReferenceWaitID(); start != heldSince || id != heldID {
+				heldSince, heldID = start, id
 				if start.IsZero() {
+					l.holdStart = time.Time{}
 					l.gapTimer.Stop()
 				} else {
+					l.holdStart = l.frameClock.Now()
 					l.gapTimer.Reset(time.Until(start.Add(lanReorderGrace)))
+				}
+				if l.repair != nil {
+					l.offerRepair(start)
 				}
 			}
 		}

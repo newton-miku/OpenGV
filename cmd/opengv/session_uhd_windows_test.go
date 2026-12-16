@@ -57,6 +57,7 @@ type uhdSource struct {
 	requests atomic.Uint32
 	gaps     bool
 	latency  [2]time.Duration // written by play; read after the sender exits
+	repair   *uhdRepair
 }
 
 func (s *uhdSource) keyframe() {
@@ -159,6 +160,9 @@ func (s *uhdSource) play(ctx context.Context, c *net.UDPConn, dst *net.UDPAddr) 
 		select {
 		case when := <-s.restart:
 			at = 0
+			if s.repair != nil && nGap > 0 {
+				s.repair.gaps[nGap-1].idr = when
+			}
 			if !lostAt.IsZero() && when.After(lostAt) {
 				s.latency[nGap] = when.Sub(lostAt)
 				nGap++
@@ -182,6 +186,10 @@ func (s *uhdSource) play(ctx context.Context, c *net.UDPConn, dst *net.UDPAddr) 
 		// complete successor must reveal the gap to the receiver.
 		drop := s.gaps && nGap < len(s.latency) && lostAt.IsZero() && time.Now().After(eligible) &&
 			count > 1 && !sessionHasIDR(au) && !sessionHasIDR(s.gop[at])
+		var gap *uhdRepairGap
+		if s.repair != nil && nGap < len(s.repair.gaps) && time.Now().After(eligible) {
+			gap = s.planRepairGap(nGap, uint16(i+1), count, au, at)
+		}
 		for j := 0; j < count; j++ {
 			if drop && j == count-1 {
 				lostAt = time.Now()
@@ -193,8 +201,19 @@ func (s *uhdSource) play(ctx context.Context, c *net.UDPConn, dst *net.UDPAddr) 
 			n := copy(packet[10:], au[j*proto.VideoMTU:])
 			h := proto.VideoFragHdr{FrameID: uint16(i + 1), FragIdx: uint16(j), FragCount: uint16(count), PayloadLen: uint16(n)}
 			copy(packet[:10], h.Marshal())
+			if gap != nil && gap.withhold(h.FragIdx, packet[:10+n]) {
+				continue
+			}
 			if _, err := c.WriteToUDP(packet[:10+n], dst); err != nil {
 				return err
+			}
+		}
+		if s.repair != nil {
+			s.repair.lastFrame = time.Now()
+			if gap != nil {
+				s.repair.pending.Store(gap) // publish only complete copies, before the successor
+				nGap++
+				eligible = s.repair.lastFrame.Add(liveDisplayIDRInterval)
 			}
 		}
 	}
@@ -215,7 +234,7 @@ func (l *mygoFixtureLog) loopbackReadings() []loopbackReading {
 // Observe the actual viewer without keeping a menu open, polling UIA at
 // video rate or measuring a repaint of the same frame. Include second 4,
 // when the recovery fixture starts losing fragments.
-func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan struct{}, deadline time.Time) {
+func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan struct{}, deadline time.Time, repair *uhdRepair) {
 	t.Helper()
 	const samples = 7
 	end := time.NewTimer(time.Until(deadline))
@@ -231,6 +250,10 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 			t.Fatalf("only %d/%d loopback readings; check the client build", len(data), samples)
 		case <-tick.C:
 			data = output.loopbackReadings()
+			if repair != nil {
+				repair.readings = data
+				repair.samples.Store(uint32(len(data)))
+			}
 		}
 	}
 	timed := 0

@@ -21,6 +21,7 @@ type mygoFixtureSwitch struct {
 	waiting, retried   bool
 	onKeyframe         func()
 	onHeartbeat        func(net.Conn) error
+	repair             *uhdRepair
 	source             *ident.PeerInfo
 	sourceAdjusted     bool
 }

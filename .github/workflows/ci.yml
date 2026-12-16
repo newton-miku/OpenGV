@@ -64,7 +64,7 @@ jobs:
           $tests = @(
             'TestPresenter.*', 'TestLiveSessionPresenter.*', 'TestLiveDisplayPresenter.*', 'TestSessionFitBounds.*', 'TestSessionInitialBounds.*'
             'TestPresentIntervals.*', 'TestSessionReleaseRegression.*', 'TestSessionLAN.*', 'TestSessionTailProbeExpiry'
-            'TestSessionLoopbackMetricsScope', 'TestIsolationProfile', 'TestIsolationSessionArgs'
+            'TestSessionLoopbackMetricsScope', 'TestSessionRepair.*', 'TestUHDRepairFixture.*', 'TestIsolationProfile', 'TestIsolationSessionArgs'
             'TestLiveSessionAssemblerWindowAndWrap', 'TestLiveSessionReceiveCounters', 'TestLiveSessionVideoOrderRecoversAtKeyframe'
             'TestVideoQueueFreshKey', 'TestSessionDecoder.*', 'TestDesktopCodecFallback', 'TestSessionMediaSampleBeforeFirstAndWhenIdle'
             'TestLiveInputLatency.*', 'TestLiveSignal.*', 'TestAppWindowPixelsOnly', 'TestAppWindowDispatch'
@@ -102,7 +102,7 @@ jobs:
           $env:CXX = "g++"
           go test -count=1 ./internal/mobilelive/ ./internal/mobiledial/ ./internal/lanlink/ ./mobile/mobileapi/
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test -count=1 ./internal/host/ -run "SmartMouse|DesktopInput|VideoTiming|TestPreview|TestStill|TestPeerReport|TestAdaptiveHost|TestVideoTail"
+          go test -count=1 ./internal/host/ -run "SmartMouse|DesktopInput|VideoTiming|TestPreview|TestStill|TestPeerReport|TestAdaptiveHost|TestVideoTail|TestVideoRepair"
         shell: powershell
       - name: go test (non-CGO packages)
         run: |
