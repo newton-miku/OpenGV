@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"os"
-	"runtime"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -157,17 +156,7 @@ func TestSessionReadbackDirectPixels(t *testing.T) {
 		t.Skip("set OGV_TEST_MEDIA_CODEC=1 for the Windows D3D11 readback comparison")
 	}
 	t.Chdir(t.TempDir())
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	uninit, err := media.OpenCOM()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer uninit()
-	if err := media.StartFoundation(); err != nil {
-		t.Fatal(err)
-	}
-	defer media.StopFoundation()
+	defer openMyGoFixtureMedia(t)()
 	const w, h = cadenceFixtureW, cadenceFixtureH
 	clip := buildCadenceFixtureEpoch(t, 60, 73)
 	run := func(into bool) [][]byte {
@@ -251,13 +240,8 @@ func TestSessionReadbackDirectUHDPairs(t *testing.T) {
 	}
 	t.Chdir(t.TempDir())
 	t.Setenv("OGV_TEST_UHD_FPS", "144")
-	stream := newUHDSource(t)
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	if err := media.Init(); err != nil {
-		t.Fatal(err)
-	}
-	defer media.Shutdown()
+	defer openMyGoFixtureMedia(t)()
+	stream := encodeUHDSource(t)
 	const w, h = uhdWidth, uhdHeight
 	dst := make([]byte, w*h*3/2)
 	var baseline [][32]byte

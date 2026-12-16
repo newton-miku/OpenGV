@@ -442,32 +442,39 @@ func encodeMyGoLiveStill(t *testing.T) ([]byte, []byte) {
 	return frames[0], frames[1]
 }
 
-// A batch owns one COM apartment and MF reference. The native encoder is a
-// singleton: close each transform before opening the next, even on failure.
-func encodeMyGoIDRs(t *testing.T, pictures ...mygoFixturePicture) [][]byte {
+// Each batch owns one COM apartment and MF reference, including any
+// decoding of those pictures. Defer the returned teardown on this same
+// goroutine, after closing the transforms; don't shut down global capture.
+func openMyGoFixtureMedia(t *testing.T) func() {
 	t.Helper()
 	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
 	pid := os.Getpid()
 	t.Logf("fixture pid=%d OpenCOM", pid)
 	uninit, err := media.OpenCOM()
 	if err != nil {
+		runtime.UnlockOSThread()
 		t.Fatal(err)
 	}
-	defer func() {
-		t.Logf("fixture pid=%d CoUninitialize", pid)
-		uninit()
-		t.Logf("fixture pid=%d COM released", pid)
-	}()
 	t.Logf("fixture pid=%d StartFoundation", pid)
 	if err := media.StartFoundation(); err != nil {
+		uninit()
+		runtime.UnlockOSThread()
 		t.Fatal(err)
 	}
-	defer func() {
+	return func() {
 		t.Logf("fixture pid=%d StopFoundation", pid)
 		media.StopFoundation()
-	}()
+		t.Logf("fixture pid=%d CoUninitialize", pid)
+		uninit()
+		runtime.UnlockOSThread()
+		t.Logf("fixture pid=%d COM released", pid)
+	}
+}
 
+// The native encoder is a singleton. Close it before opening the next.
+func encodeMyGoIDRs(t *testing.T, pictures ...mygoFixturePicture) [][]byte {
+	t.Helper()
+	defer openMyGoFixtureMedia(t)()
 	frames := make([][]byte, len(pictures))
 	for i, picture := range pictures {
 		frames[i] = picture.encode(t)

@@ -2,24 +2,21 @@ package main
 
 import (
 	"fmt"
-	"opengv/internal/media"
-	"runtime"
 	"testing"
 	"time"
+
+	"opengv/internal/media"
 )
 
 // Encode generated pixels, never the local desktop. Check what the Windows MFT hands to MyGo.
 func TestDesktopFirstFrameNativeSizes(t *testing.T) {
+	t.Chdir(t.TempDir()) // keep the native media log out of the source tree
 	for _, dim := range [][2]int{{640, 480}, {1920, 1080}, {1366, 768}} {
 		t.Run(fmt.Sprintf("%dx%d", dim[0], dim[1]), func(t *testing.T) {
 			w, h := dim[0], dim[1]
-			idr := encodeMyGoFixture(t, w, h)
-			runtime.LockOSThread()
-			defer runtime.UnlockOSThread()
-			if err := media.Init(); err != nil {
-				t.Fatal(err)
-			}
-			defer media.Shutdown()
+			defer openMyGoFixtureMedia(t)()
+			idr := (mygoFixturePicture{width: w, height: h}).encode(t)
+			t.Logf("opening %dx%d decoder", w, h)
 			d, err := media.OpenDecoder(w, h, fixtureFPS)
 			if err != nil {
 				t.Fatal(err)

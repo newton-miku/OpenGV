@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"runtime"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -97,12 +96,14 @@ func uhdFixtureFPS(t *testing.T) int {
 // the initial IDR. Unlike a still IDR loop this exercises dependent frames.
 func newUHDSource(t *testing.T) *uhdSource {
 	t.Helper()
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	if err := media.Init(); err != nil {
-		t.Fatal(err)
-	}
-	defer media.Shutdown()
+	defer openMyGoFixtureMedia(t)()
+	return encodeUHDSource(t)
+}
+
+// Caller owns COM and MF. Pixel comparisons can immediately open a
+// decoder on this worker without stopping and starting Foundation again.
+func encodeUHDSource(t *testing.T) *uhdSource {
+	t.Helper()
 	fps := uhdFixtureFPS(t)
 	enc, err := media.OpenEncoder(uhdWidth, uhdHeight, fps, fps*uhdBitsPerFrame)
 	if err != nil {
