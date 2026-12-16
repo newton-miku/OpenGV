@@ -37,6 +37,43 @@ type adaptiveQuality struct {
 	lastPressure          time.Time
 	displayBad            int
 	displayHold           time.Time
+	displayRetry          presentationRetry
+}
+
+// A 30 fps renderer can look completely healthy after a 60 -> 30 cut.
+// Probe the higher tier again, but learn from an unsuccessful probe.
+// Only the failed cadence is delayed. The bitrate can recover normally.
+type presentationRetry struct {
+	fps   int32
+	wait  time.Duration
+	after time.Time
+	good  int
+}
+
+func (r *presentationRetry) failed(now time.Time, fps int32) {
+	wait := 20 * time.Second
+	if r.fps == fps {
+		wait = min(5*time.Minute, max(90*time.Second, 2*r.wait))
+	}
+	*r = presentationRetry{fps: fps, wait: wait, after: now.Add(wait)}
+}
+
+func (r *presentationRetry) observe(fps int32, target, presented float64) {
+	if r.fps == 0 {
+		return
+	}
+	if fps < r.fps || target == 0 || presented < target*.85 {
+		r.good = 0
+		return
+	}
+	r.good++
+	if r.good >= 8 {
+		*r = presentationRetry{}
+	}
+}
+
+func (r presentationRetry) allows(now time.Time, candidate int32) bool {
+	return candidate < r.fps || !now.Before(r.after)
 }
 
 // Never infer a slow renderer from fewer transmitted frames. The source
@@ -58,7 +95,12 @@ func (p *livePresenter) displayTarget(s qualitySample) float64 {
 // Forget path-specific measurements, not the negotiated ceiling. A
 // temporary relay cap must not become the new direct target.
 func (a *adaptiveQuality) changePath(route initialQualityRoute) {
-	*a = adaptiveQuality{topFPS: a.topFPS, topRate: a.topRate, route: route, initialRelay: a.initialRelay}
+	// A new RTT baseline says nothing about the local renderer.
+	*a = adaptiveQuality{
+		topFPS: a.topFPS, topRate: a.topRate, route: route, initialRelay: a.initialRelay,
+		displayHold: a.displayHold, displayRetry: a.displayRetry,
+	}
+	a.displayRetry.good = 0
 }
 
 func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
@@ -71,6 +113,7 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 	a.displayBad = 0
 	if !q.automatic || !q.autoDone || !p.automaticQualityAllowedLocked() || q.appliedFPS < 30 || q.applied < 1000 {
 		a.bad, a.good, a.severe = 0, 0, 0
+		a.displayRetry.good = 0
 		return
 	}
 	route := classifyInitialQualityRoute(m.conn)
@@ -125,7 +168,12 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 		return
 	}
 	topFPS, topRate = min(a.topFPS, maxFPS), min(a.topRate, maxRate)
-	busy := s.drops > 0 || s.readbackBusy || s.fps >= 10 && s.ms*float64(fps) > 900
+	// Project the measured cost to a full cadence only if the source
+	// actually supplies at least half of it. Even a sparse stream can
+	// saturate the decoder, so still count measured work over 900 ms/s.
+	decodeBusy := !p.minimized && s.fps >= 10 && s.ms*float64(fps) > 900 &&
+		(s.fps >= float64(fps)*.5 || s.ms*s.fps > 900)
+	busy := s.drops > 0 || s.readbackBusy || decodeBusy
 	loaded := s.fps >= 10 && a.throughput >= float64(rate)*.35
 	queued := s.fresh && s.rtt-a.base >= 35*time.Millisecond
 	unstable := a.jitter >= 18*time.Millisecond && (s.rtt-previous).Abs() >= 12*time.Millisecond
@@ -134,6 +182,7 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 	// decoded. Keep that evidence separate from loss, RTT and decoder
 	// pressure. Stop at the lowest cadence rather than starving detail.
 	display := p.displayTarget(s)
+	a.displayRetry.observe(fps, display, s.presentFPS)
 	cutDisplay := false
 	if !busy && !network && !s.lossPending && display > 0 && s.presentFPS < display*.70 {
 		a.bad, a.good, a.severe = 0, 0, 0
@@ -164,7 +213,9 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 	// while its display limit is uncertain.
 	canRecover := !p.minimized && !q.displaySwitched && q.window.due.IsZero() && (!q.window.retarget || route == qualityRelay) &&
 		(!q.probeReady || qualityRefreshTier(q.localHz) != 0)
-	if !a.displayHold.IsZero() {
+	// Rebuilding the bitrate without raising cadence does not prove
+	// the renderer can now sustain an earlier, higher frame rate.
+	if !a.displayHold.IsZero() || fps < a.displayRetry.fps {
 		canRecover = canRecover && !now.Before(a.displayHold) && display > 0 && s.presentFPS >= display*.85
 	}
 	switch {
@@ -211,7 +262,7 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 					// Avoid bouncing between 30 and 60 when the decoder can
 					// sustain 30 comfortably but cannot finish 60 in time.
 					candidate := min(f, topFPS)
-					if s.ms*float64(candidate) < 850 {
+					if s.ms*float64(candidate) < 850 && a.displayRetry.allows(now, candidate) {
 						fps = candidate
 					}
 					break
@@ -226,10 +277,11 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 	fps = q.clampFPS(fps)
 	if (rate != q.applied || fps != q.appliedFPS) && p.queueQualityLocked(rate, fps, q.color, true) {
 		q.initialInFlight = true
-		q.window.adjusting = q.window.managed && (fps > q.appliedFPS || rate > q.applied)
+		q.window.adjusting = q.window.managed && route != qualityRelay && (fps > q.appliedFPS || rate > q.applied)
 		a.next = now.Add(5 * time.Second)
 		switch {
 		case cutDisplay:
+			a.displayRetry.failed(now, q.appliedFPS)
 			a.displayHold = now.Add(20 * time.Second)
 			q.autoReason = "本机画面呈现持续偏慢，降低帧率"
 		case busy:

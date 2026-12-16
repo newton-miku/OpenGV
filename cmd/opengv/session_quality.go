@@ -306,19 +306,7 @@ func (p *livePresenter) queueQualityLocked(kbps, fps int32, color uint32, combin
 }
 
 func (q *liveQualityState) settle(notice string) {
-	if q.window.adjusting {
-		// A refused or partially applied display recommendation is not
-		// grounds to keep reopening the encoder on the same monitor.
-		if q.automatic && q.window.managed {
-			if q.appliedFPS < int32(q.pendingSettings.FPS) {
-				q.adaptive.topFPS = min(q.adaptive.topFPS, q.appliedFPS)
-			}
-			if q.applied < int32(q.pendingSettings.Kbps) {
-				q.adaptive.topRate = min(q.adaptive.topRate, q.applied)
-			}
-		}
-		q.window.adjusting = false
-	}
+	q.window.adjusting = false
 	q.pending, q.pendingSettings, q.deadline, q.notice = proto.QualityChange{}, proto.QualitySettings{}, time.Time{}, notice
 	q.legacyCombo, q.initialInFlight, q.ceilingNote = false, false, ""
 }
@@ -352,6 +340,17 @@ func (q *liveQualityState) acceptSettings(result proto.QualitySettings) {
 	}
 	q.selected, q.applied = int32(result.Kbps), int32(result.Kbps)
 	notice := qualityResultNotice(result.Kbps, want.Kbps)
+	// Only a matching, applied target establishes a host ceiling.
+	// A lost reply or a busy encoder must not turn a temporary relay cap
+	// into a permanent limit on the next direct route.
+	if q.window.adjusting && q.automatic && q.window.managed {
+		if result.FPS < want.FPS {
+			q.adaptive.topFPS = min(q.adaptive.topFPS, int32(result.FPS))
+		}
+		if result.Kbps < want.Kbps {
+			q.adaptive.topRate = min(q.adaptive.topRate, int32(result.Kbps))
+		}
+	}
 	// FPS=0 in an old keep-current reply supplies no new cadence evidence.
 	if result.FPS != 0 {
 		q.appliedFPS = int32(result.FPS)

@@ -651,6 +651,8 @@ func (l *liveLink) refreshDesktopPath(m *liveSessionModel, route nat.ProbeResult
 		if changed {
 			// Even a direct-to-direct switch can change the latency floor.
 			m.quality.adaptive.changePath(classifyInitialQualityRoute(m.conn))
+			// A reply may now reflect a different route's budget.
+			m.quality.window.adjusting = false
 		}
 	}
 	return changed

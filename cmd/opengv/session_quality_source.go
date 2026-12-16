@@ -23,6 +23,7 @@ func (q *liveQualityState) beginSource(id uint32, index, w, h int) {
 	// Keep link pressure and cooldown, not the previous screen's ceiling.
 	a := &q.adaptive
 	a.topFPS, a.topRate, a.good, a.initialRelay = q.appliedFPS, q.applied, 0, false
+	a.displayBad, a.displayHold, a.displayRetry = 0, time.Time{}, presentationRetry{}
 	if !q.window.due.IsZero() || q.probeStarted || q.window.failures != 0 {
 		q.probeReady = false
 	}

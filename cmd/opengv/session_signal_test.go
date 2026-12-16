@@ -55,13 +55,14 @@ func TestLiveSignalPathChange(t *testing.T) {
 	m := liveSessionModel{conn: accountDesktopConnection(old)}
 	m.stats = desktopui.SessionStats{RTT: "9 ms", Loss: "1.0%", Network: desktopui.SignalLowDelay, Bitrate: "19.0 Mbps", FPS: "120 fps"}
 	m.quality.adaptive = adaptiveQuality{topFPS: 120, topRate: 30000, route: qualityDirect, bad: 2, base: 5 * time.Millisecond, throughput: 18000}
+	m.quality.window.adjusting = true
 	s := qualitySample{fresh: true, rtt: l.rtt, kbps: 19000, loss: 10}
-	if l.refreshDesktopPath(&m, old, false, &s) || !s.fresh || m.quality.adaptive.bad != 2 {
+	if l.refreshDesktopPath(&m, old, false, &s) || !s.fresh || m.quality.adaptive.bad != 2 || !m.quality.window.adjusting {
 		t.Fatal("stable path was reset")
 	}
 	if !l.refreshDesktopPath(&m, next, false, &s) || s != (qualitySample{}) || m.conn.IPVersion != "IPv6" ||
 		m.stats.Network != desktopui.SignalUnknown || m.stats.RTT != "" || m.stats.Loss != "" || m.stats.Bitrate != "" || m.stats.FPS != "120 fps" ||
-		m.quality.adaptive != (adaptiveQuality{topFPS: 120, topRate: 30000, route: qualityDirect}) {
+		m.quality.window.adjusting || m.quality.adaptive != (adaptiveQuality{topFPS: 120, topRate: 30000, route: qualityDirect}) {
 		t.Fatal("old-path sample survived", s, m.stats, m.quality.adaptive)
 	}
 	if _, _, fresh, err := l.measureRTT(now.Add(time.Millisecond)); fresh || err != nil {

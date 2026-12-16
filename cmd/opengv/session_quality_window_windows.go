@@ -139,6 +139,7 @@ func (q *liveQualityState) observeWindowHz(hz uint32) {
 		}
 		w.retarget = w.newSource || tier != qualityRefreshTier(w.fromHz)
 		q.adaptive.good = 0
+		q.adaptive.displayBad, q.adaptive.displayHold, q.adaptive.displayRetry = 0, time.Time{}, presentationRetry{}
 	}
 	w.candidate = 0
 	q.localHz, q.probeReady = hz, true
