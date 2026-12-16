@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pion/sctp"
 	"github.com/pion/turn/v5"
 
 	"opengv/internal/account"
@@ -224,7 +225,17 @@ func runMyGoDesktopFixture(t *testing.T, kind string, fixture myGoDesktopFixture
 			start := time.Now()
 			defer func() {
 				// Snapshot the grant cause before acceptAccountDesktop closes the peer.
-				serveDone <- myGoDesktopExit{err, context.Cause(ctx), time.Since(start)}
+				cause := context.Cause(ctx)
+				// A failed send closes the peer synchronously. The separate
+				// monitor can still be scheduling the grant cancellation.
+				if cause == nil {
+					select {
+					case <-p.Done():
+						cause = nat.ErrDesktopClosed
+					default:
+					}
+				}
+				serveDone <- myGoDesktopExit{err, cause, time.Since(start)}
 			}()
 			if !visible.Load() || !desktopDeviceID(id) || (!fixture.guest && id != receiver.Snapshot.DeviceID) {
 				return &myGoDesktopFault{step: "desktop started before visible inbound state or with another receiver ID"}
@@ -382,7 +393,7 @@ func runMyGoDesktopFixture(t *testing.T, kind string, fixture myGoDesktopFixture
 		t.Logf("%s after one consent on selected route: %s %s/%s (%s)", want, route.Route, route.LocalCandidate, route.RemoteCandidate, route.AddressFamily)
 		// The failure window remains open for its diagnosis, but media/control
 		// must already be stopped on both sides, before the window is closed.
-		assertMyGoDesktopFixtureStopped(t, serveDone)
+		assertMyGoDesktopFixtureStopped(t, serveDone, want == sessionEndFirstFrameTimeout)
 		probe, err := runMyGoScopedWindowProbe(ctx, cmd.Process.Pid, probeFlag)
 		if err != nil {
 			t.Fatalf("pre-render failure window: %v\n%s", err, probe)
@@ -475,7 +486,7 @@ func runMyGoDesktopFixture(t *testing.T, kind string, fixture myGoDesktopFixture
 		default:
 		}
 		stopSession()
-		assertMyGoDesktopFixtureStopped(t, serveDone)
+		assertMyGoDesktopFixtureStopped(t, serveDone, false)
 		awaitDesktopFixture(t, ctx, receiverIdle, "receiver cleared the active session")
 		if reason := awaitDesktopFixture(t, ctx, child.ended, "post-render session end"); reason != "" {
 			t.Fatalf("established session ended with setup-only reason %q", reason)
@@ -516,7 +527,7 @@ func runMyGoDesktopFixture(t *testing.T, kind string, fixture myGoDesktopFixture
 		if awaitDesktopFixture(t, ctx, states, "ended MyGo session") != nil || win.show() == nil {
 			t.Fatal("an ended session retained the ready state")
 		}
-		assertMyGoDesktopFixtureStopped(t, serveDone)
+		assertMyGoDesktopFixtureStopped(t, serveDone, false)
 	}
 	if !fixture.guest {
 		if err := api.SetDesktopReceiver(context.Background(), receiver.Token, account.DesktopOff); err != nil {
@@ -549,7 +560,7 @@ func myGoDesktopReason(err error) string {
 		return fault.Error()
 	}
 	for _, known := range []error{context.Canceled, context.DeadlineExceeded, io.EOF, io.ErrClosedPipe,
-		net.ErrClosed, nat.ErrDesktopClosed, nat.ErrDesktopBackpressure, nat.ErrDesktopNotAdmitted,
+		net.ErrClosed, sctp.ErrStreamClosed, sctp.ErrPayloadDataStateNotExist, nat.ErrDesktopClosed, nat.ErrDesktopBackpressure, nat.ErrDesktopNotAdmitted,
 		errDesktopRevoked, account.ErrSession, account.ErrService, account.ErrDesktopConflict, account.ErrDesktopUnavailable} {
 		if errors.Is(err, known) {
 			return known.Error()
@@ -572,11 +583,42 @@ func myGoDesktopStopped(err error) bool {
 	return err == nil || errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) || errors.Is(err, nat.ErrDesktopClosed)
 }
 
-func assertMyGoDesktopFixtureStopped(t *testing.T, serveDone <-chan myGoDesktopExit) {
+// The 18 s first-frame timer can fire on the same tick as a ping. The
+// admitted peer may close SCTP between ReadControl and WriteControl. Only
+// count that final pong as teardown after the child has reported the exact
+// timeout, never an early close, a video failure or an unrelated send error.
+func (end myGoDesktopExit) finalPong(firstFrameTimeout bool) bool {
+	var fault *myGoDesktopFault
+	return firstFrameTimeout && end.elapsed >= 18*time.Second && errors.Is(end.cause, nat.ErrDesktopClosed) &&
+		errors.As(end.err, &fault) && fault.step == "send pong" &&
+		(errors.Is(fault.err, sctp.ErrPayloadDataStateNotExist) || errors.Is(fault.err, sctp.ErrStreamClosed) ||
+			errors.Is(fault.err, io.ErrClosedPipe))
+}
+
+func TestDesktopFinalPong(t *testing.T) {
+	pong := func(err error) error { return &myGoDesktopFault{"send pong", err} }
+	end := myGoDesktopExit{pong(fmt.Errorf("state: %w", sctp.ErrPayloadDataStateNotExist)), nat.ErrDesktopClosed, 18 * time.Second}
+	if !end.finalPong(true) || end.finalPong(false) {
+		t.Fatal("wrong timeout classification")
+	}
+	for _, bad := range []myGoDesktopExit{
+		{end.err, end.cause, end.elapsed - 1},
+		{end.err, nil, end.elapsed},
+		{&myGoDesktopFault{"write video", sctp.ErrStreamClosed}, end.cause, end.elapsed},
+		{pong(nat.ErrDesktopBackpressure), end.cause, end.elapsed},
+		{pong(errors.New("unrelated error")), end.cause, end.elapsed},
+	} {
+		if bad.finalPong(true) {
+			t.Fatal("masked receiver failure:", bad)
+		}
+	}
+}
+
+func assertMyGoDesktopFixtureStopped(t *testing.T, serveDone <-chan myGoDesktopExit, firstFrameTimeout bool) {
 	t.Helper()
 	select {
 	case end := <-serveDone:
-		if !myGoDesktopStopped(end.err) {
+		if !myGoDesktopStopped(end.err) && !end.finalPong(firstFrameTimeout) {
 			t.Fatalf("synthetic receiver ended: %s", end)
 		}
 	case <-time.After(8 * time.Second):
