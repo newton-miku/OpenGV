@@ -70,9 +70,17 @@ func (l *liveLink) readVideo(ctx context.Context, read sessionPacketReader, unit
 				warming = l.receiver.QueueLimit > liveQueueDepth
 			}
 		} else if canRelieve && len(units) >= liveQueueDepth-1 {
-			l.receiver.QueueLimit = l.readbackQueueLimit()
+			l.receiver.QueueLimit = l.readbackQueueLimit(len(units))
 		}
 		valid, completed, evicted, dropped := desktopcore.PushAs(&l.receiver, packet, units, l.asSessionUnit)
+		if canRelieve && !warming && completed && l.presenter.pipeline != nil {
+			if depth := len(units); depth > readbackRegular {
+				p := l.presenter.pipeline
+				p.mu.Lock()
+				p.interval.SpikeDepth = max(p.interval.SpikeDepth, depth)
+				p.mu.Unlock()
+			}
+		}
 		if l.gapTimer != nil && (completed || evicted != 0) {
 			// A stale completion must neither postpone the existing
 			// deadline nor re-arm it after the decoder received it.
@@ -254,7 +262,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 	plan := l.newReadbackPlan(server, preferD3D11)
 	trace := l.presenter.pipeline
 	requestKeyframe := func(gap bool) error {
-		l.readbackUntil.Store(0)
+		l.clearReadbackRoom()
 		if l.videoOnly || !requests.admit(l, time.Now(), gap && transition == nil) {
 			if trace != nil && !l.videoOnly {
 				trace.mu.Lock()
@@ -290,7 +298,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		}
 		failed = true
 		buffered = liveDecodeTail{}
-		l.readbackUntil.Store(0)
+		l.clearReadbackRoom()
 		waiting = time.Time{}
 		order.Lost()
 		requests.pictures = 0
@@ -323,6 +331,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			reportPath("pending")
 		}
 		if rebuilt {
+			plan.proven = false
 			requests.pictures = 0
 			order.Lost() // Keep the sequence high-water mark; late IDRs remain stale.
 			reportPath("pending")
@@ -379,6 +388,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			recoveryIDRPending = false
 		}
 		if current != codec {
+			plan.proven = false
 			requests.pictures = 0
 			if !key {
 				order.Lost()
@@ -447,7 +457,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			if plan.minAge != 0 {
 				eligible := lastPath == "d3d11" && current == 0 && !failed && requestID == 0 && transition == nil &&
 					requests.pictures >= fastRecoveryPictures && !waitingForPicture && !recoveryIDRPending && !buffered.pending()
-				merge = plan.completed(l, server, part, result, outputs, startDecode.Add(feedTime), eligible)
+				merge = plan.completed(l, server, part, result, outputs, startDecode.Add(feedTime), eligible, len(units))
 			}
 			l.decodeStats.recordFeed(outputs, feedTime, u, startDecode, merge)
 			if trace != nil {
@@ -457,7 +467,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		if result == media.ReadbackAborted {
 			plan = readbackPlan{} // inspect recovery and drain any valid new-format output
 			l.lastReadbackMerge.Store(nil)
-			l.readbackUntil.Store(0)
+			l.clearReadbackRoom()
 		}
 		if rebuilt, err := checkRecovery(); rebuilt || err != nil {
 			return err
@@ -563,7 +573,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		case <-ctx.Done():
 			return nil
 		case idx := <-displayRequests:
-			l.readbackUntil.Store(0)
+			l.clearReadbackRoom()
 			if transition != nil {
 				continue // one request may be in flight
 			}

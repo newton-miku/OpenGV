@@ -28,8 +28,13 @@ func uhdPlaybackIssues(data []loopbackReading, fps int) []string {
 		}
 		if cur.Pipeline == nil {
 			report("missing pipeline evidence for IDR requests; check the client build")
-		} else if cur.Pipeline.IDRRequests != 0 {
-			report("unexpected IDR requests: %d", cur.Pipeline.IDRRequests)
+		} else {
+			if cur.Pipeline.IDRRequests != 0 {
+				report("unexpected IDR requests: %d", cur.Pipeline.IDRRequests)
+			}
+			if cur.Pipeline.PressureDrops != 0 {
+				report("queue pressure lost %d complete AUs", cur.Pipeline.PressureDrops)
+			}
 		}
 
 		// Measure gaps between new DXGI pictures, not queue time, work per
@@ -90,8 +95,9 @@ func TestUHDPlaybackGate(t *testing.T) {
 	}
 	ok := window(240, 240)
 	ok.QueueMaxUS = 150_000
-	idr, missing, gap, sparse := ok, ok, ok, ok
+	idr, pressure, missing, gap, sparse := ok, ok, ok, ok, ok
 	idr.Pipeline = &pipelineReading{IDRRequests: 1}
+	pressure.Pipeline = &pipelineReading{PressureDrops: 1}
 	missing.Pipeline = nil
 	gap.MaxUS = 100_000
 	sparse.Presented, sparse.P95US, sparse.MaxUS = 3, 0, 0
@@ -114,6 +120,7 @@ func TestUHDPlaybackGate(t *testing.T) {
 	}{
 		{"startup ignored and 60 Hz display", 240, []loopbackReading{ok, ok}, ""},
 		{"post-startup request", 240, []loopbackReading{idr, ok}, "unexpected IDR"},
+		{"pressure even without IDR", 144, []loopbackReading{pressure, ok}, "queue pressure"},
 		{"missing request evidence", 240, []loopbackReading{ok, missing}, "missing pipeline"},
 		{"one measured pause", 240, []loopbackReading{ok, gap}, "DXGI gap"},
 		{"too few pictures to publish a maximum", 240, []loopbackReading{ok, sparse}, "DXGI gap"},

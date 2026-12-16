@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -89,16 +92,16 @@ func TestSessionReadbackSteadyCredits(t *testing.T) {
 func TestSessionReadbackProgressExpires(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := &liveLink{started: time.Now()}
-		if l.readbackQueueLimit() != liveQueueDepth {
+		if l.readbackQueueLimit(3) != liveQueueDepth {
 			t.Fatal("no evidence")
 		}
 		l.readbackUntil.Store(int64(readbackProgress))
 		time.Sleep(readbackProgress - 1)
-		if l.readbackQueueLimit() != liveQueueDepth+2 {
+		if l.readbackQueueLimit(3) != liveQueueDepth+2 {
 			t.Fatal("missing temporary room for a pair")
 		}
 		time.Sleep(1)
-		if l.readbackQueueLimit() != liveQueueDepth {
+		if l.readbackQueueLimit(3) != liveQueueDepth {
 			t.Fatal("stalled decoder retained extra slots")
 		}
 	})
@@ -109,7 +112,7 @@ func TestSessionReadbackProgressRequiresEvidence(t *testing.T) {
 		l := &liveLink{started: time.Now(), presenter: &livePresenter{}}
 		var p readbackPlan
 		progress := func() {
-			p.completed(l, readbackServer(), readNormally, media.ReadbackPlain, 1, time.Now(), true)
+			p.completed(l, readbackServer(), readNormally, media.ReadbackPlain, 1, time.Now(), true, 0)
 		}
 		progress()
 		until := l.readbackUntil.Load()
@@ -123,11 +126,11 @@ func TestSessionReadbackProgressRequiresEvidence(t *testing.T) {
 		if l.readbackUntil.Load() != until {
 			t.Fatal("a busy UI renewed or cancelled a valid lease")
 		}
-		p.completed(l, readbackServer(), readHead, media.ReadbackHeld, 0, time.Now(), true)
+		p.completed(l, readbackServer(), readHead, media.ReadbackHeld, 0, time.Now(), true, 0)
 		if l.readbackUntil.Load() != until {
 			t.Fatal("held predecessor counted as progress or failure")
 		}
-		p.completed(l, readbackServer(), readNext, media.ReadbackTail, 1, time.Now(), false)
+		p.completed(l, readbackServer(), readNext, media.ReadbackTail, 1, time.Now(), false, 0)
 		if l.readbackUntil.Load() != 0 {
 			t.Fatal("uncertain successor retained extra slots")
 		}
@@ -139,11 +142,96 @@ func TestSessionReadbackProgressRequiresEvidence(t *testing.T) {
 		}
 		l.presenter.model.quality.appliedFPS = 144
 		progress()
-		p.completed(l, readbackServer(), readNormally, media.ReadbackPlain, 0, time.Now(), false)
+		p.completed(l, readbackServer(), readNormally, media.ReadbackPlain, 0, time.Now(), false, 0)
 		if l.readbackUntil.Load() != 0 {
 			t.Fatal("an ordinary AU without output retained extra slots")
 		}
 	})
+}
+
+func TestSessionReadbackSpikeExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &liveLink{started: time.Now(), presenter: &livePresenter{}}
+		p := readbackPlan{proven: true}
+		progress := func(n int) {
+			p.completed(l, readbackServer(), readNormally, media.ReadbackPlain, 1, time.Now(), true, n)
+		}
+		progress(0)
+		for i := 0; i < 10; i++ {
+			if l.readbackSpare.Load() != 0 {
+				t.Fatal("reserved slots before a full quiet window")
+			}
+			time.Sleep(readbackQuiet / 10)
+			progress(1)
+		}
+		reserve := l.readbackSpare.Load()
+		if reserve != int64(readbackQuiet+readbackSpike) {
+			t.Fatal("quiet stream did not earn spike protection")
+		}
+		time.Sleep(readbackSpike - 1)
+		if l.readbackQueueLimit(5) != readbackRegular+readbackBurstLimit {
+			t.Fatal("unexpected spike cap")
+		}
+		time.Sleep(1)
+		if l.readbackQueueLimit(7) != liveQueueDepth {
+			t.Fatal("silent worker continued borrowing slots")
+		}
+		l.receiver.QueueLimit = 9
+		progress(7)
+		l.receiver.QueueLimit = l.readbackQueueLimit(6)
+		if l.receiver.QueueLimit != 7 || l.readbackQueueLimit(7) != 7 || l.readbackSpare.Load() != reserve {
+			t.Fatal("drain time regrew or renewed the reserve")
+		}
+		time.Sleep(readbackDrain)
+		if l.readbackQueueLimit(7) != readbackRegular {
+			t.Fatal("spike drain lasted too long")
+		}
+		l.clearReadbackRoom()
+		if l.readbackQueueLimit(7) != liveQueueDepth || l.readbackSpare.Load() != 0 {
+			t.Fatal("recovery left stale evidence behind")
+		}
+	})
+}
+
+func TestSessionReadbackSpikeMustRearm(t *testing.T) {
+	for _, reason := range []string{"drained", "revoked", "unproven"} {
+		t.Run(reason, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := &liveLink{started: time.Now(), presenter: &livePresenter{}}
+				p := readbackPlan{proven: true}
+				progress := func(n int) {
+					p.completed(l, readbackServer(), readNormally, media.ReadbackPlain, 1, time.Now(), true, n)
+				}
+				progress(0)
+				for range 10 {
+					time.Sleep(readbackQuiet / 10)
+					progress(0)
+				}
+				if l.readbackQueueLimit(5) <= readbackRegular {
+					t.Fatal("stream did not arm")
+				}
+				switch reason {
+				case "drained":
+					progress(6)
+				case "revoked":
+					l.clearReadbackRoom()
+				case "unproven":
+					p.completed(l, readbackServer(), readNext, media.ReadbackBoth, 2, time.Now(), true, 3)
+				}
+				progress(0)
+				for range 10 {
+					if l.readbackQueueLimit(5) != readbackRegular {
+						t.Fatal("spare was reused without a new quiet interval")
+					}
+					time.Sleep(readbackQuiet / 10)
+					progress(1)
+				}
+				if armed := l.readbackQueueLimit(5) > readbackRegular; armed != (reason != "unproven") {
+					t.Fatalf("rearmed=%t after %s", armed, reason)
+				}
+			})
+		})
+	}
 }
 
 func TestSessionReadbackAdaptiveEvidence(t *testing.T) {
@@ -214,6 +302,85 @@ func TestSessionReadbackSteadyProtectsReferences(t *testing.T) {
 				}
 				r.wire.keyframesOnly(t, 0)
 				decoderTicks(4)
+				r.wire.keyframesOnly(t, 0)
+			})
+		})
+	}
+}
+
+// Real loopback on a busy GPU occasionally took 54 ms inside one Feed.
+// Use a single long-lived producer so its startup deadline, FIFO depth
+// and expiry behave just like a session (not one new reader per packet).
+type spikeDecoder struct {
+	*readbackDecoder
+	stall time.Duration
+}
+
+func (d *spikeDecoder) Feed(au []byte) {
+	delay := 6 * time.Millisecond
+	if au[len(au)-1] == 'S' {
+		delay = d.stall
+	}
+	d.submit(au, "", readbackReply{delay: delay})
+}
+
+func TestSessionReadbackSingleSpike(t *testing.T) {
+	for _, mode := range []string{"recoverable", "no proof", "stalled", "repeated"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := &spikeDecoder{newReadbackDecoder(), 55 * time.Millisecond}
+				if mode == "stalled" {
+					d.stall = 95 * time.Millisecond
+				}
+				if mode != "no proof" {
+					d.firstFeedDelay = 32 * time.Millisecond
+				}
+				d.head = readbackReply{result: media.ReadbackHeld, delay: time.Millisecond}
+				d.next = readbackReply{result: media.ReadbackReplaced, delay: 6 * time.Millisecond}
+				open := func(int, int, int, bool) (liveVideoDecoder, error) { return d, nil }
+				s := readbackServer()
+				tmp := liveLink{decoderReady: make(chan struct{})}
+				q := make(chan sessionAccessUnit, tmp.queueCapacity(s.FPS))
+				r := startDecodeRigForServer(s, q, false, false, true, open, d.setup, func(l *liveLink) {
+					l.started = time.Now()
+				})
+				defer r.cancel()
+				data := "I" + strings.Repeat("P", 210) + "S" + strings.Repeat("P", 96) + "Z"
+				if mode == "repeated" {
+					data = strings.Replace(data, "S"+strings.Repeat("P", 20), "S"+strings.Repeat("P", 19)+"S", 1)
+				}
+				units := readbackBurst(65530, data)
+				i, peak := 0, 0
+				err := r.link.readVideo(context.Background(), func(context.Context) ([]byte, error) {
+					if i > 210 {
+						peak = max(peak, len(q))
+					}
+					if i == len(units) {
+						return nil, io.EOF
+					}
+					time.Sleep(time.Second / 144)
+					u := units[i]
+					i++
+					return liveTestFragment(u.id, 0, 1, u.data), nil
+				}, q)
+				if !errors.Is(err, io.EOF) {
+					t.Fatal(err)
+				}
+				time.Sleep(100 * time.Millisecond)
+				synctest.Wait()
+				n, _, stats := r.link.decodeStats.sample()
+				drops := r.link.receiver.TakePressureDrops()
+				t.Logf("peak=%d drops=%d feeds=%d merges=%d steady=%d maxwait=%v", peak, drops, d.feeds, stats.merged, stats.steady, stats.queueMax)
+				if mode != "recoverable" {
+					if drops == 0 || len(r.wire.snapshot()) == 0 {
+						t.Fatal("indefinite, repeated, or unproven readback retained a long backlog")
+					}
+					return
+				}
+				if drops != 0 || d.feeds != len(units) || n+stats.merged != uint64(len(units)) ||
+					stats.steady == 0 || stats.queueMax >= 60*time.Millisecond || !strings.HasSuffix(d.shown, "Z") {
+					t.Fatal("a single bounded spike lost the reference chain or delayed the tail")
+				}
 				r.wire.keyframesOnly(t, 0)
 			})
 		})

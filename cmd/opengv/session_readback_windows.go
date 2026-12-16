@@ -24,26 +24,56 @@ const (
 // shared textures (including their fallback) and WAN paths never qualify.
 type readbackPlan struct {
 	until, recent, refill time.Time
+	quietSince            time.Time
 	minAge                time.Duration
 	left, credits         int
-	steady                bool
+	steady, proven        bool
 }
 
 const readbackBurstLimit = 4
 
-// Reserve at most one additional pair from the already allocated startup
-// FIFO. This protects the reference chain when a single Map + copy takes
-// longer than three frame periods. No extra buffering before playback:
-// whenever a unit is available the decoder takes it immediately.
-const readbackProgress = 40 * time.Millisecond
+// An active readback normally has room for one extra pair. Only a driver
+// that already proved it can catch up can borrow the rest of its burst
+// budget. Both use the existing startup FIFO; neither waits to fill it.
+const (
+	readbackProgress = 40 * time.Millisecond
+	readbackRegular  = liveQueueDepth + 2
+	readbackSpike    = 60 * time.Millisecond
+	readbackQuiet    = 200 * time.Millisecond
+	readbackDrain    = 32 * time.Millisecond
+)
 
-func (l *liveLink) readbackQueueLimit() int {
-	if until := l.readbackUntil.Load(); until > 0 {
-		if elapsed := time.Since(l.started); elapsed >= 0 && int64(elapsed) < until {
-			return liveQueueDepth + 2
-		}
+func (l *liveLink) clearReadbackRoom() {
+	l.readbackUntil.Store(0)
+	l.readbackSpare.Store(0)
+}
+
+func (l *liveLink) readbackQueueLimit(queued int) int {
+	until := l.readbackUntil.Load()
+	if until == 0 {
+		return liveQueueDepth
 	}
-	return liveQueueDepth
+	// Use the same clock as the worker's completed Feed. The session
+	// start is just a common offset; these values are not Go deadlines.
+	now := int64(l.frameClock.Now().Sub(l.started))
+	if now < 0 {
+		return liveQueueDepth
+	}
+	spare := l.readbackSpare.Load()
+	if now < spare {
+		// Each credit can retire one extra queued unit. The physical
+		// channel is unchanged and still imposes its own smaller cap.
+		return readbackRegular + readbackBurstLimit
+	}
+	if now >= until {
+		return liveQueueDepth
+	}
+	// With renewed output, allow a brief, non-growing drain. Do not
+	// extend a stopped decoder's deadline or a previous spike's budget.
+	if spare > 0 && now-spare < int64(readbackDrain) && queued >= readbackRegular && l.receiver.QueueLimit > readbackRegular {
+		return min(l.receiver.QueueLimit, queued+1)
+	}
+	return readbackRegular
 }
 
 func (l *liveLink) newReadbackPlan(s proto.ServerInfo, prefer bool) readbackPlan {
@@ -87,7 +117,14 @@ func (r *readbackPlan) admit(now time.Time, u sessionAccessUnit, remaining int, 
 
 // A held picture is neither output nor proof that a replacement succeeded.
 // Publish progress to the receiver only after the entire drain completed.
-func (r *readbackPlan) completed(l *liveLink, server proto.ServerInfo, part readbackPart, result media.ReadbackResult, outputs uint64, finished time.Time, eligible bool) readbackMerge {
+func (r *readbackPlan) completed(l *liveLink, server proto.ServerInfo, part readbackPart, result media.ReadbackResult, outputs uint64, finished time.Time, eligible bool, queued int) readbackMerge {
+	// Reserve spike capacity only after this actual driver demonstrated
+	// replacement, then sustained a clear queue for longer than a full
+	// credit refill. One long Feed must not turn into permanent latency.
+	quiet := eligible && part == readNormally && outputs == 1 && queued <= 1
+	if !quiet || l.readbackUntil.Load() == 0 || finished.Before(r.recent) || finished.Sub(r.recent) > readbackProgress {
+		r.quietSince = time.Time{}
+	}
 	if outputs != 0 {
 		r.recent = finished
 	}
@@ -95,11 +132,32 @@ func (r *readbackPlan) completed(l *liveLink, server proto.ServerInfo, part read
 	// untouched until its successor proves progress or reports a problem.
 	// The receiver consults it only after the startup FIFO has shrunk.
 	if !eligible || l.started.IsZero() || result != media.ReadbackHeld && (outputs == 0 || part == readHead) {
-		l.readbackUntil.Store(0)
+		l.clearReadbackRoom()
 	} else if outputs != 0 && l.checkReadbackSettings(server) {
-		l.readbackUntil.Store(int64(time.Since(l.started) + readbackProgress))
+		elapsed := finished.Sub(l.started)
+		l.readbackUntil.Store(int64(elapsed + readbackProgress))
+		if r.proven && !finished.Before(r.until) && quiet {
+			if r.quietSince.IsZero() {
+				// The FIFO caught up. Don't carry the remainder of a
+				// previously earned spike into the next burst.
+				l.readbackSpare.Store(0)
+				r.quietSince = finished
+			} else if finished.Sub(r.quietSince) >= readbackQuiet {
+				l.readbackSpare.Store(int64(elapsed + readbackSpike))
+			}
+		}
+	} else if outputs != 0 {
+		r.quietSince = time.Time{}
 	}
-	if part == readNext && result == media.ReadbackReplaced && outputs == 1 {
+	if part == readNext {
+		r.proven = result == media.ReadbackReplaced && outputs == 1
+		if !r.proven {
+			// An ambiguous or delayed successor cannot prove capacity
+			// to clear a longer backlog, even if a prior pair did.
+			l.readbackSpare.Store(0)
+		}
+	}
+	if part == readNext && r.proven {
 		if r.steady {
 			return pressureMerge
 		}
@@ -118,7 +176,7 @@ func (r *readbackPlan) completed(l *liveLink, server proto.ServerInfo, part read
 // on positive evidence of a settings or decoder path change.
 func (l *liveLink) checkReadbackSettings(server proto.ServerInfo) bool {
 	if l.presenter.fallbackGPU.Load() {
-		l.readbackUntil.Store(0)
+		l.clearReadbackRoom()
 		return false
 	}
 	if !l.presenter.mu.TryLock() {
@@ -135,7 +193,7 @@ func (l *liveLink) checkReadbackSettings(server proto.ServerInfo) bool {
 		q.appliedCol == proto.QualityColorStandard && q.color == proto.QualityColorStandard &&
 		q.pendingSettings.Color == proto.QualityColorStandard && q.deferredManual == nil
 	if !stable {
-		l.readbackUntil.Store(0)
+		l.clearReadbackRoom()
 	}
 	return stable
 }

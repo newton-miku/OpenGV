@@ -29,6 +29,7 @@ type pipelineReading struct {
 	Repair                                                  string `json:",omitempty"`
 	RepairAgeUS, RepairRTTUS                                int64  `json:",omitempty"`
 	PressureDrops                                           uint64
+	SpikeDepth                                              int `json:",omitempty"` // observed above the ordinary forced-readback limit
 	Feed, Worker, MapWait, Copy, Handoff, UIWait, ToPresent stageReading
 }
 

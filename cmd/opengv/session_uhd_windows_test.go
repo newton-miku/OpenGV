@@ -300,6 +300,12 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 			}
 			t.Logf("UHD pipeline %.2fs first_us=%d maps=%d busy=%d pressure=%d IDRs=%d (n:p95/max us) feed=%s worker=%s map=%s nativeCopy=%s handoff=%s ui=%s toDXGI=%s",
 				float64(cur.ElapsedMS)/1000, p.FirstFeedUS, p.Maps, p.BusyMaps, p.PressureDrops, p.IDRRequests, p.Feed, p.Worker, p.MapWait, p.Copy, p.Handoff, p.UIWait, p.ToPresent)
+			if p.SpikeDepth != 0 {
+				t.Logf("UHD readback spike %.2fs depth=%d", float64(cur.ElapsedMS)/1000, p.SpikeDepth)
+				if p.SpikeDepth <= readbackRegular || p.SpikeDepth > readbackRegular+readbackBurstLimit || os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1" {
+					t.Fatalf("invalid spike depth: %d", p.SpikeDepth)
+				}
+			}
 			if p.Skipped != 0 || p.Throttled != 0 || p.ReferenceWaitUS > 0 {
 				t.Logf("UHD reference %.2fs skipped=%d throttled=%d max_wait_us=%d", float64(cur.ElapsedMS)/1000, p.Skipped, p.Throttled, p.ReferenceWaitUS)
 			}

@@ -272,6 +272,7 @@ type liveLink struct {
 	firstWidth, firstHeight      int                       // published once by close(first); independent of subsequent resizes
 	lastReadbackMerge            atomic.Pointer[time.Time] // at most four successful cold-start substitutions
 	readbackUntil                atomic.Int64              // elapsed ns since started; only while steady readback is making progress
+	readbackSpare                atomic.Int64              // one short spike after proven, uncongested catch-up
 	gapTimer                     *time.Timer               // producer arms it, decoder receives; LAN control only
 	repair                       *lanRepair                // nil outside bound LAN control sessions
 	hostTail                     atomic.Pointer[liveHostTail]
