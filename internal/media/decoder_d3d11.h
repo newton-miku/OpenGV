@@ -114,8 +114,10 @@ struct DecoderDevice {
         if (FAILED(decoder->GetAttributes(&attributes)) || !attributes ||
             FAILED(attributes->GetUINT32(MF_SA_D3D11_AWARE, &aware)) || !aware ||
             MFGetAttributeUINT32(attributes.get(), MF_TRANSFORM_ASYNC, FALSE)) return DXGI_ERROR_UNSUPPORTED;
-        HRESULT hr = createHardwareDevice();
-        if (FAILED(hr)) return hr;
+        // A negotiated first key can inherit the provisional decoder's
+        // unused device. Always give the new transform a fresh manager.
+        HRESULT hr = S_OK;
+        if ((!device || !context) && FAILED(hr = createHardwareDevice())) return hr;
         UINT token = 0;
         if (FAILED(hr = MFCreateDXGIDeviceManager(&token, &manager)) ||
             FAILED(hr = manager->ResetDevice(device.get(), token))) return hr;

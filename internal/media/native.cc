@@ -1510,14 +1510,40 @@ struct Dec {
     static constexpr unsigned maxProbeInputs = 32, maxFirstFrameMs = 1500;
 
     VideoFormat format = VideoFormat::AVC;
+    // The live worker prepares AVC before registration. Its first actual
+    // IDR may select HEVC/AV1. Recreating the device here can cost several
+    // frame intervals while the first GOP is already on the wire. Retain
+    // only this worker's unused device and protected immediate context.
+    bool canReuseBootstrap(UINT width, UINT height, UINT rate, VideoFormat requested) const {
+        return format == VideoFormat::AVC && (requested == VideoFormat::HEVC || requested == VideoFormat::AV1) &&
+            w == width && h == height && fps == (rate ? rate : 60) &&
+            onDevice && mft && hw.manager && hw.device && hw.context && path == OGV_DEC_PENDING &&
+            !inCount && !outCount && !errCount && !deviceInputSeen && !recoveryPending &&
+            frames.empty() && !hw.share && !hw.shared && !hw.staging && !hw.readback.held() &&
+            SUCCEEDED(hw.device->GetDeviceRemovedReason());
+    }
+
     bool open(UINT width, UINT height, UINT rate, bool preferDevice = false, VideoFormat requested = VideoFormat::AVC) {
-        format = requested;
+        Cm<ID3D11Device> bootstrap;
+        Cm<ID3D11DeviceContext> context;
+        if (preferDevice && canReuseBootstrap(width, height, rate, requested)) {
+            bootstrap.p = hw.device.get(); bootstrap->AddRef();
+            context.p = hw.context.get(); context->AddRef();
+        }
         close();
+        format = requested;
         if (!width || !height || width > 8192 || height > 8192 || ((width | height) & 1) ||
             width * height > 8192u * 4320u) return false;
         w = width; h = height; fps = rate ? rate : 60;
         if (preferDevice) {
+            const bool reused = bootstrap.get() != nullptr;
+            std::swap(hw.device.p, bootstrap.p);
+            std::swap(hw.context.p, context.p);
             lastDeviceHR = makeTransform(true);
+            if (reused && FAILED(lastDeviceHR)) {
+                releaseTransform();
+                lastDeviceHR = makeTransform(true); // retry the ordinary cold path once
+            }
             if (SUCCEEDED(lastDeviceHR)) { onDevice = true; return true; }
             logf("decoder D3D11 unavailable 0x%lx; opening system-memory", (unsigned long)lastDeviceHR);
             // No input accepted yet: destroy this MFT, not its reference

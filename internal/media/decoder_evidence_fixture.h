@@ -68,6 +68,31 @@ static void expectEmpty() {
     assert(!ogv_dec_next(&p,&w,&h,&n) && !p && !n);
 }
 
+// The first negotiated modern AU can replace an unused AVC decoder.
+// Keep references just for pointer comparisons: COM allocator reuse must
+// not be able to make a newly allocated device appear to match.
+static void decoderBootstrap() {
+    for (auto fmt : {VideoFormat::HEVC, VideoFormat::AV1}) {
+        Dec d;
+        assert(d.open(W,H,Fps,true));
+        if (!d.onDevice) { d.close(); continue; }
+        assert(d.canReuseBootstrap(W,H,Fps,fmt));
+        assert(!d.canReuseBootstrap(W,H,Fps,VideoFormat::AVC));
+        assert(!d.canReuseBootstrap(W+2,H,Fps,fmt) && !d.canReuseBootstrap(W,H,Fps+1,fmt));
+        Cm<ID3D11Device> device; device.p=d.hw.device.get(); device->AddRef();
+        Cm<IMFDXGIDeviceManager> manager; manager.p=d.hw.manager.get(); manager->AddRef();
+        if (d.open(W,H,Fps,true,fmt) && d.onDevice) {
+            assert(d.hw.device.get()==device.get() && d.hw.manager && d.hw.manager.get()!=manager.get());
+            assert(!d.inCount && !d.outCount && d.path==OGV_DEC_PENDING &&
+                   !d.hw.shared && !d.hw.staging && !d.hw.readback.held() && d.frames.empty());
+            printf("DECODER_BOOTSTRAP=PASS codec=%s device_reused=1 fresh_manager=1\n",
+                   fmt==VideoFormat::HEVC ? "hevc" : "av1");
+        }
+        d.close();
+        assert(!d.hw.device && !d.hw.context && !d.hw.manager && !d.mft);
+    }
+}
+
 static int decoderModes(bool requireHardware) {
     auto clip = generatedClip(W,H);
     if (clip.empty()) { puts("SW-generated IDR unavailable"); return 77; }
@@ -84,6 +109,8 @@ static int decoderModes(bool requireHardware) {
     auto preferred = replay(clip,W,H);
     if (preferred.path == OGV_DEC_D3D11) {
         assert(attached && !preferred.requests && !ogv_dec_err_count());
+        assert(!gDec.canReuseBootstrap(W,H,Fps,VideoFormat::HEVC));
+        if (!requireHardware) decoderBootstrap();
         Cm<IDXGIDevice> dx; Cm<IDXGIAdapter> a; Cm<IDXGIAdapter1> a1; DXGI_ADAPTER_DESC1 desc{};
         assert(SUCCEEDED(gDec.hw.device->QueryInterface(IID_IDXGIDevice,(void**)&dx)) && SUCCEEDED(dx->GetAdapter(&a)));
         assert(SUCCEEDED(a->QueryInterface(IID_IDXGIAdapter1,(void**)&a1)) && SUCCEEDED(a1->GetDesc1(&desc)));
