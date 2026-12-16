@@ -40,8 +40,10 @@ type streamPacing struct {
 	allowTail             bool // the session may re-evaluate eligibility on a real backend change
 	tailOnly              bool // hardware MFT can return the previous picture even without coalescing
 	hardwareMFT           bool // actual transform, not inferred from a preference
+	receiptPoll           bool // one short wait after a delayed exact repaint
 	lostReceipt           bool // ask for a clean key once, never on every untagged batch
 	interactiveUntil      time.Time
+	receiptUntil          time.Time // idle deadline shared by the probe and its remainder
 	pointerAt             time.Time // first pointer-only wake after quiet, never sliding
 	repeatSince, repeatAt time.Time
 	patchSince            time.Time // exact repaints of one tiny area, even across isolated changes
@@ -63,17 +65,39 @@ func (p *streamPacing) tracking() bool { return p.enabled || p.tailOnly }
 // An explicit IDR may need the cache even after the tail was confirmed.
 // Don't keep polling fast on a cache miss or an unresponsive encoder.
 func (p *streamPacing) captureWaitMS(needKey bool) int {
-	if needKey && p.tracking() && p.latest != 0 && p.retries < maxTailRetries {
-		return int(stillPoll / time.Millisecond)
+	wait := p.waitMS()
+	if !p.tracking() || p.latest == 0 || p.retries >= maxTailRetries {
+		return wait
 	}
-	return p.waitMS()
+	const poll = int(stillPoll / time.Millisecond)
+	if p.enabled && p.hardwareMFT && !p.pending {
+		// Only split a settled idle wait. A pending tag still owns its
+		// normal flush/retry path, even if the repaint was offered.
+		if p.receiptPoll {
+			if p.receiptUntil.IsZero() {
+				p.receiptUntil = time.Now().Add(time.Duration(wait) * time.Millisecond)
+			}
+			return poll
+		}
+		if !p.receiptUntil.IsZero() {
+			// Called after cadence.reserve: charge at least the probe,
+			// including any scheduling delay. Zero never blocks DXGI.
+			remaining := int(time.Until(p.receiptUntil) / time.Millisecond)
+			wait = max(0, min(wait-poll, remaining))
+		}
+	}
+	if needKey {
+		return min(wait, poll)
+	}
+	return wait
 }
 
 func (p *streamPacing) newSource() {
 	p.sourceBase = p.latest
 	p.resetSource() // never reuse tags across a display or encoder reopen
 	p.verified, p.retries, p.interactiveUntil = false, 0, time.Time{}
-	p.hardwareMFT, p.lostReceipt = false, false
+	p.hardwareMFT, p.lostReceipt, p.receiptPoll = false, false, false
+	p.receiptUntil = time.Time{}
 	p.pointerAt = time.Time{}
 	p.repeatSince, p.repeatAt, p.patchSince = time.Time{}, time.Time{}, time.Time{}
 }
@@ -87,16 +111,19 @@ func (p *streamPacing) keyWritten() {
 	p.clearBurst()
 }
 
+func (p *streamPacing) withinRepeatGap(now time.Time) bool {
+	return !now.Before(p.repeatAt) && now.Sub(p.repeatAt) <= stillGap
+}
+
 func (p *streamPacing) repeating(now time.Time) bool {
 	return p.enabled && p.verified && !p.pending && !now.Before(p.interactiveUntil) &&
-		!p.repeatSince.IsZero() && now.Sub(p.repeatSince) >= stillArm &&
-		!now.Before(p.repeatAt) && now.Sub(p.repeatAt) <= stillGap
+		!p.repeatSince.IsZero() && now.Sub(p.repeatSince) >= stillArm && p.withinRepeatGap(now)
 }
 
 // A delayed MFT can return the previous offer. Track exact repaints
 // through that delay but only suppress one after a matching receipt.
 func (p *streamPacing) skipRepeat(now time.Time) bool {
-	gap := now.Before(p.repeatAt) || now.Sub(p.repeatAt) > stillGap
+	gap := !p.withinRepeatGap(now)
 	if p.repeatSince.IsZero() || gap {
 		p.repeatSince = now
 	}
@@ -153,6 +180,13 @@ func (p *streamPacing) useLegacyMFT(hardware bool) bool {
 // Every fresh frame is classified; a periodic keyframe is a priority only
 // when there are pixels to send. It must not manufacture ordinary idle frames.
 func (p *streamPacing) choose(now time.Time, fresh, timeout bool, damage frameDamage, input, needKey, periodic bool) frameChoice {
+	// Only the first empty acquisition carries the idle deadline forward.
+	// Fresh pixels, an IDR request, or the second acquisition consume it.
+	probeTimeout := !fresh && timeout && !needKey && p.receiptPoll && !p.receiptUntil.IsZero()
+	p.receiptPoll = false
+	if !probeTimeout {
+		p.receiptUntil = time.Time{}
+	}
 	if !p.tracking() {
 		if fresh {
 			return offerFrame
@@ -167,6 +201,11 @@ func (p *streamPacing) choose(now time.Time, fresh, timeout bool, damage frameDa
 	}
 	hot := now.Before(p.interactiveUntil)
 	priority := !p.enabled || !p.verified || hot || needKey || periodic
+	if probeTimeout && !priority && p.withinRepeatGap(now) {
+		// The probe is not a repaint or a quiet gap. Keep both timers
+		// anchored to real captures; input and key requests still win.
+		return skipFrame
+	}
 	if !fresh || !damage.identical || priority {
 		p.repeatSince = time.Time{}
 	}
@@ -188,6 +227,11 @@ func (p *streamPacing) choose(now time.Time, fresh, timeout bool, damage frameDa
 		if !priority && damage.identical {
 			// Dirty bounds alone must not train a second, tiny-motion timer.
 			offer = p.repaint(now, damage.tiny, p.skipRepeat(now))
+			// This extra offer can return a one-picture-late receipt.
+			// Keep the original short acquisition for one more turn in
+			// case a key request crosses the write. An idle timeout
+			// neither repeats the frame nor enables continuous polling.
+			p.receiptPoll = offer && p.hardwareMFT && p.latest == prev
 		} else {
 			offer = p.encode(now, damage.tiny, priority)
 		}
