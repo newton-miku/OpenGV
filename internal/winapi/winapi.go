@@ -19,9 +19,11 @@ void ogv_key_unicode(const uint16_t* units, int n);
 int  ogv_touch_init(void);
 int  ogv_touch(int nx, int ny, int flags, int id);
 int  ogv_clip_get(char** out);
-unsigned int ogv_clip_set(const char* utf8);
+int  ogv_clip_get_local(char** out);
+unsigned int ogv_clip_set(uintptr_t owner, const char* utf8);
 unsigned int ogv_clip_seq(void);
 int  ogv_clip_get_image(unsigned char** out, int* ow, int* oh);
+int  ogv_clip_get_local_image(unsigned char** out, int* ow, int* oh);
 unsigned int ogv_clip_set_image(const unsigned char* bgra, int w, int h);
 int  ogv_display_mode(const wchar_t* dev, unsigned int w, unsigned int h, unsigned int hz);
 int  ogv_display_current(const wchar_t* dev, unsigned int* w, unsigned int* h, unsigned int* hz);
@@ -31,12 +33,13 @@ void ogv_monitor_power(int on);
 void ogv_clip_cursor(int on, int l, int t, int r, int b);
 int  ogv_set_dpi_aware(void);
 int  ogv_dpi_of_window(uintptr_t hwnd);
-void* ogv_global_lock(uintptr_t handle);
 int  ogv_send_sas(void);
 */
 import "C"
 
 import (
+	"errors"
+	"strings"
 	"syscall"
 	"unicode/utf16"
 	"unsafe"
@@ -47,10 +50,6 @@ func SetDpiAware() int { return int(C.ogv_set_dpi_aware()) }
 
 // DpiOf 返回窗口所在显示器的 DPI（96 = 100%）。
 func DpiOf(hwnd uintptr) int { return int(C.ogv_dpi_of_window(C.uintptr_t(hwnd))) }
-
-// GlobalLockPtr locks a global memory handle and returns its address. Win32
-// hands the address back as an integer, so the conversion happens in C.
-func GlobalLockPtr(handle uintptr) unsafe.Pointer { return C.ogv_global_lock(C.uintptr_t(handle)) }
 
 // SendSAS asks Windows for the secure attention sequence (Ctrl+Alt+Del). It
 // reports false unless this process holds SeTcbPrivilege, so a caller running
@@ -162,44 +161,117 @@ func Touch(nx, ny, flags, id int) bool {
 	return C.ogv_touch(C.int(nx), C.int(ny), C.int(flags), C.int(id)) != 0
 }
 
-func ClipText() string {
+// ClipReadText distinguishes a temporary Win32 failure from a valid
+// clipboard without transferable text.
+func ClipReadText() (string, error) {
 	var p *C.char
 	n := C.ogv_clip_get(&p)
-	if p == nil {
-		return ""
+	return clipTextResult(p, n)
+}
+
+// ClipReadLocalText is for outbound sync only. Any OpenGV session's
+// remote write is an empty sample, not a busy clipboard or a local copy.
+func ClipReadLocalText() (string, error) {
+	// The host must still consume an oversized sample as empty, not retry it.
+	text, _, err := ClipReadLocalTextStatus()
+	return text, err
+}
+
+// ClipReadLocalTextStatus also tells the viewer when unmarked local text
+// exceeded the native limit. No text is returned in that case.
+func ClipReadLocalTextStatus() (text string, overLimit bool, err error) {
+	var p *C.char
+	n := C.ogv_clip_get_local(&p)
+	if n == -2 {
+		return "", true, nil
 	}
-	s := C.GoStringN(p, n)
-	C.free(unsafe.Pointer(p))
+	text, err = clipTextResult(p, n)
+	return text, false, err
+}
+
+func clipTextResult(p *C.char, n C.int) (string, error) {
+	if n < 0 {
+		return "", errors.New("剪贴板暂不可用")
+	}
+	if p == nil {
+		return "", nil
+	}
+	defer C.free(unsafe.Pointer(p))
+	return C.GoStringN(p, n), nil
+}
+
+func ClipText() string {
+	s, _ := ClipReadText()
 	return s
 }
 
-func ClipSetText(s string) uint32 {
+// ClipWriteText returns only the sequence captured while we still own the
+// open clipboard. A failure must never acknowledge an unrelated local copy.
+func ClipWriteText(owner uintptr, s string) (uint32, error) {
+	if len(s) == 0 || len(s) > 1<<20 || strings.IndexByte(s, 0) >= 0 {
+		return 0, errors.New("剪贴板文本格式无效")
+	}
 	cs := C.CString(s)
 	defer C.free(unsafe.Pointer(cs))
-	return uint32(C.ogv_clip_set(cs))
+	seq := uint32(C.ogv_clip_set(C.uintptr_t(owner), cs))
+	if seq == 0 {
+		return 0, errors.New("未能写入剪贴板或获取写入序号")
+	}
+	return seq, nil
+}
+
+func ClipSetText(s string) uint32 {
+	seq, _ := ClipWriteText(0, s)
+	return seq
 }
 
 func ClipSeq() uint32 { return uint32(C.ogv_clip_seq()) }
 
 // ClipGetImage 读取剪贴板位图，返回自顶向下 BGRA 像素。
 func ClipGetImage() (pix []byte, w, h int, ok bool) {
+	pix, w, h, err := ClipReadImage()
+	return pix, w, h, err == nil && len(pix) != 0
+}
+
+// ClipReadImage distinguishes a busy clipboard (retry this sequence)
+// from a stable but unsupported bitmap (no pixels, no retry).
+func ClipReadImage() (pix []byte, w, h int, err error) {
+	return readImage(false)
+}
+
+// ClipReadLocalImage, like ClipReadLocalText, never forwards another
+// session's remote write. Inspect the marker while the clipboard is open.
+func ClipReadLocalImage() (pix []byte, w, h int, err error) {
+	return readImage(true)
+}
+
+func readImage(localOnly bool) (pix []byte, w, h int, err error) {
 	var p *C.uchar
 	var cw, ch C.int
-	if C.ogv_clip_get_image(&p, &cw, &ch) == 0 || p == nil {
-		return nil, 0, 0, false
+	var result C.int
+	if localOnly {
+		result = C.ogv_clip_get_local_image(&p, &cw, &ch)
+	} else {
+		result = C.ogv_clip_get_image(&p, &cw, &ch)
+	}
+	if result < 0 {
+		return nil, 0, 0, errors.New("剪贴板暂不可用")
+	}
+	if p == nil {
+		return nil, 0, 0, nil
 	}
 	defer C.free(unsafe.Pointer(p))
 	n := int(cw) * int(ch) * 4
 	if n <= 0 || n > 512<<20 {
-		return nil, 0, 0, false
+		return nil, 0, 0, nil
 	}
-	return C.GoBytes(unsafe.Pointer(p), C.int(n)), int(cw), int(ch), true
+	return C.GoBytes(unsafe.Pointer(p), C.int(n)), int(cw), int(ch), nil
 }
 
-// ClipSetImage 把 BGRA 像素写入剪贴板位图。
+// ClipSetImage 写入 BGRA 位图，返回关闭剪贴板前取得的写入序号，失败返回 0。
 func ClipSetImage(pix []byte, w, h int) uint32 {
-	if w <= 0 || h <= 0 || len(pix) < w*h*4 {
-		return ClipSeq()
+	if w <= 0 || h <= 0 || w > 40_000_000/h || len(pix) < w*h*4 {
+		return 0
 	}
 	return uint32(C.ogv_clip_set_image((*C.uchar)(unsafe.Pointer(&pix[0])), C.int(w), C.int(h)))
 }

@@ -215,6 +215,11 @@ func (p *DirectPeer) fragment(data []byte) {
 }
 
 func (p *DirectPeer) WriteControl(ctx context.Context, typ uint32, body []byte) error {
+	// Keep the size error for well-framed legacy clipboard writes. Both
+	// routes now share the smaller text budget even after reassembly.
+	if typ == proto.CtrlClipText && len(body) > 4+proto.DesktopClipboardBytes && desktopBlob(body, 1<<20) {
+		return ErrDirectMessageTooLarge
+	}
 	if !validDesktopMessage(p.controller, typ, body) {
 		return errDesktopMessage
 	}

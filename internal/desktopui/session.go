@@ -126,12 +126,14 @@ type Session struct {
 	// Interaction and privacy switches negotiated with the peer. A nil
 	// callback means this client has no channel for the option, so the panel
 	// keeps it visible but disabled instead of pretending it works.
-	OnClipboardSync  func(bool)
-	OnSetPrivacy     func(bool)
-	OnSendCtrlAltDel func()
-	OnReconnect      func()
-	ClipboardSyncOn  bool
-	PrivacyOn        bool
+	OnClipboardSync    func(bool)
+	OnSetPrivacy       func(bool)
+	OnSendCtrlAltDel   func()
+	OnReconnect        func()
+	ClipboardSyncOn    bool
+	ClipboardLimit     int // accepted text bytes for this transport; zero if unknown
+	ClipboardOverLimit bool
+	PrivacyOn          bool
 	// KeyEcho shows the combination the local keyboard sends, over the bottom of
 	// the video, for demos and screen recordings. It stays on this client and is
 	// never negotiated with the peer.
@@ -283,10 +285,16 @@ func sessionWindowButtonWidth(width float32) float32 {
 	return 46
 }
 
+func (s *Session) clipboardWarning() bool {
+	return s.ClipboardOverLimit && s.ClipboardSyncOn && s.OnClipboardSync != nil &&
+		s.ClipboardLimit > 0 && !s.ViewOnly && !s.Ended
+}
+
 func (s *Session) titleBar(c *ui.Context) {
 	var signal ui.Element
 	width, _ := c.Size()
 	compact := width < 640
+	warn := s.clipboardWarning()
 	gap, pad := float32(8), float32(14)
 	if compact {
 		gap, pad = 4, 8
@@ -338,13 +346,14 @@ func (s *Session) titleBar(c *ui.Context) {
 			}
 			if s.OnAppWindows != nil && !s.ViewOnly && !s.Ended {
 				appWidth := float32(88)
-				if compact {
+				compactApp := compact || warn && width < 720 && s.canChooseDisplay()
+				if compactApp {
 					appWidth = 28
 				}
 				s.titleButton(c, "独立窗口", appWidth, 28, false, s.OnAppWindows, func() {
 					ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
 						chromeIcon(c, appWindowIcon, 16, colSessTitle)
-						if !compact {
+						if !compactApp {
 							ui.Text(c, "独立窗口").SingleLine().FontSize(12).TextColor(colSessTitle)
 						}
 					})
@@ -355,8 +364,27 @@ func (s *Session) titleBar(c *ui.Context) {
 					s.signalBars(c)
 				})
 			})
-			if !compact {
-				ui.Text(c, sessDash(s.Stats.Duration)).MinWidth(48).Shrink(0).FontSize(12).TextColor(colSessTime).SingleLine()
+			duration := func() {
+				if !compact {
+					ui.Text(c, sessDash(s.Stats.Duration)).MinWidth(48).Shrink(0).FontSize(12).TextColor(colSessTime).SingleLine()
+				}
+			}
+			if warn {
+				// Use the duration slot, not another button or a layer on the video.
+				ui.Column(c).Shrink(0).AlignItems(ui.Center).Children(func() {
+					duration()
+					label := "复制超限，未同步"
+					switch {
+					case width < 320:
+						ui.Text(c, "复制").FontSize(10).TextColor(colQualityError).NoWrap().PassThrough()
+						label = "未同步"
+					case width < 720:
+						label = "复制未同步"
+					}
+					ui.Text(c, label).FontSize(10).TextColor(colQualityError).NoWrap().PassThrough()
+				})
+			} else {
+				duration()
 			}
 		})
 		ui.Spacer(c)

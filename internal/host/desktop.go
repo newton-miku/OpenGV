@@ -160,9 +160,11 @@ func ServeAccountDesktopWithOptions(ctx context.Context, peer *nat.DesktopPeer, 
 	s.reportEncoder("H.264 · Media Foundation")
 	cancel()
 	var workers sync.WaitGroup
+	if s.initClipboard(&nativeClipboardOps) {
+		workers.Go(s.clipLoop)
+	}
 	workers.Go(s.videoLoop)
 	workers.Go(s.audioLoop)
-	workers.Go(s.clipLoop)
 	err = s.desktopControlLoop(ctx)
 	s.finishStreaming(switchLink.Close, workers.Wait)
 	return err
@@ -218,15 +220,10 @@ func (s *session) desktopControlLoop(ctx context.Context) error {
 			}
 			s.typeText(string(m.Payload[4:]))
 		case proto.CtrlClipText:
-			if len(m.Payload) < 4 || len(m.Payload) > 4+(1<<20) {
+			if len(m.Payload) < 4 || len(m.Payload) > 4+clipMaxText {
 				return errors.New("公网会话收到无效剪贴板消息")
 			}
-			text := string(m.Payload[4:])
-			// Remember it first: the local poller must not ship it straight back.
-			s.clipMu.Lock()
-			s.clipLast = text
-			s.clipMu.Unlock()
-			winapi.ClipSetText(text)
+			s.applyClipboard(clipData{text: string(m.Payload[4:])})
 		case proto.CtrlSetMouseMode:
 			if len(m.Payload) != 4 {
 				return errors.New("公网会话收到无效鼠标模式")

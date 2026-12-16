@@ -188,6 +188,92 @@ func TestRemoteOptionsClientSizes(t *testing.T) {
 	}
 }
 
+func TestRemoteOptionsClipboardSync(t *testing.T) {
+	s := fixtureQualitySession()
+	w := openOptionsAt(t, s, 465, 292, 1.5)
+	clickQuality(t, w, "鼠标")
+	check := func(checked, disabled bool, hint string) {
+		t.Helper()
+		w.Frame()
+		sw := qualityNode(t, w, ui.RoleSwitch, "剪贴板同步")
+		if sw.Offscreen || sw.Checked != checked || sw.Disabled != disabled || !strings.Contains(sw.Description, hint) {
+			t.Fatalf("clipboard switch: %+v, want %q", sw, hint)
+		}
+		note := qualityNode(t, w, ui.RoleText, sw.Description).Bounds
+		if note.H < 11 || note.Y < sw.Bounds.Y+sw.Bounds.H {
+			t.Fatalf("clipped hint: %+v below %+v", note, sw.Bounds)
+		}
+		if disabled {
+			clickMediaRect(w, sw.Bounds)
+		}
+	}
+	check(false, true, "未开放或受限")
+	var calls []bool
+	s.OnClipboardSync = func(on bool) { calls = append(calls, on) }
+	s.ClipboardSyncOn = true
+	check(true, false, "仅本次会话")
+	s.ClipboardLimit, s.ClipboardOverLimit = 8192, true
+	check(true, false, "超过 8 KiB，未同步；粘贴可能仍是旧内容")
+	clickQuality(t, w, "剪贴板同步")
+	if s.ClipboardOverLimit {
+		t.Fatal("the old copy survived disabling sync")
+	}
+	s.ClipboardLimit = 0
+	check(false, false, "仅本次会话")
+	clickQuality(t, w, "剪贴板同步")
+	check(true, false, "双向同步新复制的文本")
+	s.ClipboardLimit = 8192
+	check(true, false, "8 KiB")
+	s.ClipboardLimit = 1 << 20
+	check(true, false, "1 MiB")
+	s.ClipboardOverLimit = true
+	check(true, false, "超过 1 MiB，未同步")
+	s.ViewOnly = true
+	check(false, true, "观看模式")
+	s.Ended = true
+	check(false, true, "会话已结束")
+	if len(calls) != 2 || calls[0] || !calls[1] || s.qualityDraftEdited {
+		t.Fatalf("unexpected sync changes: %v, picture edited: %t", calls, s.qualityDraftEdited)
+	}
+}
+
+func TestClipboardWarningStaysInTitle(t *testing.T) {
+	s := fixtureQualitySession()
+	s.OnClipboardSync = func(bool) {}
+	s.ClipboardSyncOn, s.ClipboardOverLimit, s.ClipboardLimit = true, true, 8192
+	s.PeerName, s.Stats.Duration = strings.Repeat("工作站", 10), "100:58:59"
+	s.Displays = []string{s.DisplayName, "副屏", "投影仪"}
+	s.OnSelectDisplay, s.OnAppWindows = func(int) {}, func() {}
+	w := ui.NewTester(s.View, 784, 462)
+	w.SetScale(1.5)
+	for _, width := range []int{280, 320, 465, 568, 640, 641, 680, 720, 784} {
+		w.SetSize(width, 360)
+		w.Frame()
+		var warning string
+		for _, text := range w.Texts() {
+			if strings.Contains(text, "未同步") {
+				warning = text
+			}
+		}
+		if warning == "" || width >= 640 && !w.HasText(s.Stats.Duration) {
+			t.Fatalf("width %d: missing warning or duration", width)
+		}
+		var edge float32
+		for _, label := range []string{"独立窗口", "连接信息", warning, "控制中心", "最小化", "最大化", "关闭"} {
+			r, ok := w.Find(label)
+			if !ok || r.X < edge-1 || r.X+r.W > float32(width)+1 || r.W < 23 || r.Y < -1 || r.Y+r.H > SessionTitleBarHeight+1 {
+				t.Fatalf("width %d: clipped or overlapping %q: %+v after %.1f", width, label, r, edge)
+			}
+			edge = r.X + r.W
+		}
+	}
+	s.controlBarHidden = true
+	w.Frame()
+	if strings.Contains(strings.Join(w.Texts(), " "), "未同步") {
+		t.Fatal("clipboard warning escaped the hidden title")
+	}
+}
+
 func TestRemoteOptionsManualDraftRefresh(t *testing.T) {
 	s := fixtureQualitySession()
 	s.QualityAutomatic = true

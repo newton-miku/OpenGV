@@ -45,6 +45,8 @@ type PeerInfo struct {
 	VideoRatesV1      bool   `json:"videoRatesV1,omitempty"`
 	DesktopCodecsV1   uint8  `json:"desktopCodecsV1,omitempty"`
 	TextInputV1       bool   `json:"textInputV1,omitempty"`
+	// Receive preference only. Absence keeps the legacy TCP image behavior.
+	ClipboardTextOnly bool   `json:"clipboardTextOnly,omitempty"`
 	GameLayoutV1      bool   `json:"gameLayoutV1,omitempty"`
 	SmartMouseV1      bool   `json:"smartMouseV1,omitempty"`
 	GameTag           string `json:"gameTag,omitempty"`

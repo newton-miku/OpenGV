@@ -296,15 +296,17 @@ func sessOptionsNote(c *ui.Context, text string) {
 	ui.Text(c, text).FontSize(11).TextColor(colTxt2).FillWidth()
 }
 
-func sessOptionsSwitch(c *ui.Context, label string, on *bool, disabled bool, applied func()) {
+func sessOptionsSwitch(c *ui.Context, label string, on *bool, disabled bool, applied func()) ui.Element {
+	var sw ui.Element
 	ui.Row(c).FillWidth().Height(30).AlignItems(ui.Center).Children(func() {
 		caption := ui.Text(c, label).FontSize(11).TextColor(colTxt2).Shrink(0)
 		ui.Spacer(c)
-		sw := ui.Switch(c, on).LabelledBy(caption).Disabled(disabled)
+		sw = ui.Switch(c, on).LabelledBy(caption).Disabled(disabled)
 		if !disabled && sw.Changed() {
 			applied()
 		}
 	})
+	return sw
 }
 
 func (s *Session) canRestoreAuto() bool {
@@ -534,14 +536,35 @@ func (s *Session) optionsMouseModes(c *ui.Context) {
 
 func (s *Session) optionsInputSection(c *ui.Context) {
 	s.optionsMouseModes(c)
-	clip := s.ClipboardSyncOn
-	sessOptionsSwitch(c, "剪贴板同步", &clip, s.OnClipboardSync == nil || s.ViewOnly || s.Ended, func() {
-		s.ClipboardSyncOn = clip
-		s.OnClipboardSync(clip)
-	})
-	if s.OnClipboardSync == nil {
-		sessOptionsNote(c, "当前客户端未接入剪贴板同步通道")
+	setSync := s.OnClipboardSync
+	note := "仅本次会话 · 双向同步新复制的文本"
+	var limit string
+	switch {
+	case s.Ended:
+		setSync, note = nil, "会话已结束，剪贴板同步已停用。"
+	case s.ViewOnly:
+		setSync, note = nil, "观看模式不支持剪贴板同步。"
+	case setSync == nil:
+		note = "本次会话的剪贴板同步未开放或受限。"
+	case s.ClipboardLimit == 1<<20:
+		limit = "1 MiB"
+	case s.ClipboardLimit >= 1024:
+		limit = fmt.Sprintf("%d KiB", s.ClipboardLimit/1024)
 	}
+	clip := setSync != nil && s.ClipboardSyncOn
+	sw := sessOptionsSwitch(c, "剪贴板同步", &clip, setSync == nil, func() {
+		s.ClipboardSyncOn, s.ClipboardOverLimit = clip, false
+		setSync(clip)
+	})
+	if limit != "" {
+		note = "仅同步本次会话的新文本 · 上限 " + limit
+		if s.clipboardWarning() {
+			note = "本次复制超过 " + limit + "，未同步；粘贴可能仍是旧内容。"
+		}
+	}
+	sw.Description(note)
+	sessOptionsNote(c, note)
+
 	echo := s.KeyEcho
 	sessOptionsSwitch(c, "按键回显", &echo, s.ViewOnly || s.Ended, func() {
 		s.KeyEcho = echo

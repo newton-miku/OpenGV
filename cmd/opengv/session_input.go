@@ -239,6 +239,15 @@ func (q *liveInputQueue) run(ctx context.Context, link *liveLink) error {
 			if !held && (e.P3 == 0 || item.repeat) {
 				continue
 			}
+			// Only a fresh Ctrl(+Shift)+V asks the poller to synchronize.
+			if !held && e.P1 == 'V' && clipboardPasteChord(keys) {
+				if err := link.beforePaste(ctx); err != nil {
+					return err
+				}
+				if ctx.Err() != nil {
+					return nil
+				}
+			}
 			if e.P3 == 0 {
 				delete(keys, release)
 			} else {

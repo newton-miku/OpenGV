@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"testing"
 
+	"github.com/pion/webrtc/v4"
+
 	"opengv/internal/proto"
 )
 
@@ -78,6 +80,86 @@ func TestValidDesktopMessageRejectsMalformedRemoteControls(t *testing.T) {
 	} {
 		if validDesktopMessage(tt.fromController, tt.typ, tt.body) {
 			t.Fatalf("%s was accepted", tt.name)
+		}
+	}
+}
+
+// Account clipboard updates are optional. Never truncate a UTF-8 body or
+// lose the next reliable control message over an old, over-budget copy.
+func TestDesktopPeerClipboardBudget(t *testing.T) {
+	t.Run("reassembled direct payload", func(t *testing.T) {
+		for _, viewer := range []bool{false, true} {
+			p := &DirectPeer{controller: viewer, messages: make(chan DesktopMessage, 3)}
+			header := proto.U32(proto.CtrlClipText)
+			oversize := proto.Blob(make([]byte, proto.DesktopClipboardBytes+1))
+			p.deliver(header, oversize)
+			if err := p.WriteControl(t.Context(), proto.CtrlClipText, oversize); err != ErrDirectMessageTooLarge {
+				t.Fatalf("oversized direct write: %v", err)
+			}
+			p.deliver(header, proto.Blob(make([]byte, proto.DesktopClipboardBytes)))
+			p.deliver(header, proto.Blob([]byte("ok")))
+			if len(p.messages) != 2 || len((<-p.messages).Payload) != 4+proto.DesktopClipboardBytes || string((<-p.messages).Payload[4:]) != "ok" {
+				t.Fatal("direct and ICE disagree on the clipboard budget")
+			}
+		}
+	})
+	packet := func(typ uint32, body []byte) webrtc.DataChannelMessage {
+		data := make([]byte, 5+len(body))
+		data[0] = desktopControl
+		binary.LittleEndian.PutUint32(data[1:], typ)
+		copy(data[5:], body)
+		return webrtc.DataChannelMessage{Data: data}
+	}
+	for _, ctrl := range []bool{false, true} {
+		peer := func() *DesktopPeer {
+			return &DesktopPeer{controller: ctrl, done: make(chan struct{}), messages: make(chan DesktopMessage, 2)}
+		}
+		p := peer()
+		p.granted.Store(true)
+		ok := proto.Blob(make([]byte, proto.DesktopClipboardBytes))
+		if len(packet(proto.CtrlClipText, ok).Data) != desktopMaxControl {
+			t.Fatal("clipboard budget disagrees with the control envelope")
+		}
+		p.receiveControl(packet(proto.CtrlClipText, ok))
+		for _, n := range []int{8193, 61432, 61433, 1 << 20} {
+			body := proto.Blob(make([]byte, n))
+			p.receiveControl(packet(proto.CtrlClipText, body))
+			if p.WriteControl(t.Context(), proto.CtrlClipText, body) != errDesktopMessage {
+				t.Fatal("allowed outbound text beyond the ICE budget", n)
+			}
+		}
+		keepalive := uint32(proto.CtrlPing)
+		if ctrl {
+			keepalive = proto.CtrlPong
+		}
+		p.receiveControl(packet(keepalive, nil))
+		if p.check(t.Context()) != nil || len(p.messages) != 2 {
+			t.Fatal("lost connection or queued oversized text")
+		}
+		if msg := <-p.messages; msg.Type != proto.CtrlClipText || len(msg.Payload) != len(ok) {
+			t.Fatal("lost in-budget text")
+		}
+		if msg := <-p.messages; msg.Type != keepalive {
+			t.Fatal("lost message following skipped copy")
+		}
+		for _, kind := range []string{"before grant", "string", "other type", "bad blob", "over legacy limit"} {
+			q := peer()
+			q.granted.Store(kind != "before grant")
+			m := packet(proto.CtrlClipText, proto.Blob(make([]byte, 8193)))
+			switch kind {
+			case "string":
+				m.IsString = true
+			case "other type":
+				binary.LittleEndian.PutUint32(m.Data[1:], keepalive)
+			case "bad blob":
+				m.Data[5]++
+			case "over legacy limit":
+				m = packet(proto.CtrlClipText, proto.Blob(make([]byte, 1<<20+1)))
+			}
+			q.receiveControl(m)
+			if q.check(t.Context()) != ErrDesktopClosed || len(q.messages) != 0 {
+				t.Fatal("relaxed desktop admission:", kind)
+			}
 		}
 	}
 }

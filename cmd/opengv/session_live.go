@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"opengv/internal/desktopcore"
 	"opengv/internal/desktopui"
@@ -49,6 +50,7 @@ func runLiveSession(parent context.Context, addr, password string, watchOnly boo
 	self.VideoRepairV1 = !watchOnly && classifyInitialQualityRoute(conn) == qualityLAN
 	if !watchOnly {
 		self.DesktopCodecsV1 = codecMask
+		self.ClipboardTextOnly = true
 	}
 	self.SmartMouseV1 = !watchOnly && input != nil
 	self.MediaBindingV1 = true
@@ -101,6 +103,10 @@ func (l *liveLink) play(parent context.Context, neg sessionNegotiated, conn desk
 		l.presenter.pipeline = &loopbackPipeline{clock: l.frameClock}
 	}
 	l.started, l.displayCount, l.initialDisplay = time.Now(), len(neg.displays), neg.displayIndex
+	l.clipCtx = ctx
+	if !l.watchOnly && !l.videoOnly && clipboardRead != nil {
+		l.clipPastes = make(chan clipboardPaste)
+	}
 	l.displayResults = make(chan proto.DisplaySwitchResult, 2)
 	if l.watchOnly {
 		l.input = nil
@@ -112,6 +118,9 @@ func (l *liveLink) play(parent context.Context, neg sessionNegotiated, conn desk
 		m.displays = liveDisplayNames(neg.displays)
 		m.displayIndex, m.displayName = neg.displayIndex, m.displays[neg.displayIndex]
 		m.quality.authorized = !l.watchOnly && !l.videoOnly // play is entered only after admission
+		if l.desktop != nil {
+			l.allowClipboard(m, m.quality.authorized)
+		}
 		m.quality.negWidth, m.quality.negHeight = int(neg.server.Width), int(neg.server.Height)
 		if rate := neg.server.BitrateKbps; proto.ValidQualityKbps(rate) {
 			m.quality.selected, m.quality.applied = int32(rate), int32(rate)
@@ -309,7 +318,10 @@ type liveLink struct {
 	displayResults               chan proto.DisplaySwitchResult
 	writeMu                      sync.Mutex
 	blockClipboard               atomic.Bool
+	clipCtx                      context.Context
+	clipPastes                   chan clipboardPaste // unbuffered, input to poller only
 	clipMu                       sync.Mutex
+	clipCursor                   clipboardCursor
 	clipText                     string
 	// punch is the controller half of -desktop-punch; nil keeps ICE only.
 	punch                  *desktopPunch
@@ -323,6 +335,10 @@ type liveLink struct {
 }
 
 func (l *liveLink) send(typ uint32, data []byte) error {
+	return l.sendWhen(typ, data, nil)
+}
+
+func (l *liveLink) sendWhen(typ uint32, data []byte, current func() bool) error {
 	if l.videoOnly {
 		return fmt.Errorf("只读视频链路没有控制通道：%d", typ)
 	}
@@ -331,6 +347,9 @@ func (l *liveLink) send(typ uint32, data []byte) error {
 	}
 	l.writeMu.Lock()
 	defer l.writeMu.Unlock()
+	if current != nil && !current() {
+		return nil // revoked while waiting behind another control write
+	}
 	if typ == proto.CtrlPing {
 		// Exclude time spent queued behind clipboard and other local writes.
 		// Do not hold pingMu during I/O: replies can race the write return.
@@ -414,13 +433,18 @@ func (l *liveLink) readControl() error {
 				l.powerNotice(binary.LittleEndian.Uint32(pb) != 0)
 			}
 		case proto.CtrlClipText:
-			b, readErr := proto.ReadBlob(l.ctrl, maxClipboardBytes)
-			err = readErr
-			if err == nil {
-				l.remoteClipboard(string(b))
+			epoch := l.clipboardEpoch()
+			if !l.clipboardCurrent(epoch) {
+				err = proto.DiscardBlob(l.ctrl, maxClipboardBytes)
+			} else {
+				var b []byte
+				b, err = proto.ReadBlob(l.ctrl, maxClipboardBytes)
+				if err == nil {
+					l.applyRemoteClipboard(epoch, string(b))
+				}
 			}
 		case proto.CtrlClipImage:
-			_, err = proto.ReadBlob(l.ctrl, 8<<20)
+			err = proto.DiscardBlob(l.ctrl, 8<<20) // legacy host
 		case proto.CtrlTerminalData, proto.CtrlTerminalClose, proto.CtrlPortMapData,
 			proto.CtrlPortMapClose, proto.CtrlPortMapResult, proto.CtrlSvcData:
 			var b []byte
@@ -468,10 +492,27 @@ func (m *liveSessionModel) copyHostReadings(stats *desktopui.SessionStats, now t
 }
 
 func (l *liveLink) applyPeerInfo(b []byte) {
-	var pi ident.PeerInfo
-	if json.Unmarshal(b, &pi) != nil {
+	// Legacy {} is valid, but invalid UTF-8, null and a malformed
+	// restriction must not admit clipboard polling on the first report.
+	var report *struct {
+		ident.PeerInfo
+		Scope proto.AssistRestriction `json:"limitedAssist"`
+	}
+	err := json.Unmarshal(b, &report)
+	if report == nil {
 		return
 	}
+	if err != nil || report.Scope.Invalid || !utf8.Valid(b) {
+		if l.desktop == nil && report.Scope.Denied {
+			l.presenter.update(func(m *liveSessionModel) {
+				m.limitedAssist = true
+				l.allowClipboard(m, false)
+			})
+		}
+		return
+	}
+	pi := report.PeerInfo
+	pi.LimitedAssist = report.Scope.Denied
 	l.presenter.update(func(m *liveSessionModel) {
 		now := time.Now()
 		m.updateHostReadings(pi, now)
@@ -496,7 +537,7 @@ func (l *liveLink) applyPeerInfo(b []byte) {
 		controlling := q.authorized && !l.watchOnly && !l.videoOnly
 		if l.desktop == nil {
 			m.limitedAssist = m.limitedAssist || pi.LimitedAssist
-			l.blockClipboard.Store(m.limitedAssist)
+			l.allowClipboard(m, controlling && !m.limitedAssist && !m.ended)
 		}
 		m.smartMouse = controlling && pi.SmartMouseV1
 		m.relativeDisplay, m.relativeUntil = 0, time.Time{}

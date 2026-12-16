@@ -18,6 +18,12 @@ const (
 // DiscMagic 是发现报文前缀，字段用 | 分隔：OGV1|主机名|控制端口|宽x高|显示器数|版本
 const DiscMagic = "OGV1"
 
+// DesktopClipboardBytes is the common outgoing UTF-8 budget for account
+// control. An ICE control packet has 9 bytes of kind, type and blob length
+// before the text. A direct route can fall back to ICE on the next write.
+// This limit does not apply to LAN TCP or change the legacy blob format.
+const DesktopClipboardBytes = 8192
+
 // 控制通道消息类型
 const (
 	CtrlHello           = 1
@@ -216,15 +222,34 @@ func ReadN(r io.Reader, n int) ([]byte, error) {
 	return b, nil
 }
 
-// ReadBlob 读取 u32 长度 + 内容（CTRL_AUTH_REQ / CTRL_CLIP_TEXT / CTRL_VIDEO_CODEC_DATA）。
-func ReadBlob(r io.Reader, max int) ([]byte, error) {
+func blobLength(r io.Reader, max int) (int, error) {
 	h, err := ReadN(r, 4)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	n := int(binary.LittleEndian.Uint32(h))
 	if n < 0 || n > max {
-		return nil, fmt.Errorf("proto: blob too large: %d", n)
+		return 0, fmt.Errorf("proto: blob too large: %d", n)
+	}
+	return n, nil
+}
+
+// DiscardBlob consumes an unsupported legacy message without allocating
+// its payload. Apply exactly the same framing limit as ReadBlob.
+func DiscardBlob(r io.Reader, max int) error {
+	n, err := blobLength(r, max)
+	if err != nil {
+		return err
+	}
+	_, err = io.CopyN(io.Discard, r, int64(n))
+	return err
+}
+
+// ReadBlob 读取 u32 长度 + 内容（CTRL_AUTH_REQ / CTRL_CLIP_TEXT / CTRL_VIDEO_CODEC_DATA）。
+func ReadBlob(r io.Reader, max int) ([]byte, error) {
+	n, err := blobLength(r, max)
+	if err != nil {
+		return nil, err
 	}
 	return ReadN(r, n)
 }

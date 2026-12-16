@@ -10,7 +10,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"math/big"
 	"net"
@@ -159,9 +158,9 @@ type session struct {
 	inputPeerDone  <-chan struct{}
 	inputOps       *sessionInputOps // nil uses the native input functions
 	inputRejected  uint64           // 本会话未完整写入的 SendInput 批次数（inputMu 保护）
-	clipMu         sync.Mutex
-	clipLast       string
-	clipImgHash    atomic.Uint32
+
+	clipboard         *sessionClipboard // nil unless this session was admitted for clipboard sync
+	clipboardTextOnly bool              // TCP peer does not consume clipboard images
 
 	// 终端、端口映射与文件传输：控制器可同时开一个 shell、多个 TCP 转发通道，
 	// 以及一条寄生在控制通道上的文件传输（svc）通道。
@@ -765,14 +764,15 @@ func (h *Host) handle(c net.Conn, typ uint32) {
 	s := &session{
 		h: h, c: c, dispIdx: sel, devName: disp.DeviceName,
 		displays: displays, displaySwitchV1: cliInfo.DisplaySwitchV1, watchOnly: watchOnly,
-		smartMouse:     cliInfo.SmartMouseV1 && !watchOnly && !h.webInvite,
-		inputLocalDone: assistDone,
-		limitedAssist:  h.localAssistance,
-		lanDeviceID:    lanDeviceID,
-		modeCh:         make(chan [3]uint32, 4),
-		dispCh:         make(chan proto.DisplaySwitchRequest, 4),
-		heldKey:        make(map[heldKeyID]heldKey),
-		heldBtn:        make(map[int]bool),
+		clipboardTextOnly: cliInfo.ClipboardTextOnly,
+		smartMouse:        cliInfo.SmartMouseV1 && !watchOnly && !h.webInvite,
+		inputLocalDone:    assistDone,
+		limitedAssist:     h.localAssistance,
+		lanDeviceID:       lanDeviceID,
+		modeCh:            make(chan [3]uint32, 4),
+		dispCh:            make(chan proto.DisplaySwitchRequest, 4),
+		heldKey:           make(map[heldKeyID]heldKey),
+		heldBtn:           make(map[int]bool),
 	}
 	s.enableRepair(cliInfo, c.RemoteAddr())
 	s.gameLayout.Store(cliInfo.GameLayoutV1 && cliInfo.SmartMouseV1 && !watchOnly && !h.webInvite)
@@ -844,14 +844,14 @@ func (h *Host) handle(c net.Conn, typ uint32) {
 	}
 
 	var workers sync.WaitGroup
+	if s.initClipboard(&nativeClipboardOps) {
+		workers.Go(s.clipLoop)
+	}
 	workers.Go(s.videoLoop)
 	if s.repair != nil {
 		workers.Go(func() { s.sendRepairs(s.h.vid.WriteToUDP) })
 	}
 	h.startSessionAudio(&workers, s.audioLoop)
-	if !s.watchOnly && !s.limitedAssist {
-		workers.Go(s.clipLoop)
-	}
 	defer s.closeTools()
 	if s.apps != nil {
 		workers.Go(s.serveAppWindows)
@@ -1415,61 +1415,6 @@ func (s *session) audioLoop() {
 	}
 }
 
-func (s *session) clipLoop() {
-	tick := time.NewTicker(250 * time.Millisecond)
-	defer tick.Stop()
-	applied := uint32(0)
-	for {
-		select {
-		case <-tick.C:
-			if s.stop.Load() {
-				return
-			}
-			seq := winapi.ClipSeq()
-			if seq == 0 || seq == applied {
-				continue
-			}
-			applied = seq
-			txt := winapi.ClipText()
-			if txt == "" || len(txt) > 1<<20 {
-				s.clipImageTick()
-				continue
-			}
-			s.clipMu.Lock()
-			if txt == s.clipLast {
-				s.clipMu.Unlock()
-				continue
-			}
-			s.clipLast = txt
-			s.clipMu.Unlock()
-			if err := s.send(proto.CtrlClipText, proto.Blob([]byte(txt))); err != nil {
-				return
-			}
-			log.Printf("Clipboard to client: %d bytes", len(txt))
-		}
-	}
-}
-
-// clipImageTick 剪贴板没有文本时尝试同步位图（PNG 传输）。
-func (s *session) clipImageTick() {
-	pix, w, h, ok := winapi.ClipGetImage()
-	if !ok || w <= 0 || h <= 0 || w*h > 40_000_000 {
-		return
-	}
-	data, err := codec.EncodePNG(pix, w, h)
-	if err != nil || len(data) > 8<<20 {
-		return
-	}
-	sum := crc32.ChecksumIEEE(data)
-	if sum == s.clipImgHash.Swap(sum) {
-		return
-	}
-	if err := s.send(proto.CtrlClipImage, proto.Blob(data)); err != nil {
-		return
-	}
-	log.Printf("Clipboard image to client: %dx%d %d bytes", w, h, len(data))
-}
-
 func (s *session) applyMode(req [3]uint32) {
 	w, hgt, hz := req[0], req[1], req[2]
 	if w == 0 && hgt == 0 {
@@ -1778,18 +1723,15 @@ func (s *session) controlLoop() {
 			}
 
 		case proto.CtrlClipText:
-			b, err := proto.ReadBlob(s.c, 1<<20)
+			b, err := proto.ReadBlob(s.c, clipMaxText)
 			if err != nil {
 				return
 			}
-			s.clipMu.Lock()
-			s.clipLast = string(b)
-			s.clipMu.Unlock()
-			winapi.ClipSetText(string(b))
+			s.applyClipboard(clipData{text: string(b)})
 			log.Printf("Clipboard from client: %d bytes", len(b))
 
 		case proto.CtrlClipImage:
-			b, err := proto.ReadBlob(s.c, 8<<20)
+			b, err := proto.ReadBlob(s.c, clipMaxPNG)
 			if err != nil {
 				return
 			}
@@ -1798,8 +1740,7 @@ func (s *session) controlLoop() {
 				log.Printf("Clipboard image decode failed: %v", derr)
 				break
 			}
-			s.clipImgHash.Store(crc32.ChecksumIEEE(b))
-			winapi.ClipSetImage(pix, w, h)
+			s.applyClipboard(clipData{pix: pix, w: w, h: h})
 			log.Printf("Clipboard image from client: %dx%d", w, h)
 
 		case proto.CtrlStats:

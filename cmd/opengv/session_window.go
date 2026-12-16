@@ -183,10 +183,17 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 				s.Displays, s.DisplayIndex = m.displays, m.displayIndex
 				s.DisplayBusy, s.DisplayNotice = m.displayBusy, m.displayNotice
 				s.SetMouseScene(m.smartMouse, m.mouseDeadline())
+				s.OnClipboardSync, s.ClipboardSyncOn, s.ClipboardLimit = nil, false, 0
+				s.ClipboardOverLimit = false
+				if m.clipboardLimit > 0 && !viewOnly && !m.limitedAssist && !m.ended {
+					epoch := p.clipEpoch.Load()
+					s.OnClipboardSync = p.setClipboardSync
+					s.ClipboardSyncOn, s.ClipboardOverLimit = epoch.enabled(), epoch.warned()
+					s.ClipboardLimit = m.clipboardLimit
+				}
 				if m.limitedAssist {
 					// Unsupported controls would end the entire LAN session, including proxies.
-					s.OnClipboardSync, s.OnSetPrivacy, s.OnSendCtrlAltDel = nil, nil, nil
-					s.ClipboardSyncOn = false
+					s.OnSetPrivacy, s.OnSendCtrlAltDel = nil, nil
 					s.OnRestartDevice, s.OnShutdownDevice = nil, nil
 					s.OnOpenTerminal, s.OnOpenPortMap, s.OnOpenFiles = nil, nil, nil
 				}
@@ -269,7 +276,6 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		s.OnAudioMute = p.audioMuted.Store
 		// Interaction switches travel over the live transport; the panel shows the
 		// peer's confirmation and stays disabled until a transport exists.
-		s.OnClipboardSync = func(on bool) { p.clipOff.Store(!on) }
 		s.OnSetPrivacy = func(on bool) {
 			p.sendControl(proto.CtrlPrivacy, proto.U32(uint32(liveInputBit(on))))
 		}
@@ -320,6 +326,7 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		// NativeHandle belongs to the UI thread. Capturing it does not probe any monitors.
 		if !viewOnly {
 			hwnd := w.NativeHandle()
+			p.clipOwner = hwnd
 			p.readWindowHz = func() uint32 { return winapi.WindowRefreshHz(hwnd) }
 			// Events invalidate a cached mode; they never query Win32 or
 			// change the encoder directly during dragging or transitions.

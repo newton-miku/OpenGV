@@ -23,6 +23,7 @@ type liveSessionModel struct {
 	displayIndex                  int
 	displaySwitchV1, displayBusy  bool
 	appWindowsV1, limitedAssist   bool
+	clipboardLimit                int // positive UTF-8 budget only after scope is known
 	smartMouse                    bool
 	relativeDisplay               int // one-based; zero means free pointer
 	relativeUntil                 time.Time
@@ -98,8 +99,10 @@ type livePresenter struct {
 	// autoTool is the tool requested by --tool. setToolControl consumes it once
 	// the control channel exists, so a reconnect never reopens a closed window.
 	autoTool string
-	// clipOff mirrors the panel switch; the clipboard poller owns the wire side.
-	clipOff atomic.Bool
+	// Published together: even a full off/on cycle between polls changes
+	// the epoch and establishes a new baseline for both directions.
+	clipEpoch atomic.Pointer[clipboardEpoch]
+	clipOwner uintptr // session HWND, captured before starting its workers
 	// pendingPower is the action asked for and not yet answered. A result only
 	// reports acceptance, so the notice must name what was actually requested.
 	pendingPower         atomic.Uint32

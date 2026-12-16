@@ -152,9 +152,6 @@ __declspec(dllexport) int ogv_dpi_of_window(uintptr_t hwnd) {
     return f ? (int)f((HWND)hwnd) : 0;
 }
 
-// 全局内存句柄加锁，返回可直接在 Go 侧切片使用的地址。
-__declspec(dllexport) void* ogv_global_lock(uintptr_t handle) { return GlobalLock((HGLOBAL)handle); }
-
 __declspec(dllexport) void ogv_win_init(void) {
     SetProcessDpiAwarenessContext((DPI_AWARENESS_CONTEXT)-4);  // PER_MONITOR_AWARE_V2
     SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
@@ -274,109 +271,6 @@ __declspec(dllexport) int ogv_touch(int nx, int ny, int flags, int id) {
         ti.pointerInfo.pointerFlags = POINTER_FLAG_UP | POINTER_FLAG_INRANGE;
     }
     return InjectSyntheticPointerInput(gTouch, &pti, 1) ? 1 : 0;
-}
-
-__declspec(dllexport) int ogv_clip_get(char** out) {
-    *out = nullptr;
-    if (!OpenClipboard(nullptr)) return 0;
-    HANDLE h = GetClipboardData(CF_UNICODETEXT);
-    if (!h) { CloseClipboard(); return 0; }
-    const wchar_t* w = (const wchar_t*)GlobalLock(h);
-    if (!w) { CloseClipboard(); return 0; }
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
-    char* buf = (char*)malloc(n > 0 ? n : 1);
-    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w, -1, buf, n, nullptr, nullptr);
-    else buf[0] = 0;
-    GlobalUnlock(h);
-    CloseClipboard();
-    *out = buf;
-    return (int)strlen(buf);
-}
-
-__declspec(dllexport) unsigned int ogv_clip_set(const char* utf8) {
-    if (!OpenClipboard(nullptr)) return GetClipboardSequenceNumber();
-    EmptyClipboard();
-    const int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, nullptr, 0);
-    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (size_t)n * sizeof(wchar_t));
-    if (g) {
-        wchar_t* w = (wchar_t*)GlobalLock(g);
-        MultiByteToWideChar(CP_UTF8, 0, utf8, -1, w, n);
-        GlobalUnlock(g);
-        if (!SetClipboardData(CF_UNICODETEXT, g)) GlobalFree(g);
-    }
-    CloseClipboard();
-    return GetClipboardSequenceNumber();
-}
-
-__declspec(dllexport) unsigned int ogv_clip_seq(void) { return GetClipboardSequenceNumber(); }
-
-// 读剪贴板位图（CF_DIBV5/CF_DIB, BI_RGB 24/32bpp），输出自顶向下 BGRA。
-__declspec(dllexport) int ogv_clip_get_image(unsigned char** out, int* ow, int* oh) {
-    *out = nullptr; *ow = 0; *oh = 0;
-    if (!OpenClipboard(nullptr)) return 0;
-    HANDLE hd = GetClipboardData(CF_DIBV5);
-    if (!hd) hd = GetClipboardData(CF_DIB);
-    if (!hd) { CloseClipboard(); return 0; }
-    const BITMAPINFOHEADER* bi = (const BITMAPINFOHEADER*)GlobalLock(hd);
-    if (!bi) { CloseClipboard(); return 0; }
-    int W = (int)bi->biWidth, H = (int)bi->biHeight;
-    const int bpp = bi->biBitCount;
-    const int comp = bi->biCompression;
-    const int hdr = (int)bi->biSize;
-    // CF_DIB 常见 BI_RGB(0) 与 BI_BITFIELDS(3)：32bpp 时掩码就是标准 BGRA，可直接按字节取用。
-    if (W <= 0 || W > 20000 || H == 0 || H > 20000 || (bpp != 24 && bpp != 32) ||
-        (comp != BI_RGB && comp != BI_BITFIELDS) || hdr < (int)sizeof(BITMAPINFOHEADER)) {
-        GlobalUnlock(hd); CloseClipboard(); return 0;
-    }
-    const bool topDown = H < 0; if (H < 0) H = -H;
-    const unsigned char* src = (const unsigned char*)bi + hdr;
-    const int bypp = bpp / 8;
-    const int stride = ((W * bpp + 31) / 32) * 4;
-    unsigned char* dst = (unsigned char*)malloc((size_t)W * H * 4);
-    if (!dst) { GlobalUnlock(hd); CloseClipboard(); return 0; }
-    for (int y = 0; y < H; ++y) {
-        const unsigned char* row = src + (size_t)(topDown ? y : (H - 1 - y)) * stride;
-        unsigned char* o = dst + (size_t)y * W * 4;
-        for (int x = 0; x < W; ++x) {
-            o[x * 4 + 0] = row[x * bypp + 0];
-            o[x * 4 + 1] = row[x * bypp + 1];
-            o[x * 4 + 2] = row[x * bypp + 2];
-            o[x * 4 + 3] = (bpp == 32) ? row[x * 4 + 3] : 255;
-        }
-    }
-    GlobalUnlock(hd);
-    CloseClipboard();
-    *out = dst; *ow = W; *oh = H;
-    return 1;
-}
-
-// 写剪贴板位图（自顶向下 BGRA → 32bpp bottom-up CF_DIB）。
-__declspec(dllexport) unsigned int ogv_clip_set_image(const unsigned char* bgra, int w, int h) {
-    if (w <= 0 || h <= 0 || !bgra) return GetClipboardSequenceNumber();
-    const int stride = w * 4;
-    const size_t sz = sizeof(BITMAPINFOHEADER) + (size_t)stride * h;
-    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, sz);
-    if (g) {
-        unsigned char* base = (unsigned char*)GlobalLock(g);
-        if (!base) { GlobalFree(g); CloseClipboard(); return GetClipboardSequenceNumber(); }
-        BITMAPINFOHEADER* bi = (BITMAPINFOHEADER*)base;
-        ZeroMemory(bi, sizeof(*bi));
-        bi->biSize = sizeof(BITMAPINFOHEADER);
-        bi->biWidth = w; bi->biHeight = h;
-        bi->biPlanes = 1; bi->biBitCount = 32;
-        bi->biCompression = BI_RGB;
-        bi->biSizeImage = (DWORD)((size_t)stride * h);
-        unsigned char* px = base + sizeof(BITMAPINFOHEADER);
-        for (int y = 0; y < h; ++y) {
-            CopyMemory(px + (size_t)(h - 1 - y) * stride, bgra + (size_t)y * stride, (size_t)stride);
-        }
-        GlobalUnlock(g);
-        if (!OpenClipboard(nullptr)) { GlobalFree(g); return GetClipboardSequenceNumber(); }
-        EmptyClipboard();
-        if (!SetClipboardData(CF_DIB, g)) GlobalFree(g);
-        CloseClipboard();
-    }
-    return GetClipboardSequenceNumber();
 }
 
 // w/h/hz 全 0 = 恢复注册表里的模式；返回 DISP_CHANGE_*

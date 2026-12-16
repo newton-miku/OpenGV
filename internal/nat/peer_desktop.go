@@ -528,7 +528,7 @@ func (p *DesktopPeer) receiveControl(m webrtc.DataChannelMessage) {
 	if p.check(context.Background()) != nil {
 		return
 	}
-	if m.IsString || len(m.Data) == 0 || len(m.Data) > desktopMaxControl {
+	if m.IsString || len(m.Data) == 0 {
 		p.fail()
 		return
 	}
@@ -556,6 +556,16 @@ func (p *DesktopPeer) receiveControl(m webrtc.DataChannelMessage) {
 		return
 	}
 	typ, body := binary.LittleEndian.Uint32(m.Data[1:5]), m.Data[5:]
+	if len(m.Data) > desktopMaxControl {
+		// Older senders used the LAN text limit on this channel. After
+		// admission, discard only a well-framed legacy copy in place.
+		// Never queue it, grow the envelope or accept malformed blobs.
+		if typ == proto.CtrlClipText && desktopBlob(body, 1<<20) {
+			return
+		}
+		p.fail()
+		return
+	}
 	if !validDesktopMessage(!p.controller, typ, body) {
 		p.fail()
 		return
@@ -633,7 +643,7 @@ func validDesktopMessage(fromController bool, typ uint32, b []byte) bool {
 				return true
 			}
 		case proto.CtrlClipText:
-			return desktopBlob(b, 1<<20)
+			return desktopBlob(b, proto.DesktopClipboardBytes)
 		case proto.CtrlTextInput:
 			return desktopBlob(b, proto.MaxTextInputBytes)
 		case proto.CtrlSetMouseMode, proto.CtrlPrivacy, proto.CtrlSAS, proto.CtrlPowerAction:
@@ -679,7 +689,7 @@ func validDesktopMessage(fromController bool, typ uint32, b []byte) bool {
 		_, err := proto.ParseQualitySettings(b)
 		return err == nil
 	case proto.CtrlClipText:
-		return desktopBlob(b, 1<<20)
+		return desktopBlob(b, proto.DesktopClipboardBytes)
 	case proto.CtrlPrivacyOK:
 		return len(b) == 8
 	case proto.CtrlSASResult, proto.CtrlPowerResult:

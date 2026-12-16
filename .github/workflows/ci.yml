@@ -62,9 +62,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Exercise decoder decisions and compile the synthetic NVENC
           # fixture, but never require a GPU or acquire the runner desktop.
-          go test -count=1 -tags ogv_readback_test,ogv_traffic_test ./internal/media/ ./internal/host/ -run '^Test(Readback.*|FrameActivityTinyRect)$'
+          go test -count=1 -tags ogv_readback_test,ogv_traffic_test ./internal/media/ ./internal/host/ ./cmd/opengv/ -run '^Test(Readback.*|NVEncFrameBudget|FrameActivityTinyRect|ClipboardOnlyChangesSinceConnection)$'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:OGV_TEST_MEDIA_NATIVE = '1'
+          go test -count=1 -run '^TestClipboardNativeOwnership$' ./internal/winapi/
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -count=1 -run '^TestNativeMediaEvidence$/^metadata$' ./internal/media/
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Run the client tests once, without launching native window or peer smoke tests.
@@ -73,6 +75,7 @@ jobs:
             'TestPresentIntervals.*', 'TestSessionReleaseRegression.*', 'TestSessionLAN.*', 'TestSessionTailProbeExpiry'
             'TestSessionLoopbackMetricsScope', 'TestLoopback(Pipeline|Reference|Sparse).*', 'TestSessionRepair.*', 'TestSessionReadback.*', 'TestUHDRepairFixture.*', 'TestUHDPlaybackGate'
             'TestIsolationProfile', 'TestIsolationSessionArgs', 'TestIsolationFixtureBuild', 'TestResidentTray.*'
+            'TestRemoteClipboard.*', 'TestSyncClipboard.*', 'TestClipboardWarning.*', 'TestAppWindowLANScopeDoesNotSyncClipboard', 'TestWatchClientRejectsClipboardHeader'
             'TestLiveSessionAssemblerWindowAndWrap', 'TestLiveSessionReceiveCounters', 'TestLiveSessionVideoOrderRecoversAtKeyframe'
             'TestVideoQueueFreshKey', 'TestSessionDecoder.*', 'TestDesktopCodecFallback', 'TestSessionMediaSampleBeforeFirstAndWhenIdle'
             'TestLiveInputLatency.*', 'TestLiveSignal.*', 'TestLiveTraffic.*', 'TestAppWindowPixelsOnly', 'TestAppWindowDispatch'
