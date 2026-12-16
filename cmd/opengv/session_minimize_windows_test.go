@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -38,6 +39,14 @@ func TestMyGoMinimizeLoopback(t *testing.T) {
 	live := encodeMyGoFixture(t, fixtureWidth, fixtureHeight)
 	still := minimizeStillIDR(t)
 	s := startMinimizeSession(t, exe, &mygoFixtureSwitch{})
+	idle, nextID := s.checkMinimizeLive(t, live)
+	s.setMinimized(t, true)
+	s.checkMinimizeStill(t, idle, nextID, still)
+	s.close(t)
+}
+
+func (s *minimizeSession) checkMinimizeLive(t *testing.T, live []byte) (loopbackReading, uint16) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	feedDone := make(chan struct{})
 	var nextID uint16
@@ -66,15 +75,18 @@ func TestMyGoMinimizeLoopback(t *testing.T) {
 	s.setMinimized(t, false)
 	s.wait(t, "continuous playback restored", playing)
 
-	// Start the still case with no in-flight work from the live case. Send
-	// only the new picture while iconic, repeated for decoder buffering.
-	// Keep its dimensions unchanged: a resize would force a model flush.
+	// Start the still case with no in-flight work from the live case.
 	stop()
 	if feedErr != nil {
 		t.Fatal(feedErr)
 	}
-	idle := s.wait(t, "visible stream drained", sameMinimizeFrames)
-	s.setMinimized(t, true)
+	return s.wait(t, "visible stream drained", sameMinimizeFrames), nextID
+}
+
+func (s *minimizeSession) checkMinimizeStill(t *testing.T, idle loopbackReading, nextID uint16, still []byte) {
+	t.Helper()
+	// Send only the new picture while iconic, repeated for decoder buffering.
+	// Keep its dimensions unchanged: a resize would force a model flush.
 	const copies = 12
 	for i := range copies {
 		if !s.window(t, nil) {
@@ -103,7 +115,6 @@ func TestMyGoMinimizeLoopback(t *testing.T) {
 			b.Presented == parked.Presented+1 && b.Coalesced == parked.Coalesced &&
 			sameMinimizeFrames(a, b)
 	})
-	s.close(t)
 }
 
 func sameMinimizeOutput(a, b loopbackReading) bool {
@@ -120,6 +131,7 @@ type minimizeSession struct {
 	hwnd             uintptr
 	minimized        bool
 	events, metrics  mygoFixtureLog
+	samples          func() (uintptr, []loopbackReading)
 	video            *net.UDPConn
 	dst              *net.UDPAddr
 	done, ctrlDone   chan struct{}
@@ -130,7 +142,8 @@ func (s *minimizeSession) wait(t *testing.T, stage string, accept func(loopbackR
 	t.Helper()
 	// The first new sample may straddle a transition. Require two fresh
 	// snapshots so both endpoints of the measured interval are in this phase.
-	start := len(s.metrics.loopbackReadings())
+	_, initial := s.samples()
+	start := len(initial)
 	var last loopbackReading
 	waitIsolation(t, stage, 8*time.Second, func() bool {
 		select {
@@ -140,17 +153,18 @@ func (s *minimizeSession) wait(t *testing.T, stage string, accept func(loopbackR
 			t.Fatalf("%s: control ended: %v", stage, s.ctrlErr)
 		default:
 		}
+		hwnd, data := s.samples()
 		if s.hwnd == 0 {
-			event, ok := s.events.sessionEvent("ready")
-			if !ok {
+			if hwnd == 0 {
 				return false
 			}
-			s.hwnd = event.HWND
+			s.hwnd = hwnd
+		} else if hwnd != s.hwnd {
+			t.Fatalf("%s: child changed its window", stage)
 		}
 		if s.window(t, nil) != s.minimized {
 			t.Fatalf("%s: unexpected window state", stage)
 		}
-		data := s.metrics.loopbackReadings()
 		if len(data) < start+2 {
 			return false
 		}
@@ -167,7 +181,7 @@ func (s *minimizeSession) wait(t *testing.T, stage string, accept func(loopbackR
 
 var minimizeGetAncestor = sessionUser32.NewProc("GetAncestor")
 
-// Only the private ready pipe supplies the HWND. Pin the original Start
+// Only the private child pipe supplies the HWND. Pin the original Start
 // handle across every ownership check and operation, including WM_CLOSE.
 func (s *minimizeSession) window(t *testing.T, action func(uintptr) error) bool {
 	t.Helper()
@@ -227,10 +241,15 @@ func (s *minimizeSession) setMinimized(t *testing.T, want bool) {
 
 func (s *minimizeSession) close(t *testing.T) {
 	t.Helper()
+	s.closeFixture(t, true)
+}
+
+func (s *minimizeSession) closeFixture(t *testing.T, expectEnded bool) {
+	t.Helper()
 	s.window(t, closeSessionWindow)
 	select {
 	case <-s.done:
-		if _, ended := s.events.sessionEvent("ended"); !ended || s.exitErr != nil {
+		if _, ended := s.events.sessionEvent("ended"); ended != expectEnded || s.exitErr != nil {
 			t.Fatalf("session close: ended=%v exit=%v", ended, s.exitErr)
 		}
 	case <-time.After(5 * time.Second):
@@ -247,6 +266,16 @@ func (s *minimizeSession) close(t *testing.T) {
 }
 
 func startMinimizeSession(t *testing.T, exe string, hooks *mygoFixtureSwitch) *minimizeSession {
+	t.Helper()
+	s := startMinimizeFixture(t, exe, hooks, false)
+	s.samples = func() (uintptr, []loopbackReading) {
+		event, _ := s.events.sessionEvent("ready")
+		return event.HWND, s.metrics.loopbackReadings()
+	}
+	return s
+}
+
+func startMinimizeFixture(t *testing.T, exe string, hooks *mygoFixtureSwitch, watchOnly bool) *minimizeSession {
 	t.Helper()
 	ip := net.IPv4(127, 0, 0, 1)
 	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: ip})
@@ -268,11 +297,18 @@ func startMinimizeSession(t *testing.T, exe string, hooks *mygoFixtureSwitch) *m
 		t.Fatal(err)
 	}
 	const password = "minimize-fixture"
-	cmd, err := newSessionProcessCommand(exe, ln.Addr().String(), password, false)
+	var cmd *exec.Cmd
+	if watchOnly {
+		cmd, err = newWatchCommand(exe, ln.Addr().String(), password)
+	} else {
+		cmd, err = newSessionProcessCommand(exe, ln.Addr().String(), password, false)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd.Args = append(cmd.Args, reportSessionStateFlag)
+	if !watchOnly {
+		cmd.Args = append(cmd.Args, reportSessionStateFlag)
+	}
 	cmd.Dir = t.TempDir()
 	// Ask MyGo to show the initial window inactive too. Don't inherit the
 	// caller's OpenGV environment or use its profile.
@@ -305,8 +341,9 @@ func startMinimizeSession(t *testing.T, exe string, hooks *mygoFixtureSwitch) *m
 			_ = cmd.Process.Kill()
 			<-s.done
 		}
-		if t.Failed() {
-			t.Logf("loopback metrics: %+v", s.metrics.loopbackReadings())
+		if t.Failed() && s.samples != nil {
+			_, data := s.samples()
+			t.Logf("loopback metrics: %+v", data)
 		}
 	})
 
@@ -336,7 +373,7 @@ func startMinimizeSession(t *testing.T, exe string, hooks *mygoFixtureSwitch) *m
 		AudioPort: uint32(audio.LocalAddr().(*net.UDPAddr).Port),
 		Width:     fixtureWidth, Height: fixtureHeight, FPS: fixtureFPS, BitrateKbps: 1000,
 	}
-	if err := serveConsentFixture(ctrl, password, nil, false, binding, display, server); err != nil {
+	if err := serveConsentFixture(ctrl, password, nil, watchOnly, binding, display, server); err != nil {
 		t.Fatal(err)
 	}
 	punch := func(c *net.UDPConn, marker byte) *net.UDPAddr {
@@ -355,7 +392,7 @@ func startMinimizeSession(t *testing.T, exe string, hooks *mygoFixtureSwitch) *m
 	// reader writes responses so reports cannot bisect a pong.
 	s.ctrlDone = make(chan struct{})
 	go func() {
-		s.ctrlErr = serveMyGoFixtureControl(ctrl, nil, hooks, false, nil, nil)
+		s.ctrlErr = serveMyGoFixtureControl(ctrl, nil, hooks, watchOnly, nil, nil)
 		close(s.ctrlDone)
 	}()
 	return s

@@ -21,6 +21,7 @@ type feed struct {
 	pool                      bridge.Pool
 	ready                     func()
 	report                    func(streamhud.Sample)
+	trace                     *watchTrace // optional; installed before the watch workers start
 	drawn, presented, decoded atomic.Uint64
 	bytes, completed, evicted atomic.Uint64
 	receiver                  desktopcore.Receiver
@@ -28,6 +29,8 @@ type feed struct {
 }
 
 func (f *feed) publish(frame *bridge.Video) {
+	// The HUD and first-frame timeout count publications, not decoder
+	// output. The latter advances even while watchOutput parks a frame.
 	if f.video.Publish(frame) && f.decoded.Add(1) == 1 {
 		f.ready()
 	}
@@ -65,6 +68,9 @@ func (m *meter) sample(f *feed, now time.Time, demo bool, rtt time.Duration) str
 		stats.Transport = "LAN P2P"
 		stats.Bitrate = streamhud.Bitrate(float64(f.bytes.Swap(0)) * 8 / 1000 / dt)
 		completed, lost := f.completed.Swap(0), f.evicted.Swap(0)
+		if f.trace != nil {
+			f.trace.sample(f, now.Sub(m.start), completed)
+		}
 		if total := completed + lost; total != 0 {
 			stats.Loss = fmt.Sprintf("%.1f%%", float64(lost)*100/float64(total))
 		}

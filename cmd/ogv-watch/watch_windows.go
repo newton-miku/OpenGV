@@ -71,6 +71,7 @@ func (f *feed) watch(parent context.Context, opts *lanlink.Options) error {
 	if err != nil {
 		return err
 	}
+	f.trace = newWatchTrace(link.Addr(), os.Stdout)
 	return f.play(parent, link, link.Setup().Server, f.decode)
 }
 
@@ -253,6 +254,9 @@ func (f *feed) decodeFrames(ctx context.Context, queue <-chan desktopcore.Access
 	out := watchOutput{
 		closeTexture: func(handle uintptr) { syscall.CloseHandle(syscall.Handle(handle)) },
 		present: func(frame watchFrame) {
+			if f.trace != nil {
+				f.pool.OnPresented = f.trace.onPresented(frame.serial)
+			}
 			if frame.handle == 0 {
 				f.publish(f.pool.NV12(w, h, frame.pixels, &f.drawn, &f.presented))
 				return
@@ -276,6 +280,9 @@ func (f *feed) decodeFrames(ctx context.Context, queue <-chan desktopcore.Access
 		case hidden := <-f.hidden:
 			if ctx.Err() == nil {
 				out.setHidden(hidden)
+				if f.trace != nil {
+					f.trace.hidden.Store(hidden)
+				}
 			}
 			continue
 		case au := <-queue:
@@ -306,6 +313,7 @@ func (f *feed) decodeFrames(ctx context.Context, queue <-chan desktopcore.Access
 			return errDecode
 		}
 		for ctx.Err() == nil {
+			var frame watchFrame
 			handle, id, tw, th := dec.TakeTexture()
 			if handle != 0 {
 				if tw != w || th != h {
@@ -313,7 +321,7 @@ func (f *feed) decodeFrames(ctx context.Context, queue <-chan desktopcore.Access
 					dec.Pop()
 					return errDecode
 				}
-				out.put(watchFrame{handle: handle, id: id})
+				frame = watchFrame{handle: handle, id: id}
 			} else {
 				ptr, rw, rh, n, ok := dec.NextRawSized()
 				if !ok {
@@ -323,8 +331,12 @@ func (f *feed) decodeFrames(ctx context.Context, queue <-chan desktopcore.Access
 					dec.Pop()
 					return errDecode
 				}
-				out.put(watchFrame{pixels: unsafe.Slice((*byte)(ptr), n)})
+				frame = watchFrame{pixels: unsafe.Slice((*byte)(ptr), n)}
 			}
+			if f.trace != nil {
+				f.trace.decodedFrame(&frame)
+			}
+			out.put(frame)
 			dec.Pop()
 			// Feeding an IDR is not proof of output: it may be buffered.
 			needKey, requestNow = false, false

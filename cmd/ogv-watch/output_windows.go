@@ -6,6 +6,7 @@ type watchFrame struct {
 	pixels []byte
 	handle uintptr
 	id     uint64
+	serial uint64 // loopback decoder output number, independent of reusable texture IDs
 }
 
 // Owned by the decoder thread. Keep decoding reference frames while hidden,
