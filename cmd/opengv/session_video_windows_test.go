@@ -110,6 +110,9 @@ func runMyGoSource(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedi
 	}
 	video, audio := openUDP(), openUDP()
 	deadline := time.Now().Add(27 * time.Second)
+	if uhd != nil && uhd.samples > uhdMinSamples {
+		deadline = deadline.Add(time.Duration(uhd.samples-uhdMinSamples) * time.Second)
+	}
 	if err := ln.SetDeadline(deadline); err != nil {
 		t.Fatal(err)
 	}

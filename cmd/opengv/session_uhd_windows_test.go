@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ const (
 	uhdWidth        = 3840
 	uhdHeight       = 2160
 	uhdBitsPerFrame = 420 // kilobits, as in the direct LAN UHD recommendation
+	uhdMinSamples   = 7
 )
 
 // This measures the viewer, not the encoder or the monitor. Only generated
@@ -39,6 +41,13 @@ func runUHD(t *testing.T, gaps bool) {
 	}
 	src := newUHDSource(t)
 	src.gaps = gaps
+	if v := os.Getenv("OGV_TEST_UHD_SAMPLES"); v != "" && !gaps {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < uhdMinSamples || n > 300 {
+			t.Fatal("OGV_TEST_UHD_SAMPLES must be between 7 and 300")
+		}
+		src.samples = n
+	}
 	defer func() { t.Logf("UHD: %d keyframe requests including startup", src.requests.Load()) }()
 	runMyGoSource(t, false, false, false, true, nil, src)
 	if gaps {
@@ -53,6 +62,7 @@ func runUHD(t *testing.T, gaps bool) {
 
 type uhdSource struct {
 	fps      int
+	samples  int // optional longer playback soak, never shortens the recovery tests
 	gop      [][]byte
 	restart  chan time.Time
 	requests atomic.Uint32
@@ -226,15 +236,26 @@ func (s *uhdSource) play(ctx context.Context, c *net.UDPConn, dst *net.UDPAddr) 
 }
 
 func (l *mygoFixtureLog) loopbackReadings() []loopbackReading {
-	var out []loopbackReading
-	for line := range bytes.Lines([]byte(l.String())) {
+	out, _ := l.appendReadings(nil, 0)
+	return out
+}
+
+// Read only complete, previously unseen lines. Long runs must not reparse
+// several minutes of interval JSON every 60 ms on the sender's process.
+func (l *mygoFixtureLog) appendReadings(out []loopbackReading, offset int) ([]loopbackReading, int) {
+	l.mu.Lock()
+	tail := l.buf.Bytes()[offset:]
+	n := bytes.LastIndexByte(tail, '\n') + 1
+	lines := bytes.Clone(tail[:n])
+	l.mu.Unlock()
+	for line := range bytes.Lines(lines) {
 		data, found := bytes.CutPrefix(line, []byte(loopbackPrefix))
 		var r loopbackReading
 		if found && json.Unmarshal(data, &r) == nil {
 			out = append(out, r)
 		}
 	}
-	return out
+	return out, offset + n
 }
 
 // Observe the actual viewer without keeping a menu open, polling UIA at
@@ -243,12 +264,13 @@ func (l *mygoFixtureLog) loopbackReadings() []loopbackReading {
 func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan struct{}, deadline time.Time, src *uhdSource) {
 	t.Helper()
 	repair := src.repair
-	const samples = 7
+	samples := max(uhdMinSamples, src.samples)
 	end := time.NewTimer(time.Until(deadline))
 	defer end.Stop()
 	tick := time.NewTicker(60 * time.Millisecond)
 	defer tick.Stop()
 	var data []loopbackReading
+	var offset int
 	for len(data) < samples {
 		select {
 		case <-done:
@@ -256,7 +278,7 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 		case <-end.C:
 			t.Fatalf("only %d/%d loopback readings; check the client build", len(data), samples)
 		case <-tick.C:
-			data = output.loopbackReadings()
+			data, offset = output.appendReadings(data, offset)
 			if repair != nil {
 				repair.readings = data
 				repair.samples.Store(uint32(len(data)))

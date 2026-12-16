@@ -63,6 +63,22 @@ func uhdPlaybackIssues(data []loopbackReading, fps int) []string {
 	return issues
 }
 
+func TestLoopbackPipelineSplitLines(t *testing.T) {
+	var l mygoFixtureLog
+	const line = loopbackPrefix + `{"Received":123}` + "\r\n"
+	for i := 0; i <= len(line); i++ {
+		l.buf.Reset()
+		_, _ = l.Write([]byte("other log\n" + line + line[:i]))
+		rows, pos := l.appendReadings(nil, 0)
+		_, _ = l.Write([]byte(line[i:] + loopbackPrefix + "malformed\n"))
+		rows, pos = l.appendReadings(rows, pos)
+		rows, pos = l.appendReadings(rows, pos)
+		if len(rows) != 2 || rows[0].Received != 123 || rows[1].Received != 123 || pos != l.buf.Len() {
+			t.Fatalf("split at %d yielded %d samples and offset %d", i, len(rows), pos)
+		}
+	}
+}
+
 func TestUHDPlaybackGate(t *testing.T) {
 	// Rows below describe interval deltas. Accumulate only the totals
 	// used by the gate, just as the loopback sampler does.
