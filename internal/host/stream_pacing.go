@@ -39,6 +39,8 @@ type streamPacing struct {
 	enabled, verified     bool
 	allowTail             bool // the session may re-evaluate eligibility on a real backend change
 	tailOnly              bool // hardware MFT can return the previous picture even without coalescing
+	hardwareMFT           bool // actual transform, not inferred from a preference
+	lostReceipt           bool // ask for a clean key once, never on every untagged batch
 	interactiveUntil      time.Time
 	pointerAt             time.Time // first pointer-only wake after quiet, never sliding
 	repeatSince, repeatAt time.Time
@@ -71,6 +73,7 @@ func (p *streamPacing) newSource() {
 	p.sourceBase = p.latest
 	p.resetSource() // never reuse tags across a display or encoder reopen
 	p.verified, p.retries, p.interactiveUntil = false, 0, time.Time{}
+	p.hardwareMFT, p.lostReceipt = false, false
 	p.pointerAt = time.Time{}
 	p.repeatSince, p.repeatAt, p.patchSince = time.Time{}, time.Time{}, time.Time{}
 }
@@ -126,6 +129,7 @@ func (p *streamPacing) disable() {
 
 // All negotiated SDR codecs must still earn verified via a written picture.
 func (p *streamPacing) useNVENC() {
+	p.hardwareMFT = false
 	if p.tailOnly {
 		p.disable()
 	}
@@ -135,7 +139,11 @@ func (p *streamPacing) useNVENC() {
 // after the dedicated NVENC path has had its chance. The standard software
 // MFT can retain pictures longer than the tail budget, even after a receipt.
 func (p *streamPacing) useLegacyMFT(hardware bool) bool {
-	if !p.tracking() || hardware {
+	if !p.tracking() {
+		return false
+	}
+	p.hardwareMFT = hardware
+	if hardware {
 		return false
 	}
 	p.disable()
@@ -162,13 +170,16 @@ func (p *streamPacing) choose(now time.Time, fresh, timeout bool, damage frameDa
 	if !fresh || !damage.identical || priority {
 		p.repeatSince = time.Time{}
 	}
-	if !fresh || priority || damage.tiny != p.area || p.since.IsZero() ||
-		!damage.identical && now.Sub(p.recent) <= stillGap {
+	// A short pulse (flash and return within stillGap) keeps evidence
+	// for duplicates only. A longer animation has its own arming and
+	// tail rules, which must not start on an intervening repaint.
+	animation := !damage.identical && now.Sub(p.recent) <= stillGap && now.Sub(p.since) > stillGap
+	if !fresh || priority || damage.tiny != p.area || p.since.IsZero() || animation {
 		p.patchSince = time.Time{}
 	}
 	// Only periodicKeyDue can qualify a pointer wake against the last
 	// written IDR. A stream of moves must not extend that window.
-	if needKey || periodic || fresh && (!damage.pointerOnly || !hot) {
+	if needKey || periodic || fresh && !damage.pointerOnly {
 		p.pointerAt = time.Time{}
 	}
 	if fresh {
@@ -217,6 +228,7 @@ func (p *streamPacing) cached(now time.Time) {
 // Call only for a nonempty AU after all its fragments were accepted locally.
 // A backend that does not return usable attribution immediately loses the
 // privilege to coalesce; do not guess from the last input or FIFO adjacency.
+// False asks the caller to request an IDR. True alone does not retire a tail.
 func (p *streamPacing) written(seq uint64) bool {
 	if !p.tracking() {
 		return true
@@ -224,6 +236,16 @@ func (p *streamPacing) written(seq uint64) bool {
 	// Unsigned distances also cover a sequence wrap. A late output from the old
 	// display may never qualify the new backend, even before its first IDR.
 	if seq == 0 || seq == p.sourceBase || seq-p.sourceBase > p.latest-p.sourceBase {
+		if p.hardwareMFT && p.allowTail {
+			// A hardware MFT can concatenate several older samples. A
+			// later IDR may still be one input behind the latest change.
+			// Keep the pending tag and its bounded retry budget, but
+			// never coalesce again on this backend or credit this write.
+			already := p.lostReceipt
+			p.enabled, p.verified = false, false
+			p.tailOnly, p.lostReceipt = true, true
+			return already
+		}
 		p.disable()
 		return false
 	}

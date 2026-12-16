@@ -93,6 +93,62 @@ func TestPreviewDefaultTailEligibility(t *testing.T) {
 	}
 }
 
+func TestPreviewMixedBatchKeepsHardwareTail(t *testing.T) {
+	for _, preferred := range []bool{false, true} {
+		var p streamPacing
+		p.start(preferred, false, false)
+		at := time.Unix(1, 0)
+		fresh := func(force bool) uint64 {
+			at = at.Add(16 * time.Millisecond)
+			if p.choose(at, true, false, frameDamage{tiny: tinyFixture}, false, force, false) != offerFrame ||
+				p.useLegacyMFT(true) || !p.pending {
+				t.Fatal("lost hardware submission")
+			}
+			return p.latest
+		}
+		fresh(true)
+		fresh(false)
+		// A and B emerged in a single batch. It proves neither picture.
+		if p.written(0) || p.enabled || p.verified || !p.pending {
+			t.Fatal("mixed batch should request one clean key, not cancel the tail")
+		}
+		c := fresh(true)
+		d := fresh(true)
+		// D caused the MFT to return C's IDR. The request is now
+		// fulfilled, but the last actual update D is still in flight.
+		p.keyWritten()
+		if c == d || !p.written(c) || !p.pending || p.enabled {
+			t.Fatal("the delayed key retired a different capture")
+		}
+		missing := p
+		at = at.Add(stillPoll)
+		if p.choose(at, false, true, frameDamage{}, false, false, false) != replayFrame {
+			t.Fatal("no replay for final update")
+		}
+		p.cached(at)
+		if p.latest != d || !p.written(d) || p.pending || p.enabled || p.captureWaitMS(false) != 200 ||
+			p.choose(at.Add(time.Second), false, true, frameDamage{}, false, false, false) != skipFrame {
+			t.Fatal("late D did not settle or re-enabled coalescing")
+		}
+		// An encoder which never recovers attribution must not cause an
+		// IDR storm or unlimited retries on a still desktop.
+		for i := 0; i < maxTailRetries; i++ {
+			if missing.choose(at, false, true, frameDamage{}, false, false, false) != replayFrame {
+				t.Fatal("early timeout")
+			}
+			missing.cached(at)
+			if !missing.written(0) || !missing.pending || missing.verified || missing.enabled {
+				t.Fatal("another unknown output bought credit or requested more keys")
+			}
+			at = at.Add(stillPoll)
+		}
+		if missing.choose(at, false, true, frameDamage{}, false, false, false) != recoverFrame ||
+			missing.tracking() || missing.pending || missing.captureWaitMS(false) != 200 {
+			t.Fatal("missing timestamps must eventually revert to legacy cadence")
+		}
+	}
+}
+
 func TestPreviewRecoveryWaitIsBounded(t *testing.T) {
 	var p streamPacing
 	p.start(false, false, false)

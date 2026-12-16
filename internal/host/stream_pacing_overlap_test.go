@@ -260,6 +260,46 @@ func TestTinyRepaintOutstanding(t *testing.T) {
 	}
 }
 
+// A short notification pulse changes twice in quick succession but its
+// intervening background repaints are no less redundant than a blinking caret's.
+func TestTinyRepaintSparsePulses(t *testing.T) {
+	for _, hz := range []int{30, 60, 120, 144, 165, 240} {
+		for _, width := range []int{1, 2, 3} {
+			p, start, change, same := tinyOverlapStream(t)
+			duplicates := 0
+			for i := 1; i <= 4*hz; i++ {
+				at := start.Add(time.Duration(i) * time.Second / time.Duration(hz))
+				d := same
+				if i == 1 || i%(hz/2) == 0 || i > hz/2 && i%(hz/2) == width {
+					d = change
+				}
+				before := p.latest
+				switch p.choose(at, true, false, d, false, false, false) {
+				case skipFrame:
+					if !d.identical || p.latest != before || p.pending {
+						t.Fatalf("%d Hz width %d: lost change at %d", hz, width, i)
+					}
+				case offerFrame:
+					if !p.written(p.latest) || p.pending {
+						t.Fatal("unconfirmed submission")
+					}
+					if i > 2*hz && d.identical {
+						duplicates++
+					}
+				default:
+					t.Fatal("unexpected replay")
+				}
+				if p.repeating(at) {
+					t.Fatal("short flashes are not evidence for extending the key interval")
+				}
+			}
+			if duplicates > 11 {
+				t.Fatalf("%d Hz width %d: %d duplicate offers in two settled seconds", hz, width, duplicates)
+			}
+		}
+	}
+}
+
 func TestTinyRepaintRetryBudget(t *testing.T) {
 	stalled, now, _, same := deferredTinyOverlap(t, 1)
 	tag := stalled.latest

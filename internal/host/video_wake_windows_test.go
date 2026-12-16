@@ -211,6 +211,39 @@ func TestPreviewWakePointerWindowStart(t *testing.T) {
 	}
 }
 
+func TestPreviewWakePointerOutlivesInputPulse(t *testing.T) {
+	last := time.Unix(100, 0)
+	deadline := last.Add(periodicKey)
+	s := wakeSession(last)
+	p := &s.pacing
+	if p.choose(deadline.Add(-300*time.Millisecond), false, true, frameDamage{}, true, false, false) != skipFrame {
+		t.Fatal("input alone created a frame")
+	}
+	d := s.pacingDamage(media.FrameActivity{Known: true, Pointer: true})
+	for _, offset := range []time.Duration{-100, -20} {
+		// The second pointer is still in the wake window, even though
+		// the input pulse which armed the first one is no longer hot.
+		at := deadline.Add(offset * time.Millisecond)
+		if s.periodicKeyDue(at, last, d, false) ||
+			p.choose(at, true, false, d, false, false, false) != offerFrame || !p.written(p.latest) {
+			t.Fatal("pointer did not arrive immediately")
+		}
+	}
+	later := s.pacing
+	at := deadline.Add(20 * time.Millisecond)
+	if s.periodicKeyDue(at, last, frameDamage{}, false) ||
+		p.choose(at, true, false, frameDamage{}, false, false, false) != offerFrame || !p.written(p.latest) {
+		t.Fatal("first feedback after pointer forced a periodic IDR")
+	}
+	if !s.periodicKeyDue(at, last, frameDamage{}, false) {
+		t.Fatal("second desktop presentation reused the wake")
+	}
+	s.pacing = later
+	if !s.periodicKeyDue(deadline.Add(150*time.Millisecond), last, frameDamage{}, false) {
+		t.Fatal("second pointer extended the wake interval")
+	}
+}
+
 func TestPreviewWakePointerConsumption(t *testing.T) {
 	last := time.Unix(100, 0)
 	deadline := last.Add(periodicKey)

@@ -1188,7 +1188,7 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 				}
 			}
 			if !s.pacing.written(outputSeq) {
-				log.Printf("Video tail tracking disabled: encoder output has no capture tag; requesting IDR")
+				log.Printf("Video coalescing disabled: encoder output has no usable capture tag; requesting IDR")
 				requestedIDR = true
 			}
 		} else {

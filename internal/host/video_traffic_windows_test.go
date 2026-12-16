@@ -26,19 +26,22 @@ func TestNVTraffic(t *testing.T) {
 	}
 	uhd := os.Getenv("OGV_TEST_NV_TRAFFIC_4K") == "1"
 	for _, codec := range []string{"h264", "hevc", "av1"} {
-		for _, scene := range []string{"idle", "repeat", "patch", "sparse", "motion", "input"} {
+		for _, scene := range []string{"idle", "repeat", "patch", "sparse", "pulse", "motion", "input"} {
 			t.Run(codec+"/"+scene, func(t *testing.T) {
 				run := trafficCase{codec: codec, scene: scene, uhd: uhd, seconds: 4}
 				base := measureTraffic(t, run)
 				run.paced = true
 				paced := measureTraffic(t, run)
 				switch scene {
-				case "repeat", "patch", "sparse":
+				case "repeat", "patch", "sparse", "pulse":
 					if paced.frames >= base.frames || paced.sent >= base.sent {
 						t.Fatalf("no reduction: %+v vs %+v", paced, base)
 					}
 					if scene == "sparse" && (paced.lastFrames > 7 || paced.finalTickBytes == 0 || paced.refreshes != 0) {
 						t.Fatalf("unbounded repeats or missing final change: %+v", paced)
+					}
+					if scene == "pulse" && (paced.lastFrames > 9 || paced.finalTickBytes == 0 || paced.refreshes != 0) {
+						t.Fatalf("unbounded pulse repeats or missing final change: %+v", paced)
 					}
 				case "idle":
 					if base.frames+paced.frames != 0 {
@@ -94,7 +97,8 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 	t.Helper()
 	codec, scene, uhd, enabled, seconds := run.codec, run.scene, run.uhd, run.paced, run.seconds
 	w, h, fps, kbps := 1920, 1080, 60, 15000
-	texture := map[string]string{"idle": "still", "repeat": "still", "motion": "motion", "patch": "patch", "sparse": "patch", "input": "patch"}[scene]
+	sparse := scene == "sparse" || scene == "pulse"
+	texture := map[string]string{"idle": "still", "repeat": "still", "motion": "motion", "patch": "patch", "sparse": "patch", "pulse": "patch", "input": "patch"}[scene]
 	sceneID := map[string]int{"patch": 1, "motion": 2}[texture]
 	id := map[string]byte{"hevc": proto.HEVC, "av1": proto.AV1}[codec]
 	if uhd {
@@ -169,7 +173,7 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 			firstBytes = sent
 			return
 		}
-		if scene == "sparse" {
+		if sparse {
 			sparseTicks = append(sparseTicks, i)
 		}
 		totals.frames++
@@ -211,9 +215,18 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 		// only at onset, every half-second and at the final dark tick.
 		duplicate := i > 0 && scene == "repeat"
 		index := i
-		if scene == "sparse" && i > 0 && i < seconds*fps {
+		if sparse && i > 0 && i < seconds*fps {
 			index = 1 + i/(fps/2)
 			duplicate = i > 1 && i%(fps/2) != 0
+			if scene == "pulse" {
+				// Exactly one bright tick every half second, then back
+				// to the same background until the next pulse.
+				index = 2
+				if i%(fps/2) == 0 {
+					index = 1
+				}
+				duplicate = i > 1 && i%(fps/2) > 1
+			}
 		}
 		if fresh {
 			identical, ok := media.TestRepaint(uhd, sceneID, index, enabled)
@@ -232,7 +245,7 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 		case offerFrame:
 			submit(i, i == 0 || periodic)
 		case skipFrame:
-			if fresh && (!enabled || scene == "motion" || scene == "input" || scene == "sparse" && !duplicate || i == 0) {
+			if fresh && (!enabled || scene == "motion" || scene == "input" || sparse && !duplicate || i == 0) {
 				t.Fatalf("lost frame %d", i)
 			}
 		default:
@@ -299,6 +312,9 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 			}
 			mean := sum / size
 			bright := tick/(fps/2)%2 == 0
+			if scene == "pulse" {
+				bright = tick%(fps/2) == 0
+			}
 			if tick == seconds*fps {
 				if mean > 65 {
 					t.Fatal("sparse final patch not dark")
