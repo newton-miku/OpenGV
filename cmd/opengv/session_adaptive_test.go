@@ -8,7 +8,7 @@ import (
 )
 
 func TestAdaptivePressureAndRecovery(t *testing.T) {
-	for _, kind := range []string{"decode", "drops", "loss", "rtt"} {
+	for _, kind := range []string{"decode", "drops", "readback", "loss", "rtt"} {
 		t.Run(kind, func(t *testing.T) {
 			p, _, _ := autoSessionFixture()
 			q := &p.model.quality
@@ -22,6 +22,8 @@ func TestAdaptivePressureAndRecovery(t *testing.T) {
 				bad.ms = 8
 			case "drops":
 				bad.drops = 2
+			case "readback":
+				bad.readbackBusy = liveDecoderDelays{merged: 13, steady: 13}.readbackBusy(100)
 			case "loss":
 				bad.loss = 20
 			case "rtt":
@@ -35,7 +37,7 @@ func TestAdaptivePressureAndRecovery(t *testing.T) {
 			}
 			step(bad)
 			req := takeAutoSettings(t, p)
-			if req.Kbps != 51000 || ((kind == "decode" || kind == "drops") != (req.FPS == 120)) {
+			if req.Kbps != 51000 || ((kind == "decode" || kind == "drops" || kind == "readback") != (req.FPS == 120)) {
 				t.Fatal(req)
 			}
 			q.acceptSettings(req)

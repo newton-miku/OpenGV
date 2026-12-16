@@ -82,3 +82,39 @@ func TestLoopbackPipelineConcurrent(t *testing.T) {
 		t.Fatal("lost counters")
 	}
 }
+
+func TestLoopbackReferenceWaitAcrossSamples(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var p loopbackPipeline
+		p.reference(false) // initial IDR
+		p.reference(true)
+		time.Sleep(25 * time.Millisecond)
+		p.reference(true)
+		if got := p.sample(1); got.Skipped != 2 || got.ReferenceWaitUS != 25000 || got.PressureDrops != 1 {
+			t.Fatalf("first: %+v", got)
+		}
+		time.Sleep(200 * time.Millisecond)
+		p.reference(false)
+		if got := p.sample(0); got.Skipped != 0 || got.ReferenceWaitUS != 225000 {
+			t.Fatalf("crossing: %+v", got)
+		}
+		time.Sleep(time.Second)
+		p.reference(false)
+		if got := p.sample(0); got != (pipelineReading{}) {
+			t.Fatalf("stale wait: %+v", got)
+		}
+	})
+}
+
+func TestLoopbackSparsePresentation(t *testing.T) {
+	var g livePresentGaps
+	at := time.Unix(1, 0)
+	g.record(at)
+	g.record(at.Add(430 * time.Millisecond))
+	if p, m := g.sampleIntervals(true); p != 0 || m != 430*time.Millisecond {
+		t.Fatalf("p95=%v max=%v", p, m)
+	}
+	if p, m := g.sampleIntervals(true); p != 0 || m != 0 {
+		t.Fatal("repeated a gap")
+	}
+}

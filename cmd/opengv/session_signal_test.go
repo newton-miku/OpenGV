@@ -284,7 +284,7 @@ func TestLiveSignalHostTimingsAfterPathChange(t *testing.T) {
 }
 
 func (s *liveDecodeStats) add(outputs uint64, feed time.Duration) {
-	s.recordFeed(outputs, feed, sessionAccessUnit{}, time.Time{}, false)
+	s.recordFeed(outputs, feed, sessionAccessUnit{}, time.Time{}, noMerge)
 }
 
 func TestLiveSignalConcurrentDecoderSnapshot(t *testing.T) {

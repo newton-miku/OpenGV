@@ -37,9 +37,9 @@ func uhdPlaybackIssues(data []loopbackReading, fps int) []string {
 		presented := cur.Presented - prev.Presented
 		if cur.MaxUS >= stall.Microseconds() {
 			report("DXGI gap %.2f ms (limit %v)", float64(cur.MaxUS)/1000, stall)
-		} else if cur.MaxUS == 0 && uint64(elapsed/stall) > presented {
-			// Below 20 intervals the sampler omits the maximum. Even counting
-			// both edges, n presents divide the window into only n+1 gaps.
+		} else if uint64(elapsed/stall) > presented {
+			// Even if the last gap hasn't ended yet, including both edges
+			// n presents divide the window into only n+1 intervals.
 			report("DXGI gap at least %v: only %d new pictures in %v", stall, presented, elapsed)
 		}
 

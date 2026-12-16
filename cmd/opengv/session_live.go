@@ -196,10 +196,7 @@ func (l *liveLink) play(parent context.Context, neg sessionNegotiated, conn desk
 			firstFrame, deadline = nil, nil
 			// First-use log formatting and I/O can span multiple frame
 			// periods. Never serialize them with the next decoder Feed.
-			l.presenter.mu.Lock()
-			size := l.presenter.model.stats.Resolution
-			l.presenter.mu.Unlock()
-			log.Printf("OpenGV first decoded frame: %s", size)
+			log.Printf("OpenGV first decoded frame: %d × %d", l.firstWidth, l.firstHeight)
 		case <-deadline:
 			if err := ctx.Err(); err != nil {
 				return err
@@ -272,7 +269,9 @@ type liveLink struct {
 	holdStart                    time.Time // video producer only, QPC for sub-ms repair measurements
 	receiver                     desktopcore.Receiver
 	decoderReady                 chan struct{}
+	firstWidth, firstHeight      int                       // published once by close(first); independent of subsequent resizes
 	lastReadbackMerge            atomic.Pointer[time.Time] // at most four successful cold-start substitutions
+	readbackUntil                atomic.Int64              // elapsed ns since started; only while steady readback is making progress
 	gapTimer                     *time.Timer               // producer arms it, decoder receives; LAN control only
 	repair                       *lanRepair                // nil outside bound LAN control sessions
 	hostTail                     atomic.Pointer[liveHostTail]
@@ -656,17 +655,29 @@ type liveDecodeStats struct {
 	mu          sync.Mutex
 	total       uint64
 	merged      uint64 // confirmed GPU substitutions this interval, not CPU outputs
+	steady      uint64 // subset after the first-second warmup
 	elapsed     time.Duration
 	queued      liveTimeWindow
 	longestHold time.Duration
 }
 
+type readbackMerge uint8
+
+const (
+	noMerge readbackMerge = iota
+	coldMerge
+	pressureMerge
+)
+
 // Only submitted AUs enter the queue statistics. Neither interval
 // includes the actual Feed call or the subsequent output drain.
-func (s *liveDecodeStats) recordFeed(outputs uint64, feed time.Duration, u sessionAccessUnit, start time.Time, merged bool) {
+func (s *liveDecodeStats) recordFeed(outputs uint64, feed time.Duration, u sessionAccessUnit, start time.Time, merge readbackMerge) {
 	s.mu.Lock()
-	if merged {
+	if merge != noMerge {
 		s.merged++
+		if merge == pressureMerge {
+			s.steady++
+		}
 	}
 	if !u.queuedAt.IsZero() && !start.Before(u.queuedAt) {
 		s.queued.push(start.Sub(u.queuedAt))
@@ -679,30 +690,37 @@ func (s *liveDecodeStats) recordFeed(outputs uint64, feed time.Duration, u sessi
 
 type liveDecoderDelays struct {
 	count                       int
-	merged                      uint64
+	merged, steady              uint64
 	queueP95, queueMax, holdMax time.Duration
+}
+
+// Paired reads can hide overload from mean Feed time and prevent drops.
+// Count sustained reliance on them as local pressure, never packet loss.
+// Exclude startup and tiny samples; adaptation still needs three windows.
+func (d liveDecoderDelays) readbackBusy(work uint64) bool {
+	return work >= 30 && d.steady >= (work+7)/8
 }
 
 func (s *liveDecodeStats) sample() (uint64, time.Duration, liveDecoderDelays) {
 	var waits [len(s.queued.values)]time.Duration
 	s.mu.Lock()
 	queued := s.queued.take(waits[:])
-	total, elapsed, held, merged := s.total, s.elapsed, s.longestHold, s.merged
-	s.elapsed, s.longestHold, s.merged = 0, 0, 0
+	total, elapsed, held, merged, steady := s.total, s.elapsed, s.longestHold, s.merged, s.steady
+	s.elapsed, s.longestHold, s.merged, s.steady = 0, 0, 0, 0
 	s.mu.Unlock()
 	p95, longest := liveTimePercentile(queued)
-	return total, elapsed, liveDecoderDelays{len(queued), merged, p95, longest, held}
+	return total, elapsed, liveDecoderDelays{len(queued), merged, steady, p95, longest, held}
 }
 
 const loopbackPrefix = "OpenGV loopback: "
 
-// All frame counters are cumulative except QueueDrops and ReadbackMerged.
+// All frame counters are cumulative except the queue and merge counters.
 type loopbackReading struct {
 	Pipeline                                                  *pipelineReading `json:",omitempty"`
 	QueueP95US, QueueMaxUS, HoldMaxUS                         int64
 	ElapsedMS                                                 int64
 	Received, Decoded, Submitted, Coalesced, Drawn, Presented uint64
-	QueueDrops, ReadbackMerged                                uint64
+	QueueDrops, ReadbackMerged, ReadbackSteady                uint64
 	P95US, MaxUS                                              int64
 }
 
@@ -783,7 +801,7 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 			if count := l.presenter.presented.Load(); count > 0 {
 				stats.PresentFPS = fmt.Sprintf("%.1f fps", float64(count-lastPresented)/dt)
 				lastPresented = count
-				if p95, longest = l.presenter.presentGaps.sample(); longest > 0 {
+				if p95, longest = l.presenter.presentGaps.sampleIntervals(trace != nil); p95 > 0 {
 					stats.PresentGapP95 = fmt.Sprintf("%.2f ms", float64(p95)/float64(time.Millisecond))
 					stats.PresentGapMax = fmt.Sprintf("%.2f ms", float64(longest)/float64(time.Millisecond))
 				}
@@ -807,7 +825,7 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 				Pipeline:  &pipeline,
 				ElapsedMS: now.Sub(l.started).Milliseconds(), Received: c, Decoded: d, Submitted: submitted, Coalesced: coalesced, Drawn: drawn, Presented: lastPresented,
 				QueueP95US: delays.queueP95.Microseconds(), QueueMaxUS: delays.queueMax.Microseconds(), HoldMaxUS: delays.holdMax.Microseconds(),
-				QueueDrops: drops, ReadbackMerged: delays.merged, P95US: p95.Microseconds(), MaxUS: longest.Microseconds(),
+				QueueDrops: drops, ReadbackMerged: delays.merged, ReadbackSteady: delays.steady, P95US: p95.Microseconds(), MaxUS: longest.Microseconds(),
 			}
 			data, _ := json.Marshal(r)
 			_, _ = fmt.Fprintf(os.Stderr, "%s%s\n", loopbackPrefix, data)
@@ -836,7 +854,10 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 		if valid {
 			stats.RTT = fmt.Sprintf("%d ms", rtt.Milliseconds())
 		}
-		sample := qualitySample{fps: float64(work) / dt, kbps: kbps, ms: ms, loss: lossPerMille, lossPending: lossFrames == 0, rtt: rtt, fresh: valid, drops: pressure}
+		sample := qualitySample{
+			fps: float64(work) / dt, kbps: kbps, ms: ms, loss: lossPerMille, lossPending: lossFrames == 0,
+			rtt: rtt, fresh: valid, drops: pressure, readbackBusy: delays.readbackBusy(work),
+		}
 		stats.Network = sample.signal(lossFrames)
 		sample.fresh = fresh
 		if !l.watchOnly && !l.videoOnly {

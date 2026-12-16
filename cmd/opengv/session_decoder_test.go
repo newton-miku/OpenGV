@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"slices"
@@ -521,6 +522,21 @@ func TestSessionDecoderInvalidOutputAndRecoveryError(t *testing.T) {
 	}
 }
 
+func TestSessionDecoderFirstSizeSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := decoderSample(4, 4, "d3d11")
+		r := startDecodeRig(false, false, true, d.open)
+		defer r.cancel()
+		r.send(1, true)
+		r.checkPath(t, "d3d11", true)
+		d.w, d.h, d.pix = 8, 6, make([]byte, 8*6*3/2)
+		r.send(2, true)
+		if r.link.firstWidth != 4 || r.link.firstHeight != 4 || decoderModel(r.link.presenter).stats.Resolution != "8 × 6" {
+			t.Fatal("the first-frame diagnostic must not depend on when the UI or logger runs")
+		}
+	})
+}
+
 func TestSessionMediaSampleBeforeFirstAndWhenIdle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -643,6 +659,57 @@ func TestSessionDecoderIdlePFrameRefresh(t *testing.T) {
 				r.wire.keyframesOnly(t, mode.requests)
 			})
 		})
+	}
+}
+
+// With a delayed transform, receipt of P3 and display of P2 can happen in
+// the same call. Neither the local sequence nor the host watermark can
+// distinguish this from a completed static desktop.
+func TestSessionDecoderDelayedLANUpdate(t *testing.T) {
+	for _, codec := range []byte{0, proto.HEVC, proto.AV1} {
+		for _, mode := range []string{"delayed", "regular", "legacy", "software", "unnegotiated"} {
+			t.Run(fmt.Sprintf("%d/%s", codec, mode), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					d := decoderSample(4, 4, "d3d11")
+					if mode == "software" {
+						d.path = "system-memory"
+					}
+					r := startDecodeRig(false, false, true, d.open, func(l *liveLink) {
+						if mode != "legacy" {
+							l.repair = newLANRepair()
+							l.repair.enabled.Store(mode != "unnegotiated")
+						}
+						l.codecMask = codec
+						l.openModern = func(int, int, int, bool, byte) (liveVideoDecoder, error) { return d, nil }
+					})
+					defer r.cancel()
+					send := func(id uint16, key, stall bool) {
+						d.stall = stall
+						if codec == 0 {
+							r.send(id, key)
+						} else {
+							r.units <- sessionAccessUnit{id: id, data: proto.PackVideo(codec, key, []byte{42})}
+							synctest.Wait()
+						}
+					}
+					send(65534, true, false)
+					send(65535, false, mode != "regular")
+					send(0, false, false)
+					send(1, false, false)
+					r.wire.keyframesOnly(t, 0)
+					decoderTicks(1)
+					requests := 0
+					if mode == "delayed" {
+						requests = 1
+					}
+					r.wire.keyframesOnly(t, requests)
+					send(2, true, false)
+					send(3, false, false)
+					decoderTicks(6)
+					r.wire.keyframesOnly(t, requests)
+				})
+			})
+		}
 	}
 }
 

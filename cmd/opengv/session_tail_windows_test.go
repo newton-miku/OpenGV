@@ -198,6 +198,16 @@ func TestSessionLoopbackMetricsScope(t *testing.T) {
 // Leave absolutely no fragment of ID 0 on the UDP socket. The independent
 // control report must elicit an IDR; a repeat report after repair must not.
 func TestMyGoWholeTailLoopback(t *testing.T) {
+	testWholeTailLoopback(t, 16)
+}
+
+// No later submission can help the decoder drain this one replacement.
+func TestMyGoSingleTailLoopback(t *testing.T) {
+	testWholeTailLoopback(t, 1)
+}
+
+func testWholeTailLoopback(t *testing.T, replacements int) {
+	t.Helper()
 	if os.Getenv("OGV_TEST_TAIL") != "1" || os.Getenv("OGV_MYGO_TEST_CLIENT") == "" {
 		t.Skip("set OGV_TEST_TAIL=1 and OGV_MYGO_TEST_CLIENT for the loopback video build")
 	}
@@ -220,15 +230,15 @@ func TestMyGoWholeTailLoopback(t *testing.T) {
 	initial := encodeMyGoFixture(t, fixtureWidth, fixtureHeight)
 	replacement := minimizeStillIDR(t)
 	s := startMinimizeSession(t, exe, hooks)
-	burst := func(start uint16, au []byte) {
-		for i := range 16 {
+	burst := func(start uint16, au []byte, n int) {
+		for i := range n {
 			if err := sendMyGoFixtureAU(s.video, s.dst, start+uint16(i), au); err != nil {
 				t.Fatal(err)
 			}
 			time.Sleep(time.Second / fixtureFPS)
 		}
 	}
-	burst(65520, initial)
+	burst(65520, initial, 16)
 	watermark.Store(65536)
 	before := s.wait(t, "initial stream ended at ID 65535", func(a, b loopbackReading) bool {
 		return b.Received == 16 && b.Presented > 0 && sameMinimizeFrames(a, b)
@@ -238,11 +248,15 @@ func TestMyGoWholeTailLoopback(t *testing.T) {
 	watermark.Store(1)
 	waitIsolation(t, "lost ID 0 detected without any video datagram", 4*time.Second, func() bool { return requests.Load() > count })
 	t.Logf("whole-tail recovery request after %v including periodic heartbeat", time.Since(start).Round(time.Millisecond))
-	burst(1, replacement)
-	watermark.Store(17)
-	s.wait(t, "replacement actually presented", func(a, b loopbackReading) bool {
-		return b.Received == 32 && b.Decoded > before.Decoded && b.Presented > before.Presented && sameMinimizeFrames(a, b)
+	burst(1, replacement, replacements)
+	watermark.Store(uint32(replacements) + 1)
+	after := s.wait(t, "replacement actually presented", func(a, b loopbackReading) bool {
+		return b.Received == 16+uint64(replacements) && b.Decoded > before.Decoded && b.Presented > before.Presented && sameMinimizeFrames(a, b)
 	})
+	if replacements == 1 && (after.Decoded != before.Decoded+1 || after.Presented != before.Presented+1) {
+		t.Fatalf("expected one decoded and presented replacement: decoded=%d presented=%d", after.Decoded-before.Decoded, after.Presented-before.Presented)
+	}
+	t.Logf("replacement: received=%d decoded=%d presented=%d", after.Received-before.Received, after.Decoded-before.Decoded, after.Presented-before.Presented)
 	if got := requests.Load() - count; got != 1 {
 		t.Fatalf("wanted one repair request, got %d", got)
 	}

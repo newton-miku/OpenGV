@@ -56,6 +56,12 @@ func (g *livePresentGaps) reset() {
 // Preserve the inter-sample boundary gap during continuous playback, but
 // never charge a return from a static desktop as a slow frame next second.
 func (g *livePresentGaps) sample() (p95, longest time.Duration) {
+	return g.sampleIntervals(false)
+}
+
+// A long stall can itself leave too few samples for a credible P95.
+// Preserve the measured maximum in explicit synthetic diagnostics only.
+func (g *livePresentGaps) sampleIntervals(sparseMax bool) (p95, longest time.Duration) {
 	var buf [len(g.intervals.values)]time.Duration
 	g.mu.Lock()
 	intervals := g.intervals.take(buf[:])
@@ -63,6 +69,9 @@ func (g *livePresentGaps) sample() (p95, longest time.Duration) {
 		g.last = time.Time{}
 	}
 	g.mu.Unlock()
+	if sparseMax && len(intervals) > 0 && len(intervals) < 20 {
+		return 0, slices.Max(intervals)
+	}
 	return liveTimePercentile(intervals)
 }
 

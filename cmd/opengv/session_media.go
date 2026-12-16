@@ -53,6 +53,7 @@ func (l *liveLink) queueCapacity(fps uint32) int {
 
 func (l *liveLink) readVideo(ctx context.Context, read sessionPacketReader, units chan sessionAccessUnit) error {
 	warming := l.decoderReady != nil && cap(units) > liveQueueDepth
+	canRelieve := warming && l.presenter != nil && !l.presenter.allowGPU
 	heldSince, heldID := l.receiver.ReferenceWaitStart(), l.receiver.ReferenceWaitID()
 	var until time.Time
 	for ctx.Err() == nil {
@@ -68,6 +69,8 @@ func (l *liveLink) readVideo(ctx context.Context, read sessionPacketReader, unit
 				l.receiver.QueueLimit = l.coldQueueLimit(now, until, len(units), cap(units))
 				warming = l.receiver.QueueLimit > liveQueueDepth
 			}
+		} else if canRelieve && len(units) >= liveQueueDepth-1 {
+			l.receiver.QueueLimit = l.readbackQueueLimit()
 		}
 		valid, completed, evicted, dropped := desktopcore.PushAs(&l.receiver, packet, units, l.asSessionUnit)
 		if l.gapTimer != nil && (completed || evicted != 0) {
@@ -247,12 +250,17 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 	var refresh desktopcore.IdleRefresh
 	var tail liveTailProbe
 	var waitingForPicture, fallbackSeen bool
-	var bufferedP time.Time
-	var delayedTail bool // a restored picture can leave following outputs one AU behind
-	warmup := l.newReadbackWarmup(server, preferD3D11)
+	var buffered liveDecodeTail
+	plan := l.newReadbackPlan(server, preferD3D11)
 	trace := l.presenter.pipeline
 	requestKeyframe := func(gap bool) error {
+		l.readbackUntil.Store(0)
 		if l.videoOnly || !requests.admit(l, time.Now(), gap && transition == nil) {
+			if trace != nil && !l.videoOnly {
+				trace.mu.Lock()
+				trace.interval.Throttled++
+				trace.mu.Unlock()
+			}
 			return nil // Video-only viewers wait for a periodic IDR.
 		}
 		if err := l.send(proto.CtrlKeyframe, nil); err != nil {
@@ -281,6 +289,8 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			return nil
 		}
 		failed = true
+		buffered = liveDecodeTail{}
+		l.readbackUntil.Store(0)
 		waiting = time.Time{}
 		order.Lost()
 		requests.pictures = 0
@@ -319,7 +329,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			// The rebuilt decoder owns the outstanding request, including
 			// any throttled gap that occurred before the rebuild.
 			waitingForPicture = false
-			bufferedP = time.Time{}
+			buffered = liveDecodeTail{}
 			recoveryIDRPending = !l.videoOnly
 		}
 		if recoveryIDRPending {
@@ -352,6 +362,9 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			transition.started = true
 		}
 		decode, needIDR := order.Accept(u.id, key)
+		if trace != nil && (needIDR || decode && key) {
+			trace.reference(needIDR)
+		}
 		if needIDR {
 			// A preceding request may still be inside the rate limit.
 			// Keep recovery armed even if no further packets arrive.
@@ -362,9 +375,8 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			return nil
 		}
 		if key {
-			delayedTail = false
+			buffered = liveDecodeTail{}
 			recoveryIDRPending = false
-			bufferedP = time.Time{}
 		}
 		if current != codec {
 			requests.pictures = 0
@@ -405,12 +417,14 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		var loan []byte
 		var direct bool
 		into, canWrite := dec.(directNV12Decoder)
-		if canWrite && part == readNormally && shown && lastPath == "d3d11" && transition == nil &&
+		if canWrite && (part == readNormally || part == readNext && gpu != nil) && shown && lastPath == "d3d11" && transition == nil &&
 			(!l.presenter.allowGPU || l.presenter.fallbackGPU.Load()) {
 			n, _ := sessionNV12Size(lastW, lastH)
 			loan = l.presenter.reserveNV12(n)
 		}
-		if loan != nil {
+		if loan != nil && part == readNext {
+			result, direct, timing = gpu.FinishReadbackInto(u.data, loan, lastW, lastH, trace != nil)
+		} else if loan != nil {
 			direct, timing = into.FeedInto(u.data, loan, lastW, lastH, trace != nil)
 		} else if trace != nil && gpu != nil {
 			result, timing = gpu.FeedTimed(u.data, part != readNormally, part == readHead)
@@ -429,20 +443,21 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			if loan != nil {
 				l.presenter.discardNV12(loan)
 			}
-			replaced := result == media.ReadbackReplaced && outputs == 1
-			if replaced {
-				now := time.Now()
-				l.lastReadbackMerge.Store(&now)
-			} else if part != readNormally && result != media.ReadbackHeld {
-				l.lastReadbackMerge.Store(nil)
+			merge := noMerge
+			if plan.minAge != 0 {
+				eligible := lastPath == "d3d11" && current == 0 && !failed && requestID == 0 && transition == nil &&
+					requests.pictures >= fastRecoveryPictures && !waitingForPicture && !recoveryIDRPending && !buffered.pending()
+				merge = plan.completed(l, server, part, result, outputs, startDecode.Add(feedTime), eligible)
 			}
-			l.decodeStats.recordFeed(outputs, feedTime, u, startDecode, replaced)
+			l.decodeStats.recordFeed(outputs, feedTime, u, startDecode, merge)
 			if trace != nil {
 				trace.record(feedTime, max(0, trace.clock.Now().Sub(startDecode)), timing)
 			}
 		}()
 		if result == media.ReadbackAborted {
-			warmup.left = 0 // inspect recovery and drain any valid new-format output
+			plan = readbackPlan{} // inspect recovery and drain any valid new-format output
+			l.lastReadbackMerge.Store(nil)
+			l.readbackUntil.Store(0)
 		}
 		if rebuilt, err := checkRecovery(); rebuilt || err != nil {
 			return err
@@ -524,6 +539,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			reportPath(path)
 			if !shown {
 				shown = true
+				l.firstWidth, l.firstHeight = w, h
 				close(first)
 			}
 		}
@@ -533,20 +549,12 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			if requests.pictures < fastRecoveryPictures {
 				requests.pictures++
 			}
-			bufferedP = time.Time{}
 		}
-		// A restored predecessor is not proof that the final P picture was
-		// displayed. Keep the normal, bounded still-desktop refresh armed.
-		if result == media.ReadbackTail {
-			// The only output was the restored predecessor. Subsequent
-			// single-picture drains can remain a frame behind until an IDR.
-			delayedTail = true
-		}
-		uncertain := delayedTail || result == media.ReadbackBoth || result == media.ReadbackAborted
-		if (outputs == 0 || uncertain) && current == 0 && !waitingForPicture && !l.videoOnly && sessionHasNonIDRSlice(u.data) {
-			// A dependent picture may legitimately be buffered until the next
-			// input. Restart the quiet interval, not the idle retry budget.
-			bufferedP = time.Now()
+		if !key && !waitingForPicture && !l.videoOnly {
+			// Never infer a delayed picture from a sparse software transform.
+			track := outputs == 0 && (part == readHead ||
+				lastPath == "d3d11" && l.repair != nil && l.repair.enabled.Load() && !l.watchOnly && l.desktop == nil)
+			buffered.drain(result, outputs, track, current, u.data)
 		}
 		return nil
 	}
@@ -555,6 +563,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		case <-ctx.Done():
 			return nil
 		case idx := <-displayRequests:
+			l.readbackUntil.Store(0)
 			if transition != nil {
 				continue // one request may be in flight
 			}
@@ -610,7 +619,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				width, height = int(r.Width), int(r.Height)
 				reportPath("pending")
 				recoveryIDRPending, waitingForPicture = false, false
-				bufferedP = time.Time{}
+				buffered = liveDecodeTail{}
 				refresh = desktopcore.IdleRefresh{}
 				from = r.FirstFrame
 				order.BeginAt(from)
@@ -651,7 +660,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				fallbackSeen, waitingForPicture = true, true
 			}
 			// Leave queued successors and the decoder's reference chain intact.
-			idleP := !bufferedP.IsZero() && len(units) == 0 && now.Sub(bufferedP) >= liveDisplayIDRInterval
+			idleP := !buffered.since.IsZero() && len(units) == 0 && now.Sub(buffered.since) >= liveDisplayIDRInterval
 			// A completely lost final picture leaves no UDP fragment to
 			// detect. Confirm an unchanged local and host watermark first.
 			tailLost := tail.missing(now, l.hostTail.Load(), order.Last(), shown && len(units) == 0)
@@ -670,16 +679,16 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				transition.remember(u)
 				continue
 			}
-			if warmup.left > 0 && len(units) >= liveQueueDepth && shown && current == 0 && !failed &&
+			if plan.minAge > 0 && len(units) >= liveQueueDepth-1 && shown && current == 0 && !failed &&
 				lastPath == "d3d11" && transition == nil && requestID == 0 && len(displayRequests) == 0 &&
-				requests.last.IsZero() && !waitingForPicture && !recoveryIDRPending && bufferedP.IsZero() &&
-				u.id == order.Last()+1 && l.readbackStable(server) {
+				!waitingForPicture && !recoveryIDRPending && !buffered.pending() &&
+				u.id == order.Last()+1 && l.checkReadbackSettings(server) {
 				// Prove the chain without advancing it. The real order is still
 				// checked on each submission, including any intervening rebuild.
 				probe := order
 				_, capable := dec.(pairDecoder)
 				if ok, _ := probe.Accept(u.id, false); capable && ok {
-					if err := warmup.dispatch(l.frameClock.Now(), u, units, decodeUnit); err != nil {
+					if err := plan.dispatch(l.frameClock.Now(), u, units, requests, decodeUnit); err != nil {
 						return err
 					}
 					continue

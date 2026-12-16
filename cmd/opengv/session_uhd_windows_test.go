@@ -240,8 +240,9 @@ func (l *mygoFixtureLog) loopbackReadings() []loopbackReading {
 // Observe the actual viewer without keeping a menu open, polling UIA at
 // video rate or measuring a repaint of the same frame. Include second 4,
 // when the recovery fixture starts losing fragments.
-func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan struct{}, deadline time.Time, repair *uhdRepair) {
+func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan struct{}, deadline time.Time, src *uhdSource) {
 	t.Helper()
+	repair := src.repair
 	const samples = 7
 	end := time.NewTimer(time.Until(deadline))
 	defer end.Stop()
@@ -264,19 +265,30 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 	}
 	timed := 0
 	prev := data[0]
-	var merged uint64
+	var merged, steady uint64
 	for _, cur := range data {
+		if cur.ReadbackSteady > cur.ReadbackMerged {
+			t.Fatal("invalid readback breakdown")
+		}
 		merged += cur.ReadbackMerged
+		steady += cur.ReadbackSteady
 		if p := cur.Pipeline; p != nil {
 			if p.BusyMaps > p.Maps || p.Feed.N != p.Worker.N || p.MapWait.N != p.Copy.N {
 				t.Fatalf("inconsistent local pipeline sample: %+v", p)
 			}
 			t.Logf("UHD pipeline %.2fs first_us=%d maps=%d busy=%d pressure=%d IDRs=%d (n:p95/max us) feed=%s worker=%s map=%s nativeCopy=%s handoff=%s ui=%s toDXGI=%s",
 				float64(cur.ElapsedMS)/1000, p.FirstFeedUS, p.Maps, p.BusyMaps, p.PressureDrops, p.IDRRequests, p.Feed, p.Worker, p.MapWait, p.Copy, p.Handoff, p.UIWait, p.ToPresent)
+			if p.Skipped != 0 || p.Throttled != 0 || p.ReferenceWaitUS > 0 {
+				t.Logf("UHD reference %.2fs skipped=%d throttled=%d max_wait_us=%d", float64(cur.ElapsedMS)/1000, p.Skipped, p.Throttled, p.ReferenceWaitUS)
+			}
+			if p.Repair != "" {
+				t.Logf("UHD repair decision %.2fs result=%s age_us=%d rtt_us=%d", float64(cur.ElapsedMS)/1000, p.Repair, p.RepairAgeUS, p.RepairRTTUS)
+			}
 		}
 	}
-	t.Logf("Readback merges during warmup: %d", merged)
-	if merged > 4 || (merged > 0 && os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1") {
+	t.Logf("Readback merges during warmup: %d; under steady pressure: %d", merged-steady, steady)
+	maxSteady := readbackBurstLimit + int(data[len(data)-1].ElapsedMS)*src.fps/4000
+	if merged-steady > 4 || steady > uint64(maxSteady) || (merged > 0 && os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1") {
 		t.Fatal("readback optimization outside its admission or budget")
 	}
 	t.Logf("UHD initial %.2fs totals receive/decode/submit/draw/present = %d/%d/%d/%d/%d; queue=%d; replaced=%d",
@@ -301,12 +313,10 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 	if timed == 0 {
 		t.Fatal("no measured DXGI intervals")
 	}
-	// The shared sampler also gets a nil repair for intentional loss in
-	// TestMyGoUHDRecovery. Only loss-free playback expects no new IDR requests.
-	if os.Getenv("OGV_TEST_UHD_STRICT") == "1" && repair == nil && t.Name() == "TestMyGoUHDPlayback" {
-		fps := uhdFixtureFPS(t)
-		t.Logf("UHD strict: %d post-startup windows, %d source fps", len(data)-1, fps)
-		for _, issue := range uhdPlaybackIssues(data, fps) {
+	// Intentional loss has separate assertions for repair and IDR recovery.
+	if os.Getenv("OGV_TEST_UHD_STRICT") == "1" && repair == nil && !src.gaps {
+		t.Logf("UHD strict: %d post-startup windows, %d source fps", len(data)-1, src.fps)
+		for _, issue := range uhdPlaybackIssues(data, src.fps) {
 			t.Errorf("UHD strict: %s", issue)
 		}
 	}

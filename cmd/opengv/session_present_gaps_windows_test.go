@@ -33,7 +33,7 @@ func TestSessionDecoderSeparatesReorderAndQueue(t *testing.T) {
 				if u.id != i+uint16(j) || u.held != time.Duration(j)*2*time.Millisecond {
 					t.Fatalf("unit %d hold=%v", u.id, u.held)
 				}
-				stats.recordFeed(1, time.Millisecond, u, time.Now(), false)
+				stats.recordFeed(1, time.Millisecond, u, time.Now(), noMerge)
 			}
 		}
 		out, feed, delays := stats.sample()

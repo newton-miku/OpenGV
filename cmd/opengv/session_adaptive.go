@@ -22,6 +22,7 @@ type qualitySample struct {
 	rtt           time.Duration
 	fresh         bool
 	drops         uint64
+	readbackBusy  bool
 }
 type adaptiveQuality struct {
 	topFPS, topRate       int32
@@ -100,7 +101,7 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 		return
 	}
 	topFPS, topRate = min(a.topFPS, maxFPS), min(a.topRate, maxRate)
-	busy := s.drops > 0 || s.fps >= 10 && s.ms*float64(fps) > 900
+	busy := s.drops > 0 || s.readbackBusy || s.fps >= 10 && s.ms*float64(fps) > 900
 	loaded := s.fps >= 10 && a.throughput >= float64(rate)*.35
 	queued := s.fresh && s.rtt-a.base >= 35*time.Millisecond
 	unstable := a.jitter >= 18*time.Millisecond && (s.rtt-previous).Abs() >= 12*time.Millisecond

@@ -196,6 +196,61 @@ func TestSessionReadbackWarmupResults(t *testing.T) {
 	}
 }
 
+// A pair is only a request. A driver may buffer A instead of returning
+// Held, emit A on B, and stay one picture behind on ordinary submissions.
+type bufferedPairDecoder struct {
+	*readbackDecoder
+	catchUp bool
+}
+
+func (d *bufferedPairDecoder) FeedReadbackPair(au []byte, head bool) media.ReadbackResult {
+	result := d.readbackDecoder.FeedReadbackPair(au, head)
+	if head {
+		d.ready = false
+	} else {
+		d.pix[0] = 'A'
+		if d.catchUp {
+			d.more = "B"
+		}
+	}
+	return result
+}
+
+func (d *bufferedPairDecoder) Feed(au []byte) {
+	d.readbackDecoder.Feed(au)
+	if !d.catchUp && d.pix[0] == 'C' {
+		d.pix[0] = 'B'
+	}
+}
+
+func TestSessionReadbackBufferedPair(t *testing.T) {
+	for _, catchUp := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			d := &bufferedPairDecoder{newReadbackDecoder(), catchUp}
+			open := func(int, int, int, bool) (liveVideoDecoder, error) { return d, nil }
+			units := readbackBurst(65534, "IABCx")
+			units[4].id = units[2].id // pressure without another opportunity to drain
+			r := startDecodeRigForServer(readbackServer(), readbackQueue(units), false, false, true, open, d.setup)
+			defer r.cancel()
+			want, refresh := "IAB", 1
+			if catchUp {
+				want, refresh = "IABC", 0
+			}
+			d.check(t, r, []string{"I", "head:A", "next:B", "C"}, want, 0)
+			r.wire.keyframesOnly(t, 0)
+			decoderTicks(1)
+			r.wire.keyframesOnly(t, refresh)
+			r.units <- readbackBurst(2, "K")[0]
+			synctest.Wait()
+			decoderTicks(5)
+			r.wire.keyframesOnly(t, refresh)
+			if d.shown != want+"K" {
+				t.Fatalf("final picture: %q", d.shown)
+			}
+		})
+	}
+}
+
 func TestSessionReadbackWarmupRebuild(t *testing.T) {
 	for _, at := range []string{"head", "next", "abort"} {
 		t.Run(at, func(t *testing.T) {

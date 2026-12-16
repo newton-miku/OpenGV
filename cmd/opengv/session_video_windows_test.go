@@ -347,7 +347,7 @@ func runMyGoSource(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedi
 			t.Fatal(err)
 		}
 	} else if uhd != nil {
-		checkUHDPresentation(t, &output, done, deadline, uhd.repair)
+		checkUHDPresentation(t, &output, done, deadline, uhd)
 		if sessionWindowPID(hwnd) != cmd.Process.Pid {
 			t.Fatal("lost UHD session window")
 		}
