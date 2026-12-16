@@ -35,6 +35,7 @@ type PeerInfo struct {
 	Encoder         string `json:"encoder,omitempty"`
 	Transport       string `json:"transport,omitempty"`
 	Encryption      string `json:"encryption,omitempty"`
+	VideoRepairV1   bool   `json:"videoRepairV1,omitempty"` // bounded retransmission, LAN control only
 	DisplaySwitchV1 bool   `json:"displaySwitchV1,omitempty"`
 	// Host-local completion times, not RTT. Omitted without enough samples.
 	VideoWriteP95US   uint32 `json:"videoWriteP95Us,omitempty"`

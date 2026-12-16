@@ -193,6 +193,10 @@ func (p *IdleRefresh) Due(r *Receiver, awaitingOutput bool) bool {
 // its unfinished predecessor. Only the producer may inspect it.
 func (r *Receiver) ReferenceWaitStart() time.Time { return r.held.HeldAt }
 
+// ReferenceWaitID distinguishes consecutive holds in the same clock tick.
+// Frame zero is valid; use ReferenceWaitStart to tell if a hold exists.
+func (r *Receiver) ReferenceWaitID() uint16 { return r.held.ID }
+
 // TakePressureDrops counts real FIFO contention since the last sample.
 // A superseding IDR, an expired held unit or a stale packet is not proof
 // of decoder load, even though it belongs in the total discarded count.

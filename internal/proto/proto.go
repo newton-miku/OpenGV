@@ -74,6 +74,7 @@ const (
 	CtrlPowerAction    = 57 // client -> host: u32 动作（1=重启，2=关机），仅已认证的控制会话
 	CtrlPowerResult    = 58 // host -> client: u32 状态（1=已受理，0=被拒绝或执行失败）
 	CtrlTextInput      = 59 // client -> host: blob UTF-8 文本，按 Unicode 码元注入（单条上限 MaxTextInputBytes）
+	CtrlVideoRepair    = 64 // client -> host: negotiated LAN missing fragments (VideoRepair)
 )
 
 // MaxTextInputBytes bounds one text-input message. A longer message is rejected

@@ -119,7 +119,8 @@ type session struct {
 	vidAddr                *net.UDPAddr
 	audAddr                *net.UDPAddr
 	frameID                uint16
-	videoTailV1            uint32 // video worker only; last complete local UDP write, not an ACK
+	videoTailV1            uint32             // video worker only; last complete local UDP write, not an ACK
+	repair                 *videoRepairSender // private to an admitted, bound LAN controller
 	seq                    uint16
 	stop                   atomic.Bool
 	modeCh                 chan [3]uint32
@@ -307,6 +308,7 @@ func (s *session) marshalEncoderReport(name string, pi ident.PeerInfo) ([]byte, 
 	// Never inherit a tail from the identity. Every encoder restart sets
 	// needsIDR until a complete new keyframe has replaced the previous tail.
 	pi.VideoTailV1 = 0
+	pi.VideoRepairV1 = s.repair != nil && s.allowVideoTail()
 	if s.allowVideoTail() && !s.needsIDR {
 		pi.VideoTailV1 = s.videoTailV1
 	}
@@ -772,6 +774,7 @@ func (h *Host) handle(c net.Conn, typ uint32) {
 		heldKey:        make(map[heldKeyID]heldKey),
 		heldBtn:        make(map[int]bool),
 	}
+	s.enableRepair(cliInfo, c.RemoteAddr())
 	s.gameLayout.Store(cliInfo.GameLayoutV1 && cliInfo.SmartMouseV1 && !watchOnly && !h.webInvite)
 	if !watchOnly && !h.webInvite {
 		s.codecMask = cliInfo.DesktopCodecsV1 & 3
@@ -842,6 +845,9 @@ func (h *Host) handle(c net.Conn, typ uint32) {
 
 	var workers sync.WaitGroup
 	workers.Go(s.videoLoop)
+	if s.repair != nil {
+		workers.Go(func() { s.sendRepairs(s.h.vid.WriteToUDP) })
+	}
 	h.startSessionAudio(&workers, s.audioLoop)
 	if !s.watchOnly && !s.limitedAssist {
 		workers.Go(s.clipLoop)
@@ -851,6 +857,7 @@ func (h *Host) handle(c net.Conn, typ uint32) {
 		workers.Go(s.serveAppWindows)
 	}
 	s.controlLoop()
+	s.stopRepairs()
 	if s.apps != nil {
 		close(s.apps.done)
 	}
@@ -942,6 +949,7 @@ func (s *session) openPipeline(device string) error {
 }
 
 func (s *session) closePipeline() {
+	s.resetRepair()
 	s.videoTailV1 = 0 // display switch, restore or capture loss; keep frameID continuous
 	if s.inviteFrames != nil {
 		clear(s.inviteFrames.scratch)
@@ -1139,6 +1147,9 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 		if s.videoTiming != nil {
 			writeStart = time.Now()
 		}
+		if key {
+			s.resetRepair() // never replay the preceding reference chain
+		}
 		if s.sendFragments(nal) {
 			if s.videoTiming != nil {
 				s.videoTiming.written(outputSeq, writeStart, time.Now())
@@ -1177,6 +1188,7 @@ func (s *session) prepareAVCRestart() bool {
 	s.nvenc, s.nvencTried, s.needsIDR = false, false, true
 	s.lastEncoder = ""
 	s.videoTailV1 = 0
+	s.resetRepair()
 	s.resetVideoRates()
 	return true
 }
@@ -1320,6 +1332,9 @@ func (s *session) sendUDPFragments(nal []byte, write func([]byte, *net.UDPAddr) 
 	}
 	if s.allowVideoTail() {
 		s.videoTailV1 = uint32(id) + 1 // widen before adding: 65535 maps to 65536
+		if s.repair != nil {
+			s.repair.cache.remember(id, nal, time.Now())
+		}
 	}
 	return true
 }
@@ -1584,7 +1599,7 @@ func (s *session) controlLoop() {
 		}
 		if s.limitedAssist && !s.watchOnly && !proto.WatchClientControl(typ) {
 			switch typ {
-			case proto.CtrlVideoAVC, proto.CtrlInputEvent, proto.CtrlTextInput, proto.CtrlStats, proto.CtrlQualityRequest, proto.CtrlQualitySettings, proto.CtrlAppWindowRequest:
+			case proto.CtrlVideoAVC, proto.CtrlInputEvent, proto.CtrlTextInput, proto.CtrlStats, proto.CtrlQualityRequest, proto.CtrlQualitySettings, proto.CtrlAppWindowRequest, proto.CtrlVideoRepair:
 			default:
 				return
 			}
@@ -1814,6 +1829,10 @@ func (s *session) controlLoop() {
 			}
 			s.onlyAVC.Store(true)
 			s.requestIDR.Store(true)
+		case proto.CtrlVideoRepair:
+			if !s.readRepair() {
+				return
+			}
 		case proto.CtrlKeyframe:
 			s.requestIDR.Store(true)
 
