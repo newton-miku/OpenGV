@@ -134,8 +134,12 @@ func (s *Session) hasExtendedQuality() bool {
 	return s.QualityControl && s.QualitySettings && s.OnQualitySettings != nil
 }
 
+func (s *Session) canDraftQuality() bool {
+	return !s.ViewOnly && !s.Ended && !s.DisplayBusy && s.QualityControl && (s.OnQuality != nil || s.hasExtendedQuality())
+}
+
 func (s *Session) canEditQuality() bool {
-	return !s.ViewOnly && !s.Ended && !s.DisplayBusy && !s.QualityBusy && s.QualityControl && (s.OnQuality != nil || s.hasExtendedQuality())
+	return !s.QualityBusy && s.canDraftQuality()
 }
 
 // Preserve the requested pair when the encoder clamps it (including by relay policy).

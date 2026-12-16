@@ -20,7 +20,7 @@ var sessionQualityPresets = []sessionQualityPreset{
 	{label: "流畅", detail: "4M", kbps: 4000},
 }
 
-var sessionAdaptationPolicies = []struct {
+var sessionAdaptationPolicies = [...]struct {
 	label, detail string
 	policy        string
 }{

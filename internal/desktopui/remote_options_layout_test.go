@@ -99,6 +99,15 @@ func TestRemoteOptionsResizeDuringEdit(t *testing.T) {
 	for _, size := range [][2]int{{784, 462}, {1024, 740}} {
 		w.SetSize(size[0], size[1])
 		w.Frame()
+		if !qualityNode(t, w, ui.RoleTextField, qualityInputLabel).Offscreen ||
+			qualityNode(t, w, ui.RoleText, s.QualityNotice).Offscreen {
+			t.Fatalf("lost the feedback while resizing to %v", size)
+		}
+	}
+	clickQuality(t, w, "会话")
+	for _, size := range [][2]int{{784, 462}, {1024, 740}} {
+		w.SetSize(size[0], size[1])
+		w.Frame()
 		disconnect := qualityNode(t, w, ui.RoleButton, "断开连接").Bounds
 		last := qualityNode(t, w, ui.RoleButton, "连接信息与诊断").Bounds
 		cancel := qualityNode(t, w, ui.RoleButton, "取消").Bounds
@@ -135,12 +144,12 @@ func TestRemoteOptionsPictureAndLocalChanges(t *testing.T) {
 	s.QualityAutomatic = true
 	s.OnQualitySettings = func(int32, int32, uint32) { t.Fatal("sent a picture request") }
 	w := openQualityWindow(t, s, 784, 462, 1.25)
-	w.Scroll(392, 231, 0, 370)
+	clickQuality(t, w, "显示")
 	clickQuality(t, w, "等比填满")
 	if s.videoScale != sessionScaleFill || !s.QualityAutomatic || !qualityNode(t, w, ui.RoleButton, "应用").Disabled {
 		t.Fatal("local scaling did not take effect independently of picture settings")
 	}
-	w.Scroll(392, 231, 0, -5000)
+	clickQuality(t, w, "画质")
 	clickQuality(t, w, "高清 8M")
 	s.ViewOnly = true
 	w.Frame()
@@ -183,11 +192,7 @@ func TestRemoteOptionsMouseReselectAfterFailure(t *testing.T) {
 			}
 
 			clickAdvancedOptions(t, w)
-			r, ok := w.Find("鼠标模式")
-			if !ok {
-				t.Fatal("missing mouse modes")
-			}
-			w.Scroll(480, 320, 0, r.Y-250)
+			clickQuality(t, w, "鼠标")
 			choice := qualityNode(t, w, ui.RoleRadio, label)
 			if !choice.Checked || choice.Offscreen || choice.Disabled || !f.mouse.fallback {
 				t.Fatalf("opening options changed or hid the failed mode: %+v", choice)
