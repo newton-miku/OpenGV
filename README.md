@@ -57,7 +57,7 @@ If fullscreen is unavailable or denied, expand the session to fill the browser w
 | **High-quality video** | Windows desktop targets up to 4K 240 fps / 200 Mbps, subject to hardware, network and display limits. H.264 by default; compatible direct control sessions can negotiate HEVC or AV1. Browser viewer: up to 1080p60. |
 | **Desktop keyboard settings** | Customize fullscreen, next display, title bar and disconnect under Settings → Keyboard. Saved bindings and local key echo preferences apply to new sessions. |
 | **File transfer** | Bidirectional file transfer with a dedicated window |
-| **Clipboard sync** | Text clipboard forwarded both ways during a session |
+| **Clipboard sync** | New text only, in full-control sessions. Windows: on after authorization; Android: opt in per session. Off for view-only and restricted assistance. [Limits](docs/video-traffic.md#剪贴板和会话流量) |
 | **Desktop Control Center** | Control quality, scaling and mouse mode from the title bar, without a second floating toolbar. Click the signal icon for the latency trend, FPS, bitrate and session video data usage. The optional readout avoids the pointer and fits into letterbox bars when possible. |
 | **Compact invites** | Optional short invite URLs (46-char fragment) alongside the classic format |
 | **Cast preview** | Read-only LAN screen mirror — no keyboard or mouse access |
