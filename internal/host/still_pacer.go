@@ -65,18 +65,21 @@ func (p *stillPacer) encode(now time.Time, area [4]int32, priority bool) bool {
 // repaint never starts or extends a run of changed pixels. Between changes
 // of a running animation, allow one observed interleaved period (at most
 // stillGap) rather than interpreting every other tick as a stopped animation.
-func (p *stillPacer) repaint(now time.Time, area [4]int32) bool {
+func (p *stillPacer) repaint(now time.Time, area [4]int32, skip bool) bool {
 	age := now.Sub(p.recent)
 	if p.since.IsZero() || area != p.area || age < 0 {
-		return p.encode(now, [4]int32{}, false)
+		// Even outside a burst, these are the same pixels. A new tag
+		// here would permanently outrun a one-picture-delayed encoder.
+		p.clearBurst()
+	} else {
+		p.sawRepaint = true
 	}
-	p.sawRepaint = true
 	// Anchor both deadlines to real events. Skips neither move the final
 	// change forward nor postpone a regular offer. Keep feeding a delayed
 	// encoder if the latest picture was already offered but not confirmed.
 	grace := max(stillPoll, p.spacing[0], p.spacing[1])
-	if p.recent.Sub(p.since) >= stillArm && (!p.pending || p.recent.After(p.lastOffer)) &&
-		age < grace && now.Sub(p.lastOffer) < stillTick {
+	if skip || !p.since.IsZero() && p.recent.Sub(p.since) >= stillArm &&
+		(!p.pending || p.recent.After(p.lastOffer)) && age < grace && now.Sub(p.lastOffer) < stillTick {
 		return false
 	}
 	// Even past stillGap, a delayed output can confirm these exact pixels.

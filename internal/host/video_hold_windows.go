@@ -10,13 +10,22 @@ import "time"
 // the hardware GOP and the timing of user input are unaffected.
 func (s *session) periodicKeyDue(now, lastIDR time.Time, d frameDamage, input bool) bool {
 	age := now.Sub(lastIDR)
-	if age < periodicKey {
+	due := age >= periodicKey
+	// A pointer-only acquisition just before the deadline can precede
+	// the first visible result just after it. Nothing else needs an
+	// early decision, including a pointer whose window expires by then.
+	if !due && (!d.pointerOnly || age <= periodicKey-inputHold) {
 		return false
 	}
 	p := &s.pacing
 	if !s.nvenc || s.repair == nil || !s.allowVideoTail() || s.videoTailV1 == 0 ||
 		!p.enabled || !p.verified || p.pending || s.needsIDR {
-		return true
+		return due
+	}
+	// Further pointer moves cannot slide this window. choose clears it
+	// on the first desktop presentation or an explicit key request.
+	if p.pointerAt.After(lastIDR) && !now.Before(p.pointerAt) && now.Sub(p.pointerAt) < inputHold {
+		return false
 	}
 	// A desktop that stopped drawing before the deadline may only send
 	// ONE patch on wake. A low-latency IDR would discard all the refined
@@ -26,17 +35,16 @@ func (s *session) periodicKeyDue(now, lastIDR time.Time, d frameDamage, input bo
 	// not create frames, and continuous repaints still refresh by 30s.
 	r := d.tiny
 	patch := r[0] >= 0 && r[1] >= 0 && r[2] > r[0] && r[3] > r[1]
-	// A pure pointer wake is not yet the visible result of a click.
-	// Cover the first desktop presentation in the original 250 ms
-	// window; a second desktop update or a sustained drag is not idle.
-	if p.pointerAt.Sub(lastIDR) >= periodicKey && !now.Before(p.pointerAt) && now.Sub(p.pointerAt) < inputHold {
-		return false
-	}
 	if (input || now.Before(p.interactiveUntil) || patch) && p.lastOffer.After(lastIDR) &&
 		p.lastOffer.Sub(lastIDR) < periodicKey && now.Sub(p.lastOffer) >= stillArm {
+		// Qualify the pre-wake picture before choose replaces lastOffer.
+		// The pointer itself cannot prove refinement after the last IDR.
+		if d.pointerOnly {
+			p.pointerAt = now
+		}
 		return false
 	}
-	return age >= repaintKeyMax || input || !d.identical || !p.repeating(now)
+	return due && (age >= repaintKeyMax || input || !d.identical || !p.repeating(now))
 }
 
 // videoInteraction consumes the admitted input pulse even on a timeout. Only

@@ -128,6 +128,16 @@ func TestTinyRepaintInterleaved(t *testing.T) {
 			if !sparse && (offered < 16 || offered > 21 || p.repeating(start.Add(6*time.Second))) {
 				t.Errorf("%d Hz %d/%d: %d offers in four seconds", hz, num, den, offered)
 			}
+			// Every sparse change must pass, but intermediate *unchanged*
+			// acquisitions get at most the tiny refresh cadence. They are
+			// not evidence for extending the periodic keyframe deadline.
+			changes := 6*hz*num/den - 2*hz*num/den
+			if sparse && (offered < changes || offered > changes+21) {
+				t.Errorf("%d Hz %d/%d: %d offers for %d sparse changes", hz, num, den, offered, changes)
+			}
+			if hz == 60 && den == 30 {
+				t.Logf("60 Hz, one change every 500 ms: %d offers for %d changes in 4s", offered, changes)
+			}
 			if den == 2 || num == 24 {
 				t.Logf("%d Hz %d/%d: %.2f offers/s", hz, num, den, float64(offered)/4)
 			}
@@ -137,6 +147,56 @@ func TestTinyRepaintInterleaved(t *testing.T) {
 		}
 		if hz >= 60 {
 			check(24, hz)
+		}
+	}
+}
+
+// An asynchronous hardware MFT may return the previous submission. Repeated
+// pixels can confirm an older submission with the same capture tag; they must
+// not make a one-frame delay look like permanent lack of progress.
+func TestTinyRepaintDelayedReceipt(t *testing.T) {
+	for _, small := range []bool{false, true} {
+		p, start, changed, same := tinyOverlapStream(t)
+		if !small {
+			same.tiny = [4]int32{}
+		}
+		prev := p.latest
+		var offered int
+		for i := 1; i <= 240; i++ {
+			at := start.Add(time.Duration(i) * time.Second / 60)
+			tag, owed := p.latest, p.pending
+			switch p.choose(at, true, false, same, false, false, false) {
+			case offerFrame:
+				if owed && p.latest != tag {
+					t.Fatalf("small=%t: identical submission displaced pending tag %d at tick %d", small, tag, i)
+				}
+				if !p.written(prev) {
+					t.Fatal("delayed output rejected")
+				}
+				prev = p.latest
+				if i > 120 {
+					offered++
+				}
+			case skipFrame:
+				if owed || p.pending || p.latest != tag || at.Sub(start) < stillArm {
+					t.Fatal("unconfirmed output or initial refinement was throttled")
+				}
+			default:
+				t.Fatal("unexpected replay")
+			}
+		}
+		t.Logf("small=%t: %d offers in two settled seconds", small, offered)
+		if offered < 4 || offered > 9 {
+			t.Fatal("delayed outputs did not enter a bounded refresh cadence")
+		}
+		now := start.Add(4*time.Second + time.Millisecond)
+		if p.choose(now, true, false, changed, false, false, false) != offerFrame ||
+			p.latest == prev || !p.written(prev) || !p.pending {
+			t.Fatal("a stale output acknowledged the first changed picture")
+		}
+		if p.choose(now.Add(stillPoll), false, true, frameDamage{}, false, false, false) != replayFrame ||
+			!p.written(p.latest) || p.pending {
+			t.Fatal("lost the delayed final change")
 		}
 	}
 }

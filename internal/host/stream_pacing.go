@@ -42,7 +42,8 @@ type streamPacing struct {
 	interactiveUntil      time.Time
 	pointerAt             time.Time // first pointer-only wake after quiet, never sliding
 	repeatSince, repeatAt time.Time
-	retries               int // timeout replays for the current capture tag
+	patchSince            time.Time // exact repaints of one tiny area, even across isolated changes
+	retries               int       // timeout replays for the current capture tag
 }
 
 func (p *streamPacing) start(preferred, watchOnly, webInvite bool) {
@@ -71,14 +72,14 @@ func (p *streamPacing) newSource() {
 	p.resetSource() // never reuse tags across a display or encoder reopen
 	p.verified, p.retries, p.interactiveUntil = false, 0, time.Time{}
 	p.pointerAt = time.Time{}
-	p.repeatSince, p.repeatAt = time.Time{}, time.Time{}
+	p.repeatSince, p.repeatAt, p.patchSince = time.Time{}, time.Time{}, time.Time{}
 }
 
 // An IDR can also come from the encoder's own frame-count GOP. Even when
 // the input is unchanged, the new reference needs full-speed refinement.
 // Do not reset attribution or discard an outstanding delayed picture.
 func (p *streamPacing) keyWritten() {
-	p.repeatSince, p.repeatAt = time.Time{}, time.Time{}
+	p.repeatSince, p.repeatAt, p.patchSince = time.Time{}, time.Time{}, time.Time{}
 	p.pointerAt = time.Time{}
 	p.clearBurst()
 }
@@ -89,16 +90,26 @@ func (p *streamPacing) repeating(now time.Time) bool {
 		!now.Before(p.repeatAt) && now.Sub(p.repeatAt) <= stillGap
 }
 
-// Only confirmed pictures may enter the slow repeat cadence.
+// A delayed MFT can return the previous offer. Track exact repaints
+// through that delay but only suppress one after a matching receipt.
 func (p *streamPacing) skipRepeat(now time.Time) bool {
+	gap := now.Before(p.repeatAt) || now.Sub(p.repeatAt) > stillGap
+	if p.repeatSince.IsZero() || gap {
+		p.repeatSince = now
+	}
+	if p.patchSince.IsZero() || gap {
+		p.patchSince = now
+	}
+	p.repeatAt = now
 	if p.pending {
 		return false
 	}
-	if p.repeatSince.IsZero() || now.Sub(p.repeatAt) > stillGap {
-		p.repeatSince = now
-	}
-	p.repeatAt = now
-	return now.Sub(p.repeatSince) >= stillArm && now.Sub(p.lastOffer) < repeatRefresh
+	// A blinking caret can change every 500 ms. Always pass each isolated
+	// change, but don't spend the next 500 ms encoding every duplicate.
+	// This weaker evidence must never qualify for a longer IDR interval.
+	age := now.Sub(p.lastOffer)
+	return now.Sub(p.repeatSince) >= stillArm && age < repeatRefresh ||
+		!p.since.IsZero() && now.Sub(p.patchSince) >= stillArm && age < stillTick
 }
 
 // Re-evaluate the default policy only for a new backend. Reconfiguration
@@ -148,23 +159,24 @@ func (p *streamPacing) choose(now time.Time, fresh, timeout bool, damage frameDa
 	}
 	hot := now.Before(p.interactiveUntil)
 	priority := !p.enabled || !p.verified || hot || needKey || periodic
-	if !fresh || !damage.identical || priority || p.pending {
+	if !fresh || !damage.identical || priority {
 		p.repeatSince = time.Time{}
 	}
+	if !fresh || priority || damage.tiny != p.area || p.since.IsZero() ||
+		!damage.identical && now.Sub(p.recent) <= stillGap {
+		p.patchSince = time.Time{}
+	}
+	// Only periodicKeyDue can qualify a pointer wake against the last
+	// written IDR. A stream of moves must not extend that window.
+	if needKey || periodic || fresh && (!damage.pointerOnly || !hot) {
+		p.pointerAt = time.Time{}
+	}
 	if fresh {
-		// A click may produce a position-only acquisition before the
-		// actual desktop presents. A stream of moves cannot renew this
-		// short window. Both pointer and desktop frames still go out.
-		if !damage.pointerOnly || !hot || needKey || periodic {
-			p.pointerAt = time.Time{}
-		} else if !p.lastOffer.IsZero() && now.Sub(p.lastOffer) >= stillArm {
-			p.pointerAt = now
-		}
 		prev := p.latest
 		var offer bool
 		if !priority && damage.identical {
 			// Dirty bounds alone must not train a second, tiny-motion timer.
-			offer = !p.skipRepeat(now) && p.repaint(now, damage.tiny)
+			offer = p.repaint(now, damage.tiny, p.skipRepeat(now))
 		} else {
 			offer = p.encode(now, damage.tiny, priority)
 		}

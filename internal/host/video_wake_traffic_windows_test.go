@@ -33,6 +33,10 @@ func TestNVTrafficWake(t *testing.T) {
 						t.Fatalf("control did not exercise isolated IDR: %+v", control)
 					}
 					t.Logf("NV_WAKE_BYTES codec=%s uhd=%t legacy=%d patched=%d", codec, run.uhd, control.finalTickBytes, current.finalTickBytes)
+				}
+				// At 10s the pointer is one tick before the deadline and
+				// the desktop lands on it. At 12s both are already past it.
+				if at == 10 || at == 12 {
 					run.legacy, run.pointer = false, true
 					click := measureTraffic(t, run)
 					if click.refreshes != 0 || click.lastFrames != 2 || click.finalTickBytes == 0 || click.frames != current.frames+1 {

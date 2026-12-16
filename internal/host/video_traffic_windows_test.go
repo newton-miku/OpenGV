@@ -26,16 +26,19 @@ func TestNVTraffic(t *testing.T) {
 	}
 	uhd := os.Getenv("OGV_TEST_NV_TRAFFIC_4K") == "1"
 	for _, codec := range []string{"h264", "hevc", "av1"} {
-		for _, scene := range []string{"idle", "repeat", "patch", "motion", "input"} {
+		for _, scene := range []string{"idle", "repeat", "patch", "sparse", "motion", "input"} {
 			t.Run(codec+"/"+scene, func(t *testing.T) {
 				run := trafficCase{codec: codec, scene: scene, uhd: uhd, seconds: 4}
 				base := measureTraffic(t, run)
 				run.paced = true
 				paced := measureTraffic(t, run)
 				switch scene {
-				case "repeat", "patch":
+				case "repeat", "patch", "sparse":
 					if paced.frames >= base.frames || paced.sent >= base.sent {
 						t.Fatalf("no reduction: %+v vs %+v", paced, base)
+					}
+					if scene == "sparse" && (paced.lastFrames > 7 || paced.finalTickBytes == 0 || paced.refreshes != 0) {
+						t.Fatalf("unbounded repeats or missing final change: %+v", paced)
 					}
 				case "idle":
 					if base.frames+paced.frames != 0 {
@@ -91,7 +94,7 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 	t.Helper()
 	codec, scene, uhd, enabled, seconds := run.codec, run.scene, run.uhd, run.paced, run.seconds
 	w, h, fps, kbps := 1920, 1080, 60, 15000
-	texture := map[string]string{"idle": "still", "repeat": "still", "motion": "motion", "patch": "patch", "input": "patch"}[scene]
+	texture := map[string]string{"idle": "still", "repeat": "still", "motion": "motion", "patch": "patch", "sparse": "patch", "input": "patch"}[scene]
 	sceneID := map[string]int{"patch": 1, "motion": 2}[texture]
 	id := map[string]byte{"hevc": proto.HEVC, "av1": proto.AV1}[codec]
 	if uhd {
@@ -104,6 +107,7 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 	capture := &media.Capture{}
 	defer capture.Close()
 	var totals trafficTotals
+	var sparseTicks []int
 	var stream bytes.Buffer
 	verify := os.Getenv("OGV_TEST_NV_VERIFY") == "1"
 	s := session{h: &Host{localAssistance: true}, limitedAssist: true, cap: capture, enc: &media.Encoder{}, vidAddr: &net.UDPAddr{}, codecMask: id, repair: &videoRepairSender{}}
@@ -165,6 +169,9 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 			firstBytes = sent
 			return
 		}
+		if scene == "sparse" {
+			sparseTicks = append(sparseTicks, i)
+		}
 		totals.frames++
 		totals.encoded += len(data)
 		totals.sent += sent
@@ -200,9 +207,17 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 		}
 		fresh := i == 0 || scene != "idle"
 		var change frameDamage
+		// The same rectangle is dirty every acquisition, but changes
+		// only at onset, every half-second and at the final dark tick.
+		duplicate := i > 0 && scene == "repeat"
+		index := i
+		if scene == "sparse" && i > 0 && i < seconds*fps {
+			index = 1 + i/(fps/2)
+			duplicate = i > 1 && i%(fps/2) != 0
+		}
 		if fresh {
-			identical, ok := media.TestRepaint(uhd, sceneID, i, enabled)
-			if !ok || identical != (i > 0 && enabled && scene == "repeat") {
+			identical, ok := media.TestRepaint(uhd, sceneID, index, enabled)
+			if !ok || identical != (enabled && duplicate) {
 				t.Fatalf("texture evidence at %d: ok=%t identical=%t", i, ok, identical)
 			}
 			activity.Identical = identical
@@ -217,7 +232,7 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 		case offerFrame:
 			submit(i, i == 0 || periodic)
 		case skipFrame:
-			if fresh && (!enabled || scene == "motion" || scene == "input" || i == 0) {
+			if fresh && (!enabled || scene == "motion" || scene == "input" || scene == "sparse" && !duplicate || i == 0) {
 				t.Fatalf("lost frame %d", i)
 			}
 		default:
@@ -274,6 +289,23 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 		}
 		if texture == "patch" && (pixels[len(pixels)-1] > 65 || pixels[len(pixels)-129] < 95) {
 			t.Fatal("final changed pixels did not arrive")
+		}
+		for j, tick := range sparseTicks {
+			// FFmpeg's gray output expands video-range Y. Check every
+			// submitted picture, not just the last one or a frame count.
+			var sum int
+			for _, y := range pixels[(j+1)*size : (j+2)*size] {
+				sum += int(y)
+			}
+			mean := sum / size
+			bright := tick/(fps/2)%2 == 0
+			if tick == seconds*fps {
+				if mean > 65 {
+					t.Fatal("sparse final patch not dark")
+				}
+			} else if bright && mean < 190 || !bright && (mean < 100 || mean > 180) {
+				t.Fatalf("wrong sparse picture at tick %d: bright=%t mean=%d", tick, bright, mean)
+			}
 		}
 	}
 	t.Logf("NV_TRAFFIC codec=%s scene=%s fps=%d target_kbps=%d paced=%t first_B=%d seconds=%d frames=%d encoded_kbps=%.3f sent_kbps=%.3f final_kbps=%.3f final_frames=%d tail=%t decoded=%t",
