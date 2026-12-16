@@ -83,6 +83,7 @@ type trafficCase struct {
 type trafficTotals struct {
 	refreshes, eleventh, thirtyFirst              int
 	frames, encoded, sent, lastSecond, lastFrames int
+	finalTickBytes                                int // zero if the last source tick was never sent
 }
 
 func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
@@ -118,14 +119,21 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 		x, y := int32(w/2), int32(h/2)
 		activity.Bounds = [4]int32{x - 32, y - 12, x + 32, y + 12}
 	}
+	var mix *trafficTransition
+	if scene == "transition" {
+		mix = &trafficTransition{run: run, fps: fps, full: activity}
+	}
 	var firstBytes int
 	start := time.Unix(1, 0)
 	lastKey := start
 	submit := func(i int, force bool) {
 		t.Helper()
 		frame := capture.LastFrame()
-		if !frame.NV12 || frame.Len != w*h*3/2 {
+		if frame.P == nil || !frame.NV12 || frame.Len != w*h*3/2 {
 			t.Fatal("invalid cached NV12 surface")
+		}
+		if verify && mix != nil {
+			mix.record(i, frame)
 		}
 		data, receipt := s.encodeVideo(frame, force)
 		key := s.codecKey
@@ -139,10 +147,14 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 		if got, k, body := proto.UnpackVideo(packed); got != id || k != key || len(body) != len(data) {
 			t.Fatalf("frame %d: wrong codec or key", i)
 		}
+		wantTail := uint32(s.frameID) + 1
 		sent := 0
 		ok := s.sendUDPFragments(packed, func(d []byte, _ *net.UDPAddr) (int, error) { sent += len(d); return len(d), nil })
 		if !ok || !p.written(receipt) {
 			t.Fatalf("frame %d not credited", i)
+		}
+		if mix != nil && (p.pending || s.videoTailV1 != wantTail) {
+			t.Fatalf("frame %d: pending=%t watermark=%d want=%d", i, p.pending, s.videoTailV1, wantTail)
 		}
 		if key {
 			lastKey = start.Add(time.Duration(i) * time.Second / time.Duration(fps))
@@ -168,9 +180,16 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 			totals.lastSecond += sent
 			totals.lastFrames++
 		}
+		if i == seconds*fps {
+			totals.finalTickBytes = sent
+		}
 	}
 	for i := 0; i <= seconds*fps; i++ {
 		at := start.Add(time.Duration(i) * time.Second / time.Duration(fps))
+		if mix != nil {
+			mix.step(t, &s, i, at, lastKey, submit)
+			continue
+		}
 		fresh := i == 0 || scene != "idle"
 		var change frameDamage
 		if fresh {
@@ -201,10 +220,14 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 	// outside the window. The patch is dark only on this last capture.
 	tail := p.pending
 	if tail {
-		if scene != "patch" || p.choose(start.Add(time.Duration(seconds)*time.Second+stillPoll), false, true, frameDamage{}, false, false, false) != replayFrame {
+		tag := p.latest
+		if (scene != "patch" && mix == nil) || p.choose(start.Add(time.Duration(seconds)*time.Second+stillPoll), false, true, frameDamage{}, false, false, false) != replayFrame {
 			t.Fatal("tail was not replayed")
 		}
 		submit(seconds*fps, false)
+		if p.latest != tag {
+			t.Fatal("tail replay changed the capture tag")
+		}
 	}
 	if p.pending || p.choose(lastKey.Add(40*time.Second), false, true, frameDamage{}, false, false, true) != skipFrame {
 		t.Fatal("extra idle frame")
@@ -219,13 +242,20 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 		}
 	}
 	if verify {
+		crop, size := "crop=16:8", 128
+		if mix != nil {
+			crop, size = transitionCrop()
+		}
 		format := map[string]string{"h264": "h264", "hevc": "hevc", "av1": "obu"}[codec]
-		decode := exec.CommandContext(ctx, "ffmpeg", "-v", "error", "-xerror", "-f", format, "-i", "pipe:0", "-vf", "crop=16:8,settb=1/25,setpts=N", "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1")
+		decode := exec.CommandContext(ctx, "ffmpeg", "-v", "error", "-xerror", "-f", format, "-i", "pipe:0", "-vf", crop+",settb=1/25,setpts=N", "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1")
 		decode.Stdin = &stream
 		decode.Stderr = os.Stderr
 		pixels, err := decode.Output()
-		if err != nil || len(pixels) != (1+totals.frames)*128 {
-			t.Fatalf("decoded %d frames, want %d: %v", len(pixels)/128, 1+totals.frames, err)
+		if err != nil || len(pixels) != (1+totals.frames)*size {
+			t.Fatalf("decoded %d frames, want %d: %v", len(pixels)/size, 1+totals.frames, err)
+		}
+		if mix != nil {
+			mix.checkPixels(t, pixels)
 		}
 		if texture == "patch" && (pixels[len(pixels)-1] > 65 || pixels[len(pixels)-129] < 95) {
 			t.Fatal("final changed pixels did not arrive")
