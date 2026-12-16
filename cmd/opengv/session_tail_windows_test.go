@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -195,6 +196,19 @@ func TestSessionLoopbackMetricsScope(t *testing.T) {
 	}
 }
 
+// Exercise only the sender's encoder lifecycle, without a client or sockets.
+// $env:OGV_TEST_TAIL_FIXTURE='1'; go test -v -count=20 -run '^TestMyGoTailFixture$' ./cmd/opengv
+func TestMyGoTailFixture(t *testing.T) {
+	if os.Getenv("OGV_TEST_TAIL_FIXTURE") != "1" {
+		t.Skip("set OGV_TEST_TAIL_FIXTURE=1 to generate synthetic H.264 IDRs")
+	}
+	t.Chdir(t.TempDir()) // Keep native media.log out of the checkout.
+	initial, replacement := encodeMyGoLiveStill(t)
+	if !sessionHasIDR(initial) || !sessionHasIDR(replacement) || bytes.Equal(initial, replacement) {
+		t.Fatalf("expected distinct synthetic IDRs: initial=%d replacement=%d bytes", len(initial), len(replacement))
+	}
+}
+
 // Leave absolutely no fragment of ID 0 on the UDP socket. The independent
 // control report must elicit an IDR; a repeat report after repair must not.
 func TestMyGoWholeTailLoopback(t *testing.T) {
@@ -227,11 +241,12 @@ func testWholeTailLoopback(t *testing.T, replacements int) {
 		},
 		onKeyframe: func() { requests.Add(1) },
 	}
-	initial := encodeMyGoFixture(t, fixtureWidth, fixtureHeight)
-	replacement := minimizeStillIDR(t)
+	initial, replacement := encodeMyGoLiveStill(t)
 	s := startMinimizeSession(t, exe, hooks)
 	burst := func(start uint16, au []byte, n int) {
+		t.Logf("fixture pid=%d child pid=%d burst start=%d frames=%d", os.Getpid(), s.child.Pid, start, n)
 		for i := range n {
+			s.checkRunning(t, "sending tail burst")
 			if err := sendMyGoFixtureAU(s.video, s.dst, start+uint16(i), au); err != nil {
 				t.Fatal(err)
 			}
@@ -246,7 +261,11 @@ func testWholeTailLoopback(t *testing.T, replacements int) {
 	count := requests.Load()
 	start := time.Now()
 	watermark.Store(1)
-	waitIsolation(t, "lost ID 0 detected without any video datagram", 4*time.Second, func() bool { return requests.Load() > count })
+	const recovery = "lost ID 0 detected without any video datagram"
+	waitIsolation(t, recovery, 4*time.Second, func() bool {
+		s.checkRunning(t, recovery)
+		return requests.Load() > count
+	})
 	t.Logf("whole-tail recovery request after %v including periodic heartbeat", time.Since(start).Round(time.Millisecond))
 	burst(1, replacement, replacements)
 	watermark.Store(uint32(replacements) + 1)

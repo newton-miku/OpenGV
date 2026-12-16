@@ -30,8 +30,7 @@ func TestMyGoRetainedMinimizeLoopback(t *testing.T) {
 		t.Fatal("expected a local retained viewer executable")
 	}
 
-	live := encodeMyGoFixture(t, fixtureWidth, fixtureHeight)
-	still := minimizeStillIDR(t)
+	live, still := encodeMyGoLiveStill(t)
 	// WatchHello/WatchReady, bound loopback media and no control-session
 	// reporting flag. The fixture answers pings but never supplies extra IDRs.
 	s := startMinimizeFixture(t, exe, &mygoFixtureSwitch{}, true)

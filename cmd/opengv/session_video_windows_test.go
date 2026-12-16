@@ -78,18 +78,22 @@ func runMyGoSource(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedi
 		t.Fatal(err)
 	}
 	width, height, fps, kbps := fixtureWidth, fixtureHeight, fixtureFPS, 1000
-	var idr []byte
+	var idr, alternateIDR []byte
 	switch {
 	case uhd != nil:
 		width, height, fps, kbps = uhdWidth, uhdHeight, uhd.fps, uhd.fps*uhdBitsPerFrame
 		idr = uhd.gop[0]
 	case len(tagged) > 0:
 		idr = tagged[0]
+	case switchDisplays:
+		frames := encodeMyGoIDRs(t,
+			mygoFixturePicture{width, height, false},
+			mygoFixturePicture{fixtureNextWidth, fixtureNextHeight, false})
+		idr, alternateIDR = frames[0], frames[1]
 	default:
 		idr = encodeMyGoFixture(t, width, height)
 	}
-	var alternateIDR []byte
-	if switchDisplays {
+	if switchDisplays && alternateIDR == nil {
 		alternateIDR = encodeMyGoFixture(t, fixtureNextWidth, fixtureNextHeight)
 	}
 
@@ -420,41 +424,96 @@ func runMyGoSource(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedi
 	}
 }
 
+type mygoFixturePicture struct {
+	width, height int
+	gray          bool
+}
+
 func encodeMyGoFixture(t *testing.T, width, height int) []byte {
+	t.Helper()
+	return encodeMyGoIDRs(t, mygoFixturePicture{width, height, false})[0]
+}
+
+func encodeMyGoLiveStill(t *testing.T) ([]byte, []byte) {
+	t.Helper()
+	frames := encodeMyGoIDRs(t,
+		mygoFixturePicture{fixtureWidth, fixtureHeight, false},
+		mygoFixturePicture{fixtureWidth, fixtureHeight, true})
+	return frames[0], frames[1]
+}
+
+// A batch owns one COM apartment and MF reference. The native encoder is a
+// singleton: close each transform before opening the next, even on failure.
+func encodeMyGoIDRs(t *testing.T, pictures ...mygoFixturePicture) [][]byte {
 	t.Helper()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	if err := media.Init(); err != nil {
+	pid := os.Getpid()
+	t.Logf("fixture pid=%d OpenCOM", pid)
+	uninit, err := media.OpenCOM()
+	if err != nil {
 		t.Fatal(err)
 	}
-	defer media.Shutdown()
+	defer func() {
+		t.Logf("fixture pid=%d CoUninitialize", pid)
+		uninit()
+		t.Logf("fixture pid=%d COM released", pid)
+	}()
+	t.Logf("fixture pid=%d StartFoundation", pid)
+	if err := media.StartFoundation(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		t.Logf("fixture pid=%d StopFoundation", pid)
+		media.StopFoundation()
+	}()
+
+	frames := make([][]byte, len(pictures))
+	for i, picture := range pictures {
+		frames[i] = picture.encode(t)
+	}
+	return frames
+}
+
+func (p mygoFixturePicture) encode(t *testing.T) []byte {
+	t.Helper()
+	width, height := p.width, p.height
+	label := fmt.Sprintf("fixture pid=%d %dx%d gray=%t", os.Getpid(), width, height, p.gray)
+	t.Logf("%s OpenEncoder", label)
 	enc, err := media.OpenEncoder(width, height, fixtureFPS, 1000)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer enc.Close()
+	defer func() {
+		t.Logf("%s closing encoder", label)
+		enc.Close()
+		t.Logf("%s encoder closed", label)
+	}()
 
+	t.Logf("%s encoding hwMFT=%t", label, enc.HardwareMFT())
 	ySize := width * height
-	nv12 := make([]byte, ySize*3/2)
-	for i := range nv12 {
-		switch {
-		case i >= ySize:
-			nv12[i] = 128
-		case i%width < width/2:
-			nv12[i] = 64
-		default:
-			nv12[i] = 192
+	nv12 := bytes.Repeat([]byte{128}, ySize*3/2)
+	if !p.gray {
+		for i := range ySize {
+			if i%width < width/2 {
+				nv12[i] = 64
+			} else {
+				nv12[i] = 192
+			}
 		}
 	}
-	_ = enc.ForceKeyFrame()
+	if !enc.ForceKeyFrame() {
+		t.Logf("%s ForceKeyFrame declined; waiting for an IDR", label)
+	}
 	until := time.Now().Add(4 * time.Second)
 	for time.Now().Before(until) {
 		if au, _ := enc.EncodeNV12(unsafe.Pointer(&nv12[0]), len(nv12)); sessionHasIDR(au) {
+			t.Logf("%s IDR bytes=%d", label, len(au))
 			return au
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("Media Foundation did not encode a synthetic Annex B IDR")
+	t.Fatalf("%s: Media Foundation did not encode a synthetic Annex B IDR", label)
 	return nil
 }
 

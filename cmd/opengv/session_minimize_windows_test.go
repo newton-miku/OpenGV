@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,14 +9,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 
-	"opengv/internal/media"
 	"opengv/internal/proto"
 )
 
@@ -36,8 +32,7 @@ func TestMyGoMinimizeLoopback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	live := encodeMyGoFixture(t, fixtureWidth, fixtureHeight)
-	still := minimizeStillIDR(t)
+	live, still := encodeMyGoLiveStill(t)
 	s := startMinimizeSession(t, exe, &mygoFixtureSwitch{})
 	idle, nextID := s.checkMinimizeLive(t, live)
 	s.setMinimized(t, true)
@@ -130,12 +125,24 @@ type minimizeSession struct {
 	child            *os.Process
 	hwnd             uintptr
 	minimized        bool
+	wmCloseSent      bool
 	events, metrics  mygoFixtureLog
 	samples          func() (uintptr, []loopbackReading)
 	video            *net.UDPConn
 	dst              *net.UDPAddr
 	done, ctrlDone   chan struct{}
 	exitErr, ctrlErr error
+}
+
+func (s *minimizeSession) checkRunning(t *testing.T, stage string) {
+	t.Helper()
+	select {
+	case <-s.done:
+		t.Fatalf("%s: child exited: %v", stage, s.exitErr)
+	case <-s.ctrlDone:
+		t.Fatalf("%s: control ended: %v", stage, s.ctrlErr)
+	default:
+	}
 }
 
 func (s *minimizeSession) wait(t *testing.T, stage string, accept func(loopbackReading, loopbackReading) bool) loopbackReading {
@@ -146,13 +153,7 @@ func (s *minimizeSession) wait(t *testing.T, stage string, accept func(loopbackR
 	start := len(initial)
 	var last loopbackReading
 	waitIsolation(t, stage, 8*time.Second, func() bool {
-		select {
-		case <-s.done:
-			t.Fatalf("%s: child exited: %v", stage, s.exitErr)
-		case <-s.ctrlDone:
-			t.Fatalf("%s: control ended: %v", stage, s.ctrlErr)
-		default:
-		}
+		s.checkRunning(t, stage)
 		hwnd, data := s.samples()
 		if s.hwnd == 0 {
 			if hwnd == 0 {
@@ -247,6 +248,7 @@ func (s *minimizeSession) close(t *testing.T) {
 func (s *minimizeSession) closeFixture(t *testing.T, expectEnded bool) {
 	t.Helper()
 	s.window(t, closeSessionWindow)
+	s.wmCloseSent = true
 	select {
 	case <-s.done:
 		if _, ended := s.events.sessionEvent("ended"); ended != expectEnded || s.exitErr != nil {
@@ -319,28 +321,46 @@ func startMinimizeFixture(t *testing.T, exe string, hooks *mygoFixtureSwitch, wa
 	for _, key := range []string{"APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME", "TEMP", "TMP"} {
 		cmd.Env = append(cmd.Env, key+"="+cmd.Dir)
 	}
-	if os.Getenv("OGV_DISABLE_SHARED_VIDEO") == "1" {
+	forceReadback := os.Getenv("OGV_DISABLE_SHARED_VIDEO") == "1"
+	if forceReadback {
 		cmd.Env = append(cmd.Env, "OGV_DISABLE_SHARED_VIDEO=1")
 	}
 	s := &minimizeSession{video: video, done: make(chan struct{})}
 	cmd.Stdout, cmd.Stderr = &s.events, &s.metrics
 	cmd.WaitDelay = 2 * time.Second
+	t.Logf("fixture pid=%d starting child forceReadback=%t", os.Getpid(), forceReadback)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	s.child = cmd.Process
+	t.Logf("fixture pid=%d child pid=%d started", os.Getpid(), s.child.Pid)
 	go func() {
 		s.exitErr = cmd.Wait()
-		close(s.done)
+		// Unblock both AcceptTCP and either UDP registration on early exit.
 		_ = ln.Close()
+		_ = video.Close()
+		_ = audio.Close()
+		close(s.done)
 	}()
 	t.Cleanup(func() {
+		// Control EOF can precede Wait. Give the child a chance to publish
+		// its own exit code before resorting to forced cleanup.
+		var killAttempted, killed bool
 		select {
 		case <-s.done:
-		default:
-			_ = cmd.Process.Kill()
+		case <-time.After(250 * time.Millisecond):
+			killAttempted = true
+			killed = s.child.Kill() == nil
 			<-s.done
 		}
+		// ProcessState is published by done, even before samples is installed.
+		code := "unavailable"
+		if state := cmd.ProcessState; state != nil {
+			code = fmt.Sprintf("%d (0x%08X)", state.ExitCode(), uint32(state.ExitCode()))
+		}
+		_, ended := s.events.sessionEvent("ended")
+		t.Logf("fixture pid=%d child pid=%d exitCode=%s ended=%t wmCloseSent=%t cleanupKillAttempted=%t cleanupKilled=%t",
+			os.Getpid(), s.child.Pid, code, ended, s.wmCloseSent, killAttempted, killed)
 		if t.Failed() && s.samples != nil {
 			_, data := s.samples()
 			t.Logf("loopback metrics: %+v", data)
@@ -376,6 +396,7 @@ func startMinimizeFixture(t *testing.T, exe string, hooks *mygoFixtureSwitch, wa
 	if err := serveConsentFixture(ctrl, password, nil, watchOnly, binding, display, server); err != nil {
 		t.Fatal(err)
 	}
+	t.Logf("fixture pid=%d child pid=%d negotiated", os.Getpid(), s.child.Pid)
 	punch := func(c *net.UDPConn, marker byte) *net.UDPAddr {
 		dst, err := readMyGoFixturePunch(c, binding, marker, deadline)
 		if err != nil || !dst.IP.Equal(ip) {
@@ -385,6 +406,7 @@ func startMinimizeFixture(t *testing.T, exe string, hooks *mygoFixtureSwitch, wa
 	}
 	s.dst = punch(video, proto.PunchVideo)
 	punch(audio, proto.PunchAudio)
+	t.Logf("fixture pid=%d child pid=%d media registered", os.Getpid(), s.child.Pid)
 	if err := ctrl.SetDeadline(time.Time{}); err != nil {
 		t.Fatal(err)
 	}
@@ -396,30 +418,4 @@ func startMinimizeFixture(t *testing.T, exe string, hooks *mygoFixtureSwitch, wa
 		close(s.ctrlDone)
 	}()
 	return s
-}
-
-// Unlike the live fixture's split image, the final picture is solid gray.
-func minimizeStillIDR(t *testing.T) []byte {
-	t.Helper()
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	if err := media.Init(); err != nil {
-		t.Fatal(err)
-	}
-	defer media.Shutdown()
-	enc, err := media.OpenEncoder(fixtureWidth, fixtureHeight, fixtureFPS, 1000)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer enc.Close()
-	frame := bytes.Repeat([]byte{128}, fixtureWidth*fixtureHeight*3/2)
-	enc.ForceKeyFrame()
-	for end := time.Now().Add(4 * time.Second); time.Now().Before(end); {
-		if au, _ := enc.EncodeNV12(unsafe.Pointer(&frame[0]), len(frame)); sessionHasIDR(au) {
-			return au
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("missing synthetic still IDR")
-	return nil
 }
