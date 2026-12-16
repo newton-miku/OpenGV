@@ -26,6 +26,8 @@ const (
 	inputHold      = 250 * time.Millisecond
 	repeatRefresh  = 500 * time.Millisecond
 	maxTailRetries = 8
+	periodicKey    = 10 * time.Second
+	repaintKeyMax  = 3 * periodicKey
 )
 
 // Video-worker-owned. verified is earned by a locally written access unit
@@ -67,6 +69,20 @@ func (p *streamPacing) newSource() {
 	p.resetSource() // never reuse tags across a display or encoder reopen
 	p.verified, p.retries, p.interactiveUntil = false, 0, time.Time{}
 	p.repeatSince, p.repeatAt = time.Time{}, time.Time{}
+}
+
+// An IDR can also come from the encoder's own frame-count GOP. Even when
+// the input is unchanged, the new reference needs full-speed refinement.
+// Do not reset attribution or discard an outstanding delayed picture.
+func (p *streamPacing) keyWritten() {
+	p.repeatSince, p.repeatAt = time.Time{}, time.Time{}
+	p.area, p.since = [4]int32{}, time.Time{}
+}
+
+func (p *streamPacing) repeating(now time.Time) bool {
+	return p.enabled && p.verified && !p.pending && !now.Before(p.interactiveUntil) &&
+		!p.repeatSince.IsZero() && now.Sub(p.repeatSince) >= stillArm &&
+		!now.Before(p.repeatAt) && now.Sub(p.repeatAt) <= stillGap
 }
 
 // Re-evaluate the default policy only for a new backend. Reconfiguration

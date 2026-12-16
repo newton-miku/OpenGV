@@ -1088,7 +1088,6 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 		requestedIDR = s.requestIDR.Swap(false) || requestedIDR
 		now := time.Now()
 		needKey := requestedIDR || s.needsIDR
-		periodic := now.Sub(lastIDR) >= 10*time.Second // IDR on demand via requestIDR; periodic is a fallback for MFTs without a writable GOP
 		fresh := fr.P != nil && fr.Len > 0
 		if fresh {
 			captured++
@@ -1105,8 +1104,10 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 			requestedIDR = true
 			continue
 		}
+		input := s.videoInteraction(damage)
+		periodic := s.periodicKeyDue(now, lastIDR, damage, input)
 		forceKey := needKey || periodic
-		choice := s.pacing.choose(now, fresh, fr.Timeout, damage, s.videoInteraction(damage), needKey, periodic)
+		choice := s.pacing.choose(now, fresh, fr.Timeout, damage, input, needKey, periodic)
 		if fresh && s.pacing.pending && s.pacing.tracking() && s.videoTiming != nil {
 			s.videoTiming.capture(s.pacing.latest, now)
 		}
@@ -1176,6 +1177,7 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 			sent++
 			s.encBytes.Add(uint64(len(nal)))
 			if key {
+				s.pacing.keyWritten()
 				s.needsIDR, requestedIDR = false, false
 				invalidCaptures = 0
 				lastIDR = time.Now()

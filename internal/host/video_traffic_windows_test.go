@@ -28,8 +28,10 @@ func TestNVTraffic(t *testing.T) {
 	for _, codec := range []string{"h264", "hevc", "av1"} {
 		for _, scene := range []string{"idle", "repeat", "patch", "motion", "input"} {
 			t.Run(codec+"/"+scene, func(t *testing.T) {
-				base := measureTraffic(t, codec, scene, uhd, false)
-				paced := measureTraffic(t, codec, scene, uhd, true)
+				run := trafficCase{codec: codec, scene: scene, uhd: uhd, seconds: 4}
+				base := measureTraffic(t, run)
+				run.paced = true
+				paced := measureTraffic(t, run)
 				switch scene {
 				case "repeat", "patch":
 					if paced.frames >= base.frames || paced.sent >= base.sent {
@@ -49,13 +51,43 @@ func TestNVTraffic(t *testing.T) {
 	}
 }
 
+// Pacing is enabled on both paths. An older peer still needs the original
+// periodic refresh even when the NV12 texture never changes.
+func TestNVTrafficKeyInterval(t *testing.T) {
+	if os.Getenv("OGV_TEST_NV_TRAFFIC") != "1" {
+		t.Skip("set OGV_TEST_NV_TRAFFIC=1 for the private-texture NVENC matrix")
+	}
+	for _, codec := range []string{"h264", "hevc", "av1"} {
+		t.Run(codec, func(t *testing.T) {
+			run := trafficCase{codec: codec, scene: "repeat", uhd: os.Getenv("OGV_TEST_NV_TRAFFIC_4K") == "1", paced: true, legacy: true, seconds: 32}
+			legacy := measureTraffic(t, run)
+			run.legacy = false
+			lan := measureTraffic(t, run)
+			if legacy.refreshes != 3 || lan.refreshes != 1 || lan.frames >= legacy.frames || lan.sent >= legacy.sent {
+				t.Fatalf("unexpected refreshes or no reduction: legacy=%+v LAN=%+v", legacy, lan)
+			}
+			mbps := func(n int) float64 { return float64(n) * 8 / 1e6 }
+			t.Logf("REPAINT_KEYS codec=%s uhd=%t seconds=32 legacy_frames=%d lan_frames=%d legacy_mbps=%.5f lan_mbps=%.5f legacy_11th=%.5f lan_11th=%.5f legacy_31st=%.5f lan_31st=%.5f",
+				codec, run.uhd, legacy.frames, lan.frames, mbps(legacy.sent)/32, mbps(lan.sent)/32,
+				mbps(legacy.eleventh), mbps(lan.eleventh), mbps(legacy.thirtyFirst), mbps(lan.thirtyFirst))
+		})
+	}
+}
+
+type trafficCase struct {
+	codec, scene       string
+	uhd, paced, legacy bool
+	seconds            int
+}
+
 type trafficTotals struct {
+	refreshes, eleventh, thirtyFirst              int
 	frames, encoded, sent, lastSecond, lastFrames int
 }
 
-func measureTraffic(t *testing.T, codec, scene string, uhd, enabled bool) trafficTotals {
+func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 	t.Helper()
-	const seconds = 4
+	codec, scene, uhd, enabled, seconds := run.codec, run.scene, run.uhd, run.paced, run.seconds
 	w, h, fps, kbps := 1920, 1080, 60, 15000
 	texture := map[string]string{"idle": "still", "repeat": "still", "motion": "motion", "patch": "patch", "input": "patch"}[scene]
 	sceneID := map[string]int{"patch": 1, "motion": 2}[texture]
@@ -73,6 +105,9 @@ func measureTraffic(t *testing.T, codec, scene string, uhd, enabled bool) traffi
 	var stream bytes.Buffer
 	verify := os.Getenv("OGV_TEST_NV_VERIFY") == "1"
 	s := session{h: &Host{localAssistance: true}, limitedAssist: true, cap: capture, enc: &media.Encoder{}, vidAddr: &net.UDPAddr{}, codecMask: id, repair: &videoRepairSender{}}
+	if run.legacy {
+		s.repair = nil
+	}
 	s.h.fps.Store(int32(fps))
 	s.h.bitrate.Store(int32(kbps))
 	p := &s.pacing
@@ -84,15 +119,17 @@ func measureTraffic(t *testing.T, codec, scene string, uhd, enabled bool) traffi
 		activity.Bounds = [4]int32{x - 32, y - 12, x + 32, y + 12}
 	}
 	var firstBytes int
-	submit := func(i int) {
+	start := time.Unix(1, 0)
+	lastKey := start
+	submit := func(i int, force bool) {
 		t.Helper()
 		frame := capture.LastFrame()
 		if !frame.NV12 || frame.Len != w*h*3/2 {
 			t.Fatal("invalid cached NV12 surface")
 		}
-		data, receipt := s.encodeVideo(frame, i == 0)
+		data, receipt := s.encodeVideo(frame, force)
 		key := s.codecKey
-		if s.activeCodec != id || !s.nvenc || len(data) == 0 || enabled != p.enabled || enabled && receipt != p.latest || !enabled && receipt != 0 || (i == 0 && !key) {
+		if s.activeCodec != id || !s.nvenc || len(data) == 0 || enabled != p.enabled || enabled && receipt != p.latest || !enabled && receipt != 0 || (force && !key) {
 			t.Fatalf("frame %d: codec=%d bytes=%d key=%t receipt=%d current=%d err=%s", i, s.activeCodec, len(data), key, receipt, p.latest, media.NvencErr())
 		}
 		if verify {
@@ -107,6 +144,10 @@ func measureTraffic(t *testing.T, codec, scene string, uhd, enabled bool) traffi
 		if !ok || !p.written(receipt) {
 			t.Fatalf("frame %d not credited", i)
 		}
+		if key {
+			lastKey = start.Add(time.Duration(i) * time.Second / time.Duration(fps))
+			p.keyWritten()
+		}
 		if i == 0 {
 			firstBytes = sent
 			return
@@ -114,12 +155,20 @@ func measureTraffic(t *testing.T, codec, scene string, uhd, enabled bool) traffi
 		totals.frames++
 		totals.encoded += len(data)
 		totals.sent += sent
+		if key {
+			totals.refreshes++
+		}
+		if i >= 10*fps && i < 11*fps {
+			totals.eleventh += sent
+		}
+		if i >= 30*fps && i < 31*fps {
+			totals.thirtyFirst += sent
+		}
 		if i > (seconds-1)*fps {
 			totals.lastSecond += sent
 			totals.lastFrames++
 		}
 	}
-	start := time.Unix(1, 0)
 	for i := 0; i <= seconds*fps; i++ {
 		at := start.Add(time.Duration(i) * time.Second / time.Duration(fps))
 		fresh := i == 0 || scene != "idle"
@@ -135,9 +184,11 @@ func measureTraffic(t *testing.T, codec, scene string, uhd, enabled bool) traffi
 		if scene == "input" {
 			s.videoInput.Store(true)
 		}
-		switch p.choose(at, fresh, !fresh, change, s.videoInteraction(change), i == 0, false) {
+		input := s.videoInteraction(change)
+		periodic := s.periodicKeyDue(at, lastKey, change, input)
+		switch p.choose(at, fresh, !fresh, change, input, i == 0, periodic) {
 		case offerFrame:
-			submit(i)
+			submit(i, i == 0 || periodic)
 		case skipFrame:
 			if fresh && (!enabled || scene == "motion" || scene == "input" || i == 0) {
 				t.Fatalf("lost frame %d", i)
@@ -150,12 +201,12 @@ func measureTraffic(t *testing.T, codec, scene string, uhd, enabled bool) traffi
 	// outside the window. The patch is dark only on this last capture.
 	tail := p.pending
 	if tail {
-		if scene != "patch" || p.choose(start.Add(seconds*time.Second+stillPoll), false, true, frameDamage{}, false, false, false) != replayFrame {
+		if scene != "patch" || p.choose(start.Add(time.Duration(seconds)*time.Second+stillPoll), false, true, frameDamage{}, false, false, false) != replayFrame {
 			t.Fatal("tail was not replayed")
 		}
-		submit(seconds * fps)
+		submit(seconds*fps, false)
 	}
-	if p.pending || p.choose(start.Add(20*time.Second), false, true, frameDamage{}, false, false, true) != skipFrame {
+	if p.pending || p.choose(lastKey.Add(40*time.Second), false, true, frameDamage{}, false, false, true) != skipFrame {
 		t.Fatal("extra idle frame")
 	}
 	// Use the last committed surface for an in-session AVC restart.
@@ -181,6 +232,6 @@ func measureTraffic(t *testing.T, codec, scene string, uhd, enabled bool) traffi
 		}
 	}
 	t.Logf("NV_TRAFFIC codec=%s scene=%s fps=%d target_kbps=%d paced=%t first_B=%d seconds=%d frames=%d encoded_kbps=%.3f sent_kbps=%.3f final_kbps=%.3f final_frames=%d tail=%t decoded=%t",
-		codec, scene, fps, kbps, enabled, firstBytes, seconds, totals.frames, float64(totals.encoded)*.008/seconds, float64(totals.sent)*.008/seconds, float64(totals.lastSecond)*.008, totals.lastFrames, tail, verify)
+		codec, scene, fps, kbps, enabled, firstBytes, seconds, totals.frames, float64(totals.encoded)*.008/float64(seconds), float64(totals.sent)*.008/float64(seconds), float64(totals.lastSecond)*.008, totals.lastFrames, tail, verify)
 	return totals
 }

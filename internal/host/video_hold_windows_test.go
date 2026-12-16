@@ -8,6 +8,105 @@ import (
 	"opengv/internal/proto"
 )
 
+func TestPreviewPeriodicKeyGuard(t *testing.T) {
+	now := time.Unix(120, 0)
+	last := now.Add(-10 * time.Second)
+	same := frameDamage{identical: true}
+	eligible := func() *session {
+		return &session{
+			h: &Host{localAssistance: true}, limitedAssist: true,
+			nvenc: true, repair: &videoRepairSender{}, videoTailV1: 1,
+			pacing: streamPacing{enabled: true, verified: true, repeatSince: now.Add(-time.Second), repeatAt: now.Add(-time.Millisecond)},
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*session)
+	}{
+		{"account", func(s *session) { s.desktop = &desktopMediaLink{} }},
+		{"old LAN", func(s *session) { s.repair = nil }},
+		{"unconfirmed tail", func(s *session) { s.videoTailV1 = 0 }},
+		{"watch", func(s *session) { s.watchOnly = true }},
+		{"web", func(s *session) { s.h.webInvite = true }},
+		{"not admitted", func(s *session) { s.limitedAssist = false }},
+		{"MFT", func(s *session) { s.nvenc = false }},
+		{"disabled", func(s *session) { s.pacing.enabled = false }},
+		{"unverified", func(s *session) { s.pacing.verified = false }},
+		{"pending", func(s *session) { s.pacing.pending = true }},
+		{"input hold", func(s *session) { s.pacing.interactiveUntil = now.Add(time.Millisecond) }},
+		{"refining", func(s *session) { s.pacing.repeatSince = now.Add(-stillArm + 1) }},
+		{"sparse", func(s *session) { s.pacing.repeatAt = now.Add(-stillGap - 1) }},
+		{"restart", func(s *session) { s.pacing.newSource() }},
+	} {
+		s := eligible()
+		tc.change(s)
+		if !s.periodicKeyDue(now, last, same, false) || s.periodicKeyDue(now.Add(-1), last, same, false) {
+			t.Errorf("changed normal clock: %s", tc.name)
+		}
+	}
+	s := eligible()
+	if s.periodicKeyDue(now, last, same, false) || !s.periodicKeyDue(now, last, same, true) ||
+		!s.periodicKeyDue(now, last, frameDamage{tiny: tinyFixture}, false) ||
+		!s.periodicKeyDue(now, last, frameDamage{}, false) {
+		t.Fatal("only exact, noninteractive repaints may defer the periodic key")
+	}
+	if s.pacing.choose(now, true, false, same, false, true, false) != offerFrame {
+		t.Fatal("explicit IDR deferred")
+	}
+}
+
+func TestPreviewRepaintKeyDeadline(t *testing.T) {
+	for _, fps := range []int{30, 60, 144, 240} {
+		s := session{h: &Host{localAssistance: true}, limitedAssist: true, nvenc: true, repair: &videoRepairSender{}}
+		p := &s.pacing
+		p.start(true, false, false)
+		start := time.Unix(1, 0)
+		lastKey := start
+		var keys, offered int
+		for i := 0; i <= 31*fps; i++ {
+			now := start.Add(time.Duration(i) * time.Second / time.Duration(fps))
+			d := frameDamage{identical: i > 0}
+			due := s.periodicKeyDue(now, lastKey, d, false)
+			if due != (i == 30*fps) {
+				t.Fatalf("fps=%d frame=%d periodic=%t", fps, i, due)
+			}
+			switch p.choose(now, true, false, d, false, i == 0, due) {
+			case offerFrame:
+				if i >= fps*10 && i < fps*30 {
+					offered++
+				}
+				if i == 0 || due {
+					keys++
+					lastKey = now
+					p.keyWritten()
+				}
+				s.videoTailV1 = uint32(i + 1)
+				if !p.written(p.latest) {
+					t.Fatal("missing receipt")
+				}
+			case skipFrame:
+				if due || i == 0 || i > 30*fps && now.Sub(lastKey) < stillArm {
+					t.Fatal("key or refinement suppressed", i)
+				}
+			default:
+				t.Fatal("unexpected replay", i)
+			}
+		}
+		if keys != 2 || offered < 36 || offered > 40 {
+			t.Fatalf("fps=%d keys=%d steady refreshes=%d", fps, keys, offered)
+		}
+		// An earlier encoder-selected key also restores full-rate refinement.
+		if !p.repeating(start.Add(31 * time.Second)) {
+			t.Fatal("repeats not rearmed")
+		}
+		tag := p.latest
+		p.keyWritten()
+		if p.latest != tag || p.pending || !p.verified || p.choose(start.Add(31*time.Second+time.Millisecond), true, false, frameDamage{identical: true}, false, false, false) != offerFrame {
+			t.Fatal("encoder-selected IDR lost its receipt or left the old repeat window armed")
+		}
+	}
+}
+
 func TestVideoInteractionSustainedFeedback(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

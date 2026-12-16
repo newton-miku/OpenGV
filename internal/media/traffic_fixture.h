@@ -43,7 +43,7 @@ int ogv_test_repaint(int uhd, unsigned scene, unsigned i, int compare) {
     static std::vector<BYTE> base, pic;
     const UINT w = uhd ? 3840 : 1920, h = uhd ? 2160 : 1080;
     const UINT fps = uhd ? 144 : 60;
-    if (i > 4*fps || scene > 2) return -1;
+    if (i > (scene == 0 ? 32u : 4u)*fps || scene > 2) return -1;
     if (i == 0) {
         if (gDup.dev || gDup.dupl || gNvenc.inited) return -1;
         if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
