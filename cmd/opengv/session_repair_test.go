@@ -134,12 +134,13 @@ func TestSessionLANRepairScopeAndBudget(t *testing.T) {
 		offer := func(id uint16) repairOffer {
 			return repairOffer{request: proto.VideoRepair{FrameID: id, FragCount: 2}, deadline: time.Now().Add(lanReorderGrace)}
 		}
+		probe := offer(0)
 		l.watchOnly = true
-		if _, reason := l.repairWindow(offer(0), time.Now()); reason == "" {
+		if _, reason := l.repairWindow(&probe, time.Now()); reason == "" {
 			t.Fatal("watch")
 		}
 		l.watchOnly, l.videoOnly = false, true
-		if _, reason := l.repairWindow(offer(0), time.Now()); reason == "" {
+		if _, reason := l.repairWindow(&probe, time.Now()); reason == "" {
 			t.Fatal("video only")
 		}
 		l.videoOnly = false
@@ -169,8 +170,9 @@ func TestSessionLANRepairScopeAndBudget(t *testing.T) {
 
 type repairFailConn struct {
 	net.Conn
-	written int
-	closed  bool
+	deadline time.Time
+	written  int
+	closed   bool
 }
 
 func TestSessionRepairSameTick(t *testing.T) {
@@ -183,7 +185,7 @@ func TestSessionRepairSameTick(t *testing.T) {
 			r.receive(t, liveTestFragment(id, 0, 2, []byte{0, 0}), liveTestFragment(id+1, 0, 1, []byte{0, 0, 1, 0x41}))
 			select {
 			case offer := <-l.repair.offers:
-				if offer.request.FrameID != id || offer.deadline != time.Now().Add(lanReorderGrace) {
+				if offer.request.FrameID != id || offer.deadline != time.Now().Add(lanReorderGrace) || offer.holdStart != time.Now() {
 					t.Fatalf("wrong reference: %+v", offer)
 				}
 			default:
@@ -196,9 +198,58 @@ func TestSessionRepairSameTick(t *testing.T) {
 	})
 }
 
-func (w *repairFailConn) SetWriteDeadline(time.Time) error { return nil }
-func (w *repairFailConn) Write([]byte) (int, error)        { return w.written, nil }
-func (w *repairFailConn) Close() error                     { w.closed = true; return nil }
+func TestSessionLANRepairSameTickBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		const rtt = 750 * time.Microsecond
+		const limit = lanReorderGrace - rtt - time.Millisecond
+		wire := &repairFailConn{written: 4 + proto.VideoRepairSize}
+		p := &loopbackPipeline{}
+		l := liveLink{
+			ctrl: wire, repair: newLANRepair(), presenter: &livePresenter{pipeline: p},
+			pendingPing: now, pingStart: now.Add(-rtt),
+		}
+		l.pong(now)
+		l.repair.enabled.Store(true)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() {
+			if err := l.sendRepairs(ctx); err != nil {
+				t.Error(err)
+			}
+		}()
+		// Same Go tick. A single nanosecond past the margin must not
+		// write or spend the rate limit; exactly on it still fits.
+		for _, age := range []time.Duration{lanReorderGrace, limit + 1, limit} {
+			l.repair.offers <- repairOffer{
+				request:  proto.VideoRepair{FragCount: 2},
+				deadline: now.Add(lanReorderGrace), holdStart: now.Add(-age),
+			}
+			synctest.Wait()
+			got := p.sample(0)
+			if got.RepairAgeUS != age.Microseconds() || got.RepairRTTUS != rtt.Microseconds() {
+				t.Fatalf("age %v: trace %dµs / %dµs", age, got.RepairAgeUS, got.RepairRTTUS)
+			}
+			if age > limit {
+				if got.Repair != "budget" || !wire.deadline.IsZero() {
+					t.Fatal("late request reached writer", got.Repair, wire.deadline)
+				}
+			} else if got.Repair != "sent" || wire.deadline != now.Add(lanReorderGrace-age) {
+				t.Fatal("wrong remaining write budget", got.Repair, wire.deadline)
+			}
+		}
+		// Conversely, a younger frame-clock age cannot revive an earlier Go deadline.
+		deadline := now.Add(rtt + time.Millisecond - 1)
+		o := repairOffer{deadline: deadline, holdStart: now}
+		if _, reason := l.repairWindow(&o, now); reason != "budget" || o.deadline != deadline {
+			t.Fatal("extended absolute deadline", reason, o.deadline)
+		}
+	})
+}
+
+func (w *repairFailConn) SetWriteDeadline(d time.Time) error { w.deadline = d; return nil }
+func (w *repairFailConn) Write([]byte) (int, error)          { return w.written, nil }
+func (w *repairFailConn) Close() error                       { w.closed = true; return nil }
 
 func TestSessionLANRepairWriterDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

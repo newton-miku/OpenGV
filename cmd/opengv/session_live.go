@@ -298,8 +298,9 @@ type liveLink struct {
 	punch                  *desktopPunch
 	pingMu                 sync.Mutex
 	pendingPing, lastPong  time.Time
-	rttUsed                bool // one response is evidence once, even while the HUD still shows it
-	discardPong            bool // a heartbeat straddled a path change; still enforce its timeout
+	pingStart              time.Time // frame clock, for elapsed RTT only
+	rttUsed                bool      // one response is evidence once, even while the HUD still shows it
+	discardPong            bool      // a heartbeat straddled a path change; still enforce its timeout
 	rtt                    time.Duration
 	bytes, completed, lost atomic.Uint64
 }
@@ -318,6 +319,7 @@ func (l *liveLink) send(typ uint32, data []byte) error {
 		// Do not hold pingMu during I/O: replies can race the write return.
 		l.pingMu.Lock()
 		l.pendingPing = time.Now()
+		l.pingStart = l.frameClock.Stamp(l.pendingPing)
 		l.pingMu.Unlock()
 	}
 	if l.desktop != nil {
@@ -551,15 +553,23 @@ func (l *liveLink) powerNotice(ok bool) {
 }
 
 func (l *liveLink) pong(now time.Time) {
+	end := l.frameClock.Stamp(now)
 	l.pingMu.Lock()
 	defer l.pingMu.Unlock()
 	if l.pendingPing.IsZero() {
 		return
 	}
-	if elapsed := now.Sub(l.pendingPing); !l.discardPong && elapsed >= 0 && elapsed <= liveRTTFreshness {
+	// Keep the heartbeat and freshness checks on Go time. Only the
+	// measured duration comes from the two frame-clock readings.
+	age := now.Sub(l.pendingPing)
+	elapsed := age
+	if !l.pingStart.IsZero() && !end.IsZero() {
+		elapsed = end.Sub(l.pingStart)
+	}
+	if !l.discardPong && age >= 0 && age <= liveRTTFreshness && elapsed >= 0 && elapsed <= liveRTTFreshness {
 		l.rtt, l.lastPong, l.rttUsed = elapsed, now, false
 	}
-	l.pendingPing, l.discardPong = time.Time{}, false
+	l.pendingPing, l.pingStart, l.discardPong = time.Time{}, time.Time{}, false
 }
 
 // Pings carry no request ID. Keep the single outstanding ping (and its

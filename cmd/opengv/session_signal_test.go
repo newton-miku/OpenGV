@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"opengv/internal/desktopui"
+	"opengv/internal/frameclock"
 	"opengv/internal/ident"
 	"opengv/internal/nat"
 	"opengv/internal/proto"
@@ -50,7 +51,7 @@ func TestLiveSignalPathChange(t *testing.T) {
 	old := nat.ProbeResult{Route: "direct", LocalCandidate: "host", RemoteCandidate: "srflx", AddressFamily: "IPv4"}
 	next := old
 	next.AddressFamily = "IPv6"
-	l := liveLink{lastPong: now, rtt: 9 * time.Millisecond, pendingPing: now}
+	l := liveLink{lastPong: now, rtt: 9 * time.Millisecond, pendingPing: now, pingStart: now}
 	m := liveSessionModel{conn: accountDesktopConnection(old)}
 	m.stats = desktopui.SessionStats{RTT: "9 ms", Loss: "1.0%", Network: desktopui.SignalLowDelay, Bitrate: "19.0 Mbps", FPS: "120 fps"}
 	m.quality.adaptive = adaptiveQuality{topFPS: 120, topRate: 30000, route: qualityDirect, bad: 2, base: 5 * time.Millisecond, throughput: 18000}
@@ -67,7 +68,7 @@ func TestLiveSignalPathChange(t *testing.T) {
 		t.Fatal("previous ping reused", fresh, err)
 	}
 	l.pong(now.Add(25 * time.Millisecond))
-	if !l.pendingPing.IsZero() || !l.lastPong.IsZero() || l.rtt != 0 || l.discardPong {
+	if !l.pendingPing.IsZero() || !l.pingStart.IsZero() || !l.lastPong.IsZero() || l.rtt != 0 || l.discardPong {
 		t.Fatal("late pong rated new path")
 	}
 	l.pendingPing = now.Add(time.Second)
@@ -255,9 +256,66 @@ func TestLiveSignalHeartbeatIgnoresLocalQueue(t *testing.T) {
 		if _, _, _, err := l.measureRTT(at); err != nil {
 			t.Fatal(err)
 		}
+		if l.pendingPing != time.Now() || l.pingStart != l.pendingPing {
+			t.Fatal("ping clocks did not start together at the writer")
+		}
 		l.pong(time.Now().Add(6 * time.Millisecond))
 		if l.rtt != 6*time.Millisecond {
 			t.Fatal("local queue included in ping", l.rtt)
+		}
+	})
+}
+
+func TestLiveSignalSameTickRTT(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		for _, tc := range []struct {
+			age, rtt time.Duration
+			valid    bool
+		}{
+			{0, 0, true},
+			{0, 425 * time.Microsecond, true}, // only the frame clock saw the trip
+			{liveRTTFreshness, liveRTTFreshness, true},
+			{0, liveRTTFreshness + 1, false},
+			{liveRTTFreshness + 1, 0, false},
+			{0, -1, false},
+			{-1, 0, false},
+		} {
+			l := liveLink{ctrl: &decodeWire{}, pendingPing: now.Add(-tc.age), pingStart: now.Add(-tc.rtt)}
+			l.pong(now)
+			if !l.pendingPing.IsZero() || !l.pingStart.IsZero() {
+				t.Fatal("pong left a pending clock", tc)
+			}
+			rtt, valid, fresh, err := l.measureRTT(now)
+			if err != nil || valid != tc.valid || fresh != tc.valid || valid && (rtt != tc.rtt || l.lastPong != now) {
+				t.Fatalf("%+v: %v valid=%t fresh=%t pong=%v err=%v", tc, rtt, valid, fresh, l.lastPong, err)
+			}
+		}
+	})
+}
+
+func TestLiveSignalClockDomains(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := liveLink{ctrl: &decodeWire{}, frameClock: frameclock.New()}
+		if l.frameClock.Stamp(time.Time{}).IsZero() {
+			t.Skip("QPC unavailable")
+		}
+		// Advance only virtual Go time. Mixing the two origins would now
+		// either disconnect the session or discard an immediate reply.
+		time.Sleep(time.Minute)
+		now := time.Now()
+		if err := l.send(proto.CtrlPing, nil); err != nil {
+			t.Fatal(err)
+		}
+		if l.pendingPing != now || l.pingStart.IsZero() || !l.pingStart.Before(now) {
+			t.Fatal("wrong ping clocks", l.pendingPing, l.pingStart)
+		}
+		if _, _, _, err := l.measureRTT(now.Add(15 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		l.pong(now)
+		if l.lastPong != now {
+			t.Fatal("lost same-tick pong or recorded a frame-clock timestamp")
 		}
 	})
 }

@@ -44,6 +44,19 @@ func (c Clock) Now() time.Time {
 	return c.at(Ticks())
 }
 
+// Stamp reuses an existing Go timestamp on a zero (e.g. simulated) clock.
+// A failed read on an active counter invalidates the pair: the caller
+// must fall back to the whole Go interval, not just one endpoint.
+func (c Clock) Stamp(fallback time.Time) time.Time {
+	if c.frequency <= 0 {
+		return fallback
+	}
+	if tick := Ticks(); tick >= c.origin {
+		return c.at(tick)
+	}
+	return time.Time{}
+}
+
 func (c Clock) at(tick int64) time.Time {
 	if tick < c.origin {
 		return time.Now()

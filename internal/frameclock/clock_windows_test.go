@@ -25,9 +25,16 @@ func TestFrameClockFallback(t *testing.T) {
 		if c.Now().Sub(t0) != 30*time.Microsecond {
 			t.Fatal("zero clock did not use Go time")
 		}
+		if c.Stamp(t0) != t0 {
+			t.Fatal("zero clock resampled instead of using the supplied timestamp")
+		}
 		c = Clock{base: t0, origin: 10, frequency: 10_000_000}
 		if !c.at(-1).Equal(time.Now()) || !c.at(9).Equal(time.Now()) {
 			t.Fatal("counter failure did not fall back to Go time")
+		}
+		c.origin = 1<<63 - 1 // force an invalid counter reading
+		if !c.Stamp(t0).IsZero() {
+			t.Fatal("failed counter supplied a mixed-clock endpoint")
 		}
 	})
 }
@@ -47,6 +54,9 @@ func TestFrameClockNative(t *testing.T) {
 	}
 	if !prev.After(c.base) {
 		t.Fatal("counter never advanced")
+	}
+	if c.Stamp(time.Time{}).Before(prev) {
+		t.Fatal("available counter was not used")
 	}
 }
 

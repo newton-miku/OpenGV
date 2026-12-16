@@ -19,9 +19,10 @@ type lanRepair struct {
 }
 
 type repairOffer struct {
-	request  proto.VideoRepair
-	epoch    uint64
-	deadline time.Time
+	request   proto.VideoRepair
+	epoch     uint64
+	deadline  time.Time
+	holdStart time.Time // producer's frame-clock reading, not a Go deadline
 }
 
 func newLANRepair() *lanRepair {
@@ -37,7 +38,7 @@ func (l *liveLink) offerRepair(held time.Time) {
 		return
 	}
 	if req, ok := l.receiver.MissingReference(); ok {
-		offer := repairOffer{req, epoch, held.Add(lanReorderGrace)}
+		offer := repairOffer{request: req, epoch: epoch, deadline: held.Add(lanReorderGrace), holdStart: l.holdStart}
 		select {
 		case r.offers <- offer:
 		default:
@@ -63,7 +64,16 @@ func (l *liveLink) traceRepair(offer repairOffer, now time.Time, rtt time.Durati
 // Reserve one millisecond for application and scheduler overhead. No
 // recent measured RTT means there is no basis to attempt repair. The
 // empty reason is the only outcome which permits a write.
-func (l *liveLink) repairWindow(offer repairOffer, now time.Time) (time.Duration, string) {
+func (l *liveLink) repairWindow(offer *repairOffer, now time.Time) (time.Duration, string) {
+	// A whole worker delay can fit inside one Windows clock tick. Only
+	// shorten the local copy of the Go deadline, never move the gap timer.
+	left := lanReorderGrace
+	if end := l.frameClock.Stamp(now); !offer.holdStart.IsZero() && !end.IsZero() {
+		left -= max(0, end.Sub(offer.holdStart))
+	}
+	if left < offer.deadline.Sub(now) {
+		offer.deadline = now.Add(left)
+	}
 	if l.repair == nil || !l.repair.enabled.Load() || l.repair.epoch.Load() != offer.epoch ||
 		l.ctrl == nil || l.desktop != nil || l.watchOnly || l.videoOnly {
 		return 0, "inactive"
@@ -103,7 +113,7 @@ func (l *liveLink) sendRepairs(ctx context.Context) error {
 				continue
 			}
 			check := time.Now()
-			rtt, reason := l.repairWindow(offer, check)
+			rtt, reason := l.repairWindow(&offer, check)
 			if reason != "" || ctx.Err() != nil {
 				l.writeMu.Unlock()
 				if reason != "" {
