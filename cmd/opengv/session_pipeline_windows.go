@@ -17,14 +17,39 @@ type loopbackPipeline struct {
 	mu                                                sync.Mutex
 	feed, worker, mapping, copy, handoff, ui, present liveTimeWindow
 	first                                             bool
+	waitIDR                                           time.Time
 	interval                                          pipelineReading
 }
 
 type pipelineReading struct {
 	FirstFeedUS                                             int64
 	Maps, BusyMaps, IDRRequests                             uint32
+	Skipped, Throttled                                      uint32
+	ReferenceWaitUS                                         int64
+	Repair                                                  string `json:",omitempty"`
+	RepairAgeUS, RepairRTTUS                                int64  `json:",omitempty"`
 	PressureDrops                                           uint64
 	Feed, Worker, MapWait, Copy, Handoff, UIWait, ToPresent stageReading
+}
+
+// Measure only actual Order rejections up to the next accepted IDR. This
+// is local reference starvation, not network loss or display latency.
+func (p *loopbackPipeline) reference(rejected bool) {
+	now := p.clock.Now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if rejected {
+		p.interval.Skipped++
+		if p.waitIDR.IsZero() {
+			p.waitIDR = now
+		}
+	}
+	if !p.waitIDR.IsZero() {
+		p.interval.ReferenceWaitUS = max(p.interval.ReferenceWaitUS, now.Sub(p.waitIDR).Microseconds())
+		if !rejected {
+			p.waitIDR = time.Time{}
+		}
+	}
 }
 
 type stageReading struct {

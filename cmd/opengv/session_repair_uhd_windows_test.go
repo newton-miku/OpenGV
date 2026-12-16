@@ -133,14 +133,15 @@ func (r *uhdRepair) check(t *testing.T, requests uint32) {
 			until, total = r.gaps[i+1].lost, r.gaps[i+1].baseline
 		}
 		idrs := total - g.baseline
+		cur := r.readings[g.sample]
+		hold := time.Duration(cur.HoldMaxUS) * time.Microsecond
 		if g.requested.IsZero() {
-			t.Errorf("UHD repair %d: missing request %+v; new IDR requests=%d", i+1, g.want, idrs)
+			t.Errorf("UHD repair %d: missing request %+v; new IDR requests=%d, RTT=%d ms sample=%.2fs hold=%v",
+				i+1, g.want, idrs, g.rttMS, float64(cur.ElapsedMS)/1000, hold)
 			continue
 		}
 		// The client's 3 ms clock starts when the complete successor is
 		// held, NOT when we omit a packet one 144 Hz frame earlier.
-		cur := r.readings[g.sample]
-		hold := time.Duration(cur.HoldMaxUS) * time.Microsecond
 		t.Logf("UHD repair %d: %+v RTT=%d ms loss→request=%v sent=%d new IDRs=%d sample=%.2fs reorder max=%v",
 			i+1, g.want, g.rttMS, g.requested.Sub(g.lost), g.sent, idrs, float64(cur.ElapsedMS)/1000, hold)
 		observed := g.replied

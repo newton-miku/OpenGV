@@ -37,27 +37,49 @@ func (l *liveLink) offerRepair(held time.Time) {
 		return
 	}
 	if req, ok := l.receiver.MissingReference(); ok {
+		offer := repairOffer{req, epoch, held.Add(lanReorderGrace)}
 		select {
-		case r.offers <- repairOffer{req, epoch, held.Add(lanReorderGrace)}:
+		case r.offers <- offer:
 		default:
+			l.traceRepair(offer, time.Now(), 0, "queue-full")
 		}
 	}
 }
 
+// Synthetic loopback only. Do not log packet contents or frame IDs, or
+// take a diagnostic lock between the budget check and the actual write.
+func (l *liveLink) traceRepair(offer repairOffer, now time.Time, rtt time.Duration, result string) {
+	if l.presenter == nil || l.presenter.pipeline == nil {
+		return
+	}
+	p := l.presenter.pipeline
+	p.mu.Lock()
+	p.interval.Repair = result
+	p.interval.RepairAgeUS = (lanReorderGrace - offer.deadline.Sub(now)).Microseconds()
+	p.interval.RepairRTTUS = rtt.Microseconds()
+	p.mu.Unlock()
+}
+
 // Reserve one millisecond for application and scheduler overhead. No
-// recent measured RTT means there is no basis to attempt repair.
-func (l *liveLink) repairInTime(offer repairOffer, now time.Time) bool {
+// recent measured RTT means there is no basis to attempt repair. The
+// empty reason is the only outcome which permits a write.
+func (l *liveLink) repairWindow(offer repairOffer, now time.Time) (time.Duration, string) {
 	if l.repair == nil || !l.repair.enabled.Load() || l.repair.epoch.Load() != offer.epoch ||
 		l.ctrl == nil || l.desktop != nil || l.watchOnly || l.videoOnly {
-		return false
+		return 0, "inactive"
 	}
 	if !l.pingMu.TryLock() {
-		return false
+		return 0, "rtt-busy"
 	}
 	defer l.pingMu.Unlock()
 	age := now.Sub(l.lastPong)
-	return !l.lastPong.IsZero() && age >= 0 && age <= liveRTTFreshness && l.rtt >= 0 &&
-		l.rtt+time.Millisecond <= offer.deadline.Sub(now)
+	if l.lastPong.IsZero() || age < 0 || age > liveRTTFreshness || l.rtt < 0 {
+		return 0, "no-rtt"
+	}
+	if l.rtt+time.Millisecond > offer.deadline.Sub(now) {
+		return l.rtt, "budget"
+	}
+	return l.rtt, ""
 }
 
 // One small TCP write, never queued behind a busy clipboard/control
@@ -72,17 +94,28 @@ func (l *liveLink) sendRepairs(ctx context.Context) error {
 		case offer := <-l.repair.offers:
 			now := time.Now()
 			if (n > 0 && now.Sub(sent[(n-1)%8]) < 10*time.Millisecond) ||
-				(n >= 8 && now.Sub(sent[n%8]) < time.Second) || !l.writeMu.TryLock() {
+				(n >= 8 && now.Sub(sent[n%8]) < time.Second) {
+				l.traceRepair(offer, now, 0, "limited")
 				continue
 			}
-			if !l.repairInTime(offer, time.Now()) || ctx.Err() != nil {
+			if !l.writeMu.TryLock() {
+				l.traceRepair(offer, now, 0, "writer-busy")
+				continue
+			}
+			check := time.Now()
+			rtt, reason := l.repairWindow(offer, check)
+			if reason != "" || ctx.Err() != nil {
 				l.writeMu.Unlock()
+				if reason != "" {
+					l.traceRepair(offer, check, rtt, reason)
+				}
 				continue
 			}
 			sent[n%8] = now
 			n++
-			err := l.writeRepair(offer)
+			result, err := l.writeRepair(offer)
 			l.writeMu.Unlock()
+			l.traceRepair(offer, check, rtt, result)
 			if err != nil {
 				return err
 			}
@@ -90,23 +123,24 @@ func (l *liveLink) sendRepairs(ctx context.Context) error {
 	}
 }
 
-func (l *liveLink) writeRepair(offer repairOffer) error {
+func (l *liveLink) writeRepair(offer repairOffer) (string, error) {
 	var b [4 + proto.VideoRepairSize]byte
 	binary.LittleEndian.PutUint32(b[:], proto.CtrlVideoRepair)
 	copy(b[4:], offer.request.Marshal())
 	// All control writes set their own deadlines while holding writeMu.
 	if err := l.ctrl.SetWriteDeadline(offer.deadline); err != nil {
-		return nil // optional, no bytes sent
+		return "no-deadline", nil // optional, no bytes sent
 	}
 	n, err := l.ctrl.Write(b[:])
 	if n == 0 && errors.Is(err, os.ErrDeadlineExceeded) {
-		return nil // no partial message to corrupt the stream
+		return "write-timeout", nil // no partial message to corrupt the stream
 	}
 	if err == nil && n != len(b) {
 		err = io.ErrShortWrite
 	}
 	if err != nil {
 		_ = l.ctrl.Close()
+		return "write-failed", err
 	}
-	return err
+	return "sent", nil
 }

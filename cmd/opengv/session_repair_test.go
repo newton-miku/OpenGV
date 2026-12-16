@@ -27,6 +27,7 @@ func TestSessionLANRepairDeadline(t *testing.T) {
 					l.gapTimer = time.NewTimer(time.Hour)
 					l.gapTimer.Stop()
 					l.repair = newLANRepair()
+					l.presenter.pipeline = &loopbackPipeline{}
 					l.presenter.model.quality.authorized = tc != "denied"
 					l.lastPong, l.rtt = time.Now(), time.Millisecond
 					switch tc {
@@ -91,6 +92,15 @@ func TestSessionLANRepairDeadline(t *testing.T) {
 				if !bytes.Equal(r.wire.snapshot(), want.Bytes()) {
 					t.Fatalf("offer got %x, want %x", r.wire.snapshot(), want.Bytes())
 				}
+				result := map[string]string{
+					"fixed": "sent", "unanswered": "sent", "ordinary reorder": "inactive", "withdrawn": "inactive",
+					"large RTT": "budget", "stale pong": "no-rtt", "no evidence": "no-rtt",
+					"sampling": "rtt-busy", "busy writer": "writer-busy",
+				}
+				sample := l.presenter.pipeline.sample(0)
+				if sample.Repair != result[tc] || asked && sample.RepairRTTUS != 1000 || sample.RepairAgeUS != 0 {
+					t.Fatalf("repair=%q RTT=%dµs age=%dµs", sample.Repair, sample.RepairRTTUS, sample.RepairAgeUS)
+				}
 				time.Sleep(lanReorderGrace - time.Millisecond)
 				synctest.Wait()
 				if tc == "fixed" {
@@ -125,11 +135,11 @@ func TestSessionLANRepairScopeAndBudget(t *testing.T) {
 			return repairOffer{request: proto.VideoRepair{FrameID: id, FragCount: 2}, deadline: time.Now().Add(lanReorderGrace)}
 		}
 		l.watchOnly = true
-		if l.repairInTime(offer(0), time.Now()) {
+		if _, reason := l.repairWindow(offer(0), time.Now()); reason == "" {
 			t.Fatal("watch")
 		}
 		l.watchOnly, l.videoOnly = false, true
-		if l.repairInTime(offer(0), time.Now()) {
+		if _, reason := l.repairWindow(offer(0), time.Now()); reason == "" {
 			t.Fatal("video only")
 		}
 		l.videoOnly = false
@@ -200,7 +210,7 @@ func TestSessionLANRepairWriterDeadline(t *testing.T) {
 		l := liveLink{ctrl: a}
 		start := time.Now()
 		offer := repairOffer{request: proto.VideoRepair{FragCount: 2}, deadline: start.Add(lanReorderGrace)}
-		if err := l.writeRepair(offer); err != nil || time.Since(start) != lanReorderGrace {
+		if result, err := l.writeRepair(offer); err != nil || result != "write-timeout" || time.Since(start) != lanReorderGrace {
 			t.Fatal("write budget", err, time.Since(start))
 		}
 		got := make(chan uint32, 1)
@@ -210,7 +220,7 @@ func TestSessionLANRepairWriterDeadline(t *testing.T) {
 		}
 		short := &repairFailConn{written: 5}
 		l.ctrl = short
-		if !errors.Is(l.writeRepair(offer), io.ErrShortWrite) || !short.closed {
+		if result, err := l.writeRepair(offer); !errors.Is(err, io.ErrShortWrite) || result != "write-failed" || !short.closed {
 			t.Fatal("partial frame did not end broken control link")
 		}
 	})
