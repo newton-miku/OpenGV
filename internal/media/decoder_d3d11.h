@@ -1,6 +1,54 @@
 // Private to native.cc, after Cm and NV12Layout. This is a decoder device,
 // not the presenter/capture device. Neither a device nor an MFT name proves
 // a decoded picture: readPicture accepts only decoder-owned DXGI samples.
+
+// Evidence for one synchronous ProcessInput and its entire output drain.
+// Queue depth alone cannot distinguish this AU from a delayed picture.
+struct ReadbackStep {
+    enum Request { Normal, Defer, Finish };
+    enum Result { Plain, Held, Replaced, Tail, Both, Aborted }; // Go ReadbackResult
+    UINT width, height;
+    bool finishing, safe;
+    bool seen = false, streamChanged = false;
+    LONGLONG expected = -1;
+
+    ReadbackStep(Request request, bool held, bool sharing, UINT w, UINT h)
+        : width(w), height(h), finishing(held), safe(!sharing && request == (held ? Finish : Defer)) {}
+
+    // Only the first attempt can prove the AU. A NOTACCEPTING drain
+    // precedes acceptance, even if the retry later succeeds.
+    void submitted(HRESULT first, LONGLONG stamp, LONGLONG duration, LONGLONG previous) {
+        if (first != S_OK || stamp < 0 || duration <= 0 ||
+            (finishing && (stamp < duration || previous != stamp - duration))) safe = false;
+        else expected = stamp;
+    }
+
+    void observe(LONGLONG stamp, bool ordinary) {
+        safe = safe && !seen && ordinary && stamp >= 0 && stamp == expected;
+        seen = true;
+    }
+
+    bool canHold() const { return safe && seen && !finishing; }
+
+    // Both pictures must match the last proven visible size. On the second
+    // also require the same underlying (possibly padded) texture dimensions.
+    bool matches(const NV12Layout& layout, const D3D11_TEXTURE2D_DESC& td,
+                 const D3D11_TEXTURE2D_DESC& previous) const {
+        return width == layout.width && height == layout.height && !layout.left && !layout.top &&
+            (!finishing || (td.Width == previous.Width && td.Height == previous.Height));
+    }
+
+    Result decide(bool held, size_t outputs, HRESULT hr) const {
+        if (FAILED(hr) || streamChanged || (finishing && !held)) return Aborted;
+        if (!held) return Plain;
+        if (safe && seen) {
+            if (!finishing && !outputs) return Held;
+            if (finishing && outputs == 1) return Replaced;
+        }
+        return outputs ? Both : Tail; // restore the older picture first
+    }
+};
+
 struct DecoderDevice {
     bool share=false;
     std::unique_ptr<SharedVideo> shared;
@@ -10,6 +58,19 @@ struct DecoderDevice {
     Cm<ID3D11Texture2D> staging;
     UINT stageWidth = 0, stageHeight = 0;
     struct { UINT bind, slice, slices, pitch; } lastSurface{};
+
+    // Only a private, single-slice GPU copy can outlive the output sample.
+    // A negative timestamp denotes reusable storage, not a pending picture.
+    struct {
+        Cm<ID3D11Texture2D> texture;
+        D3D11_TEXTURE2D_DESC source{};
+        NV12Layout layout{};
+        UINT slice = 0;
+        LONGLONG stamp = -1;
+
+        bool held() const { return stamp >= 0; }
+        void clear() { stamp = -1; texture.reset(); source = {}; layout = {}; slice = 0; }
+    } readback;
 
     HRESULT createHardwareDevice() {
         Cm<IDXGIFactory1> factory;
@@ -69,7 +130,10 @@ struct DecoderDevice {
     }
 
     void dropStaging() { staging.reset(); stageWidth = stageHeight = 0; lastSurface = {}; }
-    void close() { share=false; shared.reset(); dropStaging(); manager.reset(); context.reset(); device.reset(); }
+    void close() {
+        share = false; shared.reset(); readback.clear(); dropStaging();
+        manager.reset(); context.reset(); device.reset();
+    }
 
     HRESULT prepareStaging(UINT width, UINT height) {
         if (staging && stageWidth == width && stageHeight == height) return S_OK;
@@ -84,7 +148,26 @@ struct DecoderDevice {
         return hr;
     }
 
-    HRESULT readPicture(IMFTransform* decoder, IMFSample* output, DecodedNV12& frame) {
+    bool holdPicture(ID3D11Texture2D* texture, UINT slice, const D3D11_TEXTURE2D_DESC& td,
+                     const NV12Layout& layout, LONGLONG stamp) {
+        auto& slot = readback;
+        if (slot.held()) return false;
+        if (slot.texture && (slot.source.Width != td.Width || slot.source.Height != td.Height)) slot.clear();
+        if (!slot.texture) {
+            D3D11_TEXTURE2D_DESC dst{};
+            dst.Width = td.Width; dst.Height = td.Height; dst.Format = DXGI_FORMAT_NV12;
+            dst.MipLevels = dst.ArraySize = dst.SampleDesc.Count = 1;
+            dst.Usage = D3D11_USAGE_DEFAULT;
+            if (FAILED(device->CreateTexture2D(&dst, nullptr, &slot.texture)) || !slot.texture) return false;
+        }
+        // Enqueue while we own the exact MFT slice, on the decoder's
+        // protected immediate context. Never retain the slice or Map the slot.
+        context->CopySubresourceRegion(slot.texture.get(), 0, 0, 0, 0, texture, slice, nullptr);
+        slot.source = td; slot.slice = slice; slot.layout = layout; slot.stamp = stamp;
+        return true;
+    }
+
+    HRESULT readPicture(IMFTransform* decoder, IMFSample* output, DecodedNV12& frame, ReadbackStep* step = nullptr) {
         DWORD buffers = 0;
         Cm<IMFMediaBuffer> buf;
         Cm<IMFDXGIBuffer> dxgi;
@@ -125,9 +208,32 @@ struct DecoderDevice {
         }
         if (FAILED(hr = device->GetDeviceRemovedReason()) ||
             FAILED(hr = prepareStaging(td.Width, td.Height))) return hr;
+        if (step && step->safe) {
+            step->safe = step->matches(layout, td, readback.source);
+            // An optional allocation failure falls through to the normal Map.
+            if (step->canHold() &&
+                holdPicture(texture.get(), subresource, td, layout, step->expected)) return S_FALSE;
+        }
         // Hold the output sample and texture until the exact array slice has
         // completed its copy. Never map the previous contents on a bad slice.
         context->CopySubresourceRegion(staging.get(), 0, 0, 0, 0, texture.get(), subresource, nullptr);
+        return mapStaging(td, subresource, layout, frame);
+    }
+
+    HRESULT restorePicture(DecodedNV12& frame, bool latest) {
+        const auto& slot = readback;
+        if (!slot.held() || !slot.texture || !device || !context) return E_UNEXPECTED;
+        const auto newest = lastSurface;
+        HRESULT hr = device->GetDeviceRemovedReason();
+        if (FAILED(hr) || FAILED(hr = prepareStaging(slot.source.Width, slot.source.Height))) return hr;
+        context->CopySubresourceRegion(staging.get(), 0, 0, 0, 0, slot.texture.get(), 0, nullptr);
+        hr = mapStaging(slot.source, slot.slice, slot.layout, frame);
+        if (!latest) lastSurface = newest;
+        return hr;
+    }
+
+    HRESULT mapStaging(const D3D11_TEXTURE2D_DESC& td, UINT subresource, NV12Layout layout, DecodedNV12& frame) {
+        HRESULT hr;
         D3D11_MAPPED_SUBRESOURCE map{};
         const ULONGLONG started = GetTickCount64();
         bool flushed = false;

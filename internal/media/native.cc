@@ -130,19 +130,43 @@ struct Conv {
         return true;
     }
 
+    // Compare against the existing cache only. No extra texture, pixel copy
+    // or hash. Ignore row padding but include every visible Y and UV byte.
+    bool storeNV12(const BYTE* src, UINT pitch, bool compare) {
+        const size_t rows = h + h / 2, size = rows * w;
+        compare = compare && out.size() == size;
+        out.resize(size);
+        if (pitch == w) {
+            // Avoid reading and copying a full UHD surface twice when the
+            // first difference is near the end. The prefix is already cached;
+            // copy the entire suffix starting with the first differing block.
+            constexpr size_t block = 64 * 1024;
+            size_t offset = 0;
+            while (compare && offset < size) {
+                const size_t n = size - offset < block ? size - offset : block;
+                if (memcmp(out.data() + offset, src + offset, n)) break;
+                offset += n;
+            }
+            if (offset == size) return compare;
+            memcpy(out.data() + offset, src + offset, size - offset);
+            return false;
+        }
+        for (size_t y = 0; y < rows; ++y) {
+            auto* dst = out.data() + y * w;
+            if (compare && !memcmp(dst, src + y * pitch, w)) continue;
+            compare = false;
+            memcpy(dst, src + y * pitch, w);
+        }
+        return compare;
+    }
+
     // 读回 NV12（Y 平面 + 交织 UV 平面）
-    bool readback(ID3D11DeviceContext* ctx, const BYTE** data, int* len) {
+    bool readback(ID3D11DeviceContext* ctx, const BYTE** data, int* len, int* same = nullptr) {
         D3D11_MAPPED_SUBRESOURCE mp{};
         if (FAILED(ctx->Map(nv12Stage.get(), 0, D3D11_MAP_READ, 0, &mp))) return false;
         if (!mp.pData || mp.RowPitch < w) { ctx->Unmap(nv12Stage.get(), 0); return false; }
-        const size_t ysz = (size_t)w * h;
-        out.resize(ysz + ysz / 2);
-        const BYTE* base = (const BYTE*)mp.pData;
-        for (UINT y = 0; y < h; ++y)
-            memcpy(out.data() + (size_t)y * w, base + (size_t)y * mp.RowPitch, w);
-        const BYTE* uvs = base + (size_t)mp.RowPitch * h;
-        for (UINT y = 0; y < h / 2; ++y)
-            memcpy(out.data() + ysz + (size_t)y * w, uvs + (size_t)y * mp.RowPitch, w);
+        const bool equal = storeNV12(static_cast<const BYTE*>(mp.pData), mp.RowPitch, same != nullptr);
+        if (same) *same = equal;
         ctx->Unmap(nv12Stage.get(), 0);
         *data = out.data();
         *len = (int)out.size();
@@ -499,7 +523,14 @@ struct NVEnc {
         // 若转成 AVCC 长度前缀，isIDR 找不到起始码、解码器又拿不到 MF_MT_USER_DATA，会全程 decOut=0 黑屏。
         out.assign(raw, raw + n);
         const uint64_t matched = tags.take(lb.outputTimeStamp);
-        if (result && matched && format == VideoFormat::AVC && ogv_media::hasPicture(raw, out.size())) *result = matched;
+        if (result && matched) {
+            // A timestamp on configuration data alone must not retire the
+            // last picture. Unknown framing opts out of coalescing.
+            const bool picture = format == VideoFormat::AVC ? ogv_media::hasPicture(raw, out.size()) :
+                format == VideoFormat::HEVC ? ogv_media::hasHEVCPicture(raw, out.size()) :
+                format == VideoFormat::AV1 && ogv_media::hasAV1Picture(raw, out.size());
+            if (picture) *result = matched;
+        }
         fn.nvEncUnlockBitstream(session, bs);
         *data = out.data();
         *len = (int)out.size();
@@ -665,6 +696,7 @@ struct Dup {
         const HRESULT hr = source->AcquireNextFrame(timeoutMs, &fi, &res);
         lastAcquire = hr;
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) return 0; // only timeout preserves the cache
+        const bool previousNV12 = last == NV12;
         last = Empty;
         if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) return -1;
         if (FAILED(hr)) return -2;
@@ -686,7 +718,11 @@ struct Dup {
         if (FAILED(source->ReleaseFrame())) return -1;
         if (blt) {
             const BYTE* p = nullptr;
-            if (conv.readback(ctx.get(), &p, len)) {
+            // Only idle, fully described repaints. Cursor, motion, session
+            // input and uncertain metadata keep the original fast path.
+            const bool compare = previousNV12 && candidate.known && candidate.newContent &&
+                !candidate.pointer && !candidate.moved && !candidate.localInput;
+            if (conv.readback(ctx.get(), &p, len, compare ? &candidate.identical : nullptr)) {
                 last = NV12; *data = const_cast<BYTE*>(p); *nv12 = 1;
                 if (activity) *activity = candidate;
                 return 1;
@@ -1494,7 +1530,19 @@ struct Dec {
         return false;
     }
 
-    HRESULT drainDevice() {
+    HRESULT queuePicture(DecodedNV12&& frame, bool restored = false) {
+        try {
+            if (restored) frames.emplace_front(std::move(frame));
+            else frames.emplace_back(std::move(frame));
+        } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+        // Keep the latest visible geometry for a decoder restart, even when
+        // prepending a recovered picture. Only new surfaces end a wait.
+        w = frames.back().width; h = frames.back().height;
+        ++outCount; path = OGV_DEC_D3D11;
+        return S_OK;
+    }
+
+    HRESULT drainDevice(ReadbackStep* step = nullptr) {
         unsigned changes = 0;
         for (unsigned spin = 0; spin < 64; ++spin) {
             // Never give this MFT a CPU destination, or wrap a CPU output
@@ -1506,6 +1554,8 @@ struct Dec {
             Cm<IMFSample> sample; sample.p = odb.pSample;
             if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return S_OK;
             if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                if (step) { step->safe = false; step->streamChanged = true; }
+                hw.readback.clear(); // never restore pixels across output types
                 if (++changes > 3 || !selectNativeNV12(0)) return hr;
                 frames.clear(); std::vector<BYTE>().swap(spare); hw.dropStaging(); path = OGV_DEC_PENDING;
                 if (!inputsWithoutSurface) { inputsWithoutSurface = 1; waitingSince = GetTickCount64(); }
@@ -1514,23 +1564,30 @@ struct Dec {
             if (FAILED(hr)) return hr;
             if (!sample || (odb.dwStatus & MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE)) return MF_E_INVALIDMEDIATYPE;
             changes = 0;
+            if (step && step->safe) {
+                // CleanPoint on uncompressed NV12 says nothing about the
+                // compressed slice type. The caller admits consecutive P AUs.
+                LONGLONG stamp = -1;
+                UINT32 discontinuity = 0;
+                HRESULT flag = sample->GetUINT32(MFSampleExtension_Discontinuity, &discontinuity);
+                bool ordinary = hr == S_OK && !status && !odb.dwStatus && !events && !hw.share &&
+                    (flag == MF_E_ATTRIBUTENOTFOUND || (flag == S_OK && !discontinuity)) &&
+                    sample->GetSampleTime(&stamp) == S_OK;
+                step->observe(stamp, ordinary);
+            }
             DecodedNV12 frame{};
             frame.pixels.swap(spare);
-            hr = hw.readPicture(mft.get(), sample.get(), frame);
+            hr = hw.readPicture(mft.get(), sample.get(), frame, step);
             if (FAILED(hr)) return hr;
-            try { frames.emplace_back(std::move(frame)); }
-            catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
-            // Keep the last proven visible geometry when restarting after
-            // a decoder-signalled format change (explicit reopen uses caller geometry).
-            w = frames.back().width; h = frames.back().height;
-            ++outCount; path = OGV_DEC_D3D11;
+            if (step && hr == S_FALSE) frame.pixels.swap(spare); // held, not published
+            else if (FAILED(hr = queuePicture(std::move(frame)))) return hr;
             inputsWithoutSurface = 0; waitingSince = 0;
         }
         return E_UNEXPECTED; // synchronous decoder must eventually need input
     }
 
-    HRESULT drain() {
-        if (onDevice) return drainDevice();
+    HRESULT drain(ReadbackStep* step = nullptr) {
+        if (onDevice) return drainDevice(step);
         drainSystemMemory();
         return S_OK;
     }
@@ -1579,7 +1636,7 @@ struct Dec {
         }
     }
 
-    HRESULT submit(const unsigned char* data, int len) {
+    HRESULT submit(const unsigned char* data, int len, ReadbackStep* step = nullptr) {
         Cm<IMFMediaBuffer> buf;
         HRESULT hr = MFCreateMemoryBuffer(len, &buf);
         if (FAILED(hr)) return hr;
@@ -1592,16 +1649,19 @@ struct Dec {
         if (FAILED(hr = buf->SetCurrentLength(len))) return hr;
         Cm<IMFSample> sample;
         if (FAILED(hr = MFCreateSample(&sample)) || FAILED(hr = sample->AddBuffer(buf.get()))) return hr;
+        LONGLONG stamp = 0, duration = 0;
         if (onDevice) {
-            LONGLONG duration = 10000000LL / fps;
+            duration = 10000000LL / fps;
             if (!duration) duration = 1;
-            if (FAILED(hr = sample->SetSampleTime(inCount * duration)) ||
+            stamp = inCount * duration;
+            if (FAILED(hr = sample->SetSampleTime(stamp)) ||
                 FAILED(hr = sample->SetSampleDuration(duration))) return hr;
         }
         ++inCount;
         hr = mft->ProcessInput(0, sample.get(), 0);
+        if (step) step->submitted(hr, stamp, duration, hw.readback.stamp);
         if (hr == MF_E_NOTACCEPTING) {
-            if (FAILED(hr = drain())) return hr;
+            if (FAILED(hr = drain(step))) return hr;
             hr = mft->ProcessInput(0, sample.get(), 0);
         }
         if (FAILED(hr)) {
@@ -1610,15 +1670,44 @@ struct Dec {
             return hr;
         }
         if (onDevice && !inputsWithoutSurface++) waitingSince = GetTickCount64();
-        return drain();
+        return drain(step);
     }
 
-    void feed(const unsigned char* data, int len) {
-        if (!mft || !data || len <= 0) return;
+    bool canDeferReadback() const {
+        return onDevice && format == VideoFormat::AVC && path == OGV_DEC_D3D11 && !hw.share &&
+            uint64_t(w) * h >= 3840u * 2160u && hw.staging && frames.empty() && !inputsWithoutSurface && !recoveryPending && SUCCEEDED(recoveryHR);
+    }
+
+    ReadbackStep::Result feed(const unsigned char* data, int len, ReadbackStep::Request request = ReadbackStep::Normal) {
+        using R = ReadbackStep;
+        if (!mft || !data || len <= 0) return R::Plain;
         if (onDevice) deviceInputSeen = true; // a dropped first IDR needs replacement too
-        HRESULT hr = submit(data, len); // release all sample references before rebuilding
-        if (!onDevice) return;
-        checkProgress(FAILED(hr) ? hr : hw.device->GetDeviceRemovedReason(), GetTickCount64());
+        auto& slot = hw.readback;
+        if (!slot.held() && (request != R::Defer || !canDeferReadback())) {
+            if (slot.texture) slot.clear(); // end of a burst of pairs
+            HRESULT hr = submit(data, len);
+            if (!onDevice) return R::Plain;
+            checkProgress(FAILED(hr) ? hr : hw.device->GetDeviceRemovedReason(), GetTickCount64());
+            return onDevice ? R::Plain : R::Aborted;
+        }
+
+        // Only an explicit Finish can replace. An ordinary Feed or a second
+        // Defer still resolves the slot, without dropping the older frame.
+        R step{request, slot.held(), hw.share, w, h};
+        HRESULT hr = submit(data, len, &step);
+        if (SUCCEEDED(hr)) hr = hw.device->GetDeviceRemovedReason();
+        auto result = step.decide(slot.held() && slot.texture, frames.size(), hr);
+        if (result == R::Tail || result == R::Both) {
+            DecodedNV12 older{};
+            older.pixels.swap(spare);
+            hr = hw.restorePicture(older, frames.empty());
+            if (SUCCEEDED(hr)) hr = queuePicture(std::move(older), true);
+        }
+        if (result != R::Held) slot.stamp = -1;
+        // Both maps use the normal timeout. No sample reference survives
+        // submit, so a failure can rebuild the decoder immediately.
+        checkProgress(hr, GetTickCount64());
+        return onDevice && SUCCEEDED(hr) ? result : R::Aborted;
     }
 
     void checkProgress(HRESULT deviceStatus, ULONGLONG now) {
@@ -2509,6 +2598,9 @@ __declspec(dllexport) int ogv_dec_take_recovery_request(void) { return gDec.take
 __declspec(dllexport) unsigned int ogv_dec_recovery_hr(void) { return (unsigned int)gDec.recoveryHR; }
 
 __declspec(dllexport) void ogv_dec_feed(const unsigned char* nal, int len) { gDec.feed(nal, len); }
+__declspec(dllexport) int ogv_dec_feed_readback_pair(const unsigned char* au, int len, int deferCurrent) {
+    return gDec.feed(au, len, deferCurrent ? ReadbackStep::Defer : ReadbackStep::Finish);
+}
 
 // 1=取到一帧 0=暂无 -1=错误；nv12 指向内部缓冲（下一次 next 前有效）
 __declspec(dllexport) void ogv_dec_share(int enable) { gDec.hw.share = enable != 0; }
@@ -2536,6 +2628,62 @@ __declspec(dllexport) void ogv_dec_close(void) { gDec.close(); }
 __declspec(dllexport) unsigned int ogv_dec_out_count(void) { return (unsigned int)gDec.outCount; }
 __declspec(dllexport) unsigned int ogv_dec_in_count(void) { return (unsigned int)gDec.inCount; }
 __declspec(dllexport) unsigned int ogv_dec_err_count(void) { return (unsigned int)gDec.errCount; }
+
+#ifdef OGV_TRAFFIC_TEST
+#include "traffic_fixture.h"
+#endif
+
+#ifdef OGV_READBACK_TEST
+// Memory-only bridge for the native policy and queue, not the live decoder.
+int ogv_test_readback_step(LONGLONG previous, LONGLONG input, LONGLONG duration, LONGLONG output,
+                           unsigned samples, bool flagged, bool retry, bool noTexture, bool change, bool failed) {
+    bool held = previous >= 0;
+    ReadbackStep step{held ? ReadbackStep::Finish : ReadbackStep::Defer, held, false, 2, 2};
+    step.submitted(retry ? MF_E_NOTACCEPTING : S_OK, input, duration, previous);
+    unsigned queued = 0;
+    for (unsigned i = 0; i < samples; ++i) {
+        step.observe(output, !flagged);
+        if (step.canHold() && !noTexture) held = true;
+        else ++queued;
+    }
+    step.streamChanged = change;
+    HRESULT hr = S_OK;
+    if (failed) hr = retry ? MF_E_NOTACCEPTING : HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+    return step.decide(held && !change && !noTexture, queued, hr);
+}
+
+bool ogv_test_readback_guards() {
+    using R = ReadbackStep;
+    if (R{R::Defer, false, true, 4, 2}.safe || R{R::Finish, true, true, 4, 2}.safe ||
+        R{R::Normal, true, false, 4, 2}.safe || R{R::Defer, true, false, 4, 2}.safe) return false;
+    R start{R::Defer, false, false, 4, 2}, finish{R::Finish, true, false, 4, 2};
+    D3D11_TEXTURE2D_DESC old{}, current{};
+    old.Width = current.Width = 8; old.Height = current.Height = 4;
+    NV12Layout visible{4, 2};
+    if (!finish.matches(visible, current, old) || start.matches(NV12Layout{4, 4}, current, old)) return false;
+    current.Height += 2;
+    if (finish.matches(visible, current, old)) return false;
+    visible.left = 2;
+    return !start.matches(visible, current, old);
+}
+
+bool ogv_test_readback_queue(unsigned newer) {
+    Dec d;
+    d.hw.readback.stamp = 0;
+    for (UINT i = 0; i < newer; ++i) {
+        if (FAILED(d.queuePicture(DecodedNV12{4 + i * 2, 2, {BYTE(i + 2)}}))) return false;
+    }
+    d.inputsWithoutSurface = newer ? 0 : 1;
+    if (FAILED(d.queuePicture(DecodedNV12{2, 2, {1}}, true))) return false;
+    if (d.frames.size() != newer + 1 || d.w != 2 * (newer + 1) ||
+        d.outCount != d.frames.size() || d.inputsWithoutSurface != (newer ? 0u : 1u)) return false;
+    for (UINT i = 0; i <= newer; ++i) {
+        if (d.frames[i].pixels.empty() || d.frames[i].pixels.front() != i + 1) return false;
+    }
+    d.releaseTransform();
+    return !d.hw.readback.held() && d.frames.empty() && !d.inputsWithoutSurface;
+}
+#endif
 
 __declspec(dllexport) int ogv_out_open(void) { gOut.close(); return gOut.open() ? 1 : 0; }
 __declspec(dllexport) int ogv_out_write(const short* pcm, int frames, int waitMs) { return gOut.write(pcm, frames, waitMs); }

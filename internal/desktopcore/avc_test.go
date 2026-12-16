@@ -102,3 +102,114 @@ func TestAVCReferencesAndCropping(t *testing.T) {
 	g = AVCGate{}
 	drop(idr)
 }
+
+func avcReadbackPair(a, b []byte) bool {
+	p := AVCReadbackPPS(a)
+	return p >= 0 && p == AVCReadbackPPS(b)
+}
+
+// Synthetic slices use a four-bit frame_num and PPS 0 unless noted.
+// Positive vectors use the minimum CAVLC skip-run tail, not decoded pictures.
+func TestAVCReadbackPair(t *testing.T) {
+	const (
+		p   = "00000141e22a"     // first_mb 0, slice_type 0, frame 1
+		p5  = "00000001419a42a0" // first_mb 0, slice_type 5, frame 2
+		mb1 = "00000141588a80"   // first_mb 1, frame 1
+		aud = "000000010930"
+	)
+	for _, tc := range []struct {
+		name, a, b string
+		want       bool
+	}{
+		{"P and all-P", p, p5, true},
+		{"multi-slice", p + "000001414688a8", p5 + "00000141590a80", true},
+		{"initial AUD and padding", aud + p + "0000", "00000109f0" + p5, true},
+		{"other P-compatible AUDs", "0000010950" + p, "00000109d0" + p5, true},
+		{"non-reference P", "00000101e254", p5, true},
+		{"PPS 255", "00000141c020022a", "0000014198020042a0", true},
+		{"escaped payload", p + "00000302", p5, true},
+
+		{"both empty", "", "", false},
+		{"no picture", aud, p5, false},
+		{"no start code", "41e22a", p5, false},
+		{"leading junk", "ff" + p, p5, false},
+		{"empty NAL", p + "000001" + mb1, p5, false},
+		{"trailing start code", p + "00000001", p5, false},
+		{"forbidden bit", "000001c1e22a", p5, false},
+		{"header only", "00000141", p5, false},
+		{"truncated UE", "00000141c0", p5, false},
+		{"P prefix only", "00000141e0", p5, false},
+		{"truncated frame number", "000001419a", p5, false},
+		{"early stop bit", "00000141e280", p5, false},
+		{"escaped zero padding only", "00000141e0000003", p5, false},
+		{"truncated second slice", p + "00000141588a", p5, false},
+		{"bad emulation prevention", p + "00000304", p5, false},
+
+		{"I-only AUD", "0000010910" + p, p5, false},
+		{"bad AUD stop bit", "0000010931" + p, p5, false},
+		{"duplicate AUD", aud + aud + p, p5, false},
+		{"late AUD", p + aud + mb1, p5, false},
+		{"SPS", "0000016742c01f" + p, p5, false},
+		{"PPS", p + "00000168ce3c80", p5, false},
+		{"SEI", p + "0000010680", p5, false},
+		{"end of sequence", p + "0000010a80", p5, false},
+		{"filler", p + "0000010cff80", p5, false},
+		{"data partition", "00000142e22a", p5, false},
+		{"IDR", "000001658884", p5, false},
+		{"mixed IDR", p + "00000165588a80", p5, false},
+		{"B", "00000141a88a80", p5, false},
+		{"non-IDR I", "00000141b88a80", p5, false},
+		{"SP", "000001419222a0", p5, false},
+		{"SI", "000001419622a0", p5, false},
+		{"invalid slice type", "000001418b88a8", p5, false},
+		{"P then B", p + "000001414a22a0", p5, false},
+		{"P then I", p + "000001414e22a0", p5, false},
+		{"missing first slice", mb1, p5, false},
+		{"second picture", p + p5, p5, false},
+		{"repeated macroblock", p + mb1 + mb1, p5, false},
+		{"reversed slices", p + "00000141788a80" + mb1, p5, false},
+		{"changed frame prefix", p + "00000141590a80", p5, false},
+		{"changed reference status", p + "000001015895", p5, false},
+		{"changed PPS within picture", p + "000001415422a0", p5, false},
+		{"changed PPS across pair", "00000141d08a80", p5, false},
+		{"PPS out of range", "00000141c020222a", "00000141c020222a", false},
+		{"macroblock out of range", p + "00000141000020000e22a0", p5, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := hex.DecodeString(tc.a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := hex.DecodeString(tc.b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := avcReadbackPair(a, b); got != tc.want {
+				t.Errorf("avcReadbackPair(%x, %x) = %v, want %v", a, b, got, tc.want)
+			}
+			if !tc.want && avcReadbackPair(b, a) {
+				t.Error("accepted invalid pair in reverse order")
+			}
+		})
+	}
+}
+
+func TestAVCReadbackPairLimits(t *testing.T) {
+	p := []byte{0, 0, 1, 0x41, 0xe2, 0x2a}
+	next := []byte{0, 0, 1, 0x41, 0xe4, 0x2a}
+	large := bytes.Repeat([]byte{0x55}, maxPendingBytes+1)
+	copy(large, p)
+	if !avcReadbackPair(large[:maxPendingBytes], next) || avcReadbackPair(large, next) {
+		t.Fatal("wrong access unit byte limit")
+	}
+
+	slices := bytes.Clone(p)
+	for i := range maxAVCNALs - 1 {
+		// Same P slice with first_mb_in_slice = 4096 + 2*i.
+		slices = append(slices, 0, 0, 1, 0x41, 0, 8, byte(i), 0xe2, 0x2a)
+	}
+	withAUD := append([]byte{0, 0, 1, 9, 0x30}, slices...)
+	if !avcReadbackPair(slices, next) || avcReadbackPair(withAUD, next) {
+		t.Fatal("wrong access unit NAL limit")
+	}
+}

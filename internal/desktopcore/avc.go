@@ -3,11 +3,13 @@ package desktopcore
 import (
 	"bytes"
 	"encoding/binary"
+	"math/bits"
 )
 
 const (
 	maxAVCNALs      = 256
 	maxAVCParam     = 4096 // at most 32 SPS and 256 PPS entries
+	avcSliceProbe   = 33   // NAL header plus at most 32 slice bytes
 	maxAVCDimension = 8192
 )
 
@@ -71,8 +73,8 @@ func (g *AVCGate) Feed(au []byte) (*AVCFrame, bool) {
 			}
 		case 1, 5:
 			// Only the short slice header prefix is needed. Do not copy the coded picture.
-			r := avcReader(n[1:min(len(n), 33)])
-			firstMB, slice, p := r.ue(262143), r.ue(9), r.ue(255)
+			r := avcReader(n[1:min(len(n), avcSliceProbe)])
+			firstMB, slice, p := r.slicePrefix()
 			idr := kind == 5
 			if r.bad || (idr && (n[0]&0x60 == 0 || slice%5 != 2 && slice%5 != 4)) {
 				return g.reject()
@@ -207,6 +209,10 @@ func (r *avcBits) ue(maximum int) int {
 	return v
 }
 
+func (r *avcBits) slicePrefix() (firstMB, sliceType, pps int) {
+	return r.ue(262143), r.ue(9), r.ue(255)
+}
+
 // Parse the SPS prefix through frame cropping, bounding coded dimensions before crop arithmetic.
 func avcDimensions(r *avcBits) (id, width, height int) {
 	profile := r.bits(8)
@@ -280,6 +286,84 @@ func splitNAL(data, prefix []byte) (nal, rest []byte) {
 		data = data[:i]
 	}
 	return bytes.TrimRight(data, "\x00"), rest
+}
+
+// AVCReadbackPPS returns the one PPS ID of a pure P access unit or -1.
+// The caller also checks sequence adjacency. This is not a decoder gate:
+// without the active SPS we cannot determine the full frame_num.
+func AVCReadbackPPS(au []byte) int {
+	prefix := []byte{0, 0, 1}
+	if len(au) > maxPendingBytes {
+		return -1
+	}
+	if bytes.HasPrefix(au, []byte{0, 0, 0, 1}) {
+		au = au[1:]
+	}
+	if !bytes.HasPrefix(au, prefix) {
+		return -1
+	}
+	remaining := au[len(prefix):]
+	previous, selected := -1, -1
+	var framePrefix int
+	var reference bool
+	for count := 0; remaining != nil; count++ {
+		if count >= maxAVCNALs {
+			return -1
+		}
+		n, rest := splitNAL(remaining, prefix)
+		remaining = rest
+		if len(n) < 2 || n[0]&0x80 != 0 {
+			return -1
+		}
+		if count == 0 && n[0] == 9 && len(n) == 2 {
+			switch n[1] {
+			case 0x30, 0x50, 0xd0, 0xf0: // primary_pic_type permits P, then rbsp_trailing_bits
+				continue
+			}
+		}
+		if n[0]&31 != 1 {
+			return -1
+		}
+		r := avcReader(n[1:min(len(n), avcSliceProbe)])
+		mb, slice, p := r.slicePrefix()
+		frame := r.bits(4) // Minimum frame_num width for the supported SPS profiles.
+		if r.bad || slice != 0 && slice != 5 {
+			return -1
+		}
+
+		ref := n[0]&0x60 != 0
+		if len(n) <= avcSliceProbe && !r.hasPTail(ref) {
+			return -1
+		}
+
+		if selected < 0 {
+			if mb != 0 {
+				return -1
+			}
+			selected, framePrefix, reference = p, frame, ref
+		} else if mb <= previous || p != selected || frame != framePrefix || ref != reference {
+			return -1
+		}
+		previous = mb
+	}
+	return selected
+}
+
+// For slices that fit in the probe, check the minimum space after the first
+// four frame_num bits. Alignment and escaped CABAC zero words are not data.
+func (r *avcBits) hasPTail(ref bool) bool {
+	rbsp := bytes.TrimRight(r.data, "\x00")
+	if len(rbsp) == 0 {
+		return false
+	}
+	stop := len(rbsp)*8 - 1 - bits.TrailingZeros8(rbsp[len(rbsp)-1])
+	// Two reference-list flags, slice_qp_delta and a one-MB CAVLC skip
+	// run (ue(1)). CABAC needs more space.
+	minTail := 2 + 1 + 3
+	if ref {
+		minTail++ // adaptive_ref_pic_marking_mode_flag
+	}
+	return stop-r.pos >= minTail
 }
 
 // LengthPrefixedAVC repacks one gate-validated Annex-B access unit for a

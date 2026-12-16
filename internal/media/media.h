@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #ifdef __cplusplus
+#include <cstring>
 extern "C" {
 #endif
 
@@ -13,7 +14,7 @@ extern "C" {
 typedef struct OgvActivity {
     uint32_t width, height;
     int32_t bounds[4];
-    int known, newContent, pointer, moved, localInput;
+    int known, newContent, pointer, moved, localInput, identical;
     unsigned int dirtyCount;
 } OgvActivity;
 
@@ -113,6 +114,176 @@ inline bool hasPicture(const uint8_t* p, size_t n) {
         start = i + 3; i += 2;
     }
     return finish(n) && picture;
+}
+
+// Only for ONE complete output buffer from a successful local NVENC lock.
+// These are conservative framing checks, not decoders or checks of reference
+// pictures. The limits are work budgets, not codec limits.
+constexpr size_t maxEvidenceBytes = 8u << 20;
+constexpr unsigned maxEvidenceUnits = 64;
+constexpr size_t maxEvidenceZeros = 64u << 10; // bound slow paths on dense Annex B stuffing
+
+namespace evidence_detail {
+// Don't credit a terminator preceded only by zeros/emulation prevention.
+// Both probes impose a separate minimum payload size, excluding framing.
+inline bool codedTail(const uint8_t* p, size_t n, bool hevc) {
+    if (n < 8 || !p[n-1]) return false;
+    for (size_t i = n-8; i < n-1; ++i)
+        if (p[i] && (!hevc || p[i] != 3)) return true;
+    return false;
+}
+} // namespace evidence_detail
+
+inline bool hasHEVCPicture(const uint8_t* p, size_t n) {
+    if (!p || n > maxEvidenceBytes) return false;
+    size_t pos = 0, zeros = 0;
+    auto skipZeros = [&] {
+        while (pos < n && !p[pos]) {
+            if (++zeros > maxEvidenceZeros) return false;
+            ++pos;
+        }
+        return true;
+    };
+    if (!skipZeros() || pos < 2 || pos == n || p[pos++] != 1) return false;
+
+    int picture = -1;
+    unsigned params = 0;
+    bool intraOnly = false, prefixSEI = false;
+    for (unsigned units = 0; pos < n; ++units) {
+        // forbidden_zero_bit=0, layer 0, temporal_id_plus1=1 (no SVC).
+        if (units == maxEvidenceUnits || n-pos < 3 || (p[pos] & 0x81) || p[pos+1] != 1) return false;
+        const unsigned type = p[pos] >> 1;
+        pos += 2;
+        const size_t start = pos;
+        size_t end = n, escapes = 0, escapedByte = 0;
+        // Consume the whole Annex B unit, excluding trailing_zero_8bits.
+        // A 00 00 03 escape must have a following byte in this same NAL.
+        while (pos < n) {
+            const auto* zero = static_cast<const uint8_t*>(std::memchr(p + pos, 0, n - pos));
+            if (!zero) { pos = n; break; }
+            const size_t z = size_t(zero - p);
+            pos = z;
+            if (!skipZeros()) return false;
+            if (pos == n) { end = z; break; }
+            const size_t run = pos - z;
+            const uint8_t b = p[pos++];
+            if (run == 1) continue;
+            if (b == 1) {
+                if (pos == n) return false;
+                end = z; break;
+            }
+            if (run > 2 || b == 2) return false;
+            if (b == 3) {
+                if (pos == n || p[pos] > 3) return false;
+                escapedByte = pos;
+                ++escapes;
+            }
+        }
+        if (end == start || end == escapedByte) return false;
+        const uint8_t* data = p + start;
+        const size_t bytes = end - start - escapes;
+        if (type == 35) { // optional leading AUD
+            if (units || bytes != 1 || data[0] >= 0x60 || (data[0] & 31) != 16) return false;
+            intraOnly = data[0] == 0x10;
+            continue;
+        }
+        if (type >= 32 && type <= 34) { // optional VPS, SPS, PPS in order
+            if (picture >= 0 || prefixSEI || type != 32 + params) return false;
+            // Single layer, parameter set IDs 0, no extra slice header bits.
+            if (type == 32 && (bytes < 16 || data[0] != 12 || data[1] != 1 ||
+                               data[2] != 255 || data[3] != 255)) return false;
+            if (type == 33 && (bytes < 16 || data[0] != 1)) return false;
+            if (type == 34 && (bytes < 4 || (data[0] & 0xce) != 0xc0)) return false;
+            ++params;
+            continue;
+        }
+        if (type == 39) { // single short prefix SEI message and rbsp_trailing_bits
+            if (picture >= 0 || bytes < 4 || data[0] == 255 || data[1] == 255 ||
+                bytes != 3u + data[1] || p[end-1] != 0x80) return false;
+            prefixSEI = true;
+            continue;
+        }
+
+        // Low-delay TRAIL or IDR/CRA. Annex B has no final length field.
+        // Reject short fragments (<12 RBSP bytes) and require a coded tail.
+        // Only the encoder can vouch for the end of the entropy-coded data.
+        const bool irap = type >= 19 && type <= 21;
+        if ((!irap && type > 1) || (params && params != 3) || bytes < 12 ||
+            !evidence_detail::codedTail(data, end-start, true)) return false;
+        if (!(data[0] & (irap ? 0x20 : 0x40))) return false; // PPS id ue(0) after slice flags
+        const bool first = (data[0] & 0x80) != 0;
+        if (picture < 0) {
+            const unsigned slice = (data[0] >> (irap ? 2 : 3)) & 7;
+            const bool iSlice = slice == 3, pSlice = slice == 2; // ue(2)=011, ue(1)=010
+            if (!first || !(iSlice || (pSlice && !irap && !intraOnly))) return false;
+            picture = int(type);
+        } else if (first || picture != int(type)) return false; // matching continuations only
+    }
+    return picture >= 0;
+}
+
+inline bool hasAV1Picture(const uint8_t* p, size_t n) {
+    if (!p || n > maxEvidenceBytes) return false;
+    bool sequence = false, picture = false, awaitingTiles = false;
+    size_t pos = 0;
+    for (unsigned units = 0; pos < n; ++units) {
+        if (units == maxEvidenceUnits) return false;
+        const uint8_t h = p[pos++];
+        if ((h & 0x83) != 2) return false; // forbidden/reserved clear, explicit size
+        const unsigned type = (h >> 3) & 15;
+        if ((h & 4) && (type != 6 || pos == n || p[pos++] != 0)) return false; // base layer only
+
+        // Allow padded AV1 LEB128 lengths. Never narrow before checking
+        // against the remaining bytes, even on a 32-bit build.
+        uint64_t size = 0;
+        for (unsigned i = 0; ; ++i) {
+            if (i == 8 || pos == n) return false;
+            const uint8_t b = p[pos++];
+            size |= uint64_t(b & 127) << (7 * i);
+            if (!(b & 128)) break;
+        }
+        if (size > n - pos) return false;
+        const auto* data = p + pos;
+        pos += size_t(size);
+        if (awaitingTiles && type != 4) return false;
+        switch (type) {
+        case 2: // temporal delimiter
+            if (units || size) return false;
+            break;
+        case 1: // Main profile video, not (reduced-header) still picture
+            if (sequence || picture || size < 8 || (data[0] & 0xf8) || !p[pos-1]) return false;
+            sequence = true;
+            break;
+        case 3: // OBU_FRAME_HEADER (NVENC can split an UHD frame at this boundary)
+        case 6: { // OBU_FRAME carries the frame header AND the complete tile group.
+            // A conservative 24-byte floor for local desktop video. Only a
+            // shown key/inter, never show_existing_frame or a hidden frame.
+            if (picture || size < 24 || !evidence_detail::codedTail(data, size_t(size), false)) return false;
+            const unsigned flags = data[0] & 0xf0;
+            if (flags != 0x10 && (flags != 0x30 || sequence)) return false; // repeatSeqHdr on keys
+            if (type == 3) {
+                if (size > 256) return false;
+                awaitingTiles = true;
+            } else picture = true;
+            break;
+        }
+        case 4: // one OBU_TILE_GROUP, all tiles, no explicit subset or extra units
+            // For multiple tiles, tile_start_and_end_present_flag=0 and
+            // byte_alignment() form a zero byte. Trust only this layout from
+            // a complete NVENC lock, never partial/sub-frame bitstreams.
+            if (!awaitingTiles || size < 24 || data[0] != 0 ||
+                !evidence_detail::codedTail(data + 1, size_t(size) - 1, false)) return false;
+            picture = true;
+            awaitingTiles = false;
+            break;
+        case 15: // trailing padding, never evidence
+            if (!picture || (size && p[pos-1] != 0x80)) return false;
+            break;
+        default:
+            return false;
+        }
+    }
+    return picture;
 }
 
 struct Bounds {

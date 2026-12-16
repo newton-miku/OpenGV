@@ -24,8 +24,205 @@ struct FakeRects {
     UINT bytes() const { return (UINT)(moves.size()*sizeof(moves[0]) + dirty.size()*sizeof(dirty[0])); }
 };
 
+using EvidenceBytes = std::vector<uint8_t>;
+using PictureProbe = bool (*)(const uint8_t*, size_t);
+
+// Put every prefix right against an inaccessible page (and also test the
+// opposite edge). The HEVC vector ends at the minimum accepted RBSP length;
+// arbitrary cuts inside CABAC cannot be detected from Annex B framing.
+static void pictureEdges(PictureProbe probe, const EvidenceBytes& au) {
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const size_t page = info.dwPageSize;
+    auto* guard = static_cast<uint8_t*>(VirtualAlloc(nullptr, 3*page, MEM_RESERVE, PAGE_NOACCESS));
+    assert(guard && au.size() < page/2);
+    auto* buf = static_cast<uint8_t*>(VirtualAlloc(guard+page, page, MEM_COMMIT, PAGE_READWRITE));
+    assert(buf);
+    assert(!probe(nullptr, 0) && !probe(nullptr, au.size()));
+    assert(!probe(guard, ogv_media::maxEvidenceBytes+1) && !probe(guard, SIZE_MAX));
+    memcpy(buf, au.data(), au.size());
+    for (size_t n = 0; n <= au.size(); ++n) {
+        auto* edge = buf+page-n;
+        if (n) memcpy(edge, au.data(), n);
+        assert(probe(edge, n) == (n == au.size()));
+        assert(probe(buf, n) == (n == au.size()));
+    }
+    VirtualFree(guard, 0, MEM_RELEASE);
+}
+
+static void pictureCost(const char* name, PictureProbe probe, const EvidenceBytes& au, unsigned rounds,
+                        bool expected = true) {
+    // Report the cost, not a scheduler-dependent pass/fail threshold. Keep
+    // the compiler from folding repeated calls on a constant buffer.
+    PictureProbe volatile check = probe;
+    LARGE_INTEGER start, end, freq;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&start);
+    unsigned hits = 0;
+    for (unsigned i = 0; i < rounds; ++i) hits += check(au.data(), au.size());
+    QueryPerformanceCounter(&end);
+    assert(hits == (expected ? rounds : 0));
+    printf("PICTURE_EVIDENCE codec=%s bytes=%zu calls=%u hits=%u ns_per_call=%.1f\n", name, au.size(), rounds, hits,
+           1e9 * double(end.QuadPart-start.QuadPart) / double(freq.QuadPart) / rounds);
+}
+
+static void pictureEvidence() {
+    using namespace ogv_media;
+    using Bytes = EvidenceBytes;
+    auto hevc = [](const Bytes& b) { return hasHEVCPicture(b.data(), b.size()); };
+    auto av1 = [](const Bytes& b) { return hasAV1Picture(b.data(), b.size()); };
+    auto join = [](Bytes a, const Bytes& b) { a.insert(a.end(), b.begin(), b.end()); return a; };
+
+    // Synthetic framing vectors, not a decode oracle. Mixed start codes,
+    // leading zeros, AUD, repeated parameter sets and an escaped 00 00 01.
+    const Bytes config = {
+        0,0,0,0,1,0x46,1,0x10,
+        0,0,0,1,0x40,1,0x0c,1,0xff,0xff,1,0x60,0,0,3,0,0x90,0,0,3,0,0,3,0,0x78,0x19,0x80,
+        0,0,0,1,0x42,1,1,1,0x60,0,0,3,0,0x90,0,0,3,0,0,3,0,0x78,0xa0,5,2,1,0x69,0x80,
+        0,0,1,0x44,1,0xc1,0x73,0xd1,0x89
+    };
+    const Bytes sei{0,0,1,0x4e,1,0x90,4,3,0xe8,1,0x90,0x80};
+    const Bytes idr{0,0,0,1,0x26,1,0xaf,9,0x40,0x2b,0x55,0x55,0,0,3,1,0x4e,0xf2,0x80};
+    const Bytes trail{0,0,1,2,1,0xd0,9,0xe0,0x22,0xca,0x50,0xbb,0xf1,0x15,0x1e,0x44,0x80};
+    pictureEdges(hasHEVCPicture, join(join(config, sei), idr));
+    pictureEdges(hasHEVCPicture, trail);
+    assert(!hevc(config) && !hevc(sei) && !hevc(join(config, sei)));
+    assert(!hevc(join(config, trail))); // I-only AUD with a P slice
+    const Bytes params(config.begin()+8, config.end());
+    assert(hevc(join(params, idr)) && !hevc(join(sei, join(params, idr))));
+    assert(!hevc(join(trail, sei)) && !hevc(join({0,0,1,2,1,0xd0}, trail)));
+    Bytes bad = config; bad[16] = 0xfe; assert(!hevc(join(bad, idr))); // VPS reserved bits
+    bad = config; bad[bad.size()-4] |= 2; assert(!hevc(join(bad, idr))); // extra slice header bits
+    assert(hevc(join(trail, {0,0,0})) && !hevc(join({0xff}, trail)));
+    assert(!hevc(join({0,0,0,14}, Bytes(trail.begin()+3, trail.end())))); // not length-prefixed
+    assert(!hevc(join({0,0,1,0x44,1,0xc1,0x73,0xd1,0x89}, idr))); // partial parameter sets
+    assert(!hevc(join({0,0,1,0x46,1,0x70}, idr))); // invalid AUD pic_type
+    assert(!hevc(join({0,0,1,0x4e,1,0x90,4,1,0x80}, idr))); // short SEI
+    for (unsigned b = 0; b < 256; ++b) {
+        Bytes h = trail; h[3] = uint8_t(b);
+        assert(hevc(h) == (b == 0 || b == 2)); // TRAIL_N/R only for this slice
+        h = idr; h[4] = uint8_t(b);
+        assert(hevc(h) == (b == 38 || b == 40 || b == 42)); // IDR/CRA
+        h = trail; h[4] = uint8_t(b);
+        assert(hevc(h) == (b == 1)); // base layer and temporal id
+        h = trail; h[5] = uint8_t(b);
+        assert(hevc(h) == (b >= 0xd0 && b <= 0xdf)); // first, PPS 0, P or I
+        h = idr; h[6] = uint8_t(b);
+        assert(hevc(h) == ((b & 0xbc) == 0xac)); // first, either no_output flag, PPS 0, I only
+    }
+    Bytes next = trail; next[5] &= 0x7f;
+    assert(!hevc(next) && hevc(join(trail, next)));
+    assert(!hevc(join(idr, next)) && !hevc(join(trail, trail)));
+    bad = idr; bad.back() = 0; assert(!hevc(bad)); // zeros/escapes aren't payload
+    for (uint8_t escaped : Bytes{0,1,2,3})
+        assert(hevc(join(trail, {0,0,3,escaped,0x45,0x80})));
+    assert(!hevc(join(join(trail, {0,0,3}), next))); // escape cut by next start code
+    assert(!hevc({0,0,1,2,1,0xd0,0,0,3,0,0,3,0,0,3,0,0,3,0,0,0x80})); // no coded tail
+    for (const auto& tail : {Bytes{0,0,1}, Bytes{0,0,1,2}, Bytes{0,0,1,2,1}, Bytes{0,0,1,2,1,0x40},
+                             Bytes{0,0,2}, Bytes{0,0,3}, Bytes{0,0,3,4}, Bytes{0,0,0,4},
+                             Bytes{0,0,3,0,0,1,2,1,0x40}, config})
+        assert(!hevc(join(trail, tail)));
+
+    // Low overhead: temporal delimiter, sequence header, extended base
+    // layer FRAME with a padded four-byte LEB128, and a plain inter frame.
+    const Bytes sequence{0x12,0,0x0a,10,0,0,0,2,0xaf,0xff,0x9b,0x5f,0x20,8};
+    const Bytes payload{0x10,0,0x86,0,0x40,0,0x20,0x20,0x26,0x8d,0x4a,0x11,
+                        0x22,0x73,0xaf,0x0c,0x91,0x8b,0x97,0x25,0xc9,0xc1,0x5f,0x80};
+    const Bytes key = join({0x36,0,0x98,0x80,0x80,0}, payload);
+    Bytes inter = join({0x32,24}, payload); inter[2] = 0x30;
+    pictureEdges(hasAV1Picture, join(sequence, key));
+    pictureEdges(hasAV1Picture, inter);
+    assert(!av1(sequence) && !av1(join(sequence, {0x7a,0})));
+    assert(!av1(join(sequence, inter)) && !av1(join({0x7a,0}, key)));
+    assert(!av1(join({0x0a,0}, key)) && !av1(join({0x0a,1,0}, key)));
+    assert(!av1(join({0x16,0,0}, inter)) && !av1(join({0x12,0,0x12,0}, inter)));
+    assert(!av1(join({0x12,1,0}, inter)) && !av1(join(sequence, join(sequence, key))));
+    bad = sequence; bad[4] = 0x18; assert(!av1(join(bad, key))); // reduced still picture
+    for (unsigned b = 0; b < 256; ++b) {
+        Bytes a = inter; a[0] = uint8_t(b);
+        assert(av1(a) == (b == 0x32)); // forbidden, reserved, size flag, non-frame types
+        a = key; a[1] = uint8_t(b);
+        assert(av1(a) == (b == 0)); // base layer and reserved bits
+        a = inter; a[1] = uint8_t(b);
+        assert(av1(a) == (b == payload.size())); // exact one-byte size, no continuation
+        a = inter; a[2] = uint8_t(b);
+        assert(av1(a) == ((b >> 4) == 1 || (b >> 4) == 3)); // no existing, hidden, intra-only or switch
+    }
+    const Bytes header = join({0x1a,24}, payload), tiles = join({0x22,24}, payload);
+    assert(!av1(header) && !av1(tiles) && !av1(join(header, tiles)));
+    Bytes complete = join({0x22,0x99,0x80,0x80,0,0}, payload);
+    pictureEdges(hasAV1Picture, join(sequence, join(header, complete)));
+    Bytes splitInter = inter;
+    splitInter[0] = 0x1a;
+    pictureEdges(hasAV1Picture, join(splitInter, complete));
+    assert(!av1(complete) && !av1(join(inter, complete)));
+    assert(!av1(join(splitInter, join(complete, complete))));
+    assert(!av1(join(header, join(header, complete))) && !av1(join(header, inter)));
+    assert(!av1(join(header, join({0x7a,0}, complete))));
+    for (uint8_t flag : Bytes{1,0x40,0x80,0xc0}) {
+        bad = complete; bad[5] = flag;
+        assert(!av1(join(header, bad)));
+    }
+    bad = complete; ++bad[1]; assert(!av1(join(header, bad)));
+    bad = complete; bad.back() = 0; assert(!av1(join(header, bad)));
+    bad = header; bad[2] |= 0x80; assert(!av1(join(bad, complete)));
+    bad = header; bad[2] &= ~0x10; assert(!av1(join(bad, complete)));
+    bad = {0x1a,0x81,2,0x10}; bad.resize(260, 0x77); assert(!av1(join(bad, complete)));
+    assert(!av1(join(inter, key)) && !av1(join(inter, sequence)));
+    assert(!av1({0x32,0}) && !av1({0x32,1,0x10}) && !av1({0x36}));
+    bad = inter; bad.pop_back(); --bad[1]; assert(!av1(bad)); // short even with matching size
+    bad = inter; bad.back() = 0; assert(!av1(bad));
+    bad = {0x32,24,0x30}; bad.resize(26); bad.back() = 0x80; assert(!av1(bad)); // empty tail
+    assert(!av1(join({0x32,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x7f}, payload)));
+    assert(av1(join({0x32,0x98,0x80,0x80,0x80,0x80,0x80,0x80,0}, payload)));
+    assert(!av1(join({0x32,0x98,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0}, payload)));
+    assert(!av1(join({0x32,0x98,0x80,0x80,0x80,0x10}, payload))); // 2^32 + 24
+    for (const Bytes& hdr : {Bytes{0x32,0x80,1}, Bytes{0x32,0x80,0x80,1}}) {
+        Bytes frame = join(hdr, payload);
+        frame.resize(hdr.size() + (hdr.size() == 3 ? 128 : 16384), 0x55);
+        assert(av1(frame) && !hasAV1Picture(frame.data(), frame.size()-1));
+    }
+    assert(av1(join(inter, {0x7a,1,0x80})));
+    for (const auto& tail : {Bytes{0x12,0}, Bytes{0x7a}, Bytes{0x7a,0x80}, Bytes{0x7a,1},
+                             Bytes{0x7a,1,0}, Bytes{0x7e}, Bytes{0x82,0}, Bytes{0x4a,0}})
+        assert(!av1(join(inter, tail)));
+
+    Bytes h, a = inter;
+    for (unsigned i = 1; i < maxEvidenceUnits; ++i) {
+        h.insert(h.end(), sei.begin(), sei.end());
+        a.insert(a.end(), {0x7a,0});
+    }
+    assert(hevc(join(h, trail)) && !hevc(join(h, join(sei, trail))));
+    assert(av1(a) && !av1(join(a, {0x7a,0})));
+    assert(!hevc(inter) && !av1(trail));
+    const Bytes zeros(maxEvidenceZeros-2, 0); // two more zeros in the start code
+    assert(hevc(join(zeros, trail)) && !hevc(join(zeros, join({0}, trail))));
+    assert(hevc(join(trail, zeros)) && !hevc(join(join(trail, zeros), {0})));
+    for (size_t n : {size_t(256), size_t(64 << 10), maxEvidenceBytes}) {
+        h.reserve(n+1); a.reserve(n+1);
+        h = trail; h.resize(n, 0x55);
+        for (size_t i = 251; i < n; i += 251) h[i] = 0;
+        const size_t len = n-5;
+        a = {0x32, uint8_t(0x80 | (len & 127)), uint8_t(0x80 | ((len >> 7) & 127)),
+             uint8_t(0x80 | ((len >> 14) & 127)), uint8_t(len >> 21), 0x30};
+        a.resize(n, 0x55);
+        assert(hevc(h) && av1(a) && !hasAV1Picture(a.data(), n-1));
+        pictureCost("hevc", hasHEVCPicture, h, unsigned((32u << 20)/n));
+        pictureCost("av1", hasAV1Picture, a, 100000);
+        if (n == maxEvidenceBytes) {
+            h.push_back(0x55); ++a[1]; a.push_back(0x55);
+            assert(!hevc(h) && !av1(a));
+            h.resize(n);
+            for (size_t i = trail.size(); i < n; ++i) h[i] = uint8_t(i & 1 ? 0x55 : 0);
+            pictureCost("hevc-dense-zero", hasHEVCPicture, h, 8, false);
+        }
+    }
+    puts("PICTURE_EVIDENCE=PASS HEVC_AnnexB AV1_low_overhead guard_pages lengths units malformed tails");
+}
+
 static int evidence() {
     using namespace ogv_media;
+    pictureEvidence();
     PendingTags ledger;
     ledger.remember(19, 114); ledger.remember(35, 225);
     assert(ledger.take(35) == 225 && ledger.take(27) == 0 && ledger.take(19) == 114);
@@ -76,6 +273,34 @@ static int evidence() {
     assert(Dup::inputPriority(false, 1000, 2000) && Dup::inputPriority(true, 0, 2000));
     assert(Dup::inputPriority(true, 1000,1250) && !Dup::inputPriority(true,1000,1251));
     assert(Dup::inputPriority(true,1001,1000) && Dup::inputPriority(true,0xfffffff9,5));
+    for (UINT pitch : {16u, 32u}) {
+        Conv c; c.w = 16; c.h = 8;
+        std::vector<BYTE> nv(12*pitch, 71);
+        assert(!c.storeNV12(nv.data(), pitch, true)); // no previous cache
+        assert(c.storeNV12(nv.data(), pitch, true));
+        for (size_t i = 0; i < nv.size(); ++i) {
+            nv[i] ^= 0x7f;
+            const bool padding = i % pitch >= c.w;
+            assert(c.storeNV12(nv.data(), pitch, true) == padding);
+            if (!padding) assert(c.out[(i / pitch) * c.w + (i % pitch)] == nv[i]);
+            assert(c.storeNV12(nv.data(), pitch, true));
+        }
+        assert(!c.storeNV12(nv.data(), pitch, false)); // invalidated epoch
+    }
+    // Contiguous surfaces: prefix, block and Y/UV boundaries, partial
+    // final block, and multiple changes after the first mismatch.
+    for (UINT h : {256u, 270u}) {
+        Conv c; c.w = 512; c.h = h;
+        const UINT uv = c.w*h, size = uv + uv/2;
+        std::vector<BYTE> nv(size, 45);
+        for (int i = 0; i < 2; ++i) assert(!c.storeNV12(nv.data(), c.w, false));
+        for (UINT pos : {0u, 65535u, 65536u, 65537u, uv-1, uv, size-2, size-1}) {
+            nv[pos] ^= 0x33;
+            nv.back() ^= 0x55;
+            assert(!c.storeNV12(nv.data(), c.w, true));
+            assert(c.out == nv && c.storeNV12(nv.data(), c.w, true));
+        }
+    }
     puts("NATIVE_EVIDENCE=PASS exact/stale/evicted/reset/batched tags, AnnexB+AVCC VCL, dirty+move union, pointer, malformed/oversize/failure metadata, local input/tick wrap");
     return 0;
 }

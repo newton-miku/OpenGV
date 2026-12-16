@@ -220,6 +220,7 @@ type FrameActivity struct {
 	Width, Height                     int
 	Known, NewContent, Pointer, Moved bool
 	LocalInput                        bool // recent or indeterminate session input; full priority
+	Identical                         bool // exact equality with the preceding complete NV12 surface
 }
 
 // TinyRect is nonzero only for small, validated, noninteractive content.
@@ -244,7 +245,7 @@ func (c *Capture) NextActivityFrame(timeoutMs int) (Frame, FrameActivity) {
 	return fr, FrameActivity{
 		Bounds: [4]int32{int32(a.bounds[0]), int32(a.bounds[1]), int32(a.bounds[2]), int32(a.bounds[3])},
 		Width:  int(a.width), Height: int(a.height), Known: a.known != 0, NewContent: a.newContent != 0,
-		Pointer: a.pointer != 0, Moved: a.moved != 0, LocalInput: a.localInput != 0,
+		Pointer: a.pointer != 0, Moved: a.moved != 0, LocalInput: a.localInput != 0, Identical: a.identical != 0,
 	}
 }
 
