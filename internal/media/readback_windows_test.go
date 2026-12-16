@@ -6,6 +6,11 @@ import "testing"
 func TestReadbackPairUnopened(t *testing.T) {
 	d := new(Decoder)
 	for _, au := range [][]byte{nil, {}, {0, 0, 1, 0x41}} {
+		for _, timed := range []bool{false, true} {
+			if got, timing := d.FeedInto(au, make([]byte, 24), 4, 4, timed); got || timing != (ReadbackTiming{}) {
+				t.Fatalf("direct output from unopened decoder: %v, %+v", got, timing)
+			}
+		}
 		for _, deferCurrent := range []bool{true, false} {
 			if got, timing := d.FeedTimed(au, true, deferCurrent); got != ReadbackPlain || timing != (ReadbackTiming{}) {
 				t.Fatalf("unexpected readback on closed decoder: %v, %+v", got, timing)

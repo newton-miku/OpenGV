@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"strings"
@@ -193,6 +194,12 @@ func (l *liveLink) play(parent context.Context, neg sessionNegotiated, conn desk
 		case <-firstFrame:
 			startup.Stop()
 			firstFrame, deadline = nil, nil
+			// First-use log formatting and I/O can span multiple frame
+			// periods. Never serialize them with the next decoder Feed.
+			l.presenter.mu.Lock()
+			size := l.presenter.model.stats.Resolution
+			l.presenter.mu.Unlock()
+			log.Printf("OpenGV first decoded frame: %s", size)
 		case <-deadline:
 			if err := ctx.Err(); err != nil {
 				return err

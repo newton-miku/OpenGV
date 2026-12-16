@@ -169,7 +169,8 @@ struct DecoderDevice {
         return true;
     }
 
-    HRESULT readPicture(IMFTransform* decoder, IMFSample* output, DecodedNV12& frame, ReadbackStep* step = nullptr) {
+    HRESULT readPicture(IMFTransform* decoder, IMFSample* output, DecodedNV12& frame,
+                        ReadbackStep* step = nullptr, NV12Target* target = nullptr) {
         DWORD buffers = 0;
         Cm<IMFMediaBuffer> buf;
         Cm<IMFDXGIBuffer> dxgi;
@@ -219,7 +220,7 @@ struct DecoderDevice {
         // Hold the output sample and texture until the exact array slice has
         // completed its copy. Never map the previous contents on a bad slice.
         context->CopySubresourceRegion(staging.get(), 0, 0, 0, 0, texture.get(), subresource, nullptr);
-        return mapStaging(td, subresource, layout, frame);
+        return mapStaging(td, subresource, layout, frame, target);
     }
 
     HRESULT restorePicture(DecodedNV12& frame, bool latest) {
@@ -234,7 +235,8 @@ struct DecoderDevice {
         return hr;
     }
 
-    HRESULT mapStaging(const D3D11_TEXTURE2D_DESC& td, UINT subresource, NV12Layout layout, DecodedNV12& frame) {
+    HRESULT mapStaging(const D3D11_TEXTURE2D_DESC& td, UINT subresource, NV12Layout layout,
+                       DecodedNV12& frame, NV12Target* target = nullptr) {
         HRESULT hr;
         D3D11_MAPPED_SUBRESOURCE map{};
         LARGE_INTEGER before{}, mapped{}, copied{};
@@ -258,8 +260,11 @@ struct DecoderDevice {
             // The UV plane follows ALL texture rows, not just the visible or
             // negotiated coded height. Default system-memory stride is irrelevant.
             layout.stride = map.RowPitch;
-            try { frame = layout.copy(static_cast<const BYTE*>(map.pData), std::move(frame.pixels)); }
-            catch (const std::bad_alloc&) { hr = E_OUTOFMEMORY; }
+            auto src = static_cast<const BYTE*>(map.pData);
+            if (!target || !target->write(layout, src)) {
+                try { frame = layout.copy(src, std::move(frame.pixels)); }
+                catch (const std::bad_alloc&) { hr = E_OUTOFMEMORY; }
+            }
         } else hr = MF_E_INVALIDMEDIATYPE;
         context->Unmap(staging.get(), 0);
         if (timing) {

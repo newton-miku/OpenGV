@@ -207,13 +207,22 @@ func (p *livePresenter) frame(w, h int, pix []byte, commit *liveDisplayCommit) {
 	if !ok || n != len(pix) {
 		return
 	}
-	// One decoder produces frames. Reserve only a retired buffer under the
-	// model lock, then copy outside it. The UI may still consume pending
-	// pixels and process controls while a 4K frame is being copied.
-	p.mu.Lock()
-	if p.closed || p.model.ended {
-		p.mu.Unlock()
+	buf := p.reserveNV12(n)
+	if buf == nil {
 		return
+	}
+	copy(buf, pix)
+	p.deliver(liveFrame{w: w, h: h, pix: buf}, commit)
+}
+
+// The worker exclusively owns the returned slice until deliver or discard.
+// Never lend pending or displayed pixels, even if the window is minimized.
+// No UI lock is held during allocation, native decoding or the copy.
+func (p *livePresenter) reserveNV12(n int) []byte {
+	p.mu.Lock()
+	if p.closed || p.model.ended || n <= 0 {
+		p.mu.Unlock()
+		return nil
 	}
 	buf := p.spare[0]
 	p.spare[0], p.spare[1] = p.spare[1], nil
@@ -221,9 +230,13 @@ func (p *livePresenter) frame(w, h int, pix []byte, commit *liveDisplayCommit) {
 	if cap(buf) < n {
 		buf = make([]byte, n)
 	}
-	buf = buf[:n]
-	copy(buf, pix)
-	p.deliver(liveFrame{w: w, h: h, pix: buf}, commit)
+	return buf[:n]
+}
+
+func (p *livePresenter) discardNV12(buf []byte) {
+	p.mu.Lock()
+	p.recycleLocked(buf)
+	p.mu.Unlock()
 }
 
 // deliver takes ownership of either a copied NV12 frame or a shared handle.

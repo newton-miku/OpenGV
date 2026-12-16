@@ -2,7 +2,30 @@
 
 package media
 
-import "testing"
+import (
+	"bytes"
+	"testing"
+)
+
+func TestReadbackTargetBounds(t *testing.T) {
+	for _, cropped := range []bool{false, true} {
+		want := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
+		if cropped {
+			want = []byte{22, 23, 24, 25, 32, 33, 34, 35, 72, 73, 74, 75}
+		}
+		for _, dim := range [][3]int{{4, 2, 12}, {4, 2, 0}, {4, 2, 11}, {4, 2, 13}, {2, 4, 12}} {
+			buf := bytes.Repeat([]byte{0xff}, 20)
+			expect := bytes.Clone(buf)
+			ok := dim == [3]int{4, 2, 12}
+			if ok {
+				copy(expect[2:], want)
+			}
+			if got := readbackCopy(buf[2:2+dim[2]], dim[0], dim[1], cropped); got != ok || !bytes.Equal(buf, expect) {
+				t.Fatalf("cropped=%v target=%v result=%t pixels=%v want=%v", cropped, dim, got, buf, expect)
+			}
+		}
+	}
+}
 
 // go test -tags ogv_readback_test -run '^TestReadback' ./internal/media
 func TestReadbackNativeVerdict(t *testing.T) {

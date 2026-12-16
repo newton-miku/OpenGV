@@ -1396,23 +1396,45 @@ struct NV12Layout {
         return true;
     }
 
-    DecodedNV12 copy(const BYTE* p, std::vector<BYTE> spare = {}) const {
-        const size_t ySize = size_t(width) * height;
-        spare.resize(ySize + ySize / 2);
-        DecodedNV12 frame{width, height, std::move(spare)};
-        BYTE* y = frame.pixels.data();
+    size_t pixelBytes() const { return size_t(width) * height * 3 / 2; }
+
+    // Both paths copy exactly the visible rectangle from the validated
+    // layout. Texture height (not visible height) locates the chroma plane.
+    void copyInto(const BYTE* p, BYTE* y) const {
         if (!left && !top && width == stride && height == codedHeight) {
-            memcpy(y, p, frame.pixels.size());
-            return frame;
+            memcpy(y, p, pixelBytes());
+            return;
         }
         const BYTE* srcY = p + size_t(top) * stride + left;
         const BYTE* srcUV = p + size_t(codedHeight + top / 2) * stride + left;
-        BYTE* uv = y + ySize;
+        BYTE* uv = y + size_t(width) * height;
         for (UINT row = 0; row < height; ++row)
             memcpy(y + size_t(row) * width, srcY + size_t(row) * stride, width);
         for (UINT row = 0; row < height / 2; ++row)
             memcpy(uv + size_t(row) * width, srcUV + size_t(row) * stride, width);
-        return frame;
+    }
+
+    DecodedNV12 copy(const BYTE* p, std::vector<BYTE> spare = {}) const {
+        spare.resize(pixelBytes());
+        copyInto(p, spare.data());
+        return {width, height, std::move(spare)};
+    }
+};
+
+// Stack-only output loan for one synchronous feed. Neither the decoder nor
+// any queued frame keeps the Go pointer. Only the first picture can use it.
+struct NV12Target {
+    BYTE* data;
+    size_t length;
+    UINT width, height;
+    bool written = false;
+
+    bool write(const NV12Layout& layout, const BYTE* src) {
+        if (written || !data || !src || width != layout.width || height != layout.height ||
+            !length || length != layout.pixelBytes()) return false;
+        layout.copyInto(src, data);
+        written = true;
+        return true;
     }
 };
 
@@ -1542,7 +1564,7 @@ struct Dec {
         return S_OK;
     }
 
-    HRESULT drainDevice(ReadbackStep* step = nullptr) {
+    HRESULT drainDevice(ReadbackStep* step = nullptr, NV12Target* target = nullptr) {
         unsigned changes = 0;
         for (unsigned spin = 0; spin < 64; ++spin) {
             // Never give this MFT a CPU destination, or wrap a CPU output
@@ -1555,6 +1577,7 @@ struct Dec {
             if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return S_OK;
             if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
                 if (step) { step->safe = false; step->streamChanged = true; }
+                if (target) *target = {}; // invalidate pre-change pixels, even across a retry
                 hw.readback.clear(); // never restore pixels across output types
                 if (++changes > 3 || !selectNativeNV12(0)) return hr;
                 frames.clear(); std::vector<BYTE>().swap(spare); hw.dropStaging(); path = OGV_DEC_PENDING;
@@ -1577,17 +1600,22 @@ struct Dec {
             }
             DecodedNV12 frame{};
             frame.pixels.swap(spare);
-            hr = hw.readPicture(mft.get(), sample.get(), frame, step);
+            NV12Target* first = target && !target->written && frames.empty() ? target : nullptr;
+            hr = hw.readPicture(mft.get(), sample.get(), frame, step, first);
             if (FAILED(hr)) return hr;
-            if (step && hr == S_FALSE) frame.pixels.swap(spare); // held, not published
+            if (first && first->written) {
+                frame.pixels.swap(spare);
+                w = first->width; h = first->height;
+                ++outCount; path = OGV_DEC_D3D11; // returned to the caller, not in Pending
+            } else if (step && hr == S_FALSE) frame.pixels.swap(spare); // held, not published
             else if (FAILED(hr = queuePicture(std::move(frame)))) return hr;
             inputsWithoutSurface = 0; waitingSince = 0;
         }
         return E_UNEXPECTED; // synchronous decoder must eventually need input
     }
 
-    HRESULT drain(ReadbackStep* step = nullptr) {
-        if (onDevice) return drainDevice(step);
+    HRESULT drain(ReadbackStep* step = nullptr, NV12Target* target = nullptr) {
+        if (onDevice) return drainDevice(step, target);
         drainSystemMemory();
         return S_OK;
     }
@@ -1636,7 +1664,7 @@ struct Dec {
         }
     }
 
-    HRESULT submit(const unsigned char* data, int len, ReadbackStep* step = nullptr) {
+    HRESULT submit(const unsigned char* data, int len, ReadbackStep* step = nullptr, NV12Target* target = nullptr) {
         Cm<IMFMediaBuffer> buf;
         HRESULT hr = MFCreateMemoryBuffer(len, &buf);
         if (FAILED(hr)) return hr;
@@ -1661,7 +1689,7 @@ struct Dec {
         hr = mft->ProcessInput(0, sample.get(), 0);
         if (step) step->submitted(hr, stamp, duration, hw.readback.stamp);
         if (hr == MF_E_NOTACCEPTING) {
-            if (FAILED(hr = drain(step))) return hr;
+            if (FAILED(hr = drain(step, target))) return hr;
             hr = mft->ProcessInput(0, sample.get(), 0);
         }
         if (FAILED(hr)) {
@@ -1670,7 +1698,7 @@ struct Dec {
             return hr;
         }
         if (onDevice && !inputsWithoutSurface++) waitingSince = GetTickCount64();
-        return drain(step);
+        return drain(step, target);
     }
 
     bool canDeferReadback() const {
@@ -1678,14 +1706,17 @@ struct Dec {
             uint64_t(w) * h >= 3840u * 2160u && hw.staging && frames.empty() && !inputsWithoutSurface && !recoveryPending && SUCCEEDED(recoveryHR);
     }
 
-    ReadbackStep::Result feed(const unsigned char* data, int len, ReadbackStep::Request request = ReadbackStep::Normal) {
+    ReadbackStep::Result feed(const unsigned char* data, int len, ReadbackStep::Request request = ReadbackStep::Normal,
+                              NV12Target* target = nullptr) {
         using R = ReadbackStep;
         if (!mft || !data || len <= 0) return R::Plain;
         if (onDevice) deviceInputSeen = true; // a dropped first IDR needs replacement too
         auto& slot = hw.readback;
         if (!slot.held() && (request != R::Defer || !canDeferReadback())) {
             if (slot.texture) slot.clear(); // end of a burst of pairs
-            HRESULT hr = submit(data, len);
+            if (target && (request != R::Normal || !onDevice || path != OGV_DEC_D3D11 || hw.share ||
+                          !frames.empty() || recoveryPending || FAILED(recoveryHR))) target = nullptr;
+            HRESULT hr = submit(data, len, nullptr, target);
             if (!onDevice) return R::Plain;
             checkProgress(FAILED(hr) ? hr : hw.device->GetDeviceRemovedReason(), GetTickCount64());
             return onDevice ? R::Plain : R::Aborted;
@@ -2602,14 +2633,19 @@ __declspec(dllexport) int ogv_dec_feed_readback_pair(const unsigned char* au, in
     return gDec.feed(au, len, deferCurrent ? ReadbackStep::Defer : ReadbackStep::Finish);
 }
 
-OgvReadbackTiming ogv_dec_feed_timed(const unsigned char* au, int len, int request) {
+OgvReadbackTiming ogv_dec_feed_ex(const unsigned char* au, int len, int request, int timed,
+                                  unsigned char* dst, size_t bytes, unsigned int w, unsigned int h) {
     OgvReadbackTiming timing{};
-    LARGE_INTEGER freq{};
-    if (QueryPerformanceFrequency(&freq)) timing.frequency = freq.QuadPart;
-    gDec.hw.timing = &timing;
+    if (timed) {
+        LARGE_INTEGER freq{};
+        if (QueryPerformanceFrequency(&freq)) timing.frequency = freq.QuadPart;
+        gDec.hw.timing = &timing;
+    }
+    NV12Target target{dst, bytes, w, h};
     timing.result = gDec.feed(au, len, request == 1 ? ReadbackStep::Defer :
-        request == 2 ? ReadbackStep::Finish : ReadbackStep::Normal);
+        request == 2 ? ReadbackStep::Finish : ReadbackStep::Normal, dst ? &target : nullptr);
     gDec.hw.timing = nullptr;
+    timing.direct = target.written && timing.result == ReadbackStep::Plain && gDec.path == OGV_DEC_D3D11;
     return timing;
 }
 
@@ -2646,6 +2682,17 @@ __declspec(dllexport) unsigned int ogv_dec_err_count(void) { return (unsigned in
 
 #ifdef OGV_READBACK_TEST
 // Memory-only bridge for the native policy and queue, not the live decoder.
+bool ogv_test_readback_copy(BYTE* dst, size_t n, UINT w, UINT h, bool cropped) {
+    // 4x2 visible, width and height padding, nonzero luma/chroma offsets.
+    NV12Layout layout = cropped ? NV12Layout{4, 2, 10, 6, 2, 2} : NV12Layout{4, 2, 4, 2};
+    BYTE src[90]{};
+    for (unsigned i = 0; i < sizeof(src); ++i) src[i] = BYTE(i);
+    NV12Target target{dst, n, w, h};
+    if (!target.write(layout, src)) return false;
+    memset(src, 0, sizeof(src));
+    return !target.write(layout, src); // no overwrite by a later output
+}
+
 int ogv_test_readback_step(LONGLONG previous, LONGLONG input, LONGLONG duration, LONGLONG output,
                            unsigned samples, bool flagged, bool retry, bool noTexture, bool change, bool failed) {
     bool held = previous >= 0;

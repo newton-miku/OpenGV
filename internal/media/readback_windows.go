@@ -21,9 +21,6 @@ type ReadbackTiming struct {
 // FeedTimed runs the very same feed as Feed or FeedReadbackPair, with
 // diagnostics scoped to this call. Only used by the loopback fixture.
 func (d *Decoder) FeedTimed(au []byte, pair, head bool) (ReadbackResult, ReadbackTiming) {
-	if len(au) == 0 {
-		return ReadbackPlain, ReadbackTiming{}
-	}
 	var request C.int
 	if pair {
 		request = 2
@@ -31,13 +28,39 @@ func (d *Decoder) FeedTimed(au []byte, pair, head bool) (ReadbackResult, Readbac
 			request = 1
 		}
 	}
-	t := C.ogv_dec_feed_timed((*C.uchar)(unsafe.Pointer(&au[0])), C.int(len(au)), request)
+	result, _, timing := feedReadback(au, request, nil, 0, 0, true)
+	return result, timing
+}
+
+// FeedInto is an ordinary Feed with a single optional, tightly packed NV12
+// destination. The caller grants exclusive use of dst for this call only.
+// A true result transfers the first picture directly (do not Pop it). Always
+// check recovery before using it, then drain any additional pictures normally.
+// On false, discard dst regardless of its contents. Never resubmit the AU.
+func (d *Decoder) FeedInto(au, dst []byte, w, h int, timed bool) (bool, ReadbackTiming) {
+	if w <= 0 || h <= 0 || w > 8192 || h > 8192 || (w|h)&1 != 0 || len(dst) != w*h*3/2 {
+		dst = nil
+	}
+	_, direct, timing := feedReadback(au, 0, dst, w, h, timed)
+	return direct, timing
+}
+
+func feedReadback(au []byte, request C.int, dst []byte, w, h int, timed bool) (ReadbackResult, bool, ReadbackTiming) {
+	if len(au) == 0 {
+		return ReadbackPlain, false, ReadbackTiming{}
+	}
+	var measure C.int
+	if timed {
+		measure = 1
+	}
+	t := C.ogv_dec_feed_ex((*C.uchar)(unsafe.Pointer(&au[0])), C.int(len(au)), request, measure,
+		(*C.uchar)(unsafe.Pointer(unsafe.SliceData(dst))), C.size_t(len(dst)), C.uint(w), C.uint(h))
 	var timing ReadbackTiming
 	if t.frequency > 0 && t.maps > 0 {
 		scale := float64(time.Second) / float64(t.frequency)
 		timing = ReadbackTiming{Wait: time.Duration(float64(t.waitTicks) * scale), Copy: time.Duration(float64(t.copyTicks) * scale), Maps: uint32(t.maps), Busy: uint32(t.busy)}
 	}
-	return ReadbackResult(t.result), timing
+	return ReadbackResult(t.result), t.direct != 0, timing
 }
 
 // ReadbackResult describes the fate of a deferred picture, not a count of

@@ -35,9 +35,10 @@ unsigned int ogv_dec_recovery_hr(void);
 typedef struct OgvReadbackTiming {
     int64_t waitTicks, copyTicks, frequency;
     unsigned int maps, busy;
-    int result;
+    int result, direct;
 } OgvReadbackTiming;
-OgvReadbackTiming ogv_dec_feed_timed(const unsigned char* au, int len, int request);
+OgvReadbackTiming ogv_dec_feed_ex(const unsigned char* au, int len, int request, int timed,
+                                  unsigned char* dst, size_t bytes, unsigned int w, unsigned int h);
 
 #define OGV_TINY_EDGE 64
 #define OGV_TINY_AREA_DIVISOR 1024

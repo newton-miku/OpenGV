@@ -115,6 +115,10 @@ type liveVideoDecoder interface {
 	RecoveryError() error
 }
 
+type directNV12Decoder interface {
+	FeedInto(au, dst []byte, w, h int, timed bool) (bool, media.ReadbackTiming)
+}
+
 type openLiveDecoder func(w, h, fps int, preferD3D11 bool) (liveVideoDecoder, error)
 
 // Check only empty AVC drains: an Annex B delimiter or parameter set alone
@@ -197,6 +201,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 	}
 
 	var lastPath string
+	var lastW, lastH int
 	reportPath := func(path string) {
 		if path != lastPath {
 			lastPath = path
@@ -395,7 +400,19 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		startDecode := l.frameClock.Now()
 		result := media.ReadbackPlain
 		var timing media.ReadbackTiming
-		if trace != nil && gpu != nil {
+		// Only reuse geometry from a validated output. A stream change,
+		// mismatched layout or extra output follows the ordinary queue.
+		var loan []byte
+		var direct bool
+		into, canWrite := dec.(directNV12Decoder)
+		if canWrite && part == readNormally && shown && lastPath == "d3d11" && transition == nil &&
+			(!l.presenter.allowGPU || l.presenter.fallbackGPU.Load()) {
+			n, _ := sessionNV12Size(lastW, lastH)
+			loan = l.presenter.reserveNV12(n)
+		}
+		if loan != nil {
+			direct, timing = into.FeedInto(u.data, loan, lastW, lastH, trace != nil)
+		} else if trace != nil && gpu != nil {
 			result, timing = gpu.FeedTimed(u.data, part != readNormally, part == readHead)
 		} else if part != readNormally {
 			if driver, ok := dec.(pairDecoder); ok {
@@ -409,6 +426,9 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		feedTime := max(0, l.frameClock.Now().Sub(startDecode))
 		var outputs uint64
 		defer func() {
+			if loan != nil {
+				l.presenter.discardNV12(loan)
+			}
 			replaced := result == media.ReadbackReplaced && outputs == 1
 			if replaced {
 				now := time.Now()
@@ -427,6 +447,10 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		if rebuilt, err := checkRecovery(); rebuilt || err != nil {
 			return err
 		}
+		if !direct && loan != nil {
+			l.presenter.discardNV12(loan)
+			loan = nil // allow the ordinary drain to reuse it immediately
+		}
 		if result == media.ReadbackHeld {
 			return nil // no borrowed output; the successor is already in hand
 		}
@@ -437,18 +461,20 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		}
 		for ctx.Err() == nil {
 			var texture liveFrame
-			if gpu != nil && l.presenter.allowGPU {
+			if direct {
+				texture.w, texture.h, texture.pix = lastW, lastH, loan
+			} else if gpu != nil && l.presenter.allowGPU {
 				texture.handle, texture.textureID, texture.w, texture.h = gpu.TakeTexture()
 			}
 			var ptr unsafe.Pointer
 			w, h, n, ok := texture.w, texture.h, 0, true
-			if texture.handle == 0 {
+			if !texture.hasImage() {
 				ptr, w, h, n, ok = dec.NextRawSized()
 			}
 			if !ok {
 				break
 			}
-			if want, valid := sessionNV12Size(w, h); !valid || texture.handle == 0 && (ptr == nil || n != want) {
+			if want, valid := sessionNV12Size(w, h); !valid || !texture.hasImage() && (ptr == nil || n != want) {
 				texture.release()
 				dec.Pop()
 				return fmt.Errorf("视频解码器输出了暂未支持的 NV12 布局：%d × %d，%d 字节", w, h, n)
@@ -469,6 +495,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				settle()
 			}
 			path := dec.Path() // Native evidence for validated NV12, never the bitmap backend.
+			lastW, lastH = w, h
 			waiting = time.Time{}
 			outputs++
 			tail = liveTailProbe{}
@@ -481,7 +508,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			if trace != nil {
 				handingOff = trace.clock.Now()
 			}
-			if texture.handle != 0 {
+			if texture.hasImage() {
 				l.presenter.deliver(texture, committed)
 			} else {
 				l.presenter.frame(w, h, unsafe.Slice((*byte)(ptr), n), committed)
@@ -489,12 +516,15 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			if trace != nil {
 				trace.elapsed(&trace.handoff, handingOff)
 			}
-			dec.Pop()
+			if direct {
+				loan, direct = nil, false // first picture was not queued
+			} else {
+				dec.Pop()
+			}
 			reportPath(path)
 			if !shown {
 				shown = true
 				close(first)
-				log.Printf("OpenGV first decoded frame: %d × %d", w, h)
 			}
 		}
 		if outputs != 0 {
