@@ -49,6 +49,46 @@ struct ReadbackStep {
     }
 };
 
+// Decoder-owned, never shared with presentation. A driver may execute
+// the staging copy faster than the scheduler wakes a Sleep(1) poller.
+// The DXGI signal is only a hint to try Map again, not proof of pixels.
+struct StagingSignal {
+    Cm<IDXGIDevice2> queue;
+    HANDLE ready = nullptr;
+    bool outstanding = false, disabled = false;
+
+    ~StagingSignal() { close(); }
+    void close() {
+        queue.reset();
+        if (ready) CloseHandle(ready);
+        ready = nullptr;
+        outstanding = disabled = false;
+    }
+
+    bool wait(ID3D11Device* device, DWORD budget) {
+        if (disabled || !budget) return false;
+        if (!ready) {
+            if (FAILED(device->QueryInterface(__uuidof(IDXGIDevice2), (void**)&queue)) ||
+                !(ready = CreateEventW(nullptr, FALSE, FALSE, nullptr))) {
+                disabled = true;
+                return false;
+            }
+        }
+        // A timeout is not a device failure. Never reuse the auto-reset
+        // event for another submission while a late signal is pending.
+        if (outstanding && WaitForSingleObject(ready, 0) != WAIT_OBJECT_0) return false;
+        outstanding = false;
+        if (FAILED(queue->EnqueueSetEvent(ready))) {
+            disabled = true;
+            return false;
+        }
+        const DWORD status = WaitForSingleObject(ready, budget);
+        outstanding = status == WAIT_TIMEOUT;
+        disabled = !outstanding && status != WAIT_OBJECT_0;
+        return status == WAIT_OBJECT_0;
+    }
+};
+
 struct DecoderDevice {
     // Non-null only during a timed feed on the decoder's owning worker.
     OgvReadbackTiming* timing = nullptr;
@@ -58,6 +98,7 @@ struct DecoderDevice {
     Cm<ID3D11DeviceContext> context;
     Cm<IMFDXGIDeviceManager> manager;
     Cm<ID3D11Texture2D> staging;
+    StagingSignal signal;
     UINT stageWidth = 0, stageHeight = 0;
     struct { UINT bind, slice, slices, pitch; } lastSurface{};
 
@@ -136,7 +177,7 @@ struct DecoderDevice {
     void dropStaging() { staging.reset(); stageWidth = stageHeight = 0; lastSurface = {}; }
     void close() {
         share = false; shared.reset(); readback.clear(); dropStaging();
-        manager.reset(); context.reset(); device.reset();
+        manager.reset(); context.reset(); device.reset(); signal.close();
     }
 
     HRESULT prepareStaging(UINT width, UINT height) {
@@ -245,11 +286,26 @@ struct DecoderDevice {
         LARGE_INTEGER before{}, mapped{}, copied{};
         if (timing) QueryPerformanceCounter(&before);
         const ULONGLONG started = GetTickCount64();
-        bool flushed = false;
+        bool flushed = false, recheck = false;
         while ((hr = context->Map(staging.get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map)) == DXGI_ERROR_WAS_STILL_DRAWING) {
-            if (GetTickCount64() - started >= 80) return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+            const ULONGLONG elapsed = GetTickCount64() - started;
+            if (elapsed >= 80) return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
             if (FAILED(hr = device->GetDeviceRemovedReason())) return hr;
-            if (!flushed) { context->Flush(); flushed = true; }
+            if (!flushed) {
+                flushed = true;
+                // EnqueueSetEvent flushes pending work. One bounded wait
+                // per copy; keep the original nonblocking fallback.
+                if (signal.wait(device.get(), elapsed < 72 ? 8 : DWORD(80 - elapsed))) {
+                    recheck = true;
+                    continue;
+                }
+                context->Flush();
+            } else if (recheck) {
+                // Some drivers still report BUSY once after signaling.
+                // Retry exactly once without an extra scheduler tick.
+                recheck = false;
+                continue;
+            }
             Sleep(1);
         }
         if (FAILED(hr)) return hr;

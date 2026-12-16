@@ -114,6 +114,22 @@ static int decoderModes(bool requireHardware) {
         Cm<IDXGIDevice> dx; Cm<IDXGIAdapter> a; Cm<IDXGIAdapter1> a1; DXGI_ADAPTER_DESC1 desc{};
         assert(SUCCEEDED(gDec.hw.device->QueryInterface(IID_IDXGIDevice,(void**)&dx)) && SUCCEEDED(dx->GetAdapter(&a)));
         assert(SUCCEEDED(a->QueryInterface(IID_IDXGIAdapter1,(void**)&a1)) && SUCCEEDED(a1->GetDesc1(&desc)));
+        // Simulate a signal that arrived *after* the caller's wait.
+        // Do not enqueue new work until the previous event is consumed.
+        StagingSignal late;
+        assert(!late.wait(gDec.hw.device.get(), 0) && !late.ready && !late.queue);
+        if (SUCCEEDED(gDec.hw.device->QueryInterface(__uuidof(IDXGIDevice2), (void**)&late.queue))) {
+            late.ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            assert(late.ready);
+            late.outstanding = true;
+            assert(!late.wait(gDec.hw.device.get(), 8) && late.outstanding && !late.disabled);
+            assert(SetEvent(late.ready));
+            assert(late.wait(gDec.hw.device.get(), 1000) && !late.outstanding && !late.disabled);
+        }
+        late.disabled = true;
+        assert(!late.wait(gDec.hw.device.get(), 8));
+        late.close(); late.close();
+        assert(!late.ready && !late.queue);
         auto surface = gDec.hw.lastSurface;
         assert(!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && (surface.bind & D3D11_BIND_DECODER));
         assert(surface.slice < surface.slices && surface.pitch >= gDec.hw.stageWidth);
@@ -127,6 +143,7 @@ static int decoderModes(bool requireHardware) {
             assert(SUCCEEDED(gDec.hw.device->CreateTexture2D(&td,nullptr,&gDec.hw.staging)));
             for (const auto& au : clip) { ogv_dec_feed(au.data(),(int)au.size()); if (!gDec.onDevice) break; }
             assert(!gDec.onDevice && !gDec.hw.manager && !gDec.hw.staging && FAILED(gDec.lastDeviceHR));
+            assert(!gDec.hw.signal.ready && !gDec.hw.signal.queue && !gDec.hw.signal.outstanding);
             assert(ogv_dec_take_recovery_request() && !ogv_dec_take_recovery_request()); expectEmpty();
             auto sw = replay(clip,W,H); assert(sw.path == OGV_DEC_SYSTEM_MEMORY && !sw.requests);
             printf("REAL_DECODER_MAP_FAILURE=PASS hr=0x%08lx one_IDR=1 recovered_SW_pictures=%d\n",(unsigned long)gDec.lastDeviceHR,sw.pictures);
@@ -148,6 +165,7 @@ static int decoderModes(bool requireHardware) {
     auto resizedPreferred = replay(resized,W2,H2);
     ogv_dec_close(); ogv_dec_close(); expectEmpty();
     assert(!gDec.mft && !gDec.hw.staging && !gDec.hw.manager && !gDec.hw.device && !gDec.hw.context);
+    assert(!gDec.hw.signal.ready && !gDec.hw.signal.queue && !gDec.hw.signal.outstanding);
     assert(!ogv_dec_take_recovery_request() && !ogv_dec_recovery_hr() && !ogv_dec_in_count() && ogv_dec_path() == OGV_DEC_PENDING);
     printf("DECODER_MODES=PASS sw=%d preferred=%d resize_SW=%d resize_preferred=%d resize_path=%s visible=350x198 epochs_clear=1 close_twice=1\n",
            baseline.pictures,preferred.pictures,off.pictures,resizedPreferred.pictures,resizedPreferred.path==OGV_DEC_D3D11 ? "d3d11" : "system-memory");
