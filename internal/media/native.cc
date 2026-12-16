@@ -952,7 +952,7 @@ struct Enc {
         return ok;
     }
 
-    bool takeOutput() {
+    bool takeOutput(bool discard = false) {
         MFT_OUTPUT_DATA_BUFFER odb{};
         odb.dwStreamID = 0;
         Cm<IMFSample> provided;
@@ -968,6 +968,7 @@ struct Enc {
         HRESULT hr = mft->ProcessOutput(0, 1, &odb, &st);
         Cm<IMFCollection> events; events.p = odb.pEvents;
         if (odb.pSample && odb.pSample != provided.get()) owned.p = odb.pSample;
+        if (discard) return SUCCEEDED(hr);
         if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
             tags.clear(); if (!out.empty()) batch.append(0); // the output stream has renegotiated
             Cm<IMFMediaType> avail;
@@ -1240,11 +1241,48 @@ struct Enc {
 
     bool codecAPI(GUID g, ULONG v) { return codecValue(mft.get(), g, v); }
 
+    // A hardware transform may still be using the last submitted sample
+    // on a Media Foundation work queue. Retire pending outputs before
+    // ending streaming; never put them on the wire during teardown.
+    bool drainForClose() {
+        if (!async || !hwActivation || !mft || !eg) return false;
+        if (FAILED(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)) ||
+            FAILED(mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0))) return false;
+        const ULONGLONG started = GetTickCount64();
+        for (unsigned i = 0; i < 64 && GetTickCount64() - started < 48; ++i) {
+            Cm<IMFMediaEvent> ev;
+            HRESULT hr = eg->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
+            if (hr == MF_E_NO_EVENTS_AVAILABLE) {
+                Sleep(1);
+                continue;
+            }
+            MediaEventType type = 0;
+            if (FAILED(hr) || !ev || FAILED(ev->GetType(&type))) return false;
+            if (type == METransformDrainComplete) {
+                HRESULT status = E_FAIL;
+                return SUCCEEDED(ev->GetStatus(&status)) && SUCCEEDED(status);
+            }
+            if (type == MEError) return false;
+            if (type == METransformHaveOutput && !takeOutput(true)) return false;
+        }
+        return false;
+    }
+
     void close() {
-        if (mft) mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        if (mft && !drainForClose()) mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         if (hwActivation) {
+            // Some NVIDIA H.264 MFTs report MFSHUTDOWN_COMPLETED while
+            // their final RTWorkQ callback is still returning. Releasing
+            // the last COM references immediately can crash that worker.
+            // Scope this retirement grace to a used transform from the
+            // affected vendor, never a frame, direct NVENC or software.
+            wchar_t vendor[32]{}; UINT32 length = 0;
+            const bool retire = inCount && SUCCEEDED(hwActivation->GetString(
+                MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, vendor, ARRAYSIZE(vendor), &length)) &&
+                _wcsicmp(vendor, L"VEN_10DE") == 0;
             if (mft) mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
             hwActivation->ShutdownObject(); // before releasing the device, textures or MFStartup reference
+            if (retire) Sleep(3);
         }
         eg.reset();
         mft.reset();
@@ -1252,6 +1290,7 @@ struct Enc {
         for (int k = 0; k < 3; ++k) hwTex[k].reset();
         hwMgr.reset(); hwCtx.reset(); hwDev.reset();
         async = false; needInput = true; outFlags = 0; hwTexIdx = 0;
+        inCount = outCount = 0;
         nv12.clear(); out.clear(); avcc.clear();
         outSize = 0; gotIDR = false; forgetTags();
     }

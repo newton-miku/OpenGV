@@ -59,6 +59,51 @@ func trackedFoundation(t *testing.T) {
 	t.Cleanup(StopFoundation)
 }
 
+// A real driver can still have work in flight when a user switches
+// profiles or ends a session. Reopen the singleton in one MF lifetime,
+// with no input, a single submission and immediately after first output.
+// Run repeatedly to cover the boundary at MFShutdown as well.
+func TestSyntheticHardwareMFTReopen(t *testing.T) {
+	trackedFoundation(t)
+	const w, h = 640, 480
+	pix := make([]byte, w*h*3/2)
+	for i := range pix {
+		pix[i] = 128
+	}
+	for pass, offers := range []int{0, 1, 32, 1, 0, 32} {
+		enc, err := OpenEncoder(w, h, 60, 2400)
+		if err != nil {
+			t.Fatal(err)
+		}
+		func() {
+			defer enc.Close()
+			if !enc.HardwareMFT() {
+				if pass == 0 {
+					t.Skip("requires a hardware H.264 transform")
+				}
+				t.Fatalf("pass %d lost hardware MFT", pass)
+			}
+			if offers == 0 {
+				return
+			}
+			enc.ForceKeyFrame()
+			for i := 0; i < offers; i++ {
+				pix[0]++
+				au, _ := enc.EncodeNV12(unsafe.Pointer(&pix[0]), len(pix))
+				runtime.KeepAlive(pix)
+				if proto.HasAnnexBIDR(au) || offers == 1 {
+					return
+				}
+				time.Sleep(4 * time.Millisecond)
+			}
+			t.Fatalf("pass %d: no IDR after reopen", pass)
+		}()
+		if enc.HardwareMFT() {
+			t.Fatal("closed encoder still reports hardware")
+		}
+	}
+}
+
 func TestSyntheticH264TrackedFinalPatch(t *testing.T) {
 	trackedFoundation(t)
 	const w, h, fps, x, y = 320, 192, 30, 160, 96
