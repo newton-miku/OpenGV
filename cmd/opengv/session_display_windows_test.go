@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"time"
 
+	"opengv/internal/ident"
 	"opengv/internal/proto"
 )
 
@@ -19,6 +21,41 @@ type mygoFixtureSwitch struct {
 	waiting, retried   bool
 	onKeyframe         func()
 	onHeartbeat        func(net.Conn) error
+	source             *ident.PeerInfo
+	sourceAdjusted     bool
+}
+
+func (s *mygoFixtureSwitch) reportMode(c net.Conn, req proto.DisplaySwitchRequest) error {
+	if s.source == nil || s.requests == 1 {
+		return nil // rejected: original mode remains valid
+	}
+	s.source.DisplaySwitchID = req.ID
+	s.source.CaptureDisplay, s.source.DisplayRefreshHz = 1, 60
+	if s.requests == 3 {
+		s.source.CaptureDisplay, s.source.DisplayRefreshHz = 2, 30
+	}
+	b, err := json.Marshal(s.source)
+	if err != nil {
+		return err
+	}
+	return proto.WriteMsg(c, proto.CtrlPeerInfo, proto.Blob(b))
+}
+
+func (s *mygoFixtureSwitch) applyMode(c net.Conn) error {
+	if s == nil || s.source == nil || s.sourceAdjusted || s.requests != 3 {
+		return fmt.Errorf("unexpected quality request on display transition")
+	}
+	b, err := proto.ReadN(c, proto.QualitySettingsSize)
+	if err != nil {
+		return err
+	}
+	r, err := proto.ParseQualitySettings(b)
+	if err != nil || r.FPS != 30 || r.Kbps != 2500 || r.Color != proto.QualityColorStandard {
+		return fmt.Errorf("unexpected settings for 30 Hz display: %+v (%v)", r, err)
+	}
+	s.sourceAdjusted = true
+	s.source.ActiveVideoKbps, s.source.ActiveVideoFPS = r.Kbps, r.FPS
+	return proto.WriteMsg(c, proto.CtrlQualityApplied, r.Marshal())
 }
 
 func (s *mygoFixtureSwitch) respond(c net.Conn, req proto.DisplaySwitchRequest) error {

@@ -68,7 +68,7 @@ jobs:
             'TestLiveSessionAssemblerWindowAndWrap', 'TestLiveSessionReceiveCounters', 'TestLiveSessionVideoOrderRecoversAtKeyframe'
             'TestVideoQueueFreshKey', 'TestSessionDecoder.*', 'TestDesktopCodecFallback', 'TestSessionMediaSampleBeforeFirstAndWhenIdle'
             'TestLiveInputLatency.*', 'TestLiveSignal.*', 'TestAppWindowPixelsOnly', 'TestAppWindowDispatch'
-            'TestAdaptive.*', 'TestLiveQuality.*', 'TestLiveAutoQuality.*', 'TestLiveSavedQuality.*'
+            'TestAdaptive.*', 'TestQualityWindow.*', 'TestQualitySource.*', 'TestLiveQuality.*', 'TestLiveAutoQuality.*', 'TestLiveSavedQuality.*'
             'TestLiveSettingsCommitOnlyAppliedValues', 'TestQualityCeilingNotice', 'TestEasyDefaultQualityWireAndClamp'
             'TestMainStreamQuality.*', 'TestUnreadableStreamQuality.*'
             'TestGuestDisplayBrokerLifecycle', 'TestGuestDisplayRecovery', 'TestCanceledGuestDisplayLookupRejectsQueuedResults'

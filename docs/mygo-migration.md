@@ -57,6 +57,10 @@ go test -count=1 -v -run '^TestMyGo(Video|DisplaySwitch|Watch)Loopback$' ./cmd/o
 # beta.13：检查连续出图，不操作最小化
 go test -count=1 -v -run '^TestMyGoRetainedWatchLoopback$' ./cmd/opengv
 
+# beta.13：最小化、还原与最后一帧（需增强查看器）
+$env:OGV_TEST_RETAINED_MINIMIZE = '1'
+go test -count=1 -v -run '^TestMyGoRetainedMinimizeLoopback$' ./cmd/opengv
+
 # 主客户端：最小化与还原、末帧整帧丢失（均需 DXGI 回调）
 $env:OGV_TEST_MINIMIZE = '1'
 go test -count=1 -v -run '^TestMyGoMinimizeLoopback$' ./cmd/opengv
@@ -76,6 +80,7 @@ go test -count=1 -v -run '^TestMyGoSessionIsolationMainLoopback$' ./cmd/opengv
 
 - [视频回环](../cmd/opengv/session_video_windows_test.go)中，`OGV_TEST_SHARED=1` 对 `Video` 额外检查呈现指标标签，对 `RetainedWatch` 要求共享纹理与 DXGI 呈现日志。另开终端用 `OGV_DISABLE_SHARED_VIDEO=1` 测 NV12，不要同时设置两者。
 - [最小化回环](../cmd/opengv/session_minimize_windows_test.go)检查最小化时继续解码、不再提交普通帧；还原后动态画面继续播放，停发时也能呈现一次暂存帧。
+- [beta.13 最小化回环](../cmd/opengv/session_retained_minimize_windows_test.go)使用只读握手和合成视频。验证动态播放、最小化期间不提交或呈现新帧、还原时恢复播放，并检查停发后还原所呈现的序列号等于最后解码帧。测试专用指标仅在显式设置 `OGV_LOOPBACK_METRICS=1` 且连接回环地址时输出；不会随控制消息发送到网络。另测强制读回时取消 `OGV_TEST_SHARED` 并设 `OGV_DISABLE_SHARED_VIDEO=1`。
 - [4K 回环](../cmd/opengv/session_uhd_windows_test.go)分别统计接收、解码、提交、绘制和 DXGI 呈现。[呈现间隔](../cmd/opengv/session_present_gaps_windows.go)的 P95 和最大值只统计新帧之间的间隔，最小化、还原、切屏或视频尺寸变化时重置。这些读数不代表屏幕刷新率或端到端延迟。
 - 隔离用例发现已有 OpenGV 时会跳过。查看 `-v` 输出，`SKIP` 不算通过。回环不覆盖真实网络、游戏、完整生产启动或其他平台。
 

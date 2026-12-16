@@ -191,6 +191,12 @@ func runMyGoSource(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedi
 		Version: "0.0.1-test", OS: "Windows fixture", Encoder: "H.264 · Media Foundation",
 		DisplaySwitchV1: switchDisplays, AppWindowsV1: apps != nil, LimitedAssist: true, SmartMouseV1: apps != nil,
 	}
+	modeTest := switchDisplays && !watchOnly && apps == nil && os.Getenv("OGV_TEST_SOURCE_HZ") == "1"
+	if modeTest {
+		peer.QualityControlV1, peer.QualitySettingsV1 = true, true
+		peer.Encoder, peer.DisplayRefreshHz = "H.264 · NVENC", 60
+		peer.ActiveVideoFPS, peer.ActiveVideoKbps = 60, 3750
+	}
 	peerJSON, err := json.Marshal(peer)
 	if err != nil {
 		t.Fatal(err)
@@ -234,6 +240,10 @@ func runMyGoSource(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedi
 	}
 	if uhd != nil {
 		switches.onKeyframe = uhd.keyframe
+	}
+	if modeTest {
+		source := peer
+		switches.source = &source
 	}
 	statsReady, controlDone := make(chan struct{}), make(chan struct{})
 	var inputEvents chan proto.InputEvent
@@ -394,6 +404,9 @@ func runMyGoSource(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedi
 		if switchDisplays && (switches.requests != 4 || !switches.retried) {
 			t.Fatalf("switch requests = %d, keyframe retry = %v", switches.requests, switches.retried)
 		}
+		if modeTest && !switches.sourceAdjusted {
+			t.Fatal("no confirmed adjustment to the new monitor")
+		}
 		if !switchDisplays && switches.requests != 0 {
 			t.Fatal("viewer sent a new switch message to a legacy peer")
 		}
@@ -527,6 +540,10 @@ func serveMyGoFixtureControl(c net.Conn, statsReady chan<- struct{}, switches *m
 			if err := apps.respond(c); err != nil {
 				return err
 			}
+		case proto.CtrlQualitySettings:
+			if err := switches.applyMode(c); err != nil {
+				return err
+			}
 		case proto.CtrlDisplaySwitch:
 			b, err := proto.ReadN(c, proto.DisplaySwitchRequestSize)
 			if err != nil {
@@ -537,6 +554,9 @@ func serveMyGoFixtureControl(c net.Conn, statsReady chan<- struct{}, switches *m
 				return err
 			}
 			if err := switches.respond(c, req); err != nil {
+				return err
+			}
+			if err := switches.reportMode(c, req); err != nil {
 				return err
 			}
 			if apps != nil && switches.requests == 3 {
@@ -656,6 +676,9 @@ func runMyGoWindowProbeSize(pid int, peer ident.PeerInfo, switchDisplays, watchO
 		"-ExpectedOS", peer.OS, "-ExpectedCodec", peer.Encoder,
 		"-ExpectedResolution", fmt.Sprintf("%d × %d", width, height)}
 	if switchDisplays {
+		if peer.DisplayRefreshHz != 0 && !watchOnly {
+			args = append(args, "-CheckDisplayModes")
+		}
 		args = append(args,
 			"-ExpectedInitialDisplay", "显示屏 1（"+fixtureDisplayName+"）",
 			"-ExpectedNextDisplay", "显示屏 2（"+fixtureNextName+"）",

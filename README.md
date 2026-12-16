@@ -142,7 +142,7 @@ go test ./...
 
 Update both PCs and click the picture. The desktop sends physical keys and uses the **remote IME**. Smart mode uses absolute pointing for menus and switches to raw relative movement when the host detects a hidden, confined or re-centered game pointer. A visible system cursor restores desktop pointing automatically.
 
-Press **Shift + Esc** to release the mouse, then click to resume. Plain Esc still reaches the remote app. For older hosts or games with custom cursors, override the default under **远控选项 → 高级设置 → 交互**. [Detection, limitations and checks (Chinese)](docs/smart-desktop-input.md)
+Press **Shift + Esc** to release the mouse, then click to resume. Plain Esc still reaches the remote app. For older hosts or games with custom cursors, override the default under **远控选项 → 鼠标**. [Detection, limitations and checks (Chinese)](docs/smart-desktop-input.md)
 
 **Independent app windows (Windows LAN preview)**
 

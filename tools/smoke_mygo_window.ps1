@@ -8,7 +8,7 @@
     [string]$ExpectedNextResolution, [switch]$ExpectWatch,
     [switch]$ExpectNoCandidates, [switch]$ExpectReceiverDisconnect,
     [switch]$ExpectFirstFrameTimeout, [switch]$ExpectMediaSetupFailure,
-    [switch]$CheckPresentation
+    [switch]$CheckPresentation, [switch]$CheckDisplayModes
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -79,6 +79,12 @@ function Press-Button($name) {
     Start-Sleep -Milliseconds 120
 }
 
+function Check-Source($ui, [int]$hz, [string]$target) {
+    $modes = @($ui.Keys | Where-Object { $_ -cmatch "^本机 [1-9][0-9]+ Hz / 对端 $hz Hz$" })
+    if ($modes.Count -ne 1) { throw "Expected one matched display mode for $hz Hz" }
+    Write-Output "Display modes: $($modes[0]); target: $target"
+}
+
 function Close-Info {
     if (!(Find-Name '设备 ID')) { throw 'Connection panel already closed' }
     Press-Button '连接信息'
@@ -86,7 +92,8 @@ function Close-Info {
         if (!(Find-Name '设备 ID')) { return }
         Start-Sleep -Milliseconds 50
     }
-    throw 'Connection panel did not close'
+    $ui = Read-Window
+    if ($ui.ContainsKey('设备 ID')) { throw "Connection panel did not close: $($ui.Keys -join '|')" }
 }
 
 $endModes = @(@($ExpectNoCandidates, $ExpectReceiverDisconnect, $ExpectFirstFrameTimeout, $ExpectMediaSetupFailure) | Where-Object { $_.IsPresent })
@@ -139,8 +146,10 @@ foreach ($field in $fields.Keys) {
 }
 if ($ExpectedCodec) { $checks += $ExpectedCodec }
 Press-Button '连接信息'
-$null = Wait-Names $checks
+if ($CheckDisplayModes) { $checks += @('屏幕刷新率', '编码目标', '3.75 Mbps · 60 FPS') }
+$info = Wait-Names $checks
 Write-Output "连接信息 OK: $ExpectedResolution; watch=$($ExpectWatch.IsPresent)"
+if ($CheckDisplayModes) { Check-Source $info 60 '3.75 Mbps · 60 FPS' }
 if ($CheckPresentation) {
     # Only check the labels here. A long measurement must not depend on
     # focus: the session intentionally dismisses its controls on blur.
@@ -161,7 +170,14 @@ if ($ExpectedInitialDisplay) {
             Write-Output $notices[$step]
         }
         Press-Button '连接信息'
-        $null = Wait-Names @('分辨率', $sizes[$index])
+        $checks = @('分辨率', $sizes[$index])
+        if ($CheckDisplayModes) {
+            $mode = @(60, 30)[$index]
+            $targetText = @('3.75 Mbps · 60 FPS', '2.5 Mbps · 30 FPS')[[int]($step -ge 2)]
+            $checks += @('屏幕刷新率', '编码目标', $targetText)
+        }
+        $info = Wait-Names $checks
+        if ($CheckDisplayModes) { Check-Source $info $mode $targetText }
         Write-Output "$($displays[$index]) OK: $($sizes[$index])"
         Close-Info
     }
