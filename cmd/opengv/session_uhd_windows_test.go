@@ -25,6 +25,7 @@ const (
 
 // This measures the viewer, not the encoder or the monitor. Only generated
 // pixels are sent; the process and the local loopback sockets are test-owned.
+// Set OGV_TEST_UHD_STRICT=1 to gate the post-startup playback intervals.
 func TestMyGoUHDPlayback(t *testing.T) { runUHD(t, false) }
 
 // TestMyGoUHDRecovery loses the last fragment of two different P pictures,
@@ -68,6 +69,20 @@ func (s *uhdSource) keyframe() {
 	}
 }
 
+func uhdFixtureFPS(t *testing.T) int {
+	t.Helper()
+	switch os.Getenv("OGV_TEST_UHD_FPS") {
+	case "", "144":
+		return 144
+	case "165":
+		return 165
+	case "240":
+		return 240
+	}
+	t.Fatal("OGV_TEST_UHD_FPS must be 144, 165 or 240")
+	return 0
+}
+
 // Build a short sequence with a moving luminance bar once; replay from
 // the initial IDR. Unlike a still IDR loop this exercises dependent frames.
 func newUHDSource(t *testing.T) *uhdSource {
@@ -78,16 +93,7 @@ func newUHDSource(t *testing.T) *uhdSource {
 		t.Fatal(err)
 	}
 	defer media.Shutdown()
-	fps := 144
-	switch os.Getenv("OGV_TEST_UHD_FPS") {
-	case "", "144":
-	case "165":
-		fps = 165
-	case "240":
-		fps = 240
-	default:
-		t.Fatal("OGV_TEST_UHD_FPS must be 144, 165 or 240")
-	}
+	fps := uhdFixtureFPS(t)
 	enc, err := media.OpenEncoder(uhdWidth, uhdHeight, fps, fps*uhdBitsPerFrame)
 	if err != nil {
 		t.Fatal(err)
@@ -294,6 +300,15 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 	}
 	if timed == 0 {
 		t.Fatal("no measured DXGI intervals")
+	}
+	// The shared sampler also gets a nil repair for intentional loss in
+	// TestMyGoUHDRecovery. Only loss-free playback expects no new IDR requests.
+	if os.Getenv("OGV_TEST_UHD_STRICT") == "1" && repair == nil && t.Name() == "TestMyGoUHDPlayback" {
+		fps := uhdFixtureFPS(t)
+		t.Logf("UHD strict: %d post-startup windows, %d source fps", len(data)-1, fps)
+		for _, issue := range uhdPlaybackIssues(data, fps) {
+			t.Errorf("UHD strict: %s", issue)
+		}
 	}
 }
 
