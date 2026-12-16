@@ -75,7 +75,7 @@ Download Windows x64 builds from [Releases](../../releases). Compare `Get-FileHa
 
 **No window or tray icon on first launch?** Launch once. If startup stalls for 12 seconds after diagnostics begin, look for a startup notice. Check `%LOCALAPPDATA%\OpenGV\startup.log` for the original process ID and last stage; `existing-instance` is a later launch, not the original failure. The trace contains UTC timestamps, process IDs, elapsed times and stage names only. If no new trace appears, report that along with the exact Windows warning and build version. An empty `OpenGV-go-host.log` from older builds does not establish that the UI started.
 
-**Closing and upgrading:** With a tray icon, × hides the main window. Launching again restores the running instance rather than switching versions. Before upgrading, end remote sessions and choose **退出** (Exit) from the tray menu.
+**Closing and upgrading:** With a registered tray icon, × hides the main window. If Windows cannot confirm registration, the window minimizes to the taskbar instead. Launching again restores the running instance rather than switching versions. Before upgrading, end remote sessions and choose **主菜单 → 退出 OpenGV** (Main menu → Exit OpenGV) or **退出** (Exit) from the tray menu.
 
 Self-host the browser viewer and account server: see [docs/hosted-web-quickstart.md](docs/hosted-web-quickstart.md).
 

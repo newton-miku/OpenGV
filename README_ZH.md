@@ -66,7 +66,7 @@ OpenGV 通过一次性邀请链接或九位设备 ID，将 Windows 桌面与浏�
 
 Windows x64 桌面端请从 [Releases](../../releases) 下载。发布页提供 SHA256SUMS.txt，可用 PowerShell 的 `Get-FileHash .\OpenGV.exe -Algorithm SHA256` 对照对应文件。校验和不能代替发布者签名；如遇未知发布者或 SmartScreen 提示，请先核实来源和签名，不要关闭系统保护。
 
-**窗口关闭与升级：** 有托盘图标时，点 × 仅隐藏主窗口，不结束进程。再次打开程序会唤醒原来的实例，不会切换版本。升级前请先结束远程会话，再右键系统托盘的 OpenGV 图标选择「退出」。
+**窗口关闭与升级：** 托盘图标注册成功时，点 × 会将主窗口收到托盘。如果 Windows 未确认注册，窗口会改为最小化到任务栏。再次打开程序会唤醒原来的实例，不会切换版本。升级前请先结束远程会话，再点「主菜单 → 退出 OpenGV」，也可以右键托盘图标选择「退出」。
 
 自建浏览器协助端和账户服务器请参阅 [docs/hosted-web-quickstart.md](docs/hosted-web-quickstart.md)。
 

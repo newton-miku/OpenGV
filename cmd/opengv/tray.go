@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log"
 	"os"
+	"runtime"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -15,14 +16,52 @@ import (
 //go:embed tray_icon.png
 var trayIconPNG []byte
 
-// residentTray keeps the client running after its window is closed, as the
-// original client does: the icon reopens the window, offers the remote-control
-// options, and is the only way out once the window is hidden.
+type trayIcon interface {
+	Bounds() mygo.Rectangle
+	Destroy()
+}
+
+// Windows registers MyGo's tray asynchronously. In the enhanced build
+// consult the result, not the icon's position: an overflow icon has no
+// bounds when the flyout is closed. Ordinary builds can only prove the
+// positive case using Bounds, so err on the side of a reachable window.
+func windowsTrayRegistered(icon trayIcon) bool {
+	if status, ok := icon.(interface{ OpenGVTrayRegistered() bool }); ok {
+		return status.OpenGVTrayRegistered()
+	}
+	b := icon.Bounds()
+	return b.Width > 0 && b.Height > 0
+}
+
+type mainCloseAction uint8
+
+const (
+	closeNormally mainCloseAction = iota
+	minimizeToTaskbar
+	hideToTray
+)
+
 type residentTray struct {
-	tray *mygo.Tray
-	// quitting is read and written on the main thread only: the close request
-	// the tray's 退出 item starts must reach the window unmodified.
+	tray trayIcon
+	// Called only on the main thread. Both exit menus must bypass OnClose.
 	quitting bool
+}
+
+func (t *residentTray) quit() {
+	if t != nil {
+		t.quitting = true
+	}
+	mygo.App.Quit()
+}
+
+func (t *residentTray) closeAction() mainCloseAction {
+	if t == nil || t.quitting || t.tray == nil {
+		return closeNormally
+	}
+	if runtime.GOOS == "windows" && !windowsTrayRegistered(t.tray) {
+		return minimizeToTaskbar
+	}
+	return hideToTray
 }
 
 // Hidden and minimized are independent states. Setting foreground alone
@@ -35,9 +74,7 @@ func revealMainWindow(w *mygo.Window) {
 	w.Focus()
 }
 
-// newResidentTray adds the notification-area icon and turns a window close into
-// a hide. A platform that gives the process no icon returns nil, so a missing
-// tray never leaves the user without a way to close the window.
+// A synchronous creation error leaves normal window close intact.
 func newResidentTray(w *mygo.Window, app *desktopui.App) *residentTray {
 	t := &residentTray{}
 	show := func() { revealMainWindow(w) }
@@ -48,10 +85,7 @@ func newResidentTray(w *mygo.Window, app *desktopui.App) *residentTray {
 			show()
 		}},
 		mygo.Separator(),
-		{Label: "退出", Click: func(*mygo.MenuItem, *mygo.Window) {
-			t.quitting = true
-			mygo.App.Quit()
-		}},
+		{Label: "退出", Click: func(*mygo.MenuItem, *mygo.Window) { t.quit() }},
 	})
 	tray, err := mygo.NewTray(mygo.TrayOptions{
 		ID:      "opengv-client",
@@ -66,28 +100,35 @@ func newResidentTray(w *mygo.Window, app *desktopui.App) *residentTray {
 	t.tray = tray
 	tray.OnClick(show)
 	w.OnClose(func(e *mygo.CloseEvent) {
-		if t.quitting {
-			return
+		switch t.closeAction() {
+		case minimizeToTaskbar:
+			e.PreventDefault()
+			w.Minimize()
+		case hideToTray:
+			e.PreventDefault()
+			w.Hide()
 		}
-		e.PreventDefault()
-		w.Hide()
 	})
 	return t
 }
 
-// destroy removes the icon; it runs once the event loop has stopped.
-// smokeResidentTray exercises the close-to-tray path from inside the running app:
-// a normal close must hide the window instead of ending the process. It only runs
-// when OGV_SMOKE_TRAY names a report path (tools/smoke_tray_resident.ps1).
+// Only run when OGV_SMOKE_TRAY names a report path. Check the actual
+// registration decision and native window state separately.
 func smokeResidentTray(w *mygo.Window, t *residentTray, out string) {
 	time.Sleep(1500 * time.Millisecond)
-	w.Update(func() { w.Close() })
+	decision := make(chan mainCloseAction, 1)
+	w.Update(func() {
+		decision <- t.closeAction()
+		w.Close()
+	})
+	action := <-decision
 	time.Sleep(700 * time.Millisecond)
 	report := struct {
-		Tray   bool `json:"tray"`
-		Hidden bool `json:"hidden"`
-		Alive  bool `json:"alive"`
-	}{Tray: t != nil, Hidden: !w.IsVisible(), Alive: true}
+		Tray      bool `json:"tray"`
+		Hidden    bool `json:"hidden"`
+		Minimized bool `json:"minimized"`
+		Alive     bool `json:"alive"`
+	}{Tray: action == hideToTray, Hidden: !w.IsVisible(), Minimized: w.IsMinimized(), Alive: !w.IsDestroyed()}
 	b, err := json.Marshal(report)
 	if err == nil {
 		err = os.WriteFile(out, b, 0o600)
@@ -95,12 +136,7 @@ func smokeResidentTray(w *mygo.Window, t *residentTray, out string) {
 	if err != nil {
 		log.Printf("托盘自检报告写入失败：%v", err)
 	}
-	w.Update(func() {
-		if t != nil {
-			t.quitting = true
-		}
-	})
-	mygo.App.Quit()
+	w.Update(t.quit)
 }
 
 func (t *residentTray) destroy() {

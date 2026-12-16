@@ -29,6 +29,23 @@ func TestTitleBarWindowControls(t *testing.T) {
 	}
 }
 
+func TestMainMenuQuitIsIndependentOfWindowClose(t *testing.T) {
+	var closed, quit int
+	a := &App{Window: WindowControls{Close: func() { closed++ }}}
+	w := ui.NewTester(a.View, 920, 680)
+	if err := w.Click("主菜单"); err != nil || w.HasText("退出 OpenGV") {
+		t.Fatal("demo menu should not expose an unbound quit command", err)
+	}
+	a.OnQuit = func() { quit++ }
+	w.Frame()
+	if err := w.Click("退出 OpenGV"); err != nil || quit != 1 || closed != 0 || a.mainMenuOpen {
+		t.Fatalf("menu exit: err=%v quit=%d closed=%d open=%v", err, quit, closed, a.mainMenuOpen)
+	}
+	if err := w.Click("关闭"); err != nil || quit != 1 || closed != 1 {
+		t.Fatalf("title bar close: err=%v quit=%d closed=%d", err, quit, closed)
+	}
+}
+
 func TestAboutUsesOpenGVAndCreditsUILibrary(t *testing.T) {
 	a := &App{Version: "0.4.1-beta1"}
 	w := ui.NewTester(a.View, 920, 680)

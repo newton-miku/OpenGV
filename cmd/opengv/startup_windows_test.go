@@ -194,10 +194,20 @@ func TestMainStartupAndTrayRecall(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "OpenGV-go-host.log")); err == nil {
 		t.Fatal("empty host log at startup")
 	}
+	// Normal desktop: expect an icon and a genuinely hidden window.
+	// On an isolated desktop without a notification area, explicitly
+	// require a *visible*, minimized window instead of accepting either.
+	closeMode := os.Getenv("OGV_STARTUP_TEST_CLOSE")
+	if closeMode == "" {
+		closeMode = "tray"
+	}
+	if closeMode != "tray" && closeMode != "taskbar" {
+		t.Fatalf("unknown OGV_STARTUP_TEST_CLOSE %q", closeMode)
+	}
 	for _, step := range []struct {
 		name             string
 		message, command uintptr
-	}{{"tray", 0x10, 0}, {"minimized", 0x112, 0xf020}} {
+	}{{closeMode, 0x10, 0}, {"minimized", 0x112, 0xf020}} {
 		iconic := func() bool { ok, _, _ := sessionIsIconic.Call(hwnd); return ok != 0 }
 		if ok, _, err := sessionPostMessage.Call(hwnd, step.message, step.command, 0); ok == 0 {
 			t.Fatal(err)
@@ -206,7 +216,7 @@ func TestMainStartupAndTrayRecall(t *testing.T) {
 			if step.name == "tray" {
 				return !shown()
 			}
-			return iconic()
+			return shown() && iconic()
 		})
 		again := time.Now()
 		if err := launch().Run(); err != nil {

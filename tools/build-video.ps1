@@ -46,6 +46,11 @@ function Add-VideoOverlay([string]$file,[string]$before,[string]$after) {
  $files[$source]=$target
 }
 if (!$RetainedViewer) {
+ # NewTray returns before Explorer accepts or refuses the icon. Read the
+ # backend's last result on the UI thread, including TaskbarCreated retries.
+ $files[[IO.Path]::GetFullPath("$module/opengv_tray_windows.go")]=[IO.Path]::GetFullPath("$PSScriptRoot/mygo/tray_status.go.txt")
+ $trayBounds='func (t *tray) Bounds() platform.Rect {'
+ Add-VideoOverlay "$module/internal/windows/tray.go" $trayBounds ("func (t *tray) OpenGVTrayRegistered() bool { return t.added }`n"+$trayBounds)
  # The stable runtime records every pointer event as input. Discharge only
  # a plain move on a video surface if it requested no view change. Real
  # input, hover changes and updates already queued keep their invalidation.

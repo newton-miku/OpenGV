@@ -320,6 +320,7 @@ func main() {
 		if !demoMode {
 			startup.mark("tray")
 			tray = newResidentTray(w, a)
+			a.OnQuit = tray.quit
 			if out := os.Getenv("OGV_SMOKE_TRAY"); out != "" {
 				go smokeResidentTray(w, tray, out)
 			}

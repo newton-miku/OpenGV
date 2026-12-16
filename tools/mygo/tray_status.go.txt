@@ -1,0 +1,10 @@
+package mygo
+
+// An empty Bounds cannot distinguish a refused Windows icon from one
+// inside the closed notification overflow. Never create a second icon.
+func (t *Tray) OpenGVTrayRegistered() bool {
+	return onMainValue(func() bool {
+		n, ok := t.native.(interface{ OpenGVTrayRegistered() bool })
+		return ok && n.OpenGVTrayRegistered()
+	})
+}

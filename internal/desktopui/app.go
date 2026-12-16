@@ -122,6 +122,7 @@ type App struct {
 	About             string
 	Version           string
 	Window            WindowControls
+	OnQuit            func() // explicit application exit, independent of close-to-tray
 	Account           AccountPage
 	Inbox             AnnouncementInbox
 
@@ -550,10 +551,14 @@ func (a *App) titleBar(c *ui.Context, showBrand bool) {
 		windowButton(c.Key("close"), "关闭", iconClose, a.Window.Close, true)
 	})
 	a.announcementPopup(c.Key("announcement-popup"), inboxAnchor)
-	a.mainMenuDismissed = appPopup(c.Key("main-popup"), anchor, &a.mainMenuOpen, 148, []appMenuAction{
+	actions := []appMenuAction{
 		{"设置", iconSettings, func() { a.setNav(navSettings) }},
 		{"关于", iconInfo, func() { a.setNav(navAbout) }},
-	})
+	}
+	if a.OnQuit != nil {
+		actions = append(actions, appMenuAction{"退出 OpenGV", iconDisconnect, a.OnQuit})
+	}
+	a.mainMenuDismissed = appPopup(c.Key("main-popup"), anchor, &a.mainMenuOpen, 148, actions)
 }
 
 func windowButton(c *ui.Context, label string, icon *ui.SVG, action func(), closeButton bool) {

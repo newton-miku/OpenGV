@@ -72,7 +72,7 @@ jobs:
             'TestPresenter.*', 'TestLiveSessionPresenter.*', 'TestLiveDisplayPresenter.*', 'TestSessionFitBounds.*', 'TestSessionInitialBounds.*'
             'TestPresentIntervals.*', 'TestSessionReleaseRegression.*', 'TestSessionLAN.*', 'TestSessionTailProbeExpiry'
             'TestSessionLoopbackMetricsScope', 'TestLoopback(Pipeline|Reference|Sparse).*', 'TestSessionRepair.*', 'TestSessionReadback.*', 'TestUHDRepairFixture.*', 'TestUHDPlaybackGate'
-            'TestIsolationProfile', 'TestIsolationSessionArgs', 'TestIsolationFixtureBuild'
+            'TestIsolationProfile', 'TestIsolationSessionArgs', 'TestIsolationFixtureBuild', 'TestResidentTray.*'
             'TestLiveSessionAssemblerWindowAndWrap', 'TestLiveSessionReceiveCounters', 'TestLiveSessionVideoOrderRecoversAtKeyframe'
             'TestVideoQueueFreshKey', 'TestSessionDecoder.*', 'TestDesktopCodecFallback', 'TestSessionMediaSampleBeforeFirstAndWhenIdle'
             'TestLiveInputLatency.*', 'TestLiveSignal.*', 'TestLiveTraffic.*', 'TestAppWindowPixelsOnly', 'TestAppWindowDispatch'
