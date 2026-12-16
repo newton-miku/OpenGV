@@ -116,6 +116,12 @@ type decodeRig struct {
 }
 
 func startDecodeRig(watch, videoOnly, prefer bool, open openLiveDecoder, setup ...func(*liveLink)) *decodeRig {
+	server := proto.ServerInfo{Width: 4, Height: 4, FPS: 60}
+	return startDecodeRigForServer(server, make(chan sessionAccessUnit, 8), watch, videoOnly, prefer, open, setup...)
+}
+
+// A prefilled FIFO makes decode pressure deterministic before the worker starts.
+func startDecodeRigForServer(server proto.ServerInfo, units chan sessionAccessUnit, watch, videoOnly, prefer bool, open openLiveDecoder, setup ...func(*liveLink)) *decodeRig {
 	p := &livePresenter{
 		schedule:        func(f func()) { f() },
 		apply:           func(liveSessionModel, liveFrame) []byte { return nil },
@@ -123,13 +129,13 @@ func startDecodeRig(watch, videoOnly, prefer bool, open openLiveDecoder, setup .
 		model:           liveSessionModel{displays: []string{"A", "B"}, displayName: "A", displaySwitchV1: true},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &decodeRig{wire: &decodeWire{}, units: make(chan sessionAccessUnit, 8), first: make(chan struct{}), done: make(chan error, 1), cancel: cancel}
+	r := &decodeRig{wire: &decodeWire{}, units: units, first: make(chan struct{}), done: make(chan error, 1), cancel: cancel}
 	r.link = &liveLink{ctrl: r.wire, presenter: p, watchOnly: watch, videoOnly: videoOnly, displayCount: 2, displayResults: make(chan proto.DisplaySwitchResult, 1)}
 	for _, f := range setup {
 		f(r.link)
 	}
 	go func() {
-		r.done <- r.link.decodeOnWorker(ctx, proto.ServerInfo{Width: 4, Height: 4, FPS: 60}, r.units, r.first, prefer, open)
+		r.done <- r.link.decodeOnWorker(ctx, server, r.units, r.first, prefer, open)
 	}()
 	synctest.Wait()
 	return r

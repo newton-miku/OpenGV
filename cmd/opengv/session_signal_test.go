@@ -55,10 +55,10 @@ func TestLiveSignalPathChange(t *testing.T) {
 	m.stats = desktopui.SessionStats{RTT: "9 ms", Loss: "1.0%", Network: desktopui.SignalLowDelay, Bitrate: "19.0 Mbps", FPS: "120 fps"}
 	m.quality.adaptive = adaptiveQuality{topFPS: 120, topRate: 30000, route: qualityDirect, bad: 2, base: 5 * time.Millisecond, throughput: 18000}
 	s := qualitySample{fresh: true, rtt: l.rtt, kbps: 19000, loss: 10}
-	if l.refreshDesktopPath(&m, old, &s) || !s.fresh || m.quality.adaptive.bad != 2 {
+	if l.refreshDesktopPath(&m, old, false, &s) || !s.fresh || m.quality.adaptive.bad != 2 {
 		t.Fatal("stable path was reset")
 	}
-	if !l.refreshDesktopPath(&m, next, &s) || s != (qualitySample{}) || m.conn.IPVersion != "IPv6" ||
+	if !l.refreshDesktopPath(&m, next, false, &s) || s != (qualitySample{}) || m.conn.IPVersion != "IPv6" ||
 		m.stats.Network != desktopui.SignalUnknown || m.stats.RTT != "" || m.stats.Loss != "" || m.stats.Bitrate != "" || m.stats.FPS != "120 fps" ||
 		m.quality.adaptive != (adaptiveQuality{topFPS: 120, topRate: 30000, route: qualityDirect}) {
 		t.Fatal("old-path sample survived", s, m.stats, m.quality.adaptive)
@@ -76,8 +76,11 @@ func TestLiveSignalPathChange(t *testing.T) {
 		t.Fatal("new ping dropped")
 	}
 	l.pendingPing = now.Add(2 * time.Second)
-	l.refreshDesktopPath(&m, nat.ProbeResult{}, &s)
-	l.refreshDesktopPath(&m, nat.ProbeResult{}, &s)
+	l.refreshDesktopPath(&m, nat.ProbeResult{}, false, &s)
+	m.stats.RTTTrend = desktopui.RTTTrend{Valid: 1 << 29}
+	if l.refreshDesktopPath(&m, nat.ProbeResult{}, false, &s) || m.stats.RTTTrend != (desktopui.RTTTrend{}) {
+		t.Fatal("unavailable path retained a new reading")
+	}
 	if _, _, _, err := l.measureRTT(now.Add(18 * time.Second)); err == nil {
 		t.Fatal("path change bypassed disconnect deadline")
 	}
@@ -145,14 +148,18 @@ func TestLiveSignalOnePongOneObservation(t *testing.T) {
 
 type liveSignalDelayedWire struct {
 	decodeWire
-	start chan struct{}
+	start  chan struct{}
+	delays []time.Duration
 }
 
 func (w *liveSignalDelayedWire) Write(p []byte) (int, error) {
 	if w.start != nil {
 		close(w.start)
 		w.start = nil
-		time.Sleep(500 * time.Millisecond)
+	}
+	if len(w.delays) != 0 {
+		time.Sleep(w.delays[0])
+		w.delays = w.delays[1:]
 	}
 	return w.decodeWire.Write(p)
 }
@@ -163,7 +170,8 @@ func TestLiveSignalSampleAfterBlockedHeartbeat(t *testing.T) {
 		defer cancel()
 		p := &livePresenter{schedule: func(f func()) { f() }, apply: func(liveSessionModel, liveFrame) []byte { return nil }}
 		start := make(chan struct{})
-		l := &liveLink{ctrl: &liveSignalDelayedWire{start: start}, presenter: p, watchOnly: true, started: time.Now()}
+		w := &liveSignalDelayedWire{start: start, delays: []time.Duration{500 * time.Millisecond}}
+		l := &liveLink{ctrl: w, presenter: p, watchOnly: true, started: time.Now()}
 		go func() { _ = l.sample(ctx, nil) }()
 		l.decodeStats.add(60, 60*time.Millisecond)
 		<-start
@@ -261,7 +269,7 @@ func TestLiveSignalHostTimingsAfterPathChange(t *testing.T) {
 	pi := ident.PeerInfo{VideoRatesV1: true, CaptureFPS10: 600, EncodeFPS10: 600, VideoWriteP95US: 900, CaptureWriteP95US: 1250}
 	m.updateHostReadings(pi, time.Now())
 	old.AddressFamily = "IPv6"
-	if !l.refreshDesktopPath(&m, old, &qualitySample{}) {
+	if !l.refreshDesktopPath(&m, old, false, &qualitySample{}) {
 		t.Fatal("path change undetected")
 	}
 	start := time.Now()
@@ -276,7 +284,7 @@ func TestLiveSignalHostTimingsAfterPathChange(t *testing.T) {
 }
 
 func (s *liveDecodeStats) add(outputs uint64, feed time.Duration) {
-	s.recordFeed(outputs, feed, sessionAccessUnit{}, time.Time{})
+	s.recordFeed(outputs, feed, sessionAccessUnit{}, time.Time{}, false)
 }
 
 func TestLiveSignalConcurrentDecoderSnapshot(t *testing.T) {

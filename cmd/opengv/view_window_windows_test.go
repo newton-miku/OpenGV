@@ -51,7 +51,10 @@ func runAccountViewWindow(t *testing.T, relay bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 85*time.Second)
 	defer cancel()
 	child := startMyGoAccountChild(t, ctx, url)
-	req := desktopChildRequest{Token: viewer.Token, Self: viewer.Snapshot.DeviceID, Target: sharer.Snapshot.DeviceID, Label: "Fixture receiver", ICE: ice, ViewOnly: true}
+	req := desktopChildRequest{Token: viewer.Token, Self: viewer.Snapshot.DeviceID, Target: sharer.Snapshot.DeviceID, Label: "Fixture receiver", ICE: ice, Access: account.DesktopDirectory, ViewOnly: true}
+	if err := req.validate(); err != nil {
+		t.Fatalf("invalid view-only fixture: %v", err)
+	}
 	if err = json.NewEncoder(child.stdin).Encode(req); err != nil {
 		t.Fatal(err)
 	}

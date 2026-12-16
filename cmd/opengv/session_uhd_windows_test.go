@@ -258,6 +258,14 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 	}
 	timed := 0
 	prev := data[0]
+	var merged uint64
+	for _, cur := range data {
+		merged += cur.ReadbackMerged
+	}
+	t.Logf("Readback merges during warmup: %d", merged)
+	if merged > 4 || (merged > 0 && os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1") {
+		t.Fatal("readback optimization outside its admission or budget")
+	}
 	t.Logf("UHD initial %.2fs totals receive/decode/submit/draw/present = %d/%d/%d/%d/%d; queue=%d; replaced=%d",
 		float64(prev.ElapsedMS)/1000, prev.Received, prev.Decoded, prev.Submitted, prev.Drawn, prev.Presented, prev.QueueDrops, prev.Coalesced)
 	t.Logf("UHD startup decoder wait P95/max=%.3f/%.3f ms", float64(prev.QueueP95US)/1000, float64(prev.QueueMaxUS)/1000)

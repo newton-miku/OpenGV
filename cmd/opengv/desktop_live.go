@@ -50,9 +50,14 @@ func playAccountDesktop(ctx context.Context, api *account.Client, token string, 
 		transport.ReadVideoFragment, transport.ReadAudioPacket)
 }
 
+// A view-only link can report its local route without gaining a control path.
+type liveRouteSource interface {
+	Route() (nat.ProbeResult, error)
+}
+
 // Route observation is independent of admission and media startup. A missing
 // snapshot must not hide the first-frame diagnostic or gate an admitted link.
-func desktopRouteSnapshot(peer nat.DesktopLink) nat.ProbeResult {
+func desktopRouteSnapshot(peer liveRouteSource) nat.ProbeResult {
 	route, err := peer.Route()
 	if err != nil {
 		return nat.ProbeResult{}

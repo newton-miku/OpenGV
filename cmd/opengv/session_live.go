@@ -262,8 +262,9 @@ type liveLink struct {
 	holdStart                    time.Time // video producer only, QPC for sub-ms repair measurements
 	receiver                     desktopcore.Receiver
 	decoderReady                 chan struct{}
-	gapTimer                     *time.Timer // producer arms it, decoder receives; LAN control only
-	repair                       *lanRepair  // nil outside bound LAN control sessions
+	lastReadbackMerge            atomic.Pointer[time.Time] // at most four successful cold-start substitutions
+	gapTimer                     *time.Timer               // producer arms it, decoder receives; LAN control only
+	repair                       *lanRepair                // nil outside bound LAN control sessions
 	hostTail                     atomic.Pointer[liveHostTail]
 	queueDrops                   atomic.Uint64
 	decodeStats                  liveDecodeStats
@@ -272,6 +273,7 @@ type liveLink struct {
 	ctrl                         net.Conn
 	desktop                      nat.DesktopLink
 	desktopCtx                   context.Context
+	viewPath                     liveRouteSource // local observation only; never used to send
 	presenter                    *livePresenter
 	input                        *liveInputQueue
 	watchOnly                    bool
@@ -554,21 +556,22 @@ func (l *liveLink) pong(now time.Time) {
 // Pings carry no request ID. Keep the single outstanding ping (and its
 // original disconnect deadline) until its pong arrives, but do not use the
 // round trip to rate a different route. Called by the sampler under p.mu.
-func (l *liveLink) refreshDesktopPath(m *liveSessionModel, route nat.ProbeResult, sample *qualitySample) bool {
+func (l *liveLink) refreshDesktopPath(m *liveSessionModel, route nat.ProbeResult, swapped bool, sample *qualitySample) bool {
 	previous := m.conn
 	setAccountDesktopRoute(&m.conn, route)
-	changed := previous.Transport != m.conn.Transport || previous.ICEPair != m.conn.ICEPair || previous.IPVersion != m.conn.IPVersion
+	changed := swapped || previous.Transport != m.conn.Transport || previous.ICEPair != m.conn.ICEPair || previous.IPVersion != m.conn.IPVersion
 	if changed || m.conn.Transport == desktopui.SessionTransportUnavailable {
 		l.pingMu.Lock()
 		l.lastPong, l.rtt = time.Time{}, 0
 		l.discardPong = !l.pendingPing.IsZero()
 		l.pingMu.Unlock()
 		m.stats.Network, m.stats.RTT, m.stats.Loss = desktopui.SignalUnknown, "", ""
+		m.stats.RTTTrend = desktopui.RTTTrend{}
 		m.stats.VideoWriteP95, m.stats.CaptureWriteP95 = "", ""
 		m.hostTimingAfter = time.Now().Add(3 * time.Second)
 		*sample = qualitySample{}
+		m.stats.Bitrate, m.stats.VideoKbps = "", 0
 		if changed {
-			m.stats.Bitrate = ""
 			// Even a direct-to-direct switch can change the latency floor.
 			m.quality.adaptive.changePath(classifyInitialQualityRoute(m.conn))
 		}
@@ -598,6 +601,23 @@ func (l *liveLink) measureRTT(now time.Time) (time.Duration, bool, bool, error) 
 	return l.rtt, valid, fresh, nil
 }
 
+// Shift the previous snapshot, leaving missed seconds empty. Only a new
+// pong fills the latest slot; the text readout can stay valid for longer.
+func nextLiveRTTTrend(trend desktopui.RTTTrend, slots int, rtt time.Duration, fresh bool) desktopui.RTTTrend {
+	if slots > 0 {
+		slots = min(slots, len(trend.Samples))
+		kept := copy(trend.Samples[:], trend.Samples[slots:])
+		clear(trend.Samples[kept:])
+		trend.Valid >>= slots
+	}
+	if fresh {
+		const latest = len(trend.Samples) - 1
+		trend.Samples[latest] = uint16(rtt.Milliseconds()) // pong bounds RTT to 0..3s
+		trend.Valid |= 1 << latest
+	}
+	return trend
+}
+
 // Accumulate sparse windows for at most three seconds. A single lost cursor
 // update must not look like sustained congestion and trigger a bitrate cut.
 type liveFrameLoss struct {
@@ -625,6 +645,7 @@ func (w *liveFrameLoss) observe(now time.Time, completed, missing uint64) (uint3
 type liveDecodeStats struct {
 	mu          sync.Mutex
 	total       uint64
+	merged      uint64 // confirmed GPU substitutions this interval, not CPU outputs
 	elapsed     time.Duration
 	queued      liveTimeWindow
 	longestHold time.Duration
@@ -632,8 +653,11 @@ type liveDecodeStats struct {
 
 // Only submitted AUs enter the queue statistics. Neither interval
 // includes the actual Feed call or the subsequent output drain.
-func (s *liveDecodeStats) recordFeed(outputs uint64, feed time.Duration, u sessionAccessUnit, start time.Time) {
+func (s *liveDecodeStats) recordFeed(outputs uint64, feed time.Duration, u sessionAccessUnit, start time.Time, merged bool) {
 	s.mu.Lock()
+	if merged {
+		s.merged++
+	}
 	if !u.queuedAt.IsZero() && !start.Before(u.queuedAt) {
 		s.queued.push(start.Sub(u.queuedAt))
 		s.longestHold = max(s.longestHold, u.held)
@@ -645,6 +669,7 @@ func (s *liveDecodeStats) recordFeed(outputs uint64, feed time.Duration, u sessi
 
 type liveDecoderDelays struct {
 	count                       int
+	merged                      uint64
 	queueP95, queueMax, holdMax time.Duration
 }
 
@@ -652,21 +677,21 @@ func (s *liveDecodeStats) sample() (uint64, time.Duration, liveDecoderDelays) {
 	var waits [len(s.queued.values)]time.Duration
 	s.mu.Lock()
 	queued := s.queued.take(waits[:])
-	total, elapsed, held := s.total, s.elapsed, s.longestHold
-	s.elapsed, s.longestHold = 0, 0
+	total, elapsed, held, merged := s.total, s.elapsed, s.longestHold, s.merged
+	s.elapsed, s.longestHold, s.merged = 0, 0, 0
 	s.mu.Unlock()
 	p95, longest := liveTimePercentile(queued)
-	return total, elapsed, liveDecoderDelays{len(queued), p95, longest, held}
+	return total, elapsed, liveDecoderDelays{len(queued), merged, p95, longest, held}
 }
 
 const loopbackPrefix = "OpenGV loopback: "
 
-// All frame counters are cumulative except QueueDrops (per sample).
+// All frame counters are cumulative except QueueDrops and ReadbackMerged.
 type loopbackReading struct {
 	QueueP95US, QueueMaxUS, HoldMaxUS                         int64
 	ElapsedMS                                                 int64
 	Received, Decoded, Submitted, Coalesced, Drawn, Presented uint64
-	QueueDrops                                                uint64
+	QueueDrops, ReadbackMerged                                uint64
 	P95US, MaxUS                                              int64
 }
 
@@ -679,6 +704,7 @@ func (l *liveLink) traceLoopback() bool {
 }
 
 func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) error {
+	trendAt := time.Now()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	last := l.started
@@ -686,6 +712,14 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 	// Windows deactivates the connection popover. Never send this record
 	// over the wire or include any account/peer/input fields.
 	trace := l.traceLoopback()
+	var path liveRouteSource = l.desktop
+	if l.videoOnly {
+		path = l.viewPath
+	}
+	// A replacement can have the same public labels as the previous ICE
+	// pair. Observe the local generation, not addresses or peer claims.
+	switcher, _ := path.(interface{ Swaps() uint64 })
+	var swaps uint64
 	var losses liveFrameLoss
 	var lastBytes, lastDecoded, lastCompleted, lastLost uint64
 	var lastSubmitted, lastCoalesced, lastDrawn, lastPresented uint64
@@ -711,6 +745,15 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 		if dt <= 0 {
 			continue
 		}
+		// Keep the trend on the ticker's grid, independent of session startup
+		// time. A late heartbeat and its catch-up tick can share one slot.
+		advance := now.Sub(trendAt).Round(time.Second)
+		trendAt = trendAt.Add(advance)
+		swapped := false
+		if switcher != nil {
+			n := switcher.Swaps()
+			swapped, swaps = n != swaps, n
+		}
 		b, c, f := l.bytes.Load(), l.completed.Load(), l.lost.Load()
 		d, decodeTime, delays := l.decodeStats.sample()
 		fps := float64(d-lastDecoded) / dt
@@ -718,9 +761,12 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 		completed, lost := c-lastCompleted, f-lastLost
 		submitted, coalesced := l.presenter.frameCounts()
 		drops, drawn := l.queueDrops.Swap(0), l.presenter.drawn.Load()
-		ms := float64(decodeTime) / float64(time.Millisecond) / float64(max(1, d-lastDecoded))
+		// A confirmed replacement decoded both AUs. Charge both to local
+		// decoder load but never count a private copy as output or presentation.
+		work := d - lastDecoded + delays.merged
+		ms := float64(decodeTime) / float64(time.Millisecond) / float64(max(1, work))
 		var p95, longest time.Duration
-		stats := desktopui.SessionStats{Duration: liveDuration(now.Sub(l.started))}
+		stats := desktopui.SessionStats{Duration: liveDuration(now.Sub(l.started)), VideoBytes: b}
 		if d > 0 { // Only measure output rates after the first validated decoded frame.
 			stats.ReceiveFPS = fmt.Sprintf("%.1f fps", float64(completed)/dt)
 			if count := l.presenter.presented.Load(); count > 0 {
@@ -747,13 +793,14 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 			r := loopbackReading{
 				ElapsedMS: now.Sub(l.started).Milliseconds(), Received: c, Decoded: d, Submitted: submitted, Coalesced: coalesced, Drawn: drawn, Presented: lastPresented,
 				QueueP95US: delays.queueP95.Microseconds(), QueueMaxUS: delays.queueMax.Microseconds(), HoldMaxUS: delays.holdMax.Microseconds(),
-				QueueDrops: drops, P95US: p95.Microseconds(), MaxUS: longest.Microseconds(),
+				QueueDrops: drops, ReadbackMerged: delays.merged, P95US: p95.Microseconds(), MaxUS: longest.Microseconds(),
 			}
 			data, _ := json.Marshal(r)
 			_, _ = fmt.Fprintf(os.Stderr, "%s%s\n", loopbackPrefix, data)
 		}
 		if b > 0 {
 			stats.Bitrate = streamhud.Bitrate(kbps)
+			stats.VideoKbps = kbps
 		}
 		if fps > 0 {
 			stats.FrameInterval = fmt.Sprintf("%.1f ms", 1000/fps)
@@ -764,13 +811,18 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 			stats.Loss = fmt.Sprintf("%.1f%%", loss*100)
 		}
 		var route nat.ProbeResult
-		if l.desktop != nil {
-			route = desktopRouteSnapshot(l.desktop)
+		if path != nil {
+			route = desktopRouteSnapshot(path)
+			if switcher != nil && switcher.Swaps() != swaps {
+				// The swap straddled the counter read. Discard this sample
+				// and let the next tick establish the new baseline.
+				route = nat.ProbeResult{}
+			}
 		}
 		if valid {
 			stats.RTT = fmt.Sprintf("%d ms", rtt.Milliseconds())
 		}
-		sample := qualitySample{fps: fps, kbps: kbps, ms: ms, loss: lossPerMille, lossPending: lossFrames == 0, rtt: rtt, fresh: valid, drops: l.receiver.TakePressureDrops()}
+		sample := qualitySample{fps: float64(work) / dt, kbps: kbps, ms: ms, loss: lossPerMille, lossPending: lossFrames == 0, rtt: rtt, fresh: valid, drops: l.receiver.TakePressureDrops()}
 		stats.Network = sample.signal(lossFrames)
 		sample.fresh = fresh
 		if !l.watchOnly && !l.videoOnly {
@@ -779,10 +831,11 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 		l.presenter.update(func(m *liveSessionModel) {
 			m.copyHostReadings(&stats, now)
 			stats.Resolution = m.stats.Resolution
+			stats.RTTTrend = nextLiveRTTTrend(m.stats.RTTTrend, int(advance/time.Second), rtt, fresh)
 			m.stats = stats
 			routeChanged := false
-			if l.desktop != nil {
-				routeChanged = l.refreshDesktopPath(m, route, &sample)
+			if path != nil {
+				routeChanged = l.refreshDesktopPath(m, route, swapped, &sample)
 				if routeChanged || m.conn.Transport == desktopui.SessionTransportUnavailable {
 					losses = liveFrameLoss{}
 				}

@@ -50,7 +50,10 @@ type SessionStats struct {
 	SubmitFPS                                                                    string // MyGo bitmap submissions, not monitor refreshes.
 	CoalescedFPS                                                                 string // Pending frames replaced before submission.
 	Bitrate                                                                      string
+	VideoBytes                                                                   uint64  // Received video datagrams, excluding IP/UDP, control and audio.
+	VideoKbps                                                                    float64 // Same interval and units as Bitrate, before formatting.
 	RTT                                                                          string
+	RTTTrend                                                                     RTTTrend
 	FrameInterval                                                                string
 	Loss                                                                         string
 	Resolution                                                                   string

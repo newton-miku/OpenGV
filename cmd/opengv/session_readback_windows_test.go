@@ -1,0 +1,512 @@
+package main
+
+import (
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+	"unsafe"
+
+	"opengv/internal/media"
+	"opengv/internal/nat"
+	"opengv/internal/proto"
+)
+
+// Only the negotiated stream is UHD. One byte of a tiny Go-owned NV12
+// buffer identifies each picture all the way through the presenter's copy.
+func readbackServer() proto.ServerInfo {
+	return proto.ServerInfo{Width: 3840, Height: 2160, FPS: 144}
+}
+
+func readbackBurst(first uint16, tags string) []sessionAccessUnit {
+	// Old enough for two frames even at 119 Hz, so queue age cannot
+	// hide a regression in the frame-rate admission check.
+	queued := time.Now().Add(-20 * time.Millisecond)
+	units := make([]sessionAccessUnit, len(tags))
+	for i := range len(tags) {
+		nal, slice := byte(0x41), 0xe0|(byte(i)&15)<<1 // first_mb=0, P, PPS 0, four-bit frame_num
+		if i == 0 {
+			nal, slice = 0x65, 0xb8 // IDR
+		}
+		units[i] = sessionAccessUnit{id: first + uint16(i), queuedAt: queued, data: []byte{0, 0, 1, nal, slice, 0x2a, tags[i]}}
+	}
+	return units
+}
+
+type readbackReply struct {
+	result  media.ReadbackResult
+	pixels  string // scripted drain for restored or new-format pictures
+	delay   time.Duration
+	rebuild bool
+}
+
+type readbackDecoder struct {
+	*memoryDecoder
+	head, next     readbackReply
+	calls          []string
+	shown, more    string
+	private        bool
+	firstFeedDelay time.Duration
+}
+
+func newReadbackDecoder() *readbackDecoder {
+	return &readbackDecoder{memoryDecoder: decoderSample(4, 4, "d3d11")}
+}
+
+func (d *readbackDecoder) submit(au []byte, phase string, reply readbackReply) media.ReadbackResult {
+	if d.ready || d.borrowed {
+		panic("submitted another AU before draining NV12")
+	}
+	if d.feeds == 0 {
+		reply.delay = d.firstFeedDelay
+	}
+	tag := string(au[len(au)-1:])
+	d.calls = append(d.calls, phase+tag)
+	if reply.result == media.ReadbackPlain || reply.result == media.ReadbackReplaced {
+		reply.pixels = tag
+	}
+	d.memoryDecoder.Feed(au)
+	d.private = reply.result == media.ReadbackHeld
+	d.ready = len(reply.pixels) > 0
+	if d.ready {
+		d.pix[0], d.more = reply.pixels[0], reply.pixels[1:]
+	}
+	if reply.rebuild {
+		d.rebuild.Store(true)
+	}
+	time.Sleep(reply.delay) // only synctest time; the worker is still inside Feed
+	return reply.result
+}
+
+func (d *readbackDecoder) Feed(au []byte) {
+	d.submit(au, "", readbackReply{result: media.ReadbackPlain})
+}
+
+func (d *readbackDecoder) FeedReadbackPair(au []byte, deferCurrent bool) media.ReadbackResult {
+	if deferCurrent {
+		return d.submit(au, "head:", d.head)
+	}
+	return d.submit(au, "next:", d.next)
+}
+
+func (d *readbackDecoder) NextRawSized() (unsafe.Pointer, int, int, int, bool) {
+	if d.private {
+		panic("attempted to drain a private readback")
+	}
+	return d.memoryDecoder.NextRawSized()
+}
+
+func (d *readbackDecoder) Pop() {
+	d.memoryDecoder.Pop()
+	if len(d.more) > 0 {
+		d.pix[0], d.more, d.ready = d.more[0], d.more[1:], true
+	}
+}
+
+func (d *readbackDecoder) setup(l *liveLink) {
+	l.decoderReady = make(chan struct{})
+	l.presenter.apply = func(_ liveSessionModel, f liveFrame) []byte {
+		if f.pix != nil {
+			d.shown += string(f.pix[:1])
+		}
+		return nil
+	}
+}
+
+func (d *readbackDecoder) open(int, int, int, bool) (liveVideoDecoder, error) { return d, nil }
+
+func readbackQueue(units []sessionAccessUnit) chan sessionAccessUnit {
+	q := make(chan sessionAccessUnit, len(units))
+	for _, u := range units {
+		q <- u
+	}
+	return q
+}
+
+func (d *readbackDecoder) start(units []sessionAccessUnit) *decodeRig {
+	return startDecodeRigForServer(readbackServer(), readbackQueue(units), false, false, true, d.open, d.setup)
+}
+
+func (d *readbackDecoder) check(t *testing.T, r *decodeRig, calls []string, shown string, merged uint64) liveDecoderDelays {
+	t.Helper()
+	select {
+	case err := <-r.done:
+		t.Fatalf("decoder exited before cancellation: %v", err)
+	default:
+	}
+	total, _, sample := r.link.decodeStats.sample()
+	submitted, coalesced := r.link.presenter.frameCounts()
+	if len(r.units) != 0 || !slices.Equal(d.calls, calls) || d.feeds != len(calls) {
+		t.Fatalf("feeds=%v remaining=%d; want %v once each", d.calls, len(r.units), calls)
+	}
+	if d.borrowed || d.ready || d.more != "" {
+		t.Fatal("undrained NV12 output")
+	}
+	if d.shown != shown || d.pops != len(shown) || total != uint64(len(shown)) || submitted != total || coalesced != 0 || sample.merged != merged {
+		t.Fatalf("pictures=%q pops=%d decoded=%d submitted=%d coalesced=%d merged=%d; want %q merged=%d", d.shown, d.pops, total, submitted, coalesced, sample.merged, shown, merged)
+	}
+	if again, _, idle := r.link.decodeStats.sample(); again != total || idle.merged != 0 || idle.count != 0 {
+		t.Fatalf("second sample: decoded=%d delays=%+v", again, idle)
+	}
+	return sample
+}
+
+func TestSessionReadbackWarmupResults(t *testing.T) {
+	held := readbackReply{result: media.ReadbackHeld}
+	for _, tc := range []struct {
+		name       string
+		head, next readbackReply
+		shown      string
+		merged     uint64
+		refresh    int
+	}{
+		{"replaced", held, readbackReply{result: media.ReadbackReplaced}, "IB", 1, 0},
+		{"plain", readbackReply{result: media.ReadbackPlain}, readbackReply{result: media.ReadbackPlain}, "IAB", 0, 0},
+		{"plain after hold", held, readbackReply{result: media.ReadbackPlain}, "IB", 0, 0},
+		{"tail", held, readbackReply{result: media.ReadbackTail, pixels: "A"}, "IA", 0, 3},
+		{"both", held, readbackReply{result: media.ReadbackBoth, pixels: "AB"}, "IAB", 0, 3},
+		{"aborted with new output", held, readbackReply{result: media.ReadbackAborted, pixels: "B"}, "IB", 0, 3},
+		{"aborted without output", held, readbackReply{result: media.ReadbackAborted}, "I", 0, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := newReadbackDecoder()
+				d.head, d.next = tc.head, tc.next
+				// A/B span 65535 -> 0. A late and a duplicate AU supply
+				// pressure without masking an uncertain last picture.
+				units := readbackBurst(65534, "IABxy")
+				units[3].id, units[4].id = 65535, 0
+				r := d.start(units)
+				defer r.cancel()
+				r.checkPath(t, "d3d11", true)
+				sample := d.check(t, r, []string{"I", "head:A", "next:B"}, tc.shown, tc.merged)
+				if sample.count != 3 {
+					t.Fatalf("queue samples=%d, want one for each submitted AU", sample.count)
+				}
+				r.wire.keyframesOnly(t, 0)
+				decoderTicks(1)
+				r.wire.keyframesOnly(t, min(1, tc.refresh))
+				decoderTicks(8)
+				r.wire.keyframesOnly(t, tc.refresh)
+				if len(d.calls) != 3 || d.shown != tc.shown {
+					t.Fatal("idle recovery replayed a picture")
+				}
+			})
+		})
+	}
+}
+
+func TestSessionReadbackWarmupRebuild(t *testing.T) {
+	for _, at := range []string{"head", "next", "abort"} {
+		t.Run(at, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := newReadbackDecoder()
+				d.head = readbackReply{result: media.ReadbackHeld, rebuild: at == "head"}
+				d.next = readbackReply{result: media.ReadbackReplaced, rebuild: at != "head"}
+				if at == "abort" {
+					d.next.result = media.ReadbackAborted
+				}
+				r := d.start(readbackBurst(10, "IABCD"))
+				defer r.cancel()
+				calls := []string{"I", "head:A"}
+				if at != "head" {
+					calls = append(calls, "next:B")
+				}
+				r.checkPath(t, "pending", true)
+				d.check(t, r, calls, "I", 0)
+				r.wire.keyframesOnly(t, 1)
+				r.send(14, true) // stale, even if the reference was lost mid-pair
+				r.send(15, false)
+				if !slices.Equal(d.calls, calls) {
+					t.Fatalf("fed stale/dependent AU after rebuild: %v", d.calls)
+				}
+				r.units <- readbackBurst(16, "K")[0]
+				synctest.Wait()
+				r.checkPath(t, "system-memory", true)
+				d.check(t, r, append(calls, "K"), "IK", 0)
+				r.wire.keyframesOnly(t, 1)
+			})
+		})
+	}
+}
+
+func TestSessionReadbackWarmupDeadline(t *testing.T) {
+	const age = 2 * time.Second / 144
+	for _, tc := range []struct {
+		delay time.Duration
+		pair  bool
+	}{
+		{age - time.Nanosecond, false}, {age, true},
+		{time.Second - time.Nanosecond, true}, {time.Second, false},
+	} {
+		t.Run(tc.delay.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				units := readbackBurst(1, "IABCD")
+				for i := range units {
+					units[i].queuedAt = time.Now()
+				}
+				d := newReadbackDecoder()
+				d.firstFeedDelay = tc.delay
+				d.head.result, d.next.result = media.ReadbackHeld, media.ReadbackReplaced
+				// A pair admitted one nanosecond before expiry still owns
+				// its successor when the private copy finishes after expiry.
+				d.head.delay = 2 * time.Nanosecond
+				r := d.start(units)
+				defer r.cancel()
+				time.Sleep(tc.delay + d.head.delay)
+				synctest.Wait()
+				if tc.pair {
+					d.check(t, r, []string{"I", "head:A", "next:B", "C", "D"}, "IBCD", 1)
+				} else {
+					d.check(t, r, []string{"I", "A", "B", "C", "D"}, "IABCD", 0)
+				}
+				r.wire.keyframesOnly(t, 0)
+			})
+		})
+	}
+}
+
+func TestSessionReadbackWarmupBudget(t *testing.T) {
+	// Limit attempts, not just successful substitutions. At 240 Hz
+	// even the fifth candidate pair fits the startup FIFO.
+	for _, mode := range []string{"replaced", "plain"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const tags = "SABCDEFGHIJKL"
+				s := readbackServer()
+				s.FPS = 240
+				d := newReadbackDecoder()
+				shown, merged := tags, uint64(0)
+				if mode == "replaced" {
+					d.head.result, d.next.result = media.ReadbackHeld, media.ReadbackReplaced
+					shown, merged = "SBDFHIJKL", 4
+				}
+				q := readbackQueue(readbackBurst(1, tags))
+				r := startDecodeRigForServer(s, q, false, false, true, d.open, d.setup)
+				defer r.cancel()
+				d.check(t, r, []string{
+					"S", "head:A", "next:B", "head:C", "next:D", "head:E", "next:F", "head:G", "next:H",
+					"I", "J", "K", "L",
+				}, shown, merged)
+				r.wire.keyframesOnly(t, 0)
+			})
+		})
+	}
+}
+
+func TestSessionReadbackWarmupAbortStopsPairing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := newReadbackDecoder()
+		d.head.result = media.ReadbackHeld
+		d.next = readbackReply{result: media.ReadbackAborted, pixels: "B"}
+		// C proves progress after the abort. D/E have enough backlog for
+		// another pair, but a type change ends warmup for this decoder.
+		r := d.start(readbackBurst(1, "IABCDEFG"))
+		defer r.cancel()
+		d.check(t, r, []string{"I", "head:A", "next:B", "C", "D", "E", "F", "G"}, "IBCDEFG", 0)
+		decoderTicks(6)
+		r.wire.keyframesOnly(t, 0)
+	})
+}
+
+func TestSessionReadbackWarmupDisplaySwitch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := newReadbackDecoder()
+		units := make(chan sessionAccessUnit, 8)
+		units <- readbackBurst(8, "I")[0]
+		next := readbackBurst(10, "KABCDE")
+		opens := 0
+		open := func(int, int, int, bool) (liveVideoDecoder, error) {
+			opens++
+			if opens == 2 {
+				// Fresh backlog is ready as soon as the replay commits.
+				for _, u := range next[2:] {
+					units <- u
+				}
+			}
+			return d, nil
+		}
+		r := startDecodeRigForServer(readbackServer(), units, false, false, true, open, d.setup)
+		defer r.cancel()
+		p := r.link.presenter
+		if !p.requestDisplay(1) {
+			t.Fatal("display switch was not queued")
+		}
+		synctest.Wait()
+		r.send(9, true) // stale picture from the first screen
+		units <- next[1]
+		units <- next[0] // new IDR overtaken by its successor, both before the reply
+		synctest.Wait()
+		if m := decoderModel(p); !m.displayBusy || m.displayIndex != 0 || d.shown != "I" || len(d.calls) != 1 {
+			t.Fatalf("decoded during switch: feeds=%v shown=%q", d.calls, d.shown)
+		}
+		r.link.displayResults <- proto.DisplaySwitchResult{ID: 1, Index: 1, Status: proto.DisplaySwitchApplied, Width: 4, Height: 4, FirstFrame: 10}
+		synctest.Wait()
+		if m := decoderModel(p); opens != 2 || m.displayBusy || m.displayIndex != 1 {
+			t.Fatalf("opens=%d busy=%t display=%d", opens, m.displayBusy, m.displayIndex)
+		}
+		d.check(t, r, []string{"I", "K", "A", "B", "C", "D", "E"}, "IKABCDE", 0)
+	})
+}
+
+func TestSessionReadbackWarmupDisabled(t *testing.T) {
+	for _, mode := range []string{
+		"software preference", "shared textures", "no LAN warmup", "non-direct", "watch", "video only",
+		"below UHD", "119 Hz", "241 Hz", "system memory", "fallback", "switch busy",
+		"applied color", "selected color", "pending color", "deferred settings",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := newReadbackDecoder()
+				server := readbackServer()
+				switch mode {
+				case "below UHD":
+					server.Width -= 2
+				case "119 Hz":
+					server.FPS = 119
+				case "241 Hz":
+					server.FPS = 241
+				case "system memory":
+					d.path = "system-memory"
+				}
+				q := readbackQueue(readbackBurst(1, "IABCD"))
+				r := startDecodeRigForServer(server, q, mode == "watch", mode == "video only", mode != "software preference", d.open, d.setup, func(l *liveLink) {
+					p := l.presenter
+					switch mode {
+					case "shared textures":
+						p.allowGPU = true
+					case "no LAN warmup":
+						l.decoderReady = nil
+					case "non-direct":
+						l.desktop = struct{ nat.DesktopLink }{}
+					case "fallback":
+						p.fallbackGPU.Store(true)
+					case "switch busy":
+						p.model.displayBusy = true
+					case "applied color":
+						p.model.quality.appliedCol = proto.QualityColorTrue
+					case "selected color":
+						p.model.quality.color = proto.QualityColorHDR
+					case "pending color":
+						p.model.quality.pendingSettings.Color = proto.QualityColorTrue
+					case "deferred settings":
+						p.model.quality.deferredManual = &liveQualityIntent{}
+					}
+				})
+				defer r.cancel()
+				d.check(t, r, []string{"I", "A", "B", "C", "D"}, "IABCD", 0)
+				r.wire.keyframesOnly(t, 0)
+			})
+		})
+	}
+}
+
+func TestSessionReadbackWarmupIDRFlush(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := newReadbackDecoder()
+		d.head = readbackReply{result: media.ReadbackHeld, delay: time.Millisecond}
+		d.next.result = media.ReadbackReplaced
+		r := d.start(readbackBurst(1, "IABCD"))
+		defer r.cancel()
+		// Pause inside the first pair submission. The producer may evict
+		// C/D but cannot take B back from the worker or strand A.
+		if len(r.units) != 2 || !d.private || d.shown != "I" || r.link.decodeStats.count() != 1 {
+			t.Fatalf("before flush: feeds=%v queued=%d shown=%q", d.calls, len(r.units), d.shown)
+		}
+		key := readbackBurst(6, "K")[0]
+		r.receive(t, liveTestFragment(key.id, 0, 1, key.data))
+		if drops := r.link.queueDrops.Load(); drops != 2 || len(r.units) != 1 {
+			t.Fatalf("IDR dropped %d AUs, queued=%d", drops, len(r.units))
+		}
+		time.Sleep(d.head.delay)
+		synctest.Wait()
+		d.check(t, r, []string{"I", "head:A", "next:B", "K"}, "IBK", 1)
+		decoderTicks(4)
+		r.wire.keyframesOnly(t, 0)
+	})
+}
+
+func TestSessionReadbackWarmupPairGuards(t *testing.T) {
+	for _, mode := range []string{"shallow", "held head", "held next", "missing time", "reversed time", "future next", "B slice", "IDR"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				units := readbackBurst(1, "IABCD")
+				switch mode {
+				case "shallow":
+					units = units[:4]
+				case "held head":
+					units[1].held = time.Millisecond
+				case "held next":
+					units[2].held = time.Millisecond
+				case "missing time":
+					units[1].queuedAt = time.Time{}
+				case "reversed time":
+					units[2].queuedAt = units[1].queuedAt.Add(-time.Nanosecond)
+				case "future next":
+					units[2].queuedAt = time.Now().Add(time.Nanosecond)
+				case "B slice":
+					units[2].data[4] = 0xa8
+				case "IDR":
+					units[2].data = readbackBurst(3, "B")[0].data
+				}
+				d := newReadbackDecoder()
+				r := d.start(units)
+				defer r.cancel()
+				n := len(units)
+				sample := d.check(t, r, []string{"I", "A", "B", "C", "D"}[:n], "IABCD"[:n], 0)
+				if mode == "missing time" || mode == "future next" {
+					n-- // Invalid enqueue time excludes a measurement, not the AU.
+				}
+				if sample.count != n {
+					t.Fatalf("queue samples=%d, want %d", sample.count, n)
+				}
+				r.wire.keyframesOnly(t, 0)
+			})
+		})
+	}
+}
+
+func TestSessionReadbackWarmupGap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		units := readbackBurst(1, "IAB")
+		units[2].id++ // peeked B is missing its reference
+		units = append(units, readbackBurst(5, "KCDEF")...)
+		d := newReadbackDecoder()
+		r := d.start(units)
+		defer r.cancel()
+		// The peek must preserve gap recovery. Even after K satisfies
+		// the request, this is no longer a clean startup.
+		d.check(t, r, []string{"I", "A", "K", "C", "D", "E", "F"}, "IAKCDEF", 0)
+		decoderTicks(5)
+		r.wire.keyframesOnly(t, 1)
+	})
+}
+
+func TestSessionReadbackColdQueue(t *testing.T) {
+	var l liveLink
+	until := time.Unix(1, 0)
+	if l.coldQueueLimit(until, until, 5, 10) != 3 {
+		t.Fatal("no evidence")
+	}
+	last := until.Add(-time.Millisecond)
+	l.lastReadbackMerge.Store(&last)
+	if l.coldQueueLimit(until, until, 5, 10) != 6 {
+		t.Fatal("premature drop during catch-up")
+	}
+	l.receiver.QueueLimit = 5
+	if l.coldQueueLimit(until, until, 5, 10) != 5 {
+		t.Fatal("regrew cold queue")
+	}
+	for _, tc := range []struct {
+		now, last time.Duration
+		queued    int
+	}{
+		{0, -1, 2}, {0, -1, 10}, {0, 1, 4}, {19, -1, 5}, {32, 31, 5},
+	} {
+		at := until.Add(tc.last * time.Millisecond)
+		l.lastReadbackMerge.Store(&at)
+		if l.coldQueueLimit(until.Add(tc.now*time.Millisecond), until, tc.queued, 10) != 3 {
+			t.Fatal("failed to converge", tc)
+		}
+	}
+}
