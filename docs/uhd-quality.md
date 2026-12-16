@@ -149,3 +149,28 @@ go test -count=1 -timeout=2m -v ./cmd/opengv -run '^TestMyGoUHDRepair$'
 go test -tags ogv_readback_test -run '^TestReadback' ./internal/media
 go test -race ./cmd/opengv ./internal/host -run '^Test(SessionReadback|SessionRepair|VideoRepair)'
 ```
+
+### 0.4.6：读回压力与末帧恢复
+
+**日常保持默认共享纹理即可。** 以下加速的是 Windows 不能直接展示 GPU 纹理时的 NV12 读回。普通 D3D11 输出可同步写进界面已经用完的缓冲区，省去原生内存到 Go 的整帧复制；仍要从 GPU 读回，不是零拷贝。只有已验证尺寸、没有旧输出、能独占这块存储时才直写。首帧、尺寸变化或没有空闲缓冲时走原队列；驱动返回额外画面时保留原顺序。
+
+- **不等下一帧，不跳过压缩数据。** 仅强制读回且满足上节高刷 LAN、H.264 SDR 等条件时，除首秒最多 4 对外，稳态可在队列里已有至少 3 个完整单元、队首已等至少一个目标帧周期、最近 40 ms 内正常出图且已连续取得足够输出证据时，合并相邻、同 PPS 的两个 P 帧的 CPU 读回。两帧都交给解码器。短时最多 4 对，每 4 个帧周期恢复 1 次额度。共享纹理、自动回退、账号通道、仅观看、切屏及设置不匹配时不启用这项配对。
+- **限制排队。** 启动队列正常收缩后，只有读回仍在推进时才临时从现有存储中借 2 槽（3 → 5）。不等待填满；证据过期或恢复期间回到普通上限。如果某个采样窗口解码工作量达到 30 帧、稳态合并占至少 1/8，计为本地解码压力，连续三次才触发普通自动降档。合并不计作网络丢帧或实际呈现，也不覆盖手动选择。
+- **静止后检查最后一张。** 局域网补片连接使用 D3D11 时，一次提交没有出图而后续每次只出一张，最后一张仍可能留在解码器内。按连续提交和实际出图核对；额外输出补齐或关键帧可消除疑点。静止仍有疑点才走已有的有限刷新机制，不为此引入新协议。整帧完全丢失则继续用发送端末帧报告核对，即使帧号跨越 65535 → 0。
+
+**复测**（Windows x64，使用上文构建的增强版 EXE、交互式桌面和本机合成回环）：
+
+```powershell
+$env:OGV_TEST_UHD_PLAYBACK = '1'
+$env:OGV_TEST_UHD_FPS = '144'
+$env:OGV_TEST_UHD_STRICT = '1'
+$env:OGV_TEST_UHD_SAMPLES = '30' # 可选，播放测试默认 7，范围 7–300
+$env:OGV_TEST_TAIL = '1'
+foreach ($readback in '0','1') {
+    $env:OGV_DISABLE_SHARED_VIDEO = $readback
+    go test -count=1 -timeout=4m -v ./cmd/opengv -run '^TestMyGo(UHDPlayback|(Single|Whole)TailLoopback)$'
+    if ($LASTEXITCODE) { throw 'playback or tail failed' }
+}
+```
+
+严格播放以第一份报告为起播基线，之后任一窗口多请求关键帧、新画面 DXGI 呈现间隔达到 100 ms，或连续两个有效窗口中接收达到目标 90% 而解码工作量不足接收量 95%，均判失败。故意丢片、命中补片和未命中恢复分开验收。分段计时只用于显式开启的已授权合成回环；Map 等待和原生复制已包含在 Feed 中，不能相加。补片诊断显示决策时已用预算及实际 RTT，不扩大 3 ms 窗口。通过回环不代表屏幕刷新率达到源帧率，也不等于测过公网游戏。
