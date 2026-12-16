@@ -5,13 +5,14 @@ import "time"
 // stillPacer is confined to the video worker. It holds timing and one rectangle,
 // never pixels; a pending frame always means the newest complete capture.
 type stillPacer struct {
-	area          [4]int32
-	since, recent time.Time        // first and last actual changes while a tiny burst is active
-	spacing       [2]time.Duration // recent change intervals containing exact repaints
-	lastOffer     time.Time
-	latest        uint64 // capture sequence, not an encoder call or network packet count
-	pending       bool
-	sawRepaint    bool
+	area            [4]int32
+	since, recent   time.Time        // first and last actual changes while a tiny burst is active
+	spacing         [2]time.Duration // recent change intervals containing exact repaints
+	lastOffer       time.Time
+	latest          uint64 // capture sequence, not an encoder call or network packet count
+	changes, stride uint8  // contiguous real changes since and before the last offer
+	pending         bool
+	sawRepaint      bool
 }
 
 const (
@@ -23,6 +24,7 @@ const (
 
 func (p *stillPacer) clearBurst() {
 	p.area, p.since = [4]int32{}, time.Time{}
+	p.changes, p.stride = 0, 0
 	p.spacing, p.sawRepaint = [2]time.Duration{}, false
 }
 
@@ -46,8 +48,10 @@ func (p *stillPacer) encode(now time.Time, area [4]int32, priority bool) bool {
 	gap := now.Sub(p.recent)
 	if p.area != area || p.recent.IsZero() || gap < 0 || gap > stillGap {
 		p.area, p.since, p.sawRepaint = area, now, false
+		p.changes, p.stride = 0, 0
 	}
 	if p.sawRepaint {
+		p.changes, p.stride = 0, 0
 		// A single interval underestimates a 2:3 cadence. Age a longer
 		// interval out after two changes, or immediately on dense motion.
 		p.spacing[0], p.spacing[1] = gap, p.spacing[0]
@@ -55,7 +59,19 @@ func (p *stillPacer) encode(now time.Time, area [4]int32, priority bool) bool {
 		p.spacing = [2]time.Duration{}
 	}
 	p.recent, p.sawRepaint = now, false
-	if now.Sub(p.since) < stillArm || p.lastOffer.IsZero() || now.Sub(p.lastOffer) >= stillTick {
+	if p.changes < 255 {
+		p.changes++
+	}
+	// A 200 ms sample at 60 Hz can otherwise show only odd source
+	// frames, making a two-state indicator look frozen. Following an
+	// even, dense stride, take the previous phase one acquisition early
+	// if the next change is due at the deadline. Never postpone a
+	// sample, and don't extrapolate across intervening repaints.
+	age := now.Sub(p.lastOffer)
+	early := p.stride >= 6 && p.stride%2 == 0 && p.changes == p.stride-1 &&
+		age >= stillTick-min(gap+time.Nanosecond, 34*time.Millisecond)
+	if now.Sub(p.since) < stillArm || p.lastOffer.IsZero() || age >= stillTick || early {
+		p.stride, p.changes = p.changes, 0
 		p.lastOffer = now
 		return true
 	}

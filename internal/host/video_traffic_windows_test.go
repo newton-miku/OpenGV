@@ -5,6 +5,7 @@ package host
 import (
 	"bytes"
 	"context"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -16,6 +17,14 @@ import (
 	"opengv/internal/proto"
 )
 
+// The first NVENC submit can lazily open the host log. Close that
+// handle before Windows tries to remove the test working directory.
+func isolateTrafficLog(t *testing.T) {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	t.Cleanup(log.Close)
+}
+
 // Opt-in. Capture events and source time are synthetic. The scheduler,
 // NVENC, capture receipts, codec envelope and UDP packetizer are real.
 // Packets go to a byte counter, never a socket. The encoder process has
@@ -24,6 +33,7 @@ func TestNVTraffic(t *testing.T) {
 	if os.Getenv("OGV_TEST_NV_TRAFFIC") != "1" {
 		t.Skip("set OGV_TEST_NV_TRAFFIC=1 for the private-texture NVENC matrix")
 	}
+	isolateTrafficLog(t)
 	uhd := os.Getenv("OGV_TEST_NV_TRAFFIC_4K") == "1"
 	for _, codec := range []string{"h264", "hevc", "av1"} {
 		for _, scene := range []string{"idle", "repeat", "patch", "sparse", "pulse", "motion", "input"} {
@@ -63,6 +73,7 @@ func TestNVTrafficKeyInterval(t *testing.T) {
 	if os.Getenv("OGV_TEST_NV_TRAFFIC") != "1" {
 		t.Skip("set OGV_TEST_NV_TRAFFIC=1 for the private-texture NVENC matrix")
 	}
+	isolateTrafficLog(t)
 	for _, codec := range []string{"h264", "hevc", "av1"} {
 		t.Run(codec, func(t *testing.T) {
 			run := trafficCase{codec: codec, scene: "repeat", uhd: os.Getenv("OGV_TEST_NV_TRAFFIC_4K") == "1", paced: true, legacy: true, seconds: 32}
@@ -95,6 +106,11 @@ type trafficTotals struct {
 
 func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 	t.Helper()
+	return recordTraffic(t, run, nil)
+}
+
+func recordTraffic(t *testing.T, run trafficCase, observe func(int, []byte)) trafficTotals {
+	t.Helper()
 	codec, scene, uhd, enabled, seconds := run.codec, run.scene, run.uhd, run.paced, run.seconds
 	w, h, fps, kbps := 1920, 1080, 60, 15000
 	sparse := scene == "sparse" || scene == "pulse"
@@ -111,7 +127,6 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 	capture := &media.Capture{}
 	defer capture.Close()
 	var totals trafficTotals
-	var sparseTicks []int
 	var stream bytes.Buffer
 	verify := os.Getenv("OGV_TEST_NV_VERIFY") == "1"
 	s := session{h: &Host{localAssistance: true}, limitedAssist: true, cap: capture, enc: &media.Encoder{}, vidAddr: &net.UDPAddr{}, codecMask: id, repair: &videoRepairSender{}}
@@ -128,10 +143,14 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 		x, y := int32(w/2), int32(h/2)
 		activity.Bounds = [4]int32{x - 32, y - 12, x + 32, y + 12}
 	}
+	// Share the source crop, not the scripted schedule: motion and patch
+	// still use the ordinary four-second loop and its no-skip/tail rules.
+	trace := trafficTransition{run: run, fps: fps, full: activity}
 	var mix *trafficTransition
 	if scene == "transition" || scene == "wake" || scene == "flash" {
-		mix = &trafficTransition{run: run, fps: fps, full: activity}
+		mix = &trace
 	}
+	nativeY := mix != nil || scene == "motion"
 	var firstBytes int
 	start := time.Unix(1, 0)
 	lastKey := start
@@ -141,8 +160,10 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 		if frame.P == nil || !frame.NV12 || frame.Len != w*h*3/2 {
 			t.Fatal("invalid cached NV12 surface")
 		}
-		if verify && mix != nil {
-			mix.record(i, frame)
+		if verify && (nativeY || texture == "patch") {
+			// Record only submissions, including the IDR and any cached tail.
+			// A paced output's ordinal is not its source tick.
+			trace.record(i, frame)
 		}
 		data, receipt := s.encodeVideo(frame, force)
 		key := s.codecKey
@@ -158,7 +179,13 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 		}
 		wantTail := uint32(s.frameID) + 1
 		sent := 0
-		ok := s.sendUDPFragments(packed, func(d []byte, _ *net.UDPAddr) (int, error) { sent += len(d); return len(d), nil })
+		ok := s.sendUDPFragments(packed, func(d []byte, _ *net.UDPAddr) (int, error) {
+			if observe != nil {
+				observe(i, d)
+			}
+			sent += len(d)
+			return len(d), nil
+		})
 		if !ok || !p.written(receipt) {
 			t.Fatalf("frame %d not credited", i)
 		}
@@ -172,9 +199,6 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 		if i == 0 {
 			firstBytes = sent
 			return
-		}
-		if sparse {
-			sparseTicks = append(sparseTicks, i)
 		}
 		totals.frames++
 		totals.encoded += len(data)
@@ -279,7 +303,7 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 	}
 	if verify {
 		crop, size := "crop=16:8", 128
-		if mix != nil {
+		if nativeY {
 			crop, size = transitionCrop()
 		}
 		format := map[string]string{"h264": "h264", "hevc": "hevc", "av1": "obu"}[codec]
@@ -300,31 +324,132 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 				mix.checkPixels(t, pixels)
 			}
 		}
-		if texture == "patch" && (pixels[len(pixels)-1] > 65 || pixels[len(pixels)-129] < 95) {
-			t.Fatal("final changed pixels did not arrive")
+		if scene == "motion" {
+			trace.checkMotion(t, pixels)
 		}
-		for j, tick := range sparseTicks {
-			// FFmpeg's gray output expands video-range Y. Check every
-			// submitted picture, not just the last one or a frame count.
-			var sum int
-			for _, y := range pixels[(j+1)*size : (j+2)*size] {
-				sum += int(y)
-			}
-			mean := sum / size
-			bright := tick/(fps/2)%2 == 0
-			if scene == "pulse" {
-				bright = tick%(fps/2) == 0
-			}
-			if tick == seconds*fps {
-				if mean > 65 {
-					t.Fatal("sparse final patch not dark")
-				}
-			} else if bright && mean < 190 || !bright && (mean < 100 || mean > 180) {
-				t.Fatalf("wrong sparse picture at tick %d: bright=%t mean=%d", tick, bright, mean)
-			}
+		if texture == "patch" {
+			trace.checkPatchTraffic(t, pixels, size)
 		}
 	}
-	t.Logf("NV_TRAFFIC codec=%s scene=%s fps=%d target_kbps=%d paced=%t first_B=%d seconds=%d frames=%d encoded_kbps=%.3f sent_kbps=%.3f final_kbps=%.3f final_frames=%d tail=%t decoded=%t",
-		codec, scene, fps, kbps, enabled, firstBytes, seconds, totals.frames, float64(totals.encoded)*.008/float64(seconds), float64(totals.sent)*.008/float64(seconds), float64(totals.lastSecond)*.008, totals.lastFrames, tail, verify)
+	t.Logf("NV_TRAFFIC codec=%s scene=%s fps=%d target_kbps=%d paced=%t first_B=%d seconds=%d frames=%d encoded_kbps=%.3f sent_kbps=%.3f final_kbps=%.3f final_frames=%d tail=%t decoded=%t legacy=%t pointer=%t",
+		codec, scene, fps, kbps, enabled, firstBytes, seconds, totals.frames, float64(totals.encoded)*.008/float64(seconds), float64(totals.sent)*.008/float64(seconds), float64(totals.lastSecond)*.008, totals.lastFrames, tail, verify, run.legacy, run.pointer)
 	return totals
+}
+
+// Use the transition pan's relative MAE evidence on native Y, not an absolute
+// quality target. The first motion picture also has to beat holding the IDR.
+func (m *trafficTransition) checkMotion(t *testing.T, pixels []byte) {
+	t.Helper()
+	const size = transitionW * transitionH
+	n := m.run.seconds * m.fps
+	if len(m.refs) != n+1 || len(pixels) != (n+1)*size {
+		t.Fatalf("incomplete motion: %d references, %d decoded bytes, want IDR + %d pictures", len(m.refs), len(pixels), n)
+	}
+	mae := func(a, b []byte) float64 {
+		var sum float64
+		for i, v := range a {
+			sum += math.Abs(float64(v) - float64(b[i]))
+		}
+		return sum / float64(len(a))
+	}
+	worst, margin := 0.0, math.Inf(1)
+	for j, ref := range m.refs {
+		if ref.tick != j || len(ref.y) != size {
+			t.Fatalf("motion output %d: source tick %d, crop bytes %d", j, ref.tick, len(ref.y))
+		}
+		if j == 0 {
+			continue
+		}
+		got, prev := pixels[j*size:(j+1)*size], pixels[(j-1)*size:j*size]
+		current := mae(got, ref.y)
+		stale, held := mae(got, m.refs[j-1].y), mae(prev, ref.y)
+		if current >= stale || current >= held {
+			t.Fatalf("motion tick %d: current MAE %.3f, stale %.3f, held %.3f", j, current, stale, held)
+		}
+		worst = max(worst, current)
+		margin = min(margin, stale-current, held-current)
+	}
+	t.Logf("NV_MOTION_Y codec=%s fps=%d paced=%t frames=%d worst_mae=%.3f min_margin=%.3f",
+		m.run.codec, m.fps, m.run.paced, n, worst, margin)
+}
+
+func (m *trafficTransition) checkPatchTraffic(t *testing.T, pixels []byte, size int) {
+	t.Helper()
+	run, fps, refs := m.run, m.fps, m.refs
+	last := run.seconds * fps
+	if len(refs) < 2 || len(pixels) != len(refs)*size || refs[0].tick != 0 || refs[len(refs)-1].tick != last {
+		t.Fatalf("incomplete patch: %d references, %d decoded bytes, want final tick %d", len(refs), len(pixels), last)
+	}
+	if pixels[len(pixels)-1] > 65 || pixels[len(pixels)-size-1] < 95 {
+		t.Fatal("final changed pixels did not arrive")
+	}
+	// Independent fixture oracle: the patch is uniform, except that tick
+	// zero is the unmodified backdrop and is never a brightness sample.
+	sourceY := func(tick int) byte {
+		if tick == last {
+			return 32
+		}
+		bright := tick%2 == 1
+		switch run.scene {
+		case "sparse":
+			bright = tick/(fps/2)%2 == 0
+		case "pulse":
+			bright = tick%(fps/2) == 0
+		}
+		if bright {
+			return 220
+		}
+		return 140
+	}
+	// Use the same active window on both paths: from stillArm after the
+	// first change (tick 1) up to, but excluding, the final dark update.
+	// At 60 Hz, sampling every twelfth tick used to show only one state.
+	// Distinguish a selection problem from an error in decoded pictures.
+	first := 1 + int((stillArm*time.Duration(fps)+time.Second-1)/time.Second)
+	var source, sent, decoded [256]int
+	for tick := first; tick < last; tick++ {
+		source[sourceY(tick)]++
+	}
+	var finalY byte
+	var finalGray int
+	for j := 1; j < len(refs); j++ {
+		ref := refs[j]
+		if ref.tick <= refs[j-1].tick || ref.tick > last || len(ref.y) != transitionW*transitionH {
+			t.Fatalf("patch output %d: invalid source tick %d or crop bytes %d", j, ref.tick, len(ref.y))
+		}
+		y := ref.y[transitionH/2*transitionW+transitionW/2]
+		if want := sourceY(ref.tick); y != want {
+			t.Fatalf("patch output %d tick %d: submitted Y=%d, want %d", j, ref.tick, y, want)
+		}
+		// Preserve the sparse/pulse thresholds for FFmpeg's range-expanded
+		// 16x8 gray crop. Values in the gaps match no valid fixture level.
+		var sum int
+		for _, v := range pixels[j*size : (j+1)*size] {
+			sum += int(v)
+		}
+		mean := sum / size
+		var level byte
+		switch {
+		case mean <= 65:
+			level = 32
+		case mean >= 100 && mean <= 180:
+			level = 140
+		case mean >= 190:
+			level = 220
+		}
+		if level != y {
+			t.Fatalf("patch output %d tick %d: decoded gray=%d, submitted Y=%d", j, ref.tick, mean, y)
+		}
+		if ref.tick == last {
+			finalY, finalGray = y, mean
+		} else if ref.tick >= first {
+			sent[y]++
+			decoded[level]++
+		}
+	}
+	if run.scene == "patch" && min(decoded[140], decoded[220]) < 4 {
+		t.Fatalf("active indicator locked to one brightness: dim=%d bright=%d", decoded[140], decoded[220])
+	}
+	t.Logf("NV_PATCH_Y codec=%s scene=%s fps=%d paced=%t active_first_tick=%d active_src_140=%d active_src_220=%d active_sent_140=%d active_sent_220=%d active_dec_140=%d active_dec_220=%d final_tick=%d final_src_y=%d final_gray=%d",
+		run.codec, run.scene, fps, run.paced, first, source[140], source[220], sent[140], sent[220], decoded[140], decoded[220], last, finalY, finalGray)
 }
