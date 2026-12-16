@@ -9,8 +9,9 @@ func stillPreviewEnabled(preferred, watchOnly bool) bool {
 }
 
 type frameDamage struct {
-	tiny      [4]int32
-	identical bool // full surface compared, never inferred from damage bounds
+	tiny        [4]int32
+	identical   bool // full surface compared, never inferred from damage bounds
+	pointerOnly bool // trusted DXGI pointer wake, no desktop presentation
 }
 
 type frameChoice uint8
@@ -39,6 +40,7 @@ type streamPacing struct {
 	allowTail             bool // the session may re-evaluate eligibility on a real backend change
 	tailOnly              bool // hardware MFT can return the previous picture even without coalescing
 	interactiveUntil      time.Time
+	pointerAt             time.Time // first pointer-only wake after quiet, never sliding
 	repeatSince, repeatAt time.Time
 	retries               int // timeout replays for the current capture tag
 }
@@ -68,6 +70,7 @@ func (p *streamPacing) newSource() {
 	p.sourceBase = p.latest
 	p.resetSource() // never reuse tags across a display or encoder reopen
 	p.verified, p.retries, p.interactiveUntil = false, 0, time.Time{}
+	p.pointerAt = time.Time{}
 	p.repeatSince, p.repeatAt = time.Time{}, time.Time{}
 }
 
@@ -76,6 +79,7 @@ func (p *streamPacing) newSource() {
 // Do not reset attribution or discard an outstanding delayed picture.
 func (p *streamPacing) keyWritten() {
 	p.repeatSince, p.repeatAt = time.Time{}, time.Time{}
+	p.pointerAt = time.Time{}
 	p.clearBurst()
 }
 
@@ -148,6 +152,14 @@ func (p *streamPacing) choose(now time.Time, fresh, timeout bool, damage frameDa
 		p.repeatSince = time.Time{}
 	}
 	if fresh {
+		// A click may produce a position-only acquisition before the
+		// actual desktop presents. A stream of moves cannot renew this
+		// short window. Both pointer and desktop frames still go out.
+		if !damage.pointerOnly || !hot || needKey || periodic {
+			p.pointerAt = time.Time{}
+		} else if !p.lastOffer.IsZero() && now.Sub(p.lastOffer) >= stillArm {
+			p.pointerAt = now
+		}
 		prev := p.latest
 		var offer bool
 		if !priority && damage.identical {
@@ -177,8 +189,16 @@ func (p *streamPacing) choose(now time.Time, fresh, timeout bool, damage frameDa
 // An encoder-only restart can retain DXGI's last picture, but not its tag.
 // Call only after LastFrame returned pixels; a new display has no such cache.
 func (p *streamPacing) cached(now time.Time) {
-	if p.tracking() && p.latest == p.sourceBase {
+	if !p.tracking() {
+		return
+	}
+	p.pointerAt = time.Time{}
+	if p.latest == p.sourceBase {
 		p.encode(now, [4]int32{}, true)
+	} else {
+		// A real replay is an offer too, unlike a mere timeout or
+		// LastFrame cache miss. Never treat it as a new capture.
+		p.lastOffer = now
 	}
 }
 

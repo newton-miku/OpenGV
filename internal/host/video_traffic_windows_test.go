@@ -77,6 +77,7 @@ func TestNVTrafficKeyInterval(t *testing.T) {
 type trafficCase struct {
 	codec, scene       string
 	uhd, paced, legacy bool
+	pointer            bool // one position-only acquisition before the visible click
 	seconds            int
 }
 
@@ -120,7 +121,7 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 		activity.Bounds = [4]int32{x - 32, y - 12, x + 32, y + 12}
 	}
 	var mix *trafficTransition
-	if scene == "transition" {
+	if scene == "transition" || scene == "wake" || scene == "flash" {
 		mix = &trafficTransition{run: run, fps: fps, full: activity}
 	}
 	var firstBytes int
@@ -187,7 +188,14 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 	for i := 0; i <= seconds*fps; i++ {
 		at := start.Add(time.Duration(i) * time.Second / time.Duration(fps))
 		if mix != nil {
-			mix.step(t, &s, i, at, lastKey, submit)
+			switch scene {
+			case "wake":
+				mix.wake(t, &s, i, at, lastKey, submit)
+			case "flash":
+				mix.flash(t, &s, i, at, submit)
+			default:
+				mix.step(t, &s, i, at, lastKey, submit)
+			}
 			continue
 		}
 		fresh := i == 0 || scene != "idle"
@@ -255,7 +263,14 @@ func measureTraffic(t *testing.T, run trafficCase) trafficTotals {
 			t.Fatalf("decoded %d frames, want %d: %v", len(pixels)/size, 1+totals.frames, err)
 		}
 		if mix != nil {
-			mix.checkPixels(t, pixels)
+			switch scene {
+			case "wake":
+				mix.checkWake(t, pixels)
+			case "flash":
+				mix.checkFlash(t, pixels)
+			default:
+				mix.checkPixels(t, pixels)
+			}
 		}
 		if texture == "patch" && (pixels[len(pixels)-1] > 65 || pixels[len(pixels)-129] < 95) {
 			t.Fatal("final changed pixels did not arrive")

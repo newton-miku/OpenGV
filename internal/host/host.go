@@ -974,6 +974,7 @@ func (s *session) pacingDamage(activity media.FrameActivity) frameDamage {
 	damage := frameDamage{identical: activity.Identical}
 	if s.repair != nil && s.allowVideoTail() {
 		damage.tiny = activity.TinyRect()
+		damage.pointerOnly = activity.Known && activity.Pointer && !activity.NewContent
 	}
 	return damage
 }
