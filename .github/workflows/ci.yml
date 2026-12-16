@@ -71,7 +71,8 @@ jobs:
           $tests = @(
             'TestPresenter.*', 'TestLiveSessionPresenter.*', 'TestLiveDisplayPresenter.*', 'TestSessionFitBounds.*', 'TestSessionInitialBounds.*'
             'TestPresentIntervals.*', 'TestSessionReleaseRegression.*', 'TestSessionLAN.*', 'TestSessionTailProbeExpiry'
-            'TestSessionLoopbackMetricsScope', 'TestSessionRepair.*', 'TestSessionReadback.*', 'TestUHDRepairFixture.*', 'TestIsolationProfile', 'TestIsolationSessionArgs'
+            'TestSessionLoopbackMetricsScope', 'TestLoopback(Pipeline|Reference|Sparse).*', 'TestSessionRepair.*', 'TestSessionReadback.*', 'TestUHDRepairFixture.*', 'TestUHDPlaybackGate'
+            'TestIsolationProfile', 'TestIsolationSessionArgs', 'TestIsolationFixtureBuild'
             'TestLiveSessionAssemblerWindowAndWrap', 'TestLiveSessionReceiveCounters', 'TestLiveSessionVideoOrderRecoversAtKeyframe'
             'TestVideoQueueFreshKey', 'TestSessionDecoder.*', 'TestDesktopCodecFallback', 'TestSessionMediaSampleBeforeFirstAndWhenIdle'
             'TestLiveInputLatency.*', 'TestLiveSignal.*', 'TestLiveTraffic.*', 'TestAppWindowPixelsOnly', 'TestAppWindowDispatch'
@@ -109,7 +110,7 @@ jobs:
           $env:CXX = "g++"
           go test -count=1 ./internal/mobilelive/ ./internal/mobiledial/ ./internal/lanlink/ ./mobile/mobileapi/
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test -count=1 ./internal/host/ -run "SmartMouse|DesktopInput|VideoTiming|TestVideoInteraction|TestPreview|TestStill|TestPeerReport|TestAdaptiveHost|TestVideoTail|TestVideoRepair"
+          go test -count=1 ./internal/host/ -run "SmartMouse|DesktopInput|VideoTiming|TestVideoInteraction|TestPreview|TestTinyRepaint|TestStill|TestPeerReport|TestAdaptiveHost|TestVideoTail|TestVideoRepair"
         shell: powershell
       - name: go test (non-CGO packages)
         run: |

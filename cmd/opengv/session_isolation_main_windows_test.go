@@ -109,6 +109,15 @@ func checkIsolationProfile() error {
 	return nil
 }
 
+// Exercise the restricted file list on CI without launching any window,
+// attaching services or relying on a real desktop.
+func TestIsolationFixtureBuild(t *testing.T) {
+	if testing.Short() {
+		t.Skip("building the private isolation executable")
+	}
+	buildIsolationFixture(t)
+}
+
 // MyGo requires the initial goroutine. Build a private test executable with
 // its own TestMain instead of modifying the picker/proxy tests or the app.
 func buildIsolationFixture(t *testing.T) string {
@@ -143,7 +152,8 @@ func buildIsolationFixture(t *testing.T) string {
 			switch file {
 			case "session_isolation_windows_test.go", "session_isolation_main_windows_test.go",
 				"session_live_test.go", "session_video_windows_test.go", "session_display_windows_test.go",
-				"session_app_loopback_windows_test.go", "session_input_windows_test.go", "session_uhd_windows_test.go":
+				"session_app_loopback_windows_test.go", "session_input_windows_test.go", "session_uhd_windows_test.go",
+				"session_repair_uhd_windows_test.go", "session_uhd_gate_windows_test.go":
 			default:
 				continue
 			}
