@@ -723,6 +723,15 @@ func (s *liveDecodeStats) sample() (uint64, time.Duration, liveDecoderDelays) {
 	return total, elapsed, liveDecoderDelays{len(queued), merged, steady, p95, longest, held}
 }
 
+// Ignore a partial first window, catch-up ticks, long waits and windows
+// with no new DXGI image (minimized, occluded, or no callback support).
+func measuredPresentationFPS(previous, count uint64, seconds float64) float64 {
+	if previous == 0 || count <= previous || seconds < .75 || seconds > 1.5 {
+		return 0
+	}
+	return float64(count-previous) / seconds
+}
+
 const loopbackPrefix = "OpenGV loopback: "
 
 // All frame counters are cumulative except the queue and merge counters.
@@ -806,10 +815,12 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 		work := d - lastDecoded + delays.merged
 		ms := float64(decodeTime) / float64(time.Millisecond) / float64(max(1, work))
 		var p95, longest time.Duration
+		var presentFPS float64
 		stats := desktopui.SessionStats{Duration: liveDuration(now.Sub(l.started)), VideoBytes: b}
 		if d > 0 { // Only measure output rates after the first validated decoded frame.
 			stats.ReceiveFPS = fmt.Sprintf("%.1f fps", float64(completed)/dt)
 			if count := l.presenter.presented.Load(); count > 0 {
+				presentFPS = measuredPresentationFPS(lastPresented, count, dt)
 				stats.PresentFPS = fmt.Sprintf("%.1f fps", float64(count-lastPresented)/dt)
 				lastPresented = count
 				if p95, longest = l.presenter.presentGaps.sampleIntervals(trace != nil); p95 > 0 {
@@ -866,7 +877,7 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 			stats.RTT = fmt.Sprintf("%d ms", rtt.Milliseconds())
 		}
 		sample := qualitySample{
-			fps: float64(work) / dt, kbps: kbps, ms: ms, loss: lossPerMille, lossPending: lossFrames == 0,
+			fps: float64(work) / dt, presentFPS: presentFPS, kbps: kbps, ms: ms, loss: lossPerMille, lossPending: lossFrames == 0,
 			rtt: rtt, fresh: valid, drops: pressure, readbackBusy: delays.readbackBusy(work),
 		}
 		stats.Network = sample.signal(lossFrames)

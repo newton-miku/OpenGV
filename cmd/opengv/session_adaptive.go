@@ -17,6 +17,7 @@ const (
 
 type qualitySample struct {
 	fps, kbps, ms float64
+	presentFPS    float64 // distinct DXGI pictures; zero means unavailable
 	loss          uint32
 	lossPending   bool
 	rtt           time.Duration
@@ -34,6 +35,24 @@ type adaptiveQuality struct {
 	throughput            float64
 	severe                int
 	lastPressure          time.Time
+	displayBad            int
+	displayHold           time.Time
+}
+
+// Never infer a slow renderer from fewer transmitted frames. The source
+// may be almost static, the monitor may have a lower refresh rate than
+// the decoder, and builds without the Present callback have no evidence.
+func (p *livePresenter) displayTarget(s qualitySample) float64 {
+	q := &p.model.quality
+	if !q.probeReady || q.localHz < 24 || q.localHz > 1000 || p.minimized || q.displaySwitched ||
+		!q.window.due.IsZero() || q.window.retarget || s.presentFPS <= 0 {
+		return 0
+	}
+	target := float64(min(q.appliedFPS, int32(q.localHz)))
+	if s.fps < target*.85 || s.fps < float64(q.appliedFPS)*.65 {
+		return 0
+	}
+	return target
 }
 
 // Forget path-specific measurements, not the negotiated ceiling. A
@@ -46,6 +65,10 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 	m := &p.model
 	q := &m.quality
 	a := &q.adaptive
+	// Consecutive windows only. A pending ACK, move or missing sample
+	// must break the streak even if the controller returns early.
+	displayBad := a.displayBad
+	a.displayBad = 0
 	if !q.automatic || !q.autoDone || !p.automaticQualityAllowedLocked() || q.appliedFPS < 30 || q.applied < 1000 {
 		a.bad, a.good, a.severe = 0, 0, 0
 		return
@@ -57,6 +80,7 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 	}
 	if route != a.route && a.topFPS != 0 {
 		a.changePath(route)
+		displayBad = 0
 	} else if a.topFPS == 0 {
 		*a = adaptiveQuality{topFPS: q.appliedFPS, topRate: q.applied, route: route, initialRelay: a.initialRelay}
 	}
@@ -106,6 +130,22 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 	queued := s.fresh && s.rtt-a.base >= 35*time.Millisecond
 	unstable := a.jitter >= 18*time.Millisecond && (s.rtt-previous).Abs() >= 12*time.Millisecond
 	network := s.loss >= qualityLossElevated || loaded && s.fresh && (s.rtt >= qualityRTTHigh || unstable || queued)
+	// Presentation alone can be the bottleneck even when every AU
+	// decoded. Keep that evidence separate from loss, RTT and decoder
+	// pressure. Stop at the lowest cadence rather than starving detail.
+	display := p.displayTarget(s)
+	cutDisplay := false
+	if !busy && !network && !s.lossPending && display > 0 && s.presentFPS < display*.70 {
+		a.bad, a.good, a.severe = 0, 0, 0
+		if fps <= 30 {
+			return
+		}
+		if displayBad < 2 {
+			a.displayBad = displayBad + 1
+			return
+		}
+		cutDisplay = true
+	}
 	// A short interval can be part of a larger loss sample. It is not
 	// proof of recovery; it must not erase the previous loss observation.
 	if s.lossPending && !busy && !network {
@@ -124,18 +164,21 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 	// while its display limit is uncertain.
 	canRecover := !p.minimized && !q.displaySwitched && q.window.due.IsZero() && (!q.window.retarget || route == qualityRelay) &&
 		(!q.probeReady || qualityRefreshTier(q.localHz) != 0)
+	if !a.displayHold.IsZero() {
+		canRecover = canRecover && !now.Before(a.displayHold) && display > 0 && s.presentFPS >= display*.85
+	}
 	switch {
-	case busy || network:
+	case busy || network || cutDisplay:
 		a.lastPressure = now
 		a.good = 0
 		a.bad++
-		if a.bad < 3 && a.severe < 2 {
+		if !cutDisplay && a.bad < 3 && a.severe < 2 {
 			return
 		}
 		// On a constrained link trade one cadence tier for more bits per
 		// picture, or leave extra bandwidth headroom to sustain cadence.
 		// Neither policy can skip the decoder cut or soften the loss budget.
-		if busy || q.policy == policyQuality {
+		if busy || cutDisplay || q.policy == policyQuality {
 			for _, f := range slices.Backward(desktopcore.FrameRateTiers()) {
 				if f < fps {
 					fps = f
@@ -186,6 +229,9 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 		q.window.adjusting = q.window.managed && (fps > q.appliedFPS || rate > q.applied)
 		a.next = now.Add(5 * time.Second)
 		switch {
+		case cutDisplay:
+			a.displayHold = now.Add(20 * time.Second)
+			q.autoReason = "本机画面呈现持续偏慢，降低帧率"
 		case busy:
 			q.autoReason = "解码或队列持续繁忙，降低画质"
 		case network && q.policy == policyQuality && fps < q.appliedFPS:
@@ -199,7 +245,12 @@ func (p *livePresenter) adaptLocked(now time.Time, s qualitySample) {
 		case network:
 			q.autoReason = "网络持续拥塞，降低码率"
 		default:
-			q.autoReason = "链路恢复，逐步提高画质"
+			if !a.displayHold.IsZero() {
+				q.autoReason = "本机呈现恢复稳定，逐步提高画质"
+				a.displayHold = time.Time{}
+			} else {
+				q.autoReason = "链路恢复，逐步提高画质"
+			}
 		}
 	}
 }

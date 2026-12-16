@@ -66,6 +66,144 @@ func TestAdaptivePressureAndRecovery(t *testing.T) {
 	}
 }
 
+func TestAdaptiveActualPresentRate(t *testing.T) {
+	for _, tc := range []struct {
+		from, to uint64
+		dt, want float64
+	}{
+		{0, 60, 1, 0}, {60, 60, 1, 0}, {61, 30, 1, 0}, {1, 46, .749, 0}, {1, 46, .75, 60},
+		{1, 91, 1.5, 60}, {1, 91, 1.501, 0}, {80, 104, 1, 24},
+	} {
+		if got := measuredPresentationFPS(tc.from, tc.to, tc.dt); got != tc.want {
+			t.Fatalf("%+v: got %v", tc, got)
+		}
+	}
+}
+
+func TestAdaptiveSlowDisplay(t *testing.T) {
+	newSession := func() *livePresenter {
+		p, _, _ := autoSessionFixture()
+		q := &p.model.quality
+		p.model.videoReady = true
+		q.automatic, q.autoDone, q.supported, q.settings, q.authorized = true, true, true, true, true
+		q.appliedFPS, q.applied, q.localHz, q.probeReady = 144, 60000, 60, true
+		return p
+	}
+	slow := qualitySample{fps: 144, kbps: 53000, ms: 1, rtt: 7 * time.Millisecond, fresh: true, presentFPS: 24}
+	for _, skip := range []string{"normal 60 Hz", "normal 59 Hz", "cinema", "sparse", "no callback", "no monitor", "stale", "minimized", "move", "retarget", "switch", "manual", "no permission", "partial loss sample", "already 30", "at threshold"} {
+		t.Run(skip, func(t *testing.T) {
+			p := newSession()
+			q := &p.model.quality
+			s := slow
+			switch skip {
+			case "normal 60 Hz":
+				s.presentFPS = 60
+			case "normal 59 Hz":
+				q.localHz = 59
+				s.presentFPS = 59
+			case "cinema":
+				q.localHz = 24
+			case "sparse":
+				s.fps = 25
+			case "no callback":
+				s.presentFPS = 0
+			case "no monitor":
+				q.localHz = 0
+			case "stale":
+				q.probeReady = false
+			case "minimized":
+				p.minimized = true
+			case "move":
+				q.window.due = time.Now().Add(time.Second)
+			case "retarget":
+				q.window.retarget = true
+			case "switch":
+				q.displaySwitched = true
+			case "manual":
+				q.automatic = false
+			case "no permission":
+				q.authorized = false
+			case "partial loss sample":
+				s.lossPending = true
+			case "already 30":
+				q.appliedFPS = 30
+				s.fps = 30
+				s.presentFPS = 15
+			case "at threshold":
+				s.presentFPS = 42
+			}
+			now := time.Now()
+			for range 12 {
+				now = now.Add(time.Second)
+				p.adaptLocked(now, s)
+			}
+			if q.busy() || q.adaptive.displayBad != 0 || !q.adaptive.displayHold.IsZero() {
+				t.Fatalf("false display pressure: %+v", q.adaptive)
+			}
+		})
+	}
+	t.Run("three full windows and delayed recovery", func(t *testing.T) {
+		p := newSession()
+		q := &p.model.quality
+		q.policy = policyFrameRate
+		now := time.Now()
+		step := func(s qualitySample) { now = now.Add(time.Second); p.adaptLocked(now, s) }
+		good := slow
+		good.presentFPS = 60
+		step(slow)
+		step(slow)
+		p.minimized = true
+		step(slow)
+		p.minimized = false
+		step(slow)
+		step(slow)
+		if q.busy() {
+			t.Fatal("partial streak crossed minimization")
+		}
+		step(slow)
+		cut := takeAutoSettings(t, p)
+		if cut.FPS != 120 || cut.Kbps != 51000 || q.autoReason != "本机画面呈现持续偏慢，降低帧率" {
+			t.Fatalf("not a display cut: %+v %s", cut, q.autoReason)
+		}
+		q.acceptSettings(cut)
+		good.fps = 120
+		for range 19 {
+			step(good)
+		}
+		noProof := good
+		noProof.presentFPS = 0
+		for range 10 {
+			step(noProof)
+		}
+		for range 7 {
+			step(good)
+		}
+		if q.busy() {
+			t.Fatal("recovered on partial or unknown presentation evidence")
+		}
+		step(good)
+		req := takeAutoSettings(t, p)
+		if req.FPS != 144 || req.Kbps != 58650 || !q.adaptive.displayHold.IsZero() {
+			t.Fatalf("failed to recover: %+v %+v", req, q.adaptive)
+		}
+	})
+	t.Run("network cut still immediate", func(t *testing.T) {
+		p := newSession()
+		q := &p.model.quality
+		s := slow
+		s.loss = qualityLossHigh
+		now := time.Now()
+		for range 2 {
+			now = now.Add(time.Second)
+			p.adaptLocked(now, s)
+		}
+		req := takeAutoSettings(t, p)
+		if req.Kbps > 48000 || req.FPS != 144 || !q.adaptive.displayHold.IsZero() {
+			t.Fatalf("misclassified severe network loss: %+v", req)
+		}
+	})
+}
+
 func TestVideoQueueFreshKey(t *testing.T) {
 	l := &liveLink{}
 	units := make(chan sessionAccessUnit, 3)
