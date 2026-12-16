@@ -1,0 +1,243 @@
+package host
+
+import (
+	"testing"
+	"time"
+)
+
+// Both flags can describe a single DXGI acquisition: the dirty rectangle
+// is small, but the complete NV12 surface matches the previous capture.
+func tinyOverlapStream(t *testing.T) (streamPacing, time.Time, frameDamage, frameDamage) {
+	t.Helper()
+	at := time.Unix(1, 0)
+	var p streamPacing
+	p.start(true, false, false)
+	if p.choose(at, true, false, frameDamage{}, false, true, false) != offerFrame || !p.written(p.latest) {
+		t.Fatal("missing initial receipt")
+	}
+	patch := frameDamage{tiny: [4]int32{320, 180, 384, 204}}
+	return p, at, patch, frameDamage{tiny: patch.tiny, identical: true}
+}
+
+func TestTinyRepaintFirstChange(t *testing.T) {
+	for _, hz := range []int{30, 60, 120, 144, 165, 240} {
+		p, start, changed, same := tinyOverlapStream(t)
+		full := p
+		for i := 1; i <= 2*hz; i++ {
+			at := start.Add(time.Duration(i) * time.Second / time.Duration(hz))
+			// Probe every onset, including a one-tick flash just after the
+			// first suppressed repaint (tick 110 at 144 Hz).
+			probe := p
+			for j := i; j <= i+1; j++ {
+				now := start.Add(time.Duration(j) * time.Second / time.Duration(hz))
+				if probe.choose(now, true, false, changed, false, false, false) != offerFrame || !probe.written(probe.latest) {
+					t.Fatalf("%d Hz: lost flash or return at tick %d (start %d)", hz, j, i)
+				}
+			}
+			prev := p.latest
+			got := p.choose(at, true, false, same, false, false, false)
+			want := full.choose(at, true, false, frameDamage{identical: true}, false, false, false)
+			if got != want || got == skipFrame && (p.pending || p.latest != prev) {
+				t.Fatalf("%d Hz tick %d: tiny and full repaints diverged", hz, i)
+			}
+			if got == offerFrame && (!p.written(p.latest) || !full.written(full.latest)) {
+				t.Fatal("unattributed repaint")
+			}
+		}
+	}
+}
+
+func TestTinyRepaintStopPhases(t *testing.T) {
+	for _, hz := range []int{30, 60, 120, 144, 165, 240} {
+		p, start, changed, same := tinyOverlapStream(t)
+		tick := func(i int) time.Time { return start.Add(time.Duration(i) * time.Second / time.Duration(hz)) }
+		var worst time.Duration
+		for i := 1; i < 3*hz; i++ {
+			if p.choose(tick(i), true, false, changed, false, false, false) == offerFrame && !p.written(p.latest) {
+				t.Fatal("unattributed change")
+			}
+			if i < 2*hz {
+				continue
+			}
+			// Stop on every phase of a running patch, not just on an offer.
+			q, owed, steady := p, p.pending, 0
+			for j := 1; j <= 3*hz; j++ {
+				at := tick(i + j)
+				prev, offeredAt := q.latest, q.lastOffer
+				choice := q.choose(at, true, false, same, false, false, false)
+				if choice == skipFrame && (q.latest != prev || q.pending != owed || q.lastOffer != offeredAt) {
+					t.Fatalf("%d Hz stop %d +%d: duplicate changed the tail", hz, i, j)
+				}
+				if choice == offerFrame {
+					if owed {
+						worst = max(worst, at.Sub(tick(i)))
+						owed = false
+					}
+					if !q.written(q.latest) || q.pending {
+						t.Fatal("tail not confirmed")
+					}
+					if j > hz {
+						steady++
+					}
+				}
+				if owed && at.Sub(tick(i)) >= stillPoll {
+					t.Fatalf("%d Hz stop %d: repeated pixels postponed the tail past %v", hz, i, at.Sub(tick(i)))
+				}
+				if j >= hz && !q.repeating(at) {
+					t.Fatalf("%d Hz stop %d +%d: identical pixels did not settle", hz, i, j)
+				}
+			}
+			if steady < 3 || steady > 4 {
+				t.Fatalf("%d Hz stop %d: %d offers in two settled seconds", hz, i, steady)
+			}
+		}
+		if worst == 0 {
+			t.Fatal("never exercised a deferred tail")
+		}
+		t.Logf("%d Hz: %d stop phases, longest wait for last pixels %v", hz, hz, worst)
+	}
+}
+
+func TestTinyRepaintInterleaved(t *testing.T) {
+	for _, hz := range []int{30, 60, 120, 144, 165, 240} {
+		// num changes per den source ticks. Fractional periods exercise
+		// e.g. 24 FPS on 60 Hz, which alternates two and three ticks.
+		check := func(num, den int) {
+			t.Helper()
+			p, start, changed, same := tinyOverlapStream(t)
+			sparse := time.Duration(den)*time.Second/time.Duration(hz*num) > stillGap
+			offered := 0
+			for i := 1; i <= 6*hz; i++ {
+				at := start.Add(time.Duration(i) * time.Second / time.Duration(hz))
+				d := same
+				if i*num/den != (i-1)*num/den {
+					d = changed
+				}
+				choice := p.choose(at, true, false, d, false, false, false)
+				if choice == offerFrame {
+					if !p.written(p.latest) {
+						t.Fatal("bad receipt")
+					}
+					if i > 2*hz {
+						offered++
+					}
+				} else if choice != skipFrame || sparse && !d.identical || at.Sub(start) < stillArm {
+					t.Fatalf("%d Hz %d/%d: premature suppression at %d", hz, num, den, i)
+				}
+			}
+			if !sparse && (offered < 16 || offered > 21 || p.repeating(start.Add(6*time.Second))) {
+				t.Errorf("%d Hz %d/%d: %d offers in four seconds", hz, num, den, offered)
+			}
+			if den == 2 || num == 24 {
+				t.Logf("%d Hz %d/%d: %.2f offers/s", hz, num, den, float64(offered)/4)
+			}
+		}
+		for _, stride := range []int{2, 3, 6, 10, 15, 24, 30} {
+			check(1, stride)
+		}
+		if hz >= 60 {
+			check(24, hz)
+		}
+	}
+}
+
+// Stop at the first coalesced change, before any attempt to encode it.
+func deferredTinyOverlap(t *testing.T, stride int) (streamPacing, time.Time, frameDamage, frameDamage) {
+	t.Helper()
+	p, at, changed, same := tinyOverlapStream(t)
+	for i := 0; i < 100; i++ {
+		at = at.Add(10 * time.Millisecond)
+		d := same
+		if i%stride == 0 {
+			d = changed
+		}
+		choice := p.choose(at, true, false, d, false, false, false)
+		if choice == skipFrame && !d.identical && p.pending {
+			return p, at, changed, same
+		}
+		if choice != offerFrame || !p.written(p.latest) {
+			t.Fatalf("unexpected warmup result at tick %d", i)
+		}
+	}
+	t.Fatal("no deferred change")
+	return p, at, changed, same
+}
+
+func TestTinyRepaintOutstanding(t *testing.T) {
+	p, at, changed, same := deferredTinyOverlap(t, 1)
+	tag := p.latest
+	if p.choose(at.Add(stillPoll/2), true, false, same, false, false, false) != skipFrame ||
+		p.latest != tag || !p.pending || p.captureWaitMS(false) != 32 {
+		t.Fatal("duplicate lost or retagged an unsent change")
+	}
+	for _, flags := range [][3]bool{{true, false, false}, {false, true, false}, {false, false, true}} {
+		q := p
+		if q.choose(at.Add(stillPoll-1), true, false, same, flags[0], flags[1], flags[2]) != offerFrame ||
+			q.latest == tag || !q.written(tag) || !q.pending {
+			t.Fatal("input/key did not bypass coalescing or stale receipt retired it", flags)
+		}
+	}
+	key := p
+	key.keyWritten()
+	if !key.pending || key.latest != tag || !key.written(tag-1) || !key.pending ||
+		key.choose(at.Add(stillPoll-1), true, false, changed, false, false, false) != offerFrame {
+		t.Fatal("encoder-selected key lost the tail or retained an armed burst")
+	}
+	idle := p
+	if idle.choose(at.Add(stillPoll), false, true, frameDamage{}, false, false, false) != replayFrame ||
+		idle.latest != tag || !idle.written(tag) || idle.pending {
+		t.Fatal("a skipped repaint moved the timeout deadline")
+	}
+	for _, age := range []time.Duration{stillPoll, stillPoll + time.Millisecond, stillGap + time.Millisecond} {
+		now := at.Add(age)
+		if p.choose(now, true, false, same, false, false, false) != offerFrame ||
+			p.latest != tag || !p.written(tag-1) || !p.pending || p.repeating(now) {
+			t.Fatalf("a delayed encoder lost the outstanding pixels at %v", age)
+		}
+	}
+	if !p.written(tag) || p.pending || p.choose(at.Add(time.Second), false, true, frameDamage{}, false, false, true) != skipFrame {
+		t.Fatal("confirmed tail produced an idle frame")
+	}
+}
+
+func TestTinyRepaintRetryBudget(t *testing.T) {
+	stalled, now, _, same := deferredTinyOverlap(t, 1)
+	tag := stalled.latest
+	for range maxTailRetries {
+		now = now.Add(stillPoll)
+		if stalled.choose(now, false, true, frameDamage{}, false, false, false) != replayFrame {
+			t.Fatal("missing timeout replay")
+		}
+		now = now.Add(time.Millisecond)
+		if stalled.choose(now, true, false, same, false, false, false) != offerFrame || stalled.latest != tag {
+			t.Fatal("missing fresh offer of the stalled image")
+		}
+		if stalled.flush(now.Add(stillPoll-1), false) {
+			t.Fatal("retried before a full poll after the fresh offer")
+		}
+	}
+	if stalled.choose(now.Add(stillPoll), false, true, frameDamage{}, false, false, false) != recoverFrame || stalled.tracking() {
+		t.Fatal("identical repaints replenished an unconfirmed tail's retry budget")
+	}
+}
+
+func TestTinyRepaintInterleavedTail(t *testing.T) {
+	// Real changes every 60 ms, duplicate acquisitions every 10 ms.
+	p, at, changed, same := deferredTinyOverlap(t, 6)
+	tag := p.latest
+	idle := p
+	if idle.choose(at.Add(stillPoll), false, true, frameDamage{}, false, false, false) != replayFrame {
+		t.Fatal("animation cadence delayed a real capture timeout")
+	}
+	if p.choose(at.Add(stillPoll), true, false, same, false, false, false) != skipFrame ||
+		p.choose(at.Add(60*time.Millisecond), true, false, same, false, false, false) != offerFrame ||
+		p.latest != tag || !p.written(tag) || p.pending {
+		t.Fatal("interleaved tail must be offered when the expected change is missing")
+	}
+	// Repainting the stopped pixels must not bridge the gap between two
+	// bursts. This change is >100 ms after the last change, not the offer.
+	if p.choose(at.Add(stillGap+1), true, false, changed, false, false, false) != offerFrame ||
+		p.latest == tag || !p.written(tag) || !p.pending {
+		t.Fatal("first change inherited a stale burst or its receipt")
+	}
+}

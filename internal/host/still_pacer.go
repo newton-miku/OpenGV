@@ -6,10 +6,12 @@ import "time"
 // never pixels; a pending frame always means the newest complete capture.
 type stillPacer struct {
 	area          [4]int32
-	since, recent time.Time
+	since, recent time.Time        // first and last actual changes while a tiny burst is active
+	spacing       [2]time.Duration // recent change intervals containing exact repaints
 	lastOffer     time.Time
 	latest        uint64 // capture sequence, not an encoder call or network packet count
 	pending       bool
+	sawRepaint    bool
 }
 
 const (
@@ -19,27 +21,71 @@ const (
 	stillPoll = 32 * time.Millisecond
 )
 
-// encode only coalesces after a sustained burst in the exact same small rect.
-// A gap, a new region, unclassified damage or a priority event passes immediately.
-func (p *stillPacer) encode(now time.Time, area [4]int32, priority bool) bool {
+func (p *stillPacer) clearBurst() {
+	p.area, p.since = [4]int32{}, time.Time{}
+	p.spacing, p.sawRepaint = [2]time.Duration{}, false
+}
+
+func (p *stillPacer) tagCapture() {
 	p.latest++
 	if p.latest == 0 {
 		p.latest++ // zero means uncorrelated output
 	}
 	p.pending = true // even an immediately offered input may still be in flight
+}
+
+// encode only coalesces after a sustained burst in the exact same small rect.
+// A gap, a new region, unclassified damage or a priority event passes immediately.
+func (p *stillPacer) encode(now time.Time, area [4]int32, priority bool) bool {
+	p.tagCapture()
 	if priority || area[2] <= area[0] || area[3] <= area[1] {
-		p.area, p.since, p.recent, p.lastOffer = [4]int32{}, time.Time{}, now, now
+		p.clearBurst()
+		p.recent, p.lastOffer = now, now
 		return true
 	}
-	if p.area != area || p.recent.IsZero() || now.Sub(p.recent) > stillGap {
-		p.area, p.since = area, now
+	gap := now.Sub(p.recent)
+	if p.area != area || p.recent.IsZero() || gap < 0 || gap > stillGap {
+		p.area, p.since, p.sawRepaint = area, now, false
 	}
-	p.recent = now
+	if p.sawRepaint {
+		// A single interval underestimates a 2:3 cadence. Age a longer
+		// interval out after two changes, or immediately on dense motion.
+		p.spacing[0], p.spacing[1] = gap, p.spacing[0]
+	} else {
+		p.spacing = [2]time.Duration{}
+	}
+	p.recent, p.sawRepaint = now, false
 	if now.Sub(p.since) < stillArm || p.lastOffer.IsZero() || now.Sub(p.lastOffer) >= stillTick {
 		p.lastOffer = now
 		return true
 	}
 	return false
+}
+
+// repaint never starts or extends a run of changed pixels. Between changes
+// of a running animation, allow one observed interleaved period (at most
+// stillGap) rather than interpreting every other tick as a stopped animation.
+func (p *stillPacer) repaint(now time.Time, area [4]int32) bool {
+	age := now.Sub(p.recent)
+	if p.since.IsZero() || area != p.area || age < 0 {
+		return p.encode(now, [4]int32{}, false)
+	}
+	p.sawRepaint = true
+	// Anchor both deadlines to real events. Skips neither move the final
+	// change forward nor postpone a regular offer. Keep feeding a delayed
+	// encoder if the latest picture was already offered but not confirmed.
+	grace := max(stillPoll, p.spacing[0], p.spacing[1])
+	if p.recent.Sub(p.since) >= stillArm && (!p.pending || p.recent.After(p.lastOffer)) &&
+		age < grace && now.Sub(p.lastOffer) < stillTick {
+		return false
+	}
+	// Even past stillGap, a delayed output can confirm these exact pixels.
+	// Only a real change starts a new burst in encode, not its repaint.
+	if !p.pending {
+		p.tagCapture()
+	}
+	p.lastOffer = now
+	return true
 }
 
 // sent takes the capture sequence attributed to the encoded output, not the
@@ -66,5 +112,9 @@ func (p *stillPacer) waitMS() int {
 }
 
 func (p *stillPacer) flush(now time.Time, wake bool) bool {
-	return p.pending && (wake || now.Sub(p.recent) >= stillPoll || now.Sub(p.lastOffer) >= stillTick)
+	// A submitted repaint can be newer than the actual change. A skipped
+	// repaint doesn't move either timestamp or delay a timeout replay.
+	sinceOffer := now.Sub(p.lastOffer)
+	return p.pending && (wake || sinceOffer >= stillTick ||
+		sinceOffer >= stillPoll && now.Sub(p.recent) >= stillPoll)
 }

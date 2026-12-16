@@ -56,6 +56,11 @@ func (s *session) sampleVideoRates(now time.Time, captured, out uint64) bool {
 func (v *videoTiming) capture(tag uint64, now time.Time) {
 	if tag != 0 {
 		c := &v.captures[tag%uint64(len(v.captures))]
+		// Identical repaints can retain an unconfirmed tag. Count from
+		// the actual change, not the last repaint before it was written.
+		if c.tag == tag {
+			return
+		}
 		c.tag, c.at = tag, now
 	}
 }

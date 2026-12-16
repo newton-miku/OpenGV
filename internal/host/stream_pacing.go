@@ -40,7 +40,7 @@ type streamPacing struct {
 	tailOnly              bool // hardware MFT can return the previous picture even without coalescing
 	interactiveUntil      time.Time
 	repeatSince, repeatAt time.Time
-	retries               int // timeout replays since the last fresh capture
+	retries               int // timeout replays for the current capture tag
 }
 
 func (p *streamPacing) start(preferred, watchOnly, webInvite bool) {
@@ -76,13 +76,25 @@ func (p *streamPacing) newSource() {
 // Do not reset attribution or discard an outstanding delayed picture.
 func (p *streamPacing) keyWritten() {
 	p.repeatSince, p.repeatAt = time.Time{}, time.Time{}
-	p.area, p.since = [4]int32{}, time.Time{}
+	p.clearBurst()
 }
 
 func (p *streamPacing) repeating(now time.Time) bool {
 	return p.enabled && p.verified && !p.pending && !now.Before(p.interactiveUntil) &&
 		!p.repeatSince.IsZero() && now.Sub(p.repeatSince) >= stillArm &&
 		!now.Before(p.repeatAt) && now.Sub(p.repeatAt) <= stillGap
+}
+
+// Only confirmed pictures may enter the slow repeat cadence.
+func (p *streamPacing) skipRepeat(now time.Time) bool {
+	if p.pending {
+		return false
+	}
+	if p.repeatSince.IsZero() || now.Sub(p.repeatAt) > stillGap {
+		p.repeatSince = now
+	}
+	p.repeatAt = now
+	return now.Sub(p.repeatSince) >= stillArm && now.Sub(p.lastOffer) < repeatRefresh
 }
 
 // Re-evaluate the default policy only for a new backend. Reconfiguration
@@ -136,20 +148,19 @@ func (p *streamPacing) choose(now time.Time, fresh, timeout bool, damage frameDa
 		p.repeatSince = time.Time{}
 	}
 	if fresh {
-		p.retries = 0
-		// Let the encoder refine new detail at full cadence first. Suppress
-		// only byte-identical repaints of an already confirmed frame. Do not
-		// invent an unsent tag or a timeout replay for such a duplicate.
-		if !priority && !p.pending && damage.identical {
-			if p.repeatSince.IsZero() || now.Sub(p.repeatAt) > stillGap {
-				p.repeatSince = now
-			}
-			p.repeatAt = now
-			if now.Sub(p.repeatSince) >= stillArm && now.Sub(p.lastOffer) < repeatRefresh {
-				return skipFrame
-			}
+		prev := p.latest
+		var offer bool
+		if !priority && damage.identical {
+			// Dirty bounds alone must not train a second, tiny-motion timer.
+			offer = !p.skipRepeat(now) && p.repaint(now, damage.tiny)
+		} else {
+			offer = p.encode(now, damage.tiny, priority)
 		}
-		if p.encode(now, damage.tiny, priority) {
+		// Redrawing an outstanding picture doesn't renew its retry budget.
+		if p.latest != prev {
+			p.retries = 0
+		}
+		if offer {
 			return offerFrame
 		}
 	} else if timeout && (needKey || p.flush(now, hot)) {

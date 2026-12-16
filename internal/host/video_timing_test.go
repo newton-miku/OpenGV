@@ -13,6 +13,7 @@ func TestVideoTimingOutputAttribution(t *testing.T) {
 	var v videoTiming
 	now := time.Now()
 	v.capture(1, now)
+	v.capture(1, now.Add(3*time.Millisecond)) // same outstanding pixels
 	v.capture(2, now.Add(4*time.Millisecond))
 	v.written(1, now.Add(5*time.Millisecond), now.Add(6*time.Millisecond))
 	v.written(1, now.Add(6*time.Millisecond), now.Add(7*time.Millisecond))
