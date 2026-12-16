@@ -2,6 +2,7 @@
 
 // Independent GPU textures. No user capture, host or network required.
 #include "native.cc"
+#include <d3d11_1.h>
 #include <cstdio>
 #include <cassert>
 
@@ -30,9 +31,29 @@ static int testRate() {
     return 0;
 }
 
+static int testRing() {
+    for (UINT start : {0u, 1u, 2u, 3u, UINT_MAX}) {
+        for (UINT busy = 0; busy <= 3; ++busy) {
+            UINT calls = 0;
+            int offset = SharedVideo::chooseSlot(start, [&](UINT slot) {
+                assert(slot == (start + calls) % 4 && slot != (start - 1) % 4);
+                return calls++ < busy ? HRESULT(WAIT_TIMEOUT) : S_OK;
+            });
+            assert(calls == (busy == 3 ? 3 : busy + 1));
+            assert(offset == (busy == 3 ? -1 : int(busy)));
+        }
+        for (HRESULT error : {HRESULT(WAIT_ABANDONED), E_FAIL, S_FALSE, DXGI_ERROR_DEVICE_REMOVED}) {
+            unsigned calls = 0;
+            assert(SharedVideo::chooseSlot(start, [&](UINT) { ++calls; return error; }) < 0 && calls == 1);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "rate-test")) return testRate();
+    if (!strcmp(argv[1], "ring-test")) return testRing();
     VideoFormat fmt;
     if (!strcmp(argv[1], "hevc")) fmt = VideoFormat::HEVC;
     else if (!strcmp(argv[1], "av1")) fmt = VideoFormat::AV1;
@@ -59,6 +80,10 @@ int main(int argc, char** argv) {
     Dec dec;
     if (!pq && !dec.open(W,H,144,true,fmt)) { puts("decoder open failed"); return 1; }
     const bool shared = !pq && getenv("OGV_TEST_SHARED");
+    const bool contend = shared && getenv("OGV_TEST_SHARED_CONTENTION");
+    Cm<ID3D11Device1> consumer;
+    if (contend && FAILED(dev->QueryInterface(__uuidof(ID3D11Device1), (void**)&consumer))) return 1;
+    unsigned tested = 0;
     if (shared) dec.hw.share=true;
     bool dark = false, bright = false; NVEnc enc;
     if (!enc.init(dev.get(), tex.get(), W, H, 144, 60000, fmt)) { puts(enc.err); return 1; }
@@ -74,7 +99,35 @@ int main(int argc, char** argv) {
         if (enc.encode(i%12 == 0, &data, &n) <= 0) { puts(enc.err); return 1; }
         if (i%12 == 0 && !enc.gotIDR) { puts("missing restart flag"); return 1; }
         if (!pq) {
+            // A real consumer device keeps one or two older slots locked
+            // across the decode. The decoder must find the next usable
+            // texture without rebuilding the ring, copying back or waiting.
+            Cm<IDXGIKeyedMutex> held[2];
+            Cm<ID3D11Texture2D> opened[2];
+            const UINT busy = contend && i >= 7 && i <= 14 ? 1 + (i % 2) : 0;
+            auto* prior = dec.hw.shared.get();
+            UINT initial = prior ? prior->index : 0;
+            uint64_t expected = 0;
+            if (busy) {
+                if (!prior) return 1;
+                expected = prior->slots[(initial + busy) % 4].id;
+                for (UINT j = 0; j < busy; ++j) {
+                    HANDLE h = prior->slots[(initial + j) % 4].handle;
+                    if (!h || FAILED(consumer->OpenSharedResource1(h, __uuidof(ID3D11Texture2D), (void**)&opened[j])) ||
+                        FAILED(opened[j]->QueryInterface(IID_IDXGIKeyedMutex, (void**)&held[j])) ||
+                        held[j]->AcquireSync(0, 1000) != S_OK) return 1;
+                }
+            }
             dec.feed(data,n);
+            if (busy) {
+                for (UINT j = 0; j < busy; ++j) if (held[j]->ReleaseSync(0) != S_OK) return 1;
+                if (dec.hw.shared.get() != prior || prior->index != initial + busy + 1 ||
+                    dec.frames.size() != 1 || !expected || dec.frames.front().id != expected) {
+                    printf("busy ring failure i=%d busy=%u out=%zu\n", i, busy, dec.frames.size());
+                    return 1;
+                }
+                ++tested;
+            }
             while (!dec.frames.empty()) {
                 int y = 0;
                 auto& frame=dec.frames.front();
@@ -108,6 +161,7 @@ int main(int argc, char** argv) {
         FILE* f = fopen(i < 12 ? "first.bin" : "restart.bin", i%12 ? "ab" : "wb");
         if (!f || fwrite(data, 1, n, f) != size_t(n) || fclose(f)) return 1;
     }
+    if (contend && tested != 8) return 1;
     if (!pq && !bright) { printf("missing pictures: out=%llu errors=%llu\n", dec.outCount,dec.errCount); return 1; }
     enc.destroy(); dec.close(); MFShutdown(); CoUninitialize();
     return 0;

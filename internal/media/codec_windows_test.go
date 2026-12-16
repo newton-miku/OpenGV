@@ -21,8 +21,13 @@ func buildNVCodecFixture(t *testing.T) string {
 }
 
 func TestNVEncFrameBudget(t *testing.T) {
-	if b, err := exec.Command(buildNVCodecFixture(t), "rate-test").CombinedOutput(); err != nil {
-		t.Fatalf("%v %s", err, b)
+	exe := buildNVCodecFixture(t)
+	for _, mode := range []string{"rate-test", "ring-test"} {
+		t.Run(mode, func(t *testing.T) {
+			if b, err := exec.Command(exe, mode).CombinedOutput(); err != nil {
+				t.Fatalf("%v %s", err, b)
+			}
+		})
 	}
 }
 

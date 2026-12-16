@@ -11,6 +11,7 @@ import (
 )
 
 type mygoFixtureSwitch struct {
+	profile            *proto.ServerInfo // optional source geometry and cadence; never use caller ports
 	video              *net.UDPConn
 	dst                *net.UDPAddr
 	initial, alternate []byte

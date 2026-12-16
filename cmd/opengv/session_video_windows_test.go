@@ -199,6 +199,9 @@ func runMyGoSource(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedi
 		DisplaySwitchV1: switchDisplays, AppWindowsV1: apps != nil, LimitedAssist: true, SmartMouseV1: apps != nil,
 		VideoRepairV1: uhd != nil && uhd.repair != nil,
 	}
+	if uhd != nil && uhd.encoder != "" {
+		peer.Encoder = uhd.encoder
+	}
 	modeTest := switchDisplays && !watchOnly && apps == nil && os.Getenv("OGV_TEST_SOURCE_HZ") == "1"
 	if modeTest {
 		peer.QualityControlV1, peer.QualitySettingsV1 = true, true
@@ -391,6 +394,18 @@ func runMyGoSource(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedi
 			t.Fatalf("live MyGo window probe: %v\n%s", err, probeOutput)
 		}
 		t.Logf("Live MyGo window probe:\n%s", probeOutput)
+		// A visible stats label is not evidence that the child actually
+		// displayed a shared texture. Check the renderer as well as UIA.
+		if !watchOnly && !switchDisplays && !probeInput {
+			log := output.String()
+			shared := strings.Contains(log, "OpenGV shared D3D11 video")
+			if os.Getenv("OGV_TEST_SHARED") == "1" && (!shared || !strings.Contains(log, "OpenGV DXGI video presented")) {
+				t.Fatal("missing shared D3D11 texture or DXGI presentation")
+			}
+			if os.Getenv("OGV_DISABLE_SHARED_VIDEO") == "1" && shared {
+				t.Fatal("forced readback displayed a shared texture")
+			}
+		}
 	}
 	cancel()
 	select {

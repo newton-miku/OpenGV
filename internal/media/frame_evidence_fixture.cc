@@ -155,6 +155,11 @@ static void pictureEvidence() {
     Bytes splitInter = inter;
     splitInter[0] = 0x1a;
     pictureEdges(hasAV1Picture, join(splitInter, complete));
+    const Bytes pair = join({0x12,0}, join(splitInter, complete));
+    pictureEdges(av1ReadbackInter, pair);
+    for (auto& invalid : {join(splitInter,complete), join({0x12,0},inter), join(sequence,join(header,complete)),
+                          join({0x12,0},join(header,complete)), join(pair,complete), join({0x12,0}, splitInter)})
+        assert(!av1ReadbackInter(invalid.data(), invalid.size()));
     assert(!av1(complete) && !av1(join(inter, complete)));
     assert(!av1(join(splitInter, join(complete, complete))));
     assert(!av1(join(header, join(header, complete))) && !av1(join(header, inter)));

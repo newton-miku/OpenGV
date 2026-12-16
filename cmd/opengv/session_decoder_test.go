@@ -782,6 +782,105 @@ func TestSessionDecoderDelimiterDrainsDelayedPicture(t *testing.T) {
 	}
 }
 
+// A standalone codec delimiter can flush a previous picture without
+// introducing a new one. Only recognize complete, unambiguous delimiters.
+func TestSessionDecoderModernDelimiterDrainsKey(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		codec byte
+		data  []byte
+		want  int
+	}{
+		{"HEVC short prefix", proto.HEVC, []byte{0, 0, 1, 0x46, 1, 0x30}, 0},
+		{"HEVC long prefix", proto.HEVC, []byte{0, 0, 0, 1, 0x46, 1, 0x10}, 0},
+		{"HEVC and slice", proto.HEVC, []byte{0, 0, 1, 0x46, 1, 0x30, 0, 0, 1, 2, 1, 0xd0}, 1},
+		{"HEVC unknown", proto.HEVC, []byte{0, 0, 1, 0x46, 1}, 1},
+		{"AV1", proto.AV1, []byte{0x12, 0}, 0},
+		{"AV1 and frame", proto.AV1, []byte{0x12, 0, 0x32, 1, 0x22}, 1},
+		{"AV1 unknown", proto.AV1, []byte{0x12, 1}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := decoderSample(4, 4, "d3d11")
+				r := startDecodeRig(false, false, true, d.open, func(l *liveLink) {
+					l.repair = newLANRepair()
+					l.repair.enabled.Store(true)
+					l.codecMask = tc.codec
+					l.openModern = func(int, int, int, bool, byte) (liveVideoDecoder, error) { return d, nil }
+				})
+				defer r.cancel()
+				d.stall = true
+				r.units <- sessionAccessUnit{id: 1, data: proto.PackVideo(tc.codec, true, []byte{42})}
+				synctest.Wait()
+				d.stall = false
+				r.units <- sessionAccessUnit{id: 2, data: proto.PackVideo(tc.codec, false, tc.data)}
+				synctest.Wait()
+				if d.pops != 1 {
+					t.Fatal("delayed key did not emerge")
+				}
+				decoderTicks(1)
+				r.wire.keyframesOnly(t, tc.want)
+			})
+		})
+	}
+}
+
+// A delimiter with no output must not start the modern codec watchdog.
+// Conversely, if both the old P and a new key were buffered, a single
+// output on the following delimiter cannot prove the key was displayed.
+func TestSessionDecoderDelimiterAcrossKeys(t *testing.T) {
+	for _, tc := range []struct {
+		codec byte
+		aud   []byte
+	}{
+		{0, []byte{0, 0, 1, 9, 0xf0}},
+		{proto.HEVC, []byte{0, 0, 1, 0x46, 1, 0x10}},
+		{proto.AV1, []byte{0x12, 0}},
+	} {
+		for _, delayed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("codec%d/delayed%t", tc.codec, delayed), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					d := decoderSample(4, 4, "d3d11")
+					r := startDecodeRig(false, false, true, d.open, func(l *liveLink) {
+						l.repair = newLANRepair()
+						l.repair.enabled.Store(true)
+						l.codecMask = tc.codec
+						l.openModern = func(int, int, int, bool, byte) (liveVideoDecoder, error) { return d, nil }
+					})
+					defer r.cancel()
+					send := func(id uint16, key, stall bool, au []byte) {
+						d.stall = stall
+						if tc.codec != 0 {
+							au = proto.PackVideo(tc.codec, key, au)
+						}
+						r.units <- sessionAccessUnit{id: id, data: au}
+						synctest.Wait()
+					}
+					idr := []byte{0, 0, 1, 0x65, 0xe0}
+					send(1, true, false, idr)
+					if !delayed {
+						send(2, false, true, tc.aud)
+						decoderTicks(7)
+						r.wire.keyframesOnly(t, 0)
+						return
+					}
+					send(2, false, true, []byte{0, 0, 1, 0x41, 0xe0})
+					send(3, true, true, idr)
+					send(4, false, false, tc.aud)
+					decoderTicks(1)
+					r.wire.keyframesOnly(t, 1)
+					send(5, false, false, tc.aud)
+					decoderTicks(7)
+					r.wire.keyframesOnly(t, 1)
+					if d.pops != 3 {
+						t.Fatalf("wanted initial key, old P and new key, got %d outputs", d.pops)
+					}
+				})
+			})
+		}
+	}
+}
+
 func TestSessionDecoderPFrameProgress(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		d := decoderSample(4, 4, "system-memory")

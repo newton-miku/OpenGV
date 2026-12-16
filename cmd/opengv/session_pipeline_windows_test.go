@@ -39,21 +39,68 @@ func TestLoopbackPipelinePresentation(t *testing.T) {
 		var presents int
 		onPresent := func() { presents++ }
 		var parked *loopbackFrame
-		parked.hook(onPresent)()
+		parked.hook(onPresent, true)()
 		if p.sample(0) != (pipelineReading{}) || presents != 1 {
 			t.Fatal("non-traced frame collected")
 		}
-		f := &loopbackFrame{&p, time.Now()}
+		f := &loopbackFrame{pipeline: &p, queued: time.Now(), initial: true}
 		time.Sleep(time.Millisecond)
-		show := f.hook(onPresent)
+		show := f.hook(onPresent, false)
 		time.Sleep(5 * time.Millisecond)
 		// Submitting another image cannot change the first one's mark.
-		later := &loopbackFrame{&p, time.Now()}
-		_ = later.hook(onPresent)
+		later := &loopbackFrame{pipeline: &p, queued: time.Now()}
+		shared := later.hook(onPresent, true)
 		show()
 		r := p.sample(0)
 		if presents != 2 || r.UIWait != (stageReading{2, 0, 1000}) || r.ToPresent != (stageReading{1, 0, 6000}) {
 			t.Fatalf("incorrect callback association: %+v", r)
+		}
+		if r.SharedPresents != 0 || r.NV12Presents != 1 || r.PresentAgeUS != 0 {
+			t.Fatal("an unpresented shared texture counted as displayed")
+		}
+		time.Sleep(500 * time.Millisecond)
+		r = p.sample(0)
+		if r.PresentAgeUS != 500000 || r.SharedPresents != 0 || r.NV12Presents != 1 || r.ToPresent.N != 0 {
+			t.Fatal("lost the trailing gap or manufactured a presentation")
+		}
+		shared()
+		r = p.sample(0)
+		if r.PresentAgeUS != 0 || r.SharedPresents != 1 || r.NV12Presents != 1 || r.BootNV12Presents != 1 || presents != 3 || !expectedUHDPath(&r, true) {
+			t.Fatal("incorrect path after delayed present")
+		}
+		later.hook(onPresent, false)()
+		r = p.sample(0)
+		if expectedUHDPath(&r, true) || expectedUHDPath(&r, false) {
+			t.Fatal("mixed DXGI path approved after startup")
+		}
+		var ordered loopbackPipeline
+		f.pipeline, later.pipeline = &ordered, &ordered
+		later.hook(onPresent, true)()
+		f.hook(onPresent, false)()
+		r = ordered.sample(0)
+		if r.BootNV12Presents != 0 || expectedUHDPath(&r, true) {
+			t.Fatal("late initial frame exempted after a shared callback")
+		}
+	})
+}
+
+func TestLoopbackPipelineViewerMode(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var p loopbackPipeline
+		for _, hz := range []uint32{0, 23, 1001, 60} {
+			p.measureWindow(func() uint32 {
+				if hz == 60 {
+					time.Sleep(2*time.Second + 1)
+				}
+				return hz
+			})
+			if p.sample(0).WindowHz != 0 {
+				t.Fatal("credited unknown or late display mode")
+			}
+		}
+		p.measureWindow(func() uint32 { return 144 })
+		if p.sample(0).WindowHz != 144 || p.sample(0).WindowHz != 144 {
+			t.Fatal("display mode did not survive interval reset")
 		}
 	})
 }

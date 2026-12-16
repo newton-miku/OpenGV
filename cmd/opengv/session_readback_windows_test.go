@@ -251,6 +251,36 @@ func TestSessionReadbackBufferedPair(t *testing.T) {
 	}
 }
 
+type emptyPair struct{ *readbackDecoder }
+
+func (d *emptyPair) FeedReadbackPair(au []byte, head bool) media.ReadbackResult {
+	result := d.readbackDecoder.FeedReadbackPair(au, head)
+	d.ready = false
+	return result
+}
+
+// The legacy peer has no repair negotiation. Pairing, rather than a
+// watermark, is what made this delayed output observable in the first place.
+func TestSessionReadbackTwoEmptyPictures(t *testing.T) {
+	for _, count := range []int{1, 2} {
+		synctest.Test(t, func(t *testing.T) {
+			d := &emptyPair{newReadbackDecoder()}
+			units := readbackBurst(65534, "IABxy")
+			units[3].id, units[4].id = 65535, 0
+			open := func(int, int, int, bool) (liveVideoDecoder, error) { return d, nil }
+			r := startDecodeRigForServer(readbackServer(), readbackQueue(units), false, false, true, open, d.setup)
+			defer r.cancel()
+			d.check(t, r, []string{"I", "head:A", "next:B"}, "I", 0)
+			for i := 1; i <= count; i++ {
+				r.units <- sessionAccessUnit{id: uint16(i), data: []byte{0, 0, 1, 9, 0xf0}}
+				synctest.Wait()
+			}
+			decoderTicks(1)
+			r.wire.keyframesOnly(t, 2-count)
+		})
+	}
+}
+
 func TestSessionReadbackWarmupRebuild(t *testing.T) {
 	for _, at := range []string{"head", "next", "abort"} {
 		t.Run(at, func(t *testing.T) {
@@ -361,6 +391,61 @@ func TestSessionReadbackWarmupAbortStopsPairing(t *testing.T) {
 		d.check(t, r, []string{"I", "head:A", "next:B", "C", "D", "E", "F", "G"}, "IBCDEFG", 0)
 		decoderTicks(6)
 		r.wire.keyframesOnly(t, 0)
+	})
+}
+
+// The ID is a monotonic message correlation token, not proof that the
+// decoder changed. A refusal leaves the original cadence and stream intact.
+func TestSessionReadbackRejectedDisplayRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := newReadbackDecoder()
+		r := startDecodeRigForServer(readbackServer(), make(chan sessionAccessUnit, 8), false, false, true, d.open, d.setup, func(l *liveLink) {
+			l.started = time.Now()
+		})
+		defer r.cancel()
+		var id uint16
+		send := func() {
+			id++
+			r.send(id, id == 1)
+		}
+		for range fastRecoveryPictures {
+			send()
+		}
+		for attempt := uint32(1); attempt <= 2; attempt++ {
+			l := r.link
+			if l.readbackQueueLimit(3) <= liveQueueDepth {
+				t.Fatal("no proof before switch", attempt)
+			}
+			if !l.presenter.requestDisplay(1) {
+				t.Fatal("request refused")
+			}
+			synctest.Wait()
+			if l.readbackQueueLimit(3) != liveQueueDepth {
+				t.Fatal("stale proof across request")
+			}
+			if attempt > 1 {
+				l.displayResults <- proto.DisplaySwitchResult{ID: attempt - 1, Index: 0, Status: proto.DisplaySwitchRejected}
+				synctest.Wait()
+				if !decoderModel(l.presenter).displayBusy {
+					t.Fatal("stale reply accepted")
+				}
+			}
+			l.displayResults <- proto.DisplaySwitchResult{ID: attempt, Index: 0, Status: proto.DisplaySwitchRejected}
+			synctest.Wait()
+			if decoderModel(l.presenter).displayBusy {
+				t.Fatal("rejection did not settle")
+			}
+			for range fastRecoveryPictures - 1 {
+				send()
+			}
+			if l.readbackQueueLimit(3) != liveQueueDepth {
+				t.Fatal("restored without fresh outputs")
+			}
+			send()
+			if l.readbackQueueLimit(3) <= liveQueueDepth {
+				t.Fatal("failed to re-earn room", attempt)
+			}
+		}
 	})
 }
 
@@ -539,6 +624,103 @@ func TestSessionReadbackWarmupGap(t *testing.T) {
 		decoderTicks(5)
 		r.wire.keyframesOnly(t, 1)
 	})
+}
+
+func TestSessionReadbackAV1Admission(t *testing.T) {
+	now := time.Unix(100, 0)
+	// Representative envelope and layout only. Native tests exercise tile
+	// payload validation; real MFT stamps are required to skip a Map.
+	raw := make([]byte, 4+24+2+24)
+	copy(raw, []byte{0x12, 0, 0x1a, 24, 0x30})
+	raw[28], raw[29] = 0x22, 24
+	picture := func() []byte { return proto.PackVideo(proto.AV1, false, raw) }
+	for _, name := range []string{"ok", "key", "delimiter", "untagged", "codec", "avc", "hevc",
+		"tile", "truncated", "split", "hidden", "sequence", "reorder", "repaired", "future", "reverse", "too new", "gap", "requested", "steady"} {
+		t.Run(name, func(t *testing.T) {
+			plan := readbackPlan{until: now.Add(time.Second), minAge: 14 * time.Millisecond, left: readbackBurstLimit, recent: now}
+			budget := liveKeyframeBudget{pictures: fastRecoveryPictures}
+			units := make([]sessionAccessUnit, 4)
+			for i := range units {
+				units[i] = sessionAccessUnit{id: 65535 + uint16(i), queuedAt: now.Add(-25 * time.Millisecond), data: picture()}
+			}
+			next := &units[1]
+			codec := proto.AV1
+			switch name {
+			case "key":
+				next.data = proto.PackVideo(proto.AV1, true, raw)
+			case "delimiter":
+				next.data = proto.PackVideo(proto.AV1, false, []byte{0x12, 0})
+			case "untagged":
+				next.data = raw
+			case "codec":
+				next.data = proto.PackVideo(proto.HEVC, false, raw)
+			case "avc":
+				codec = 0
+			case "hevc":
+				codec = proto.HEVC
+			case "tile":
+				next.data[5+28] = 0x32
+			case "truncated":
+				next.data = next.data[:len(next.data)-1]
+			case "split":
+				next.data = next.data[:5+28]
+			case "hidden":
+				next.data[5+4] = 0x20
+			case "sequence":
+				next.data[5+2] = 0x0a
+			case "reorder":
+				next.reordered = true
+			case "repaired":
+				next.held = time.Millisecond
+			case "future":
+				next.queuedAt = now.Add(time.Nanosecond)
+			case "reverse":
+				next.queuedAt = units[0].queuedAt.Add(-time.Nanosecond)
+			case "too new":
+				units[0].queuedAt, next.queuedAt = now, now
+			case "gap":
+				next.id++
+			case "requested":
+				budget.last = now.Add(-time.Second)
+			case "steady":
+				plan.until = now
+			}
+			for attempt := range readbackBurstLimit + 1 {
+				q := readbackQueue(units[1:])
+				var calls []readbackPart
+				err := plan.dispatch(now, units[0], q, budget, codec, func(u sessionAccessUnit, part readbackPart) error {
+					if u.id != units[len(calls)].id || !slices.Equal(u.data, units[len(calls)].data) {
+						t.Fatal("access units lost or reordered")
+					}
+					calls = append(calls, part)
+					return nil
+				})
+				if err != nil || len(calls) == 0 || len(calls)+len(q) != len(units) {
+					t.Fatalf("calls=%v queued=%d error=%v", calls, len(q), err)
+				}
+				if name == "ok" && attempt < readbackBurstLimit {
+					if !slices.Equal(calls, []readbackPart{readHead, readNext}) || plan.left != readbackBurstLimit-1-attempt {
+						t.Fatalf("attempt %d calls=%v remaining=%d", attempt, calls, plan.left)
+					}
+				} else if slices.ContainsFunc(calls, func(part readbackPart) bool { return part != readNormally }) ||
+					name != "ok" && plan.left != readbackBurstLimit || plan.credits != 0 {
+					t.Fatalf("unexpected pair: calls=%v plan=%+v", calls, plan)
+				}
+			}
+		})
+	}
+}
+
+func TestSessionReadbackAV1Tail(t *testing.T) {
+	var tail liveDecodeTail
+	tail.drain(media.ReadbackTail, 1, false, proto.AV1, []byte{0x12, 0, 0x1a})
+	if !tail.pending() || tail.since.IsZero() {
+		t.Fatal("restored predecessor hid the missing final AV1 picture")
+	}
+	tail.drain(media.ReadbackPlain, 1, false, proto.AV1, []byte{0x12, 0})
+	if !tail.since.IsZero() || !tail.pending() {
+		t.Fatal("delimiter must settle the idle guard, not re-enable pairs before the next key")
+	}
 }
 
 func TestSessionReadbackColdQueue(t *testing.T) {

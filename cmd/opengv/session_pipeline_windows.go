@@ -18,6 +18,10 @@ type loopbackPipeline struct {
 	feed, worker, mapping, copy, handoff, ui, present liveTimeWindow
 	first                                             bool
 	waitIDR                                           time.Time
+	lastPresent                                       time.Time
+	sharedPresents, nv12Presents                      uint64
+	bootNV12Presents                                  uint64
+	windowHz                                          uint32
 	interval                                          pipelineReading
 }
 
@@ -29,8 +33,51 @@ type pipelineReading struct {
 	Repair                                                  string `json:",omitempty"`
 	RepairAgeUS, RepairRTTUS                                int64  `json:",omitempty"`
 	PressureDrops                                           uint64
-	SpikeDepth                                              int `json:",omitempty"` // observed above the ordinary forced-readback limit
+	FirstEviction                                           *queueEviction `json:",omitempty"`
+	SharedPresents, NV12Presents                            uint64         // cumulative, DXGI callbacks only
+	BootNV12Presents                                        uint64         // subset: the one unshared initial image
+	WindowHz                                                uint32         // fixed viewer mode, not estimated from observed FPS
+	PresentAgeUS                                            int64          // age of the last actual picture at sampling
+	SpikeDepth                                              int            `json:",omitempty"` // observed above the ordinary forced-readback limit
+	SharedDepth                                             int            `json:",omitempty"` // observed above the ordinary shared FIFO limit
 	Feed, Worker, MapWait, Copy, Handoff, UIWait, ToPresent stageReading
+}
+
+type queueEviction struct {
+	AtMS, LastFeedUS, LastWorkerUS int64
+	Completed                      uint64
+	Limit                          int
+	Warm                           bool
+}
+
+// Only the fixed-window loopback fixture needs this extra sample. Use the
+// actual viewer HWND even when automatic quality selection is disabled.
+// Don't stall a production call or infer a display rate from the video.
+func (p *loopbackPipeline) measureWindow(read func() uint32) {
+	start := time.Now()
+	hz := read()
+	if hz >= 24 && hz <= 1000 && time.Since(start) <= 2*time.Second {
+		p.mu.Lock()
+		p.windowHz = hz
+		p.mu.Unlock()
+	}
+}
+
+// The pipeline exists only for explicitly enabled loopbacks. Distinguish
+// an eviction during first-picture setup from one after the queue shrank.
+func (p *loopbackPipeline) eviction(at time.Duration, completed uint64, limit int, warming bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.interval.FirstEviction != nil {
+		return
+	}
+	r := &queueEviction{AtMS: at.Milliseconds(), Completed: completed, Limit: limit, Warm: warming}
+	if p.feed.count != 0 {
+		i := (p.feed.next + len(p.feed.values) - 1) % len(p.feed.values)
+		r.LastFeedUS = p.feed.values[i].Microseconds()
+		r.LastWorkerUS = p.worker.values[i].Microseconds()
+	}
+	p.interval.FirstEviction = r
 }
 
 // Measure only actual Order rejections up to the next accepted IDR. This
@@ -88,6 +135,11 @@ func (p *loopbackPipeline) sample(pressure uint64) pipelineReading {
 	var windows [7]liveTimeWindow
 	p.mu.Lock()
 	r := p.interval
+	r.SharedPresents, r.NV12Presents = p.sharedPresents, p.nv12Presents
+	r.BootNV12Presents, r.WindowHz = p.bootNV12Presents, p.windowHz
+	if !p.lastPresent.IsZero() {
+		r.PresentAgeUS = max(0, p.clock.Now().Sub(p.lastPresent).Microseconds())
+	}
 	p.interval = pipelineReading{}
 	for i, w := range [...]*liveTimeWindow{&p.feed, &p.worker, &p.mapping, &p.copy, &p.handoff, &p.ui, &p.present} {
 		windows[i].count = len(w.take(windows[i].values[:]))
@@ -111,16 +163,35 @@ func (p *loopbackPipeline) sample(pressure uint64) pipelineReading {
 type loopbackFrame struct {
 	pipeline *loopbackPipeline
 	queued   time.Time
+	initial  bool
 }
 
-func (f *loopbackFrame) hook(presented func()) func() {
+func (f *loopbackFrame) hook(presented func(), shared bool) func() {
 	if f == nil {
 		return presented
 	}
 	p := f.pipeline
 	p.elapsed(&p.ui, f.queued)
 	return func() {
-		p.elapsed(&p.present, f.queued)
+		// Classify the immutable image that actually presented. An import
+		// failure followed by NV12 must never count as a shared presentation.
+		now := p.clock.Now()
+		p.mu.Lock()
+		if !now.Before(p.lastPresent) {
+			p.lastPresent = now
+		}
+		if d := now.Sub(f.queued); d >= 0 {
+			p.present.push(d)
+		}
+		if shared {
+			p.sharedPresents++
+		} else {
+			if f.initial && p.sharedPresents == 0 && p.nv12Presents == 0 {
+				p.bootNV12Presents++
+			}
+			p.nv12Presents++
+		}
+		p.mu.Unlock()
 		presented()
 	}
 }

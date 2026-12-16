@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -70,7 +71,7 @@ func TestSessionReadbackSteadyCredits(t *testing.T) {
 			q := readbackQueue(v[1:])
 			before := submitted
 			b := liveKeyframeBudget{pictures: fastRecoveryPictures}
-			if err := r.dispatch(time.Now(), v[0], q, b, decode); err != nil {
+			if err := r.dispatch(time.Now(), v[0], q, b, 0, decode); err != nil {
 				t.Fatal(err)
 			}
 			if pairs != want || submitted-before+len(q) != 3 {
@@ -260,6 +261,30 @@ func (d *pressureDecoder) Feed(au []byte) {
 	d.submit(au, "", readbackReply{delay: 8 * time.Millisecond})
 }
 
+func checkReadbackPressureRecovery(t *testing.T, r *decodeRig, d *readbackDecoder, pressureAt time.Time, lastID uint16) {
+	t.Helper()
+	// These rigs have no measured RTT for a fast retry. A CtrlKeyframe
+	// has only a uint32 type; keyframesOnly checks every type and the tail.
+	requests := len(r.wire.snapshot()) / 4
+	limit := 1 + int(time.Since(pressureAt)/liveDisplayIDRInterval)
+	if requests < 1 || requests > limit {
+		t.Fatalf("pressure recovery sent %d requests, want 1..%d", requests, limit)
+	}
+	r.wire.keyframesOnly(t, requests)
+
+	// Use the same receiver and worker. The new IDR must reach the fake
+	// presenter and stop retries on its own, then a dependent must follow.
+	calls, shown := slices.Clone(d.calls), d.shown
+	const tags = "KL"
+	for i, u := range readbackBurst(lastID+1, tags) {
+		r.receive(t, liveTestFragment(u.id, 0, 1, u.data))
+		decoderTicks(2)
+		calls = append(calls, string(tags[i]))
+		d.check(t, r, calls, shown+tags[:i+1], 0)
+		r.wire.keyframesOnly(t, requests)
+	}
+}
+
 func TestSessionReadbackSteadyProtectsReferences(t *testing.T) {
 	for _, mode := range []string{"forced", "shared", "software", "quality change"} {
 		t.Run(mode, func(t *testing.T) {
@@ -282,6 +307,8 @@ func TestSessionReadbackSteadyProtectsReferences(t *testing.T) {
 				units := readbackBurst(65530, "I"+strings.Repeat("P", 142)+"Z")
 				r.receive(t, liveTestFragment(units[0].id, 0, 1, units[0].data))
 				time.Sleep(time.Second)
+				r.wire.keyframesOnly(t, 0)
+				pressureAt := time.Now()
 				for _, u := range units[1:] {
 					r.receive(t, liveTestFragment(u.id, 0, 1, u.data))
 					time.Sleep(time.Second / 144)
@@ -291,9 +318,10 @@ func TestSessionReadbackSteadyProtectsReferences(t *testing.T) {
 				n, _, s := r.link.decodeStats.sample()
 				drops := r.link.receiver.TakePressureDrops()
 				if mode != "forced" {
-					if drops == 0 || s.merged != 0 || len(r.wire.snapshot()) == 0 {
+					if drops == 0 || s.merged != 0 {
 						t.Fatalf("missing control pressure: drops=%d stats=%+v", drops, s)
 					}
+					checkReadbackPressureRecovery(t, r, d.readbackDecoder, pressureAt, units[len(units)-1].id)
 					return
 				}
 				if drops != 0 || d.feeds != len(units) || n+s.steady != uint64(len(units)) || s.steady == 0 || s.merged != s.steady ||
@@ -345,14 +373,20 @@ func TestSessionReadbackSingleSpike(t *testing.T) {
 					l.started = time.Now()
 				})
 				defer r.cancel()
-				data := "I" + strings.Repeat("P", 210) + "S" + strings.Repeat("P", 96) + "Z"
+				warmup := "I" + strings.Repeat("P", 210)
+				data := warmup + "S" + strings.Repeat("P", 96) + "Z"
 				if mode == "repeated" {
 					data = strings.Replace(data, "S"+strings.Repeat("P", 20), "S"+strings.Repeat("P", 19)+"S", 1)
 				}
 				units := readbackBurst(65530, data)
+				var pressureAt time.Time
 				i, peak := 0, 0
 				err := r.link.readVideo(context.Background(), func(context.Context) ([]byte, error) {
-					if i > 210 {
+					if i == len(warmup) {
+						r.wire.keyframesOnly(t, 0)
+						pressureAt = time.Now()
+					}
+					if i >= len(warmup) {
 						peak = max(peak, len(q))
 					}
 					if i == len(units) {
@@ -372,14 +406,154 @@ func TestSessionReadbackSingleSpike(t *testing.T) {
 				drops := r.link.receiver.TakePressureDrops()
 				t.Logf("peak=%d drops=%d feeds=%d merges=%d steady=%d maxwait=%v", peak, drops, d.feeds, stats.merged, stats.steady, stats.queueMax)
 				if mode != "recoverable" {
-					if drops == 0 || len(r.wire.snapshot()) == 0 {
+					if drops == 0 {
 						t.Fatal("indefinite, repeated, or unproven readback retained a long backlog")
 					}
+					checkReadbackPressureRecovery(t, r, d.readbackDecoder, pressureAt, units[len(units)-1].id)
 					return
 				}
 				if drops != 0 || d.feeds != len(units) || n+stats.merged != uint64(len(units)) ||
 					stats.steady == 0 || stats.queueMax >= 60*time.Millisecond || !strings.HasSuffix(d.shown, "Z") {
 					t.Fatal("a single bounded spike lost the reference chain or delayed the tail")
+				}
+				r.wire.keyframesOnly(t, 0)
+			})
+		})
+	}
+}
+
+// A driver may have several moderately slow copies in a row. Verify that
+// a proven decoder can borrow at most two future refills, that an invalid
+// successor costs nothing, and that subsequent normal pairs repay the debt.
+func TestSessionReadbackNearFullCredit(t *testing.T) {
+	now := time.Unix(100, 0)
+	const age = 2 * time.Second / 144
+	b := liveKeyframeBudget{pictures: fastRecoveryPictures}
+	p := readbackPlan{minAge: age, until: now.Add(-time.Second), refill: now, recent: now, proven: true}
+	u := sessionAccessUnit{queuedAt: now.Add(-2 * age)}
+	if p.admit(now, u, 2, b) || p.admit(now, sessionAccessUnit{queuedAt: now.Add(-age)}, 3, b) {
+		t.Fatal("ordinary queue spent future credits")
+	}
+	p.proven = false
+	if p.admit(now, u, 3, b) {
+		t.Fatal("unproven driver borrowed credit")
+	}
+	p.proven = true
+	spend := func(held bool) int {
+		v := readbackBurst(65534, "IABCD")[1:]
+		for i := range v {
+			v[i].queuedAt = u.queuedAt
+		}
+		if held {
+			v[1].reordered = true
+		}
+		pairs := 0
+		if err := p.dispatch(now, v[0], readbackQueue(v[1:]), b, 0, func(_ sessionAccessUnit, part readbackPart) error {
+			if part == readHead {
+				pairs++
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return pairs
+	}
+	if spend(true) != 0 || p.credits != 0 || spend(false) != 1 || spend(false) != 1 || spend(false) != 0 || p.credits != -2 {
+		t.Fatalf("bad emergency allowance: %d", p.credits)
+	}
+	for i := 1; i <= 3; i++ {
+		at := now.Add(time.Duration(i) * 2 * age)
+		p.recent = at
+		if p.admit(at, u, 2, b) != (i == 3) || p.credits != i-2 {
+			t.Fatalf("normal refill %d: %d", i, p.credits)
+		}
+	}
+	p.refill = now
+	p.credits = -2
+	at := now.Add(8 * age)
+	p.recent = at
+	if !p.admit(at, u, 2, b) || p.credits != 2 {
+		t.Fatal("idle refill ignored debt")
+	}
+}
+
+type copyWaveDecoder struct {
+	*readbackDecoder
+	slow time.Duration
+}
+
+func (d *copyWaveDecoder) cost(a []byte) time.Duration {
+	if a[len(a)-1] == 'S' {
+		return d.slow
+	}
+	return 5 * time.Millisecond
+}
+func (d *copyWaveDecoder) Feed(a []byte) { d.submit(a, "", readbackReply{delay: d.cost(a)}) }
+func (d *copyWaveDecoder) FeedReadbackPair(a []byte, head bool) media.ReadbackResult {
+	if head {
+		return d.submit(a, "head:", readbackReply{result: media.ReadbackHeld, delay: 500 * time.Microsecond})
+	}
+	return d.submit(a, "next:", readbackReply{result: media.ReadbackReplaced, delay: d.cost(a)})
+}
+
+// Script a wave of 12–13 ms worker costs like those seen during UHD
+// readback. This is virtual time, not a claim about a particular driver.
+func TestSessionReadbackCopyWave(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		fps         uint32
+		slow, count int
+		overload    bool
+	}{
+		{"144", 144, 13, 32, false},
+		{"165", 165, 12, 28, false},
+		{"sustained overload", 144, 14, 90, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := &copyWaveDecoder{newReadbackDecoder(), time.Duration(tc.slow) * time.Millisecond}
+				d.firstFeedDelay = 32 * time.Millisecond
+				open := func(int, int, int, bool) (liveVideoDecoder, error) { return d, nil }
+				s := readbackServer()
+				s.FPS = tc.fps
+				tmp := liveLink{decoderReady: make(chan struct{})}
+				q := make(chan sessionAccessUnit, tmp.queueCapacity(s.FPS))
+				r := startDecodeRigForServer(s, q, false, false, true, open, d.setup, func(l *liveLink) { l.started = time.Now() })
+				defer r.cancel()
+				warmup := "I" + strings.Repeat("P", 210)
+				units := readbackBurst(65420, warmup+strings.Repeat("S", tc.count)+strings.Repeat("P", 96)+"Z")
+				var pressureAt time.Time
+				i := 0
+				err := r.link.readVideo(context.Background(), func(context.Context) ([]byte, error) {
+					if i == len(warmup) {
+						r.wire.keyframesOnly(t, 0)
+						pressureAt = time.Now()
+					}
+					if i == len(units) {
+						return nil, io.EOF
+					}
+					time.Sleep(time.Second / time.Duration(tc.fps))
+					u := units[i]
+					i++
+					return liveTestFragment(u.id, 0, 1, u.data), nil
+				}, q)
+				if !errors.Is(err, io.EOF) {
+					t.Fatal(err)
+				}
+				time.Sleep(100 * time.Millisecond)
+				synctest.Wait()
+				n, _, stats := r.link.decodeStats.sample()
+				drops := r.link.receiver.TakePressureDrops()
+				t.Logf("drops=%d feeds=%d merges=%d steady=%d maxwait=%v", drops, d.feeds, stats.merged, stats.steady, stats.queueMax)
+				if tc.overload {
+					if drops == 0 {
+						t.Fatal("unbounded queue under sustained overload")
+					}
+					checkReadbackPressureRecovery(t, r, d.readbackDecoder, pressureAt, units[len(units)-1].id)
+					return
+				}
+				if drops != 0 || d.feeds != len(units) || n+stats.merged != uint64(len(units)) || stats.queueMax >= 40*time.Millisecond || !strings.HasSuffix(d.shown, "Z") {
+					t.Fatal("bounded slow copies lost the reference chain or delayed the final picture")
 				}
 				r.wire.keyframesOnly(t, 0)
 			})

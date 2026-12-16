@@ -141,8 +141,13 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		var pool bridge.Pool
 		presentClock := frameclock.New()
 		onPresented := func() { p.presentGaps.record(presentClock.Now()) }
+		logShared := sync.OnceFunc(func() { log.Print("OpenGV shared D3D11 video") })
+		onSharedPresented := func() {
+			onPresented()
+			logShared()
+		}
 		var displayedIndex int
-		var presented, sharedLogged bool
+		var presented bool
 		selectDisplay := func(index int) {
 			s.ResetInput()
 			if p.requestDisplay(index) {
@@ -225,15 +230,11 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 					return nil
 				}
 				var source *bridge.Video
-				pool.OnPresented = next.mark.hook(onPresented)
-
 				if next.handle != 0 {
+					pool.OnPresented = next.mark.hook(onSharedPresented, true)
 					source = pool.New(next.w, next.h, next.handle, next.textureID, &p.drawn, &p.presented, func() { p.fallbackGPU.Store(true) })
-					if !sharedLogged {
-						log.Print("OpenGV shared D3D11 video")
-						sharedLogged = true
-					}
 				} else {
+					pool.OnPresented = next.mark.hook(onPresented, false)
 					source = pool.NV12(next.w, next.h, next.pix, &p.drawn, &p.presented)
 				}
 				if displayedIndex != index || s.FrameWidth != next.w || s.FrameHeight != next.h {

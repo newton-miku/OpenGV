@@ -86,7 +86,8 @@ const (
 
 // FeedReadbackPair submits one AU on the decoder's locked worker. Set
 // deferCurrent only for forced D3D11 NV12 readback when two complete,
-// consecutive AVC P pictures have already been verified and are ready.
+// consecutive AVC P or supported AV1 inter pictures are ready. AV1
+// candidates are rechecked natively, including the successor and timestamps.
 // After Held or Plain, submit the second AU immediately with false. Ordinary
 // Feed or another true cannot replace a held picture. On Aborted, recheck
 // Path and recovery instead of retrying. Empty input is a no-op, not a flush.

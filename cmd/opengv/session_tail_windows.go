@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"opengv/internal/media"
+	"opengv/internal/proto"
 )
 
 // Receipt of the final AU does not prove the decoder produced its pixels.
@@ -15,6 +16,27 @@ type liveDecodeTail struct {
 }
 
 func (t *liveDecodeTail) pending() bool { return t.restored || !t.since.IsZero() }
+
+// Only an entire standalone delimiter can settle a delayed modern
+// picture without submitting a new one. Combined and unknown samples
+// remain conservative. Never scan coded tiles for a delimiter pattern.
+func tailPicture(codec byte, au []byte) bool {
+	switch codec {
+	case 0:
+		return sessionHasNonIDRSlice(au)
+	case proto.HEVC:
+		// Single-layer Annex B AUD_NUT, pic_type and RBSP trailing bits.
+		if len(au) == 7 && au[0] == 0 {
+			au = au[1:]
+		}
+		return !(len(au) == 6 && au[0] == 0 && au[1] == 0 && au[2] == 1 &&
+			au[3] == 35<<1 && au[4] == 1 && au[5] < 0x60 && au[5]&31 == 0x10)
+	case proto.AV1:
+		// OBU_TEMPORAL_DELIMITER with an explicit zero length.
+		return len(au) != 2 || au[0] != 0x12 || au[1] != 0
+	}
+	return true
+}
 
 // Called after draining a non-key submission. A held GPU picture never
 // enters here. On an admitted LAN or an attempted pair, an ordinary P
@@ -32,16 +54,18 @@ func (t *liveDecodeTail) drain(result media.ReadbackResult, outputs uint64, trac
 			return // ordinary picture: no need to scan the AU
 		}
 	}
-	picture := codec != 0 || sessionHasNonIDRSlice(au)
+	picture := tailPicture(codec, au)
 	if outputs == 0 {
 		if !picture {
 			return // metadata cannot postpone an existing quiet deadline
 		}
-		if trackLag && result == media.ReadbackPlain {
+		// An attempted pair may have armed tracking even without LAN
+		// repair. Count its second empty drain until the decoder catches up.
+		if (trackLag || t.unmatched != 0) && result == media.ReadbackPlain {
 			t.unmatched++
 		}
 	} else {
-		// An AVC delimiter or parameter set does not consume an output:
+		// A standalone delimiter or AVC parameter set does not consume an output:
 		// even a single picture can now settle a previous submission.
 		extra := outputs
 		if picture {
@@ -49,7 +73,9 @@ func (t *liveDecodeTail) drain(result media.ReadbackResult, outputs uint64, trac
 		}
 		t.unmatched -= min(t.unmatched, extra)
 	}
-	if t.unmatched > 0 || codec == 0 && picture && (outputs == 0 || uncertain) {
+	// Restoring a paired AV1 predecessor is not proof that the final
+	// picture reached the presenter. Give it the same quiet guard as AVC.
+	if t.unmatched > 0 || picture && (codec == 0 && (outputs == 0 || uncertain) || codec == proto.AV1 && t.restored) {
 		// Restart the quiet interval, not the idle retry budget.
 		t.since = time.Now()
 	}

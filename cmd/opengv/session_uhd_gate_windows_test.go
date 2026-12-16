@@ -16,9 +16,10 @@ func uhdPlaybackIssues(data []loopbackReading, fps int) []string {
 		minWindow   = 750 * time.Millisecond
 		goodReceive = 0.90 // fraction of source fps
 		minDecode   = 0.95 // fraction of received AUs
+		minPresent  = 0.80 // fraction of the lower of source and actual viewer Hz
 	)
 	var issues []string
-	slow := 0
+	qualified, slow, lowPresent := 0, 0, 0
 	for i := 1; i < len(data); i++ {
 		prev, cur := data[i-1], data[i]
 		elapsed := time.Duration(cur.ElapsedMS-prev.ElapsedMS) * time.Millisecond
@@ -42,6 +43,8 @@ func uhdPlaybackIssues(data []loopbackReading, fps int) []string {
 		presented := cur.Presented - prev.Presented
 		if cur.MaxUS >= stall.Microseconds() {
 			report("DXGI gap %.2f ms (limit %v)", float64(cur.MaxUS)/1000, stall)
+		} else if p := cur.Pipeline; p != nil && p.PresentAgeUS >= stall.Microseconds() {
+			report("DXGI gap still open: %.2f ms since last picture (limit %v)", float64(p.PresentAgeUS)/1000, stall)
 		} else if uint64(elapsed/stall) > presented {
 			// Even if the last gap hasn't ended yet, including both edges
 			// n presents divide the window into only n+1 intervals.
@@ -54,8 +57,30 @@ func uhdPlaybackIssues(data []loopbackReading, fps int) []string {
 		outputs := cur.Decoded - prev.Decoded
 		work := outputs + cur.ReadbackMerged
 		receiveFPS := float64(received) / elapsed.Seconds()
+		eligible := elapsed >= minWindow && receiveFPS >= goodReceive*float64(fps)
+		if eligible {
+			qualified++
+		}
+		// A steady 24 fps stream on a 60 Hz monitor never trips a
+		// 100 ms gap. Measure actual new DXGI pictures independently of
+		// decode, draw counters and merged readbacks. An unmeasured
+		// monitor cannot turn the strict test into a lower-rate pass.
+		if p := cur.Pipeline; !eligible || p == nil {
+			lowPresent = 0
+		} else if p.WindowHz < 24 || p.WindowHz > 1000 {
+			lowPresent = 0
+			report("missing viewer refresh rate for DXGI presentation gate")
+		} else if target := min(fps, int(p.WindowHz)); float64(presented) < minPresent*float64(target)*elapsed.Seconds() {
+			lowPresent++
+			if lowPresent == 2 {
+				report("DXGI presentation below %.0f%% for two consecutive windows; last %.1f/%d fps (source %d fps, viewer %d Hz)",
+					100*minPresent, float64(presented)/elapsed.Seconds(), target, fps, p.WindowHz)
+			}
+		} else {
+			lowPresent = 0
+		}
 		// A catch-up tick, weak input or a recovered decoder breaks the streak.
-		if elapsed < minWindow || receiveFPS < goodReceive*float64(fps) || float64(work) >= minDecode*float64(received) {
+		if !eligible || float64(work) >= minDecode*float64(received) {
 			slow = 0
 			continue
 		}
@@ -64,6 +89,14 @@ func uhdPlaybackIssues(data []loopbackReading, fps int) []string {
 			report("decode below %.0f%% of received AUs for two consecutive windows; last: %.1f/%d fps received, %d outputs + %d merged for %d AUs",
 				100.0*minDecode, receiveFPS, fps, outputs, cur.ReadbackMerged, received)
 		}
+	}
+	// Require two thirds of post-startup windows to exercise the decoder
+	// at the intended input rate. Allow one outlier even on short traces,
+	// but never let weak input exempt the entire run from the decode gate.
+	windows := len(data) - 1
+	if windows > 0 && (qualified == 0 || windows-qualified > max(1, windows/3)) {
+		issues = append(issues, fmt.Sprintf("%d-%d ms: insufficient receive coverage: %d/%d windows at >= %.0f%% of %d fps for >= %v",
+			data[0].ElapsedMS, data[windows].ElapsedMS, qualified, windows, 100.0*goodReceive, fps, minWindow))
 	}
 	return issues
 }
@@ -90,16 +123,27 @@ func TestUHDPlaybackGate(t *testing.T) {
 	window := func(received, decoded uint64) loopbackReading {
 		return loopbackReading{
 			ElapsedMS: 1000, Received: received, Decoded: decoded, Presented: 60,
-			P95US: 17_000, MaxUS: 24_000, Pipeline: &pipelineReading{},
+			P95US: 17_000, MaxUS: 24_000, Pipeline: &pipelineReading{WindowHz: 60},
 		}
 	}
 	ok := window(240, 240)
 	ok.QueueMaxUS = 150_000
 	idr, pressure, missing, gap, sparse := ok, ok, ok, ok, ok
-	idr.Pipeline = &pipelineReading{IDRRequests: 1}
-	pressure.Pipeline = &pipelineReading{PressureDrops: 1}
+	idr.Pipeline = &pipelineReading{IDRRequests: 1, WindowHz: 60}
+	pressure.Pipeline = &pipelineReading{PressureDrops: 1, WindowHz: 60}
 	missing.Pipeline = nil
 	gap.MaxUS = 100_000
+	trailing := ok
+	trailing.Presented = 30
+	trailing.Pipeline = &pipelineReading{PresentAgeUS: 500000, WindowHz: 60}
+	slowUI := window(144, 144)
+	slowUI.Presented, slowUI.P95US, slowUI.MaxUS = 24, 42000, 43000
+	justEnough, cinema, unknown, faster := slowUI, slowUI, slowUI, slowUI
+	justEnough.Presented = 48
+	cinema.Pipeline = &pipelineReading{WindowHz: 24}
+	unknown.Pipeline = &pipelineReading{}
+	faster.Pipeline = &pipelineReading{WindowHz: 240}
+	faster.Presented = 116
 	sparse.Presented, sparse.P95US, sparse.MaxUS = 3, 0, 0
 	slow := window(240, 227)
 	slow.Coalesced = 100 // UI replacement cannot make up for missing decodes
@@ -111,6 +155,10 @@ func TestUHDPlaybackGate(t *testing.T) {
 	long.ElapsedMS = 1250
 	short := window(24, 20)
 	short.ElapsedMS, short.Presented, short.P95US, short.MaxUS = 100, 6, 0, 0
+	weak := window(60, 30)
+	weak.Presented, weak.P95US, weak.MaxUS = 30, 34_000, 40_000
+	boundary := window(162, 162)
+	boundary.ElapsedMS = 750 // exactly 90% of 240 fps over the shortest eligible window
 
 	for _, tc := range []struct {
 		name    string
@@ -119,15 +167,26 @@ func TestUHDPlaybackGate(t *testing.T) {
 		want    string
 	}{
 		{"startup ignored and 60 Hz display", 240, []loopbackReading{ok, ok}, ""},
+		{"stable low DXGI rate", 144, []loopbackReading{slowUI, slowUI}, "DXGI presentation below"},
+		{"isolated low DXGI rate", 144, []loopbackReading{slowUI, justEnough, slowUI}, ""},
+		{"weak receive breaks DXGI streak", 144, []loopbackReading{slowUI, weak, slowUI}, ""},
+		{"display mode caps target", 144, []loopbackReading{cinema, cinema}, ""},
+		{"source caps target", 144, []loopbackReading{faster, faster}, ""},
+		{"missing refresh evidence", 144, []loopbackReading{unknown, ok}, "missing viewer refresh"},
 		{"post-startup request", 240, []loopbackReading{idr, ok}, "unexpected IDR"},
 		{"pressure even without IDR", 144, []loopbackReading{pressure, ok}, "queue pressure"},
 		{"missing request evidence", 240, []loopbackReading{ok, missing}, "missing pipeline"},
 		{"one measured pause", 240, []loopbackReading{ok, gap}, "DXGI gap"},
+		{"stall before last sample", 240, []loopbackReading{ok, trailing}, "DXGI gap still open"},
 		{"too few pictures to publish a maximum", 240, []loopbackReading{ok, sparse}, "DXGI gap"},
 		{"isolated shortfalls", 240, []loopbackReading{slow, ok, slow}, ""},
 		{"weak input breaks streak", 240, []loopbackReading{slow, limited, slow}, ""},
 		{"receive rate uses elapsed time", 240, []loopbackReading{slow, long}, ""},
 		{"catch-up tick", 240, []loopbackReading{slow, short}, ""},
+		{"persistently weak input", 144, []loopbackReading{weak, weak, weak, weak, weak, weak}, "insufficient receive coverage: 0/6"},
+		{"short and weak windows dilute coverage", 240, []loopbackReading{ok, short, ok, limited, ok, long}, "insufficient receive coverage: 3/6"},
+		{"two thirds at target suffice", 240, []loopbackReading{ok, short, ok, limited, ok, boundary}, ""},
+		{"coverage rounds up", 240, []loopbackReading{ok, limited, ok, limited, ok}, "insufficient receive coverage: 3/5"},
 		{"good input at 144 fps", 144, []loopbackReading{nearTarget, nearTarget}, "decode below"},
 		{"sustained shortfall", 165, []loopbackReading{limited, limited}, "decode below"},
 		{"merged readback counts as work", 240, []loopbackReading{merged, slow}, ""},

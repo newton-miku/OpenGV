@@ -1654,7 +1654,9 @@ struct Dec {
             if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return S_OK;
             if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
                 if (step) { step->safe = false; step->streamChanged = true; }
-                if (target) *target = {}; // invalidate pre-change pixels, even across a retry
+                // A fresh first-frame loan has no pre-change pixels.
+                // Validate the actual output size in NV12Target::write.
+                if (target && (outCount || target->written)) *target = {};
                 hw.readback.clear(); // never restore pixels across output types
                 if (++changes > 3 || !selectNativeNV12(0)) return hr;
                 frames.clear(); std::vector<BYTE>().swap(spare); hw.dropStaging(); path = OGV_DEC_PENDING;
@@ -1783,8 +1785,12 @@ struct Dec {
         return drain(step, target);
     }
 
-    bool canDeferReadback() const {
-        return onDevice && format == VideoFormat::AVC && path == OGV_DEC_D3D11 && !hw.share &&
+    bool canDeferReadback(const unsigned char* data, int len) const {
+        // Never divert an AV1 idle wake, a sequence header, an unshown
+        // picture or an unfamiliar packetization into the paired path.
+        const bool inter = format == VideoFormat::AV1 && lastAV1Output &&
+            GetTickCount64() - lastAV1Output < 500 && ogv_media::av1ReadbackInter(data, size_t(len));
+        return onDevice && (format == VideoFormat::AVC || inter) && path == OGV_DEC_D3D11 && !hw.share &&
             uint64_t(w) * h >= 3840u * 2160u && hw.staging && frames.empty() && !inputsWithoutSurface && !recoveryPending && SUCCEEDED(recoveryHR);
     }
 
@@ -1807,9 +1813,11 @@ struct Dec {
         if (!mft || !data || len <= 0) return R::Plain;
         if (onDevice) deviceInputSeen = true; // a dropped first IDR needs replacement too
         auto& slot = hw.readback;
-        if (!slot.held() && (request != R::Defer || !canDeferReadback())) {
+        if (!slot.held() && (request != R::Defer || !canDeferReadback(data, len))) {
             if (slot.texture) slot.clear(); // end of a burst of pairs
-            if (target && (request != R::Normal || !onDevice || path != OGV_DEC_D3D11 || hw.share ||
+            const bool first = target && path == OGV_DEC_PENDING && !inCount && !outCount && !errCount &&
+                fps >= 120 && fps <= 240 && uint64_t(w) * h >= 3840u * 2160u && target->width == w && target->height == h;
+            if (target && (request != R::Normal || !onDevice || (!first && path != OGV_DEC_D3D11) || hw.share ||
                           !frames.empty() || recoveryPending || FAILED(recoveryHR))) target = nullptr;
             // Some AV1 MFTs buffer the first picture after a quiet desktop
             // until the next temporal delimiter. Only help an established
@@ -1835,7 +1843,9 @@ struct Dec {
         // Only an explicit Finish can replace. An ordinary Feed or a second
         // Defer still resolves the slot, without dropping the older frame.
         R step{request, slot.held(), hw.share, w, h};
-        if (target && (!step.finishing || !step.safe || !canDeferReadback())) target = nullptr;
+        if (step.finishing && !canDeferReadback(data, len)) step.safe = false;
+        if (target && (!step.finishing || !step.safe)) target = nullptr;
+        const auto prior = outCount;
         HRESULT hr = submit(data, len, &step, target);
         if (SUCCEEDED(hr)) hr = hw.device->GetDeviceRemovedReason();
         const size_t outputs = frames.size() + (target && target->written);
@@ -1848,6 +1858,8 @@ struct Dec {
             if (SUCCEEDED(hr)) hr = queuePicture(std::move(older), true);
         }
         if (result != R::Held) slot.stamp = -1;
+        if (format == VideoFormat::AV1 && SUCCEEDED(hr) && (outCount != prior || result == R::Held))
+            lastAV1Output = GetTickCount64();
         // Both maps use the normal timeout. No sample reference survives
         // submit, so a failure can rebuild the decoder immediately.
         checkProgress(hr, GetTickCount64());

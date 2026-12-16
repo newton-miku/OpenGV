@@ -9,6 +9,7 @@ import (
 
 	"opengv/internal/account"
 	"opengv/internal/frameclock"
+	"opengv/internal/mediapref"
 	"opengv/internal/nat"
 	"opengv/internal/proto"
 )
@@ -57,7 +58,7 @@ func playAccountView(parent context.Context, g account.ViewGrant, peer *nat.View
 	defer func() { cancel(); workers.Wait() }()
 	start(func() error { return l.readVideo(ctx, peer.ReadVideoFragment, units) })
 	start(func() error {
-		return l.decodeVideo(ctx, proto.ServerInfo{Width: uint32(info.Width), Height: uint32(info.Height), FPS: uint32(info.FPS)}, units, first)
+		return l.decodeVideo(ctx, proto.ServerInfo{Width: uint32(info.Width), Height: uint32(info.Height), FPS: uint32(info.FPS)}, units, first, mediapref.PreferHardwareDecode())
 	})
 	start(func() error { return l.sample(ctx, units) })
 	timer := time.NewTimer(18 * time.Second)

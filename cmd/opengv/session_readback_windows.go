@@ -30,7 +30,10 @@ type readbackPlan struct {
 	steady, proven        bool
 }
 
-const readbackBurstLimit = 4
+const (
+	readbackBurstLimit = 4
+	readbackAdvance    = 2 // future credits, not extra queue slots
+)
 
 // An active readback normally has room for one extra pair. Only a driver
 // that already proved it can catch up can borrow the rest of its burst
@@ -106,13 +109,18 @@ func (r *readbackPlan) admit(now time.Time, u sessionAccessUnit, remaining int, 
 	if now.Before(r.refill) {
 		return false
 	}
-	if r.refill.IsZero() || now.Sub(r.refill) >= readbackBurstLimit*period {
+	if r.refill.IsZero() || now.Sub(r.refill) >= (readbackBurstLimit+readbackAdvance)*period {
 		r.credits, r.refill = readbackBurstLimit, now
 	} else if n := now.Sub(r.refill) / period; n > 0 {
 		r.credits = min(readbackBurstLimit, r.credits+int(n))
 		r.refill = r.refill.Add(n * period)
 	}
-	return r.credits > 0
+	// Several slow copies can exhaust all ordinary credits just as the
+	// five-slot FIFO fills. Only a proven replacement may bring forward
+	// up to two refills. A negative balance is repaid at the same rate,
+	// and dispatch still charges only valid, adjacent same-PPS pictures.
+	return r.credits > 0 || r.proven && r.credits > -readbackAdvance &&
+		remaining >= readbackRegular-2 && now.Sub(u.queuedAt) >= 3*r.minAge/2
 }
 
 // A held picture is neither output nor proof that a replacement succeeded.
@@ -183,19 +191,23 @@ func (l *liveLink) checkReadbackSettings(server proto.ServerInfo) bool {
 		return false
 	}
 	defer l.presenter.mu.Unlock()
-	q := &l.presenter.model.quality
+	stable := l.presenter.stableStreamLocked(server)
+	if !stable {
+		l.clearReadbackRoom()
+	}
+	return stable
+}
+
+func (p *livePresenter) stableStreamLocked(server proto.ServerInfo) bool {
+	q := &p.model.quality
 	// Use the handshake cadence only until the host advertises a change.
 	// A new size or pending target invalidates the queue-age calculation.
-	stable := !l.presenter.model.displayBusy && !l.presenter.model.ended &&
+	return !p.model.displayBusy && !p.model.ended &&
 		(q.appliedFPS == 0 || q.appliedFPS == int32(server.FPS)) &&
 		(q.pendingSettings.FPS == 0 || q.pendingSettings.FPS == server.FPS) &&
 		(q.negWidth == 0 && q.negHeight == 0 || q.negWidth == int(server.Width) && q.negHeight == int(server.Height)) &&
 		q.appliedCol == proto.QualityColorStandard && q.color == proto.QualityColorStandard &&
 		q.pendingSettings.Color == proto.QualityColorStandard && q.deferredManual == nil
-	if !stable {
-		l.clearReadbackRoom()
-	}
-	return stable
 }
 
 // Start shrinking at the usual deadline. Only allow a decoder with very
@@ -217,12 +229,32 @@ func (l *liveLink) coldQueueLimit(now, until time.Time, queued, capacity int) in
 	return max(liveQueueDepth, limit)
 }
 
+// Only the negotiated envelope may identify non-AVC pictures. This is
+// a quick candidate check, not output evidence: native code independently
+// requires the complete split AV1 header/tile layout and both MFT stamps.
+func readbackPairID(codec byte, data []byte) int {
+	if codec == 0 {
+		return desktopcore.AVCReadbackPPS(data)
+	}
+	if codec == proto.AV1 {
+		format, key, raw := proto.UnpackVideo(data)
+		if format == codec && !key && len(raw) > 5 && raw[0] == 0x12 && raw[1] == 0 && raw[2] == 0x1a &&
+			raw[3] >= 24 && raw[3] < 128 && raw[4]&0xf0 == 0x30 {
+			tile := 4 + int(raw[3])
+			if len(raw) >= tile+26 && raw[tile] == 0x22 {
+				return 0
+			}
+		}
+	}
+	return -1
+}
+
 // Peek by consuming at most one unit already in the FIFO. The producer can
 // empty it during an IDR. Never wait for the next frame; every removed unit
 // still runs through the ordinary ordering, recovery and codec checks.
-func (r *readbackPlan) dispatch(now time.Time, u sessionAccessUnit, q <-chan sessionAccessUnit, requests liveKeyframeBudget, decode func(sessionAccessUnit, readbackPart) error) error {
-	if r.admit(now, u, len(q), requests) {
-		pps := desktopcore.AVCReadbackPPS(u.data)
+func (r *readbackPlan) dispatch(now time.Time, u sessionAccessUnit, q <-chan sessionAccessUnit, requests liveKeyframeBudget, codec byte, decode func(sessionAccessUnit, readbackPart) error) error {
+	if (codec == 0 || codec == proto.AV1 && now.Before(r.until)) && r.admit(now, u, len(q), requests) {
+		pps := readbackPairID(codec, u.data)
 		if pps < 0 {
 			return decode(u, readNormally)
 		}
@@ -232,7 +264,7 @@ func (r *readbackPlan) dispatch(now time.Time, u sessionAccessUnit, q <-chan ses
 				break
 			}
 			head, next := readNormally, readNormally
-			if v.id == u.id+1 && !v.queuedAt.Before(u.queuedAt) && !v.queuedAt.After(now) && !v.reordered && v.held == 0 && pps == desktopcore.AVCReadbackPPS(v.data) {
+			if v.id == u.id+1 && !v.queuedAt.Before(u.queuedAt) && !v.queuedAt.After(now) && !v.reordered && v.held == 0 && pps == readbackPairID(codec, v.data) {
 				head, next = readHead, readNext
 				if r.steady {
 					r.credits--

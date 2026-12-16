@@ -19,6 +19,7 @@ import (
 	"opengv/internal/desktopui"
 	"opengv/internal/frameclock"
 	"opengv/internal/ident"
+	"opengv/internal/mediapref"
 	"opengv/internal/nat"
 	"opengv/internal/power"
 	"opengv/internal/proto"
@@ -134,7 +135,10 @@ func (l *liveLink) play(parent context.Context, neg sessionNegotiated, conn desk
 	if register != nil && l.gapTimer != nil && neg.server.FPS >= 90 {
 		l.decoderReady = make(chan struct{})
 	}
-	units := make(chan sessionAccessUnit, l.queueCapacity(neg.server.FPS))
+	// One preference snapshot for registration, startup, and all display
+	// changes. A forced software decoder never waits for D3D11 startup.
+	preferD3D11 := mediapref.PreferHardwareDecode()
+	units := make(chan sessionAccessUnit, l.prepareVideoQueue(neg.server, preferD3D11))
 	first := make(chan struct{})
 	failed := make(chan error, 1)
 	var workers sync.WaitGroup
@@ -171,7 +175,7 @@ func (l *liveLink) play(parent context.Context, neg sessionNegotiated, conn desk
 	start(func() error { return l.syncClipboard(ctx) })
 	start(func() error { return l.sample(ctx, units) })
 	start(func() error { return l.readVideo(ctx, video, units) })
-	start(func() error { return l.decodeVideo(ctx, neg.server, units, first) })
+	start(func() error { return l.decodeVideo(ctx, neg.server, units, first, preferD3D11) })
 	if register != nil {
 		start(func() error {
 			if err := l.waitDecoderReady(ctx); err != nil {
@@ -229,10 +233,17 @@ func dialSessionUDP(peer net.Addr, port uint32) (*net.UDPConn, error) {
 
 func (l *liveLink) waitDecoderReady(ctx context.Context) error {
 	if l.decoderReady != nil {
+		limit := 120 * time.Millisecond
+		if l.uhdColdBase > 0 {
+			// Creating the first D3D11 device can itself take >250 ms.
+			// There is no video to buffer until we register. A ready
+			// decoder never waits here and cancellation remains immediate.
+			limit = 350 * time.Millisecond
+		}
 		select {
 		case <-l.decoderReady:
 		case <-ctx.Done():
-		case <-time.After(120 * time.Millisecond): // registration cannot depend on the first packet
+		case <-time.After(limit): // registration cannot depend on the first packet
 		}
 	}
 	return ctx.Err()
@@ -269,10 +280,15 @@ type liveLink struct {
 	holdStart                    time.Time // video producer only, QPC for sub-ms repair measurements
 	receiver                     desktopcore.Receiver
 	decoderReady                 chan struct{}
+	uhdColdBase                  int // immutable after startup; 0 outside UHD decoder candidates
+	uhdFirstKey                  atomic.Bool
+	uhdBootLast                  atomic.Int64              // early D3D11 delivery, elapsed Go time
 	firstWidth, firstHeight      int                       // published once by close(first); independent of subsequent resizes
 	lastReadbackMerge            atomic.Pointer[time.Time] // at most four successful cold-start substitutions
 	readbackUntil                atomic.Int64              // elapsed ns since started; only while steady readback is making progress
 	readbackSpare                atomic.Int64              // one short spike after proven, uncongested catch-up
+	sharedUntil                  atomic.Int64              // elapsed ns, separate from forced CPU readback
+	sharedProgress               atomic.Int64              // last confirmed delivery within a bounded burst
 	gapTimer                     *time.Timer               // producer arms it, decoder receives; LAN control only
 	repair                       *lanRepair                // nil outside bound LAN control sessions
 	hostTail                     atomic.Pointer[liveHostTail]
@@ -761,6 +777,9 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 	// Windows deactivates the connection popover. Never send this record
 	// over the wire or include any account/peer/input fields.
 	trace := l.presenter.pipeline
+	if read := l.presenter.readWindowHz; trace != nil && read != nil {
+		go trace.measureWindow(read)
+	}
 	var path liveRouteSource = l.desktop
 	if l.videoOnly {
 		path = l.viewPath

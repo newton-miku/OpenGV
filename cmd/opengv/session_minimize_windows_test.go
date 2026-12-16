@@ -387,16 +387,24 @@ func startMinimizeFixture(t *testing.T, exe string, hooks *mygoFixtureSwitch, wa
 	if err != nil {
 		t.Fatal(err)
 	}
-	display := proto.DisplayDesc{Name: fixtureDisplayName, Width: fixtureWidth, Height: fixtureHeight}
-	server := proto.ServerInfo{
-		VideoPort: uint32(video.LocalAddr().(*net.UDPAddr).Port),
-		AudioPort: uint32(audio.LocalAddr().(*net.UDPAddr).Port),
-		Width:     fixtureWidth, Height: fixtureHeight, FPS: fixtureFPS, BitrateKbps: 1000,
+	server := proto.ServerInfo{Width: fixtureWidth, Height: fixtureHeight, FPS: fixtureFPS, BitrateKbps: 1000}
+	if hooks != nil && hooks.profile != nil {
+		server = *hooks.profile
 	}
+	server.VideoPort = uint32(video.LocalAddr().(*net.UDPAddr).Port)
+	server.AudioPort = uint32(audio.LocalAddr().(*net.UDPAddr).Port)
+	display := proto.DisplayDesc{Name: fixtureDisplayName, Width: server.Width, Height: server.Height}
 	if err := serveConsentFixture(ctrl, password, nil, watchOnly, binding, display, server); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("fixture pid=%d child pid=%d negotiated", os.Getpid(), s.child.Pid)
+	if hooks != nil && hooks.profile != nil && hooks.onHeartbeat != nil {
+		// Advertise limited scope and the optional repair channel before
+		// the sender starts a short GOP. Later beats carry its watermark.
+		if err := hooks.onHeartbeat(ctrl); err != nil {
+			t.Fatal(err)
+		}
+	}
 	punch := func(c *net.UDPConn, marker byte) *net.UDPAddr {
 		dst, err := readMyGoFixturePunch(c, binding, marker, deadline)
 		if err != nil || !dst.IP.Equal(ip) {

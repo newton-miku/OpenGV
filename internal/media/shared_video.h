@@ -30,8 +30,20 @@ struct SharedVideo {
         vc->VideoProcessorSetOutputColorSpace(vp.get(),&cs);
         return true;
     }
-    bool blit(ID3D11Device* dev, ID3D11Texture2D* src, UINT slice, const NV12Layout& l, DecodedNV12& f) {
-        auto& s=slots[index++%4];
+    // A busy renderer can still own the oldest slot. Try older alternatives
+    // without waiting or rewriting the most recently published picture.
+    // A timeout is not a failed device. All other errors retain the normal
+    // NV12 fallback; in particular never use an abandoned keyed mutex.
+    template <typename Acquire>
+    static int chooseSlot(UINT start, Acquire acquire) {
+        for (UINT offset = 0; offset < 3; ++offset) {
+            const HRESULT hr = acquire((start + offset) % 4);
+            if (hr == S_OK) return int(offset);
+            if (hr != WAIT_TIMEOUT) break;
+        }
+        return -1;
+    }
+    HRESULT acquire(ID3D11Device* dev, Slot& s) {
         if (!s.handle) {
             D3D11_TEXTURE2D_DESC d{};
             d.Width=w; d.Height=h; d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
@@ -44,13 +56,20 @@ struct SharedVideo {
                 FAILED(vd->CreateVideoProcessorOutputView(s.tex.get(),en.get(),&out,&s.view)) ||
                 FAILED(s.tex->QueryInterface(IID_IDXGIKeyedMutex,(void**)&s.lock)) ||
                 FAILED(s.tex->QueryInterface(IID_IDXGIResource1,(void**)&res)) ||
-                FAILED(res->CreateSharedHandle(nullptr,DXGI_SHARED_RESOURCE_READ|DXGI_SHARED_RESOURCE_WRITE,nullptr,&s.handle))) return false;
+                FAILED(res->CreateSharedHandle(nullptr,DXGI_SHARED_RESOURCE_READ|DXGI_SHARED_RESOURCE_WRITE,nullptr,&s.handle))) return E_FAIL;
             static uint64_t serial=1ULL<<62;
             s.id=++serial;
         }
+        return s.lock->AcquireSync(0,0);
+    }
+    bool blit(ID3D11Device* dev, ID3D11Texture2D* src, UINT slice, const NV12Layout& l, DecodedNV12& f) {
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in{}; in.ViewDimension=D3D11_VPIV_DIMENSION_TEXTURE2D; in.Texture2D.ArraySlice=slice;
         Cm<ID3D11VideoProcessorInputView> iv;
-        if (FAILED(vd->CreateVideoProcessorInputView(src,en.get(),&in,&iv)) || s.lock->AcquireSync(0,0)!=S_OK) return false;
+        if (FAILED(vd->CreateVideoProcessorInputView(src,en.get(),&in,&iv))) return false;
+        const int offset = chooseSlot(index, [&](UINT slot) { return acquire(dev, slots[slot]); });
+        if (offset < 0) return false;
+        index += UINT(offset);
+        auto& s = slots[index++ % 4];
         RECT crop{LONG(l.left),LONG(l.top),LONG(l.left+w),LONG(l.top+h)};
         vc->VideoProcessorSetStreamSourceRect(vp.get(),0,TRUE,&crop);
         D3D11_VIDEO_PROCESSOR_STREAM stream{}; stream.Enable=TRUE; stream.pInputSurface=iv.get();

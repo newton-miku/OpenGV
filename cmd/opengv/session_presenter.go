@@ -242,7 +242,7 @@ func (p *livePresenter) discardNV12(buf []byte) {
 // deliver takes ownership of either a copied NV12 frame or a shared handle.
 func (p *livePresenter) deliver(f liveFrame, commit *liveDisplayCommit) {
 	if t := p.pipeline; t != nil {
-		f.mark = &loopbackFrame{t, t.clock.Now()}
+		f.mark = &loopbackFrame{pipeline: t, queued: t.clock.Now()}
 	}
 	w, h := f.w, f.h
 	p.mu.Lock()
@@ -253,6 +253,11 @@ func (p *livePresenter) deliver(f liveFrame, commit *liveDisplayCommit) {
 	}
 	first := !p.model.videoReady
 	if first {
+		// Sharing is deliberately disabled until this first verified
+		// picture. If coalesced it cannot excuse a later NV12 fallback.
+		if f.mark != nil && p.allowGPU && !p.fallbackGPU.Load() && f.handle == 0 {
+			f.mark.initial = true
+		}
 		p.model.videoReady, p.model.status = true, ""
 	}
 	if commit != nil && commit.index >= 0 && commit.index < len(p.model.displays) {

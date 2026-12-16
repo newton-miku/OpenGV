@@ -13,7 +13,6 @@ import (
 	"opengv/internal/codec"
 	"opengv/internal/desktopcore"
 	"opengv/internal/media"
-	"opengv/internal/mediapref"
 	"opengv/internal/proto"
 )
 
@@ -53,7 +52,7 @@ func (l *liveLink) queueCapacity(fps uint32) int {
 
 func (l *liveLink) readVideo(ctx context.Context, read sessionPacketReader, units chan sessionAccessUnit) error {
 	warming := l.decoderReady != nil && cap(units) > liveQueueDepth
-	canRelieve := warming && l.presenter != nil && !l.presenter.allowGPU
+	canRelieve := warming && l.presenter != nil
 	heldSince, heldID := l.receiver.ReferenceWaitStart(), l.receiver.ReferenceWaitID()
 	var until time.Time
 	for ctx.Err() == nil {
@@ -65,16 +64,33 @@ func (l *liveLink) readVideo(ctx context.Context, read sessionPacketReader, unit
 			now := time.Now()
 			if until.IsZero() {
 				until = now.Add(liveWarmupWindow)
-			} else if !now.Before(until) {
-				l.receiver.QueueLimit = l.coldQueueLimit(now, until, len(units), cap(units))
-				warming = l.receiver.QueueLimit > liveQueueDepth
 			}
-		} else if canRelieve && len(units) >= liveQueueDepth-1 {
-			l.receiver.QueueLimit = l.readbackQueueLimit(len(units))
+			l.receiver.QueueLimit = l.warmQueueLimit(now, until, len(units), cap(units))
+			warming = l.receiver.QueueLimit > liveQueueDepth
+		}
+		// An earned steady lease can exceed the shrinking boot allowance.
+		// Apply it even on the last warm packet: a one-packet AU gets no
+		// second chance to retain its references. Never renew either lease.
+		if canRelieve && len(units) >= liveQueueDepth-1 && (!warming || l.receiver.QueueLimit < sharedQueueDepth) {
+			var limit int
+			if l.presenter.allowGPU {
+				limit = l.sharedQueueLimit(len(units))
+			} else {
+				limit = l.readbackQueueLimit(len(units))
+			}
+			if !warming || limit > l.receiver.QueueLimit {
+				l.receiver.QueueLimit = limit
+			}
 		}
 		valid, completed, evicted, dropped := desktopcore.PushAs(&l.receiver, packet, units, l.asSessionUnit)
 		if canRelieve && !warming && completed && l.presenter.pipeline != nil {
-			if depth := len(units); depth > readbackRegular {
+			depth := len(units)
+			if l.presenter.allowGPU && l.receiver.QueueLimit > liveQueueDepth && depth > liveQueueDepth {
+				p := l.presenter.pipeline
+				p.mu.Lock()
+				p.interval.SharedDepth = max(p.interval.SharedDepth, depth)
+				p.mu.Unlock()
+			} else if !l.presenter.allowGPU && depth > readbackRegular {
 				p := l.presenter.pipeline
 				p.mu.Lock()
 				p.interval.SpikeDepth = max(p.interval.SpikeDepth, depth)
@@ -108,6 +124,9 @@ func (l *liveLink) readVideo(ctx context.Context, read sessionPacketReader, unit
 			l.lost.Add(evicted)
 		}
 		if dropped != 0 {
+			if canRelieve && l.presenter.pipeline != nil && !until.IsZero() {
+				l.presenter.pipeline.eviction(time.Since(until)+liveWarmupWindow, l.completed.Load(), l.receiver.QueueLimit, warming)
+			}
 			l.queueDrops.Add(dropped)
 		}
 	}
@@ -143,7 +162,7 @@ func sessionHasNonIDRSlice(au []byte) bool {
 	return false
 }
 
-func (l *liveLink) decodeVideo(ctx context.Context, server proto.ServerInfo, units <-chan sessionAccessUnit, first chan<- struct{}) error {
+func (l *liveLink) decodeVideo(ctx context.Context, server proto.ServerInfo, units <-chan sessionAccessUnit, first chan<- struct{}, preferD3D11 bool) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	// A viewer owns a decoder, not the simultaneous capture/encoder of this process.
@@ -156,7 +175,6 @@ func (l *liveLink) decodeVideo(ctx context.Context, server proto.ServerInfo, uni
 		return fmt.Errorf("初始化视频解码：%w", err)
 	}
 	defer media.StopFoundation()
-	preferD3D11 := mediapref.PreferHardwareDecode() // Snapshot once, including all display changes.
 	return l.decodeOnWorker(ctx, server, units, first, preferD3D11, func(w, h, fps int, prefer bool) (liveVideoDecoder, error) {
 		return media.OpenDecoderPreferred(w, h, fps, prefer)
 	})
@@ -260,8 +278,15 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 	var waitingForPicture, fallbackSeen bool
 	var buffered liveDecodeTail
 	plan := l.newReadbackPlan(server, preferD3D11)
+	shared := l.newSharedQueuePlan(server, preferD3D11)
+	bootRemaining := 0
+	if l.uhdColdBase > 0 {
+		bootRemaining = cap(units)
+	}
 	trace := l.presenter.pipeline
 	requestKeyframe := func(gap bool) error {
+		l.uhdFirstKey.Store(false)
+		shared.clear(l)
 		l.clearReadbackRoom()
 		if l.videoOnly || !requests.admit(l, time.Now(), gap && transition == nil) {
 			if trace != nil && !l.videoOnly {
@@ -297,6 +322,8 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			return nil
 		}
 		failed = true
+		l.uhdFirstKey.Store(false)
+		shared.clear(l)
 		buffered = liveDecodeTail{}
 		l.clearReadbackRoom()
 		waiting = time.Time{}
@@ -383,11 +410,24 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		if !decode {
 			return nil
 		}
+		var priorDebt uint64
 		if key {
+			// A second buffered picture, even an IDR, does not flush the
+			// current transform. A codec replacement really does.
+			if codec == current {
+				priorDebt = buffered.unmatched
+			}
 			buffered = liveDecodeTail{}
 			recoveryIDRPending = false
+			if !shown && l.uhdColdBase > 0 && (shared.period != 0 || codec != 0) &&
+				!failed && requestID == 0 && transition == nil {
+				l.uhdFirstKey.Store(true)
+			}
 		}
 		if current != codec {
+			shared.clear(l)
+			l.clearReadbackRoom()
+			l.lastReadbackMerge.Store(nil)
 			plan.proven = false
 			requests.pictures = 0
 			if !key {
@@ -412,7 +452,10 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			waiting = time.Time{}
 			reportPath("pending")
 		}
-		if current != 0 && waiting.IsZero() {
+		// Feeding a standalone delimiter can flush a delayed picture, but
+		// cannot by itself produce one. Don't start a 2s AVC fallback timer
+		// merely because the last operation on a still desktop was an AUD.
+		if current != 0 && waiting.IsZero() && tailPicture(current, u.data) {
 			waiting = time.Now()
 		}
 		gpu, _ := dec.(*media.Decoder)
@@ -420,22 +463,34 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			gpu.ShareFrames(shown && !l.presenter.fallbackGPU.Load())
 		}
 		startDecode := l.frameClock.Now()
+		if shared.period != 0 && !u.reordered && u.held == 0 {
+			shared.begin(l, startDecode, u.queuedAt)
+		}
 		result := media.ReadbackPlain
 		var timing media.ReadbackTiming
-		// Only reuse geometry from a validated output. A stream change,
-		// mismatched layout or extra output follows the ordinary queue.
+		// Normally only reuse geometry from a validated output. The
+		// very first UHD picture is always read back (even before sharing).
+		// Its bounded loan is only a hint: native code must still prove
+		// an exact visible layout and successful D3D11 Map to write it.
 		var loan []byte
 		var direct bool
 		into, canWrite := dec.(directNV12Decoder)
-		if canWrite && (part == readNormally || part == readNext && gpu != nil) && shown && lastPath == "d3d11" && transition == nil &&
-			(!l.presenter.allowGPU || l.presenter.fallbackGPU.Load()) {
-			n, _ := sessionNV12Size(lastW, lastH)
+		loanW, loanH := lastW, lastH
+		initial := !shown && key && gpu != nil && !failed && l.uhdColdBase > 0 && l.uhdFirstKey.Load() &&
+			width <= 4096 && height <= 2160 && requestID == 0 && part == readNormally
+		if initial {
+			loanW, loanH = width, height
+		}
+		if canWrite && transition == nil && (initial ||
+			(part == readNormally || part == readNext && gpu != nil) && shown && lastPath == "d3d11" &&
+				(!l.presenter.allowGPU || l.presenter.fallbackGPU.Load())) {
+			n, _ := sessionNV12Size(loanW, loanH)
 			loan = l.presenter.reserveNV12(n)
 		}
 		if loan != nil && part == readNext {
 			result, direct, timing = gpu.FinishReadbackInto(u.data, loan, lastW, lastH, trace != nil)
 		} else if loan != nil {
-			direct, timing = into.FeedInto(u.data, loan, lastW, lastH, trace != nil)
+			direct, timing = into.FeedInto(u.data, loan, loanW, loanH, trace != nil)
 		} else if trace != nil && gpu != nil {
 			result, timing = gpu.FeedTimed(u.data, part != readNormally, part == readHead)
 		} else if part != readNormally {
@@ -449,13 +504,28 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		}
 		feedTime := max(0, l.frameClock.Now().Sub(startDecode))
 		var outputs uint64
+		var textureOutput bool
 		defer func() {
 			if loan != nil {
 				l.presenter.discardNV12(loan)
 			}
 			merge := noMerge
+			if bootRemaining > 0 {
+				bootRemaining--
+				if outputs == 1 && lastPath == "d3d11" && !waitingForPicture && !buffered.pending() &&
+					!failed && !recoveryIDRPending && requestID == 0 && l.uhdFirstKey.Load() {
+					l.uhdBootLast.Store(int64(time.Since(l.started)))
+				}
+			}
+			if shared.period != 0 {
+				valid := textureOutput && outputs == 1 && lastPath == "d3d11" && !failed &&
+					transition == nil && !waitingForPicture && !recoveryIDRPending && !buffered.pending() &&
+					lastW == int(server.Width) && lastH == int(server.Height)
+				shared.completed(l, server, startDecode, l.frameClock.Now().Sub(startDecode), len(units), valid)
+			}
 			if plan.minAge != 0 {
-				eligible := lastPath == "d3d11" && current == 0 && !failed && requestID == 0 && transition == nil &&
+				active := current == 0 || current == proto.AV1 && startDecode.Add(feedTime).Before(plan.until) && lastW == int(server.Width) && lastH == int(server.Height)
+				eligible := lastPath == "d3d11" && active && !failed && transition == nil &&
 					requests.pictures >= fastRecoveryPictures && !waitingForPicture && !recoveryIDRPending && !buffered.pending()
 				merge = plan.completed(l, server, part, result, outputs, startDecode.Add(feedTime), eligible, len(units))
 			}
@@ -487,7 +557,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		for ctx.Err() == nil {
 			var texture liveFrame
 			if direct {
-				texture.w, texture.h, texture.pix = lastW, lastH, loan
+				texture.w, texture.h, texture.pix = loanW, loanH, loan
 			} else if gpu != nil && l.presenter.allowGPU {
 				texture.handle, texture.textureID, texture.w, texture.h = gpu.TakeTexture()
 			}
@@ -520,6 +590,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				settle()
 			}
 			path := dec.Path() // Native evidence for validated NV12, never the bitmap backend.
+			textureOutput = texture.handle != 0
 			lastW, lastH = w, h
 			waiting = time.Time{}
 			outputs++
@@ -548,6 +619,9 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			}
 			reportPath(path)
 			if !shown {
+				if path != "d3d11" {
+					l.uhdFirstKey.Store(false)
+				}
 				shown = true
 				l.firstWidth, l.firstHeight = w, h
 				close(first)
@@ -569,7 +643,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 					l.repair != nil && l.repair.enabled.Load() && !l.watchOnly && l.desktop == nil)
 			if key {
 				if track && result == media.ReadbackPlain {
-					buffered.unmatched = 1 // waitingForPicture owns the initial retry
+					buffered.unmatched = priorDebt + 1 // waitingForPicture owns the initial retry
 				}
 			} else {
 				if outputs > 0 && lastPath != "d3d11" {
@@ -593,6 +667,12 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				l.presenter.update(func(m *liveSessionModel) { m.displaySettled("") })
 				continue
 			}
+			shared.clear(l)
+			// A request is not a decoder switch. Clear proof immediately,
+			// without resetting the request number or refilling pair credits.
+			plan.recent, plan.quietSince, plan.proven = time.Time{}, time.Time{}, false
+			l.lastReadbackMerge.Store(nil)
+			l.uhdFirstKey.Store(false)
 			requestID++
 			if requestID == 0 {
 				requestID++
@@ -630,6 +710,9 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				settle()
 				l.presenter.update(func(m *liveSessionModel) { m.displaySettled("被控端未切换显示屏，已保留原画面") })
 			} else {
+				// An applied or restored display opens a new decoder. Its
+				// dimensions and cadence need not match the original offer.
+				plan, shared = readbackPlan{}, sharedQueuePlan{}
 				// Reopen resets the process-wide MFT and output queue on this worker.
 				next, err := open(int(r.Width), int(r.Height), int(server.FPS), preferD3D11)
 				if err != nil {
@@ -701,8 +784,13 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				transition.remember(u)
 				continue
 			}
-			if plan.minAge > 0 && len(units) >= liveQueueDepth-1 && shown && current == 0 && !failed &&
-				lastPath == "d3d11" && transition == nil && requestID == 0 && len(displayRequests) == 0 &&
+			// A forced AV1 readback can accumulate a backlog during first
+			// surface creation too. Share only the cold AVC budget, never
+			// the steady merge credits, and require the exact UHD geometry.
+			if plan.minAge > 0 && len(units) >= liveQueueDepth-1 && shown && !failed &&
+				(current == 0 || current == proto.AV1 && l.codecMask&proto.AV1 != 0 && requests.pictures >= 2 &&
+					buffered.unmatched == 0 && lastW == int(server.Width) && lastH == int(server.Height) && l.frameClock.Now().Before(plan.until)) &&
+				lastPath == "d3d11" && transition == nil && len(displayRequests) == 0 &&
 				!waitingForPicture && !recoveryIDRPending && !buffered.pending() &&
 				u.id == order.Last()+1 && l.checkReadbackSettings(server) {
 				// Prove the chain without advancing it. The real order is still
@@ -710,7 +798,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				probe := order
 				_, capable := dec.(pairDecoder)
 				if ok, _ := probe.Accept(u.id, false); capable && ok {
-					if err := plan.dispatch(l.frameClock.Now(), u, units, requests, decodeUnit); err != nil {
+					if err := plan.dispatch(l.frameClock.Now(), u, units, requests, current, decodeUnit); err != nil {
 						return err
 					}
 					continue

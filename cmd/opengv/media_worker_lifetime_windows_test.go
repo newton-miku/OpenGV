@@ -16,7 +16,6 @@ import (
 func TestReceiverShutdownPreservesLocalEncoder(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv("APPDATA", t.TempDir())
-	t.Setenv("OGV_HW_DECODE", "0")
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	uninit, err := media.OpenCOM()
@@ -60,7 +59,7 @@ func TestReceiverShutdownPreservesLocalEncoder(t *testing.T) {
 	cancel()
 	finished := make(chan error, 1)
 	go func() {
-		finished <- link.decodeVideo(ctx, proto.ServerInfo{Width: w, Height: h, FPS: fps}, make(chan sessionAccessUnit), make(chan struct{}))
+		finished <- link.decodeVideo(ctx, proto.ServerInfo{Width: w, Height: h, FPS: fps}, make(chan sessionAccessUnit), make(chan struct{}), false)
 	}()
 	select {
 	case err := <-finished:

@@ -295,6 +295,14 @@ inline bool hasAV1Picture(const uint8_t* p, size_t n) {
     return picture;
 }
 
+// Strict subset emitted by the UHD low-latency NVENC path. The frame
+// header must be a single-layer, shown inter frame immediately after the
+// temporal delimiter; hasAV1Picture validates the tile group and lengths.
+inline bool av1ReadbackInter(const uint8_t* p, size_t n) {
+    return p && n > 5 && n <= maxEvidenceBytes && p[0] == 0x12 && !p[1] && p[2] == 0x1a &&
+        p[3] >= 24 && p[3] < 128 && (p[4] & 0xf0) == 0x30 && hasAV1Picture(p, n);
+}
+
 struct Bounds {
     uint32_t w, h;
     int32_t r[4]{};

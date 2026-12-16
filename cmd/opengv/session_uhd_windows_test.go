@@ -61,7 +61,8 @@ func runUHD(t *testing.T, gaps bool) {
 
 type uhdSource struct {
 	fps      int
-	samples  int // optional longer playback soak, never shortens the recovery tests
+	encoder  string // optional label for the generated NVENC source
+	samples  int    // optional longer playback soak, never shortens the recovery tests
 	gop      [][]byte
 	restart  chan time.Time
 	requests atomic.Uint32
@@ -288,6 +289,7 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 	}
 	timed := 0
 	prev := data[0]
+	checkUHDPath(t, data[len(data)-1])
 	var merged, steady uint64
 	for _, cur := range data {
 		if cur.ReadbackSteady > cur.ReadbackMerged {
@@ -301,6 +303,12 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 			}
 			t.Logf("UHD pipeline %.2fs first_us=%d maps=%d busy=%d pressure=%d IDRs=%d (n:p95/max us) feed=%s worker=%s map=%s nativeCopy=%s handoff=%s ui=%s toDXGI=%s",
 				float64(cur.ElapsedMS)/1000, p.FirstFeedUS, p.Maps, p.BusyMaps, p.PressureDrops, p.IDRRequests, p.Feed, p.Worker, p.MapWait, p.Copy, p.Handoff, p.UIWait, p.ToPresent)
+			if p.SharedDepth != 0 {
+				t.Logf("UHD shared spike %.2fs depth=%d", float64(cur.ElapsedMS)/1000, p.SharedDepth)
+				if p.SharedDepth <= liveQueueDepth || p.SharedDepth > sharedQueueDepth || os.Getenv("OGV_DISABLE_SHARED_VIDEO") == "1" {
+					t.Fatalf("invalid shared spike depth: %d", p.SharedDepth)
+				}
+			}
 			if p.SpikeDepth != 0 {
 				t.Logf("UHD readback spike %.2fs depth=%d", float64(cur.ElapsedMS)/1000, p.SpikeDepth)
 				if p.SpikeDepth <= readbackRegular || p.SpikeDepth > readbackRegular+readbackBurstLimit || os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1" {
@@ -349,6 +357,31 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 			t.Errorf("UHD strict: %s", issue)
 		}
 	}
+}
+
+// Never infer the output path from the availability of a texture alone.
+func checkUHDPath(t *testing.T, last loopbackReading) bool {
+	t.Helper()
+	p := last.Pipeline
+	if p == nil || p.SharedPresents+p.NV12Presents == 0 {
+		t.Fatal("missing DXGI path evidence; rebuild the enhanced client")
+	}
+	shared := p.SharedPresents > 0
+	t.Logf("UHD DXGI shared=%d NV12=%d", p.SharedPresents, p.NV12Presents)
+	t.Logf("UHD viewer mode %d Hz; initial NV12 presents=%d", p.WindowHz, p.BootNV12Presents)
+	if !expectedUHDPath(p, os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1") {
+		t.Fatal("unexpected or mixed DXGI path")
+	}
+	return shared
+}
+
+// Only an explicitly marked first image can precede the shared path.
+// Never exempt whichever NV12 happens to be first in a trace.
+func expectedUHDPath(p *pipelineReading, shared bool) bool {
+	if shared {
+		return p.SharedPresents > 0 && p.BootNV12Presents <= 1 && p.NV12Presents == p.BootNV12Presents
+	}
+	return p.SharedPresents == 0 && p.NV12Presents > 0 && p.BootNV12Presents == 0
 }
 
 func (v stageReading) String() string {
