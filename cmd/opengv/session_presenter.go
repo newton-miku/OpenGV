@@ -34,6 +34,7 @@ type liveSessionModel struct {
 }
 
 type liveFrame struct {
+	mark      *loopbackFrame
 	handle    uintptr
 	textureID uint64
 	w, h      int
@@ -53,6 +54,7 @@ func (f liveFrame) release() {
 // a growing queue of older ones. The presented backing slice is returned by
 // apply only after the bitmap has stopped referring to it.
 type livePresenter struct {
+	pipeline         *loopbackPipeline // set before starting playback workers; nil outside synthetic probes
 	presented        atomic.Uint64
 	presentGaps      livePresentGaps
 	allowGPU         bool
@@ -226,6 +228,9 @@ func (p *livePresenter) frame(w, h int, pix []byte, commit *liveDisplayCommit) {
 
 // deliver takes ownership of either a copied NV12 frame or a shared handle.
 func (p *livePresenter) deliver(f liveFrame, commit *liveDisplayCommit) {
+	if t := p.pipeline; t != nil {
+		f.mark = &loopbackFrame{t, t.clock.Now()}
+	}
 	w, h := f.w, f.h
 	p.mu.Lock()
 	if p.closed || p.model.ended {

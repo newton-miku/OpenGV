@@ -31,6 +31,14 @@ int ogv_dec_path(void);
 int ogv_dec_take_recovery_request(void);
 unsigned int ogv_dec_recovery_hr(void);
 
+// Optional local diagnostics, aggregated over one synchronous decoder feed.
+typedef struct OgvReadbackTiming {
+    int64_t waitTicks, copyTicks, frequency;
+    unsigned int maps, busy;
+    int result;
+} OgvReadbackTiming;
+OgvReadbackTiming ogv_dec_feed_timed(const unsigned char* au, int len, int request);
+
 #define OGV_TINY_EDGE 64
 #define OGV_TINY_AREA_DIVISOR 1024
 

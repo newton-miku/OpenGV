@@ -140,7 +140,7 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 
 		var pool bridge.Pool
 		presentClock := frameclock.New()
-		pool.OnPresented = func() { p.presentGaps.record(presentClock.Now()) }
+		onPresented := func() { p.presentGaps.record(presentClock.Now()) }
 		var displayedIndex int
 		var presented, sharedLogged bool
 		selectDisplay := func(index int) {
@@ -225,6 +225,7 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 					return nil
 				}
 				var source *bridge.Video
+				pool.OnPresented = next.mark.hook(onPresented)
 
 				if next.handle != 0 {
 					source = pool.New(next.w, next.h, next.handle, next.textureID, &p.drawn, &p.presented, func() { p.fallbackGPU.Store(true) })

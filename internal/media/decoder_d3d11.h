@@ -50,6 +50,8 @@ struct ReadbackStep {
 };
 
 struct DecoderDevice {
+    // Non-null only during a timed feed on the decoder's owning worker.
+    OgvReadbackTiming* timing = nullptr;
     bool share=false;
     std::unique_ptr<SharedVideo> shared;
     Cm<ID3D11Device> device;
@@ -235,6 +237,8 @@ struct DecoderDevice {
     HRESULT mapStaging(const D3D11_TEXTURE2D_DESC& td, UINT subresource, NV12Layout layout, DecodedNV12& frame) {
         HRESULT hr;
         D3D11_MAPPED_SUBRESOURCE map{};
+        LARGE_INTEGER before{}, mapped{}, copied{};
+        if (timing) QueryPerformanceCounter(&before);
         const ULONGLONG started = GetTickCount64();
         bool flushed = false;
         while ((hr = context->Map(staging.get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map)) == DXGI_ERROR_WAS_STILL_DRAWING) {
@@ -244,6 +248,12 @@ struct DecoderDevice {
             Sleep(1);
         }
         if (FAILED(hr)) return hr;
+        if (timing) {
+            QueryPerformanceCounter(&mapped);
+            timing->waitTicks += mapped.QuadPart - before.QuadPart;
+            ++timing->maps;
+            timing->busy += flushed;
+        }
         if (map.pData && map.RowPitch >= td.Width && map.RowPitch <= 65536 && !(map.RowPitch & 1)) {
             // The UV plane follows ALL texture rows, not just the visible or
             // negotiated coded height. Default system-memory stride is irrelevant.
@@ -252,6 +262,10 @@ struct DecoderDevice {
             catch (const std::bad_alloc&) { hr = E_OUTOFMEMORY; }
         } else hr = MF_E_INVALIDMEDIATYPE;
         context->Unmap(staging.get(), 0);
+        if (timing) {
+            QueryPerformanceCounter(&copied);
+            timing->copyTicks += copied.QuadPart - mapped.QuadPart;
+        }
         if (FAILED(hr) || FAILED(hr = device->GetDeviceRemovedReason())) return hr;
         lastSurface = {td.BindFlags, subresource, td.ArraySize, map.RowPitch};
         return S_OK;

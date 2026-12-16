@@ -245,12 +245,18 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 	var bufferedP time.Time
 	var delayedTail bool // a restored picture can leave following outputs one AU behind
 	warmup := l.newReadbackWarmup(server, preferD3D11)
+	trace := l.presenter.pipeline
 	requestKeyframe := func(gap bool) error {
 		if l.videoOnly || !requests.admit(l, time.Now(), gap && transition == nil) {
 			return nil // Video-only viewers wait for a periodic IDR.
 		}
 		if err := l.send(proto.CtrlKeyframe, nil); err != nil {
 			return fmt.Errorf("请求视频关键帧：%w", err)
+		}
+		if trace != nil {
+			trace.mu.Lock()
+			trace.interval.IDRRequests++
+			trace.mu.Unlock()
 		}
 		recoveryIDRPending = false
 		return nil
@@ -388,7 +394,10 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		}
 		startDecode := l.frameClock.Now()
 		result := media.ReadbackPlain
-		if part != readNormally {
+		var timing media.ReadbackTiming
+		if trace != nil && gpu != nil {
+			result, timing = gpu.FeedTimed(u.data, part != readNormally, part == readHead)
+		} else if part != readNormally {
 			if driver, ok := dec.(pairDecoder); ok {
 				result = driver.FeedReadbackPair(u.data, part == readHead)
 			} else {
@@ -408,6 +417,9 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				l.lastReadbackMerge.Store(nil)
 			}
 			l.decodeStats.recordFeed(outputs, feedTime, u, startDecode, replaced)
+			if trace != nil {
+				trace.record(feedTime, max(0, trace.clock.Now().Sub(startDecode)), timing)
+			}
 		}()
 		if result == media.ReadbackAborted {
 			warmup.left = 0 // inspect recovery and drain any valid new-format output
@@ -465,10 +477,17 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			if texture.handle == 0 && l.presenter.fallbackGPU.Load() {
 				fallbackSeen = true
 			}
+			var handingOff time.Time
+			if trace != nil {
+				handingOff = trace.clock.Now()
+			}
 			if texture.handle != 0 {
 				l.presenter.deliver(texture, committed)
 			} else {
 				l.presenter.frame(w, h, unsafe.Slice((*byte)(ptr), n), committed)
+			}
+			if trace != nil {
+				trace.elapsed(&trace.handoff, handingOff)
 			}
 			dec.Pop()
 			reportPath(path)

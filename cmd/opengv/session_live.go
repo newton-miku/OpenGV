@@ -95,6 +95,9 @@ func (l *liveLink) play(parent context.Context, neg sessionNegotiated, conn desk
 	register func(context.Context, <-chan struct{}) error, video, audio sessionPacketReader) error {
 	ctx, cancel := context.WithCancel(parent)
 	l.frameClock = frameclock.New()
+	if l.traceLoopback() {
+		l.presenter.pipeline = &loopbackPipeline{clock: l.frameClock}
+	}
 	l.started, l.displayCount, l.initialDisplay = time.Now(), len(neg.displays), neg.displayIndex
 	l.displayResults = make(chan proto.DisplaySwitchResult, 2)
 	if l.watchOnly {
@@ -688,6 +691,7 @@ const loopbackPrefix = "OpenGV loopback: "
 
 // All frame counters are cumulative except QueueDrops and ReadbackMerged.
 type loopbackReading struct {
+	Pipeline                                                  *pipelineReading `json:",omitempty"`
 	QueueP95US, QueueMaxUS, HoldMaxUS                         int64
 	ElapsedMS                                                 int64
 	Received, Decoded, Submitted, Coalesced, Drawn, Presented uint64
@@ -711,7 +715,7 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 	// A diagnostic parent can sample its own synthetic stream even if
 	// Windows deactivates the connection popover. Never send this record
 	// over the wire or include any account/peer/input fields.
-	trace := l.traceLoopback()
+	trace := l.presenter.pipeline
 	var path liveRouteSource = l.desktop
 	if l.videoOnly {
 		path = l.viewPath
@@ -789,8 +793,11 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 			stats.SubmitFPS = fmt.Sprintf("%.1f fps", float64(submitted-lastSubmitted)/dt)
 			stats.CoalescedFPS = fmt.Sprintf("%.1f 帧/秒", float64(coalesced-lastCoalesced)/dt)
 		}
-		if trace {
+		pressure := l.receiver.TakePressureDrops()
+		if trace != nil {
+			pipeline := trace.sample(pressure)
 			r := loopbackReading{
+				Pipeline:  &pipeline,
 				ElapsedMS: now.Sub(l.started).Milliseconds(), Received: c, Decoded: d, Submitted: submitted, Coalesced: coalesced, Drawn: drawn, Presented: lastPresented,
 				QueueP95US: delays.queueP95.Microseconds(), QueueMaxUS: delays.queueMax.Microseconds(), HoldMaxUS: delays.holdMax.Microseconds(),
 				QueueDrops: drops, ReadbackMerged: delays.merged, P95US: p95.Microseconds(), MaxUS: longest.Microseconds(),
@@ -822,7 +829,7 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 		if valid {
 			stats.RTT = fmt.Sprintf("%d ms", rtt.Milliseconds())
 		}
-		sample := qualitySample{fps: float64(work) / dt, kbps: kbps, ms: ms, loss: lossPerMille, lossPending: lossFrames == 0, rtt: rtt, fresh: valid, drops: l.receiver.TakePressureDrops()}
+		sample := qualitySample{fps: float64(work) / dt, kbps: kbps, ms: ms, loss: lossPerMille, lossPending: lossFrames == 0, rtt: rtt, fresh: valid, drops: pressure}
 		stats.Network = sample.signal(lossFrames)
 		sample.fresh = fresh
 		if !l.watchOnly && !l.videoOnly {

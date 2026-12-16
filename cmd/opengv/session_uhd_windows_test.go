@@ -261,6 +261,13 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 	var merged uint64
 	for _, cur := range data {
 		merged += cur.ReadbackMerged
+		if p := cur.Pipeline; p != nil {
+			if p.BusyMaps > p.Maps || p.Feed.N != p.Worker.N || p.MapWait.N != p.Copy.N {
+				t.Fatalf("inconsistent local pipeline sample: %+v", p)
+			}
+			t.Logf("UHD pipeline %.2fs first_us=%d maps=%d busy=%d pressure=%d IDRs=%d (n:p95/max us) feed=%s worker=%s map=%s nativeCopy=%s handoff=%s ui=%s toDXGI=%s",
+				float64(cur.ElapsedMS)/1000, p.FirstFeedUS, p.Maps, p.BusyMaps, p.PressureDrops, p.IDRRequests, p.Feed, p.Worker, p.MapWait, p.Copy, p.Handoff, p.UIWait, p.ToPresent)
+		}
 	}
 	t.Logf("Readback merges during warmup: %d", merged)
 	if merged > 4 || (merged > 0 && os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1") {
@@ -288,4 +295,8 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 	if timed == 0 {
 		t.Fatal("no measured DXGI intervals")
 	}
+}
+
+func (v stageReading) String() string {
+	return fmt.Sprintf("%d:%d/%d", v.N, v.P95US, v.MaxUS)
 }

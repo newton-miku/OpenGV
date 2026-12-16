@@ -2602,6 +2602,17 @@ __declspec(dllexport) int ogv_dec_feed_readback_pair(const unsigned char* au, in
     return gDec.feed(au, len, deferCurrent ? ReadbackStep::Defer : ReadbackStep::Finish);
 }
 
+OgvReadbackTiming ogv_dec_feed_timed(const unsigned char* au, int len, int request) {
+    OgvReadbackTiming timing{};
+    LARGE_INTEGER freq{};
+    if (QueryPerformanceFrequency(&freq)) timing.frequency = freq.QuadPart;
+    gDec.hw.timing = &timing;
+    timing.result = gDec.feed(au, len, request == 1 ? ReadbackStep::Defer :
+        request == 2 ? ReadbackStep::Finish : ReadbackStep::Normal);
+    gDec.hw.timing = nullptr;
+    return timing;
+}
+
 // 1=取到一帧 0=暂无 -1=错误；nv12 指向内部缓冲（下一次 next 前有效）
 __declspec(dllexport) void ogv_dec_share(int enable) { gDec.hw.share = enable != 0; }
 __declspec(dllexport) uintptr_t ogv_dec_texture(int* w,int* h,uint64_t* id) {
