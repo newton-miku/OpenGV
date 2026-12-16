@@ -137,7 +137,7 @@ func main() {
 					}
 				})
 			}
-			f := &feed{video: &v.video, ready: func() { post(func() { v.status.Set("") }) },
+			f := &feed{video: &v.video, hidden: v.hidden, ready: func() { post(func() { v.status.Set("") }) },
 				report: func(sample streamhud.Sample) { post(func() { v.stats.Set(sample) }) }}
 			if opts.Addr == "" {
 				f.preview(ctx, v.preview)

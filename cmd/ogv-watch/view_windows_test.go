@@ -47,6 +47,20 @@ func TestViewerLayers(t *testing.T) {
 	if !win.HasText("正在连接…") {
 		t.Fatal("no initial status")
 	}
+	if len(v.hidden) != 1 || <-v.hidden {
+		t.Fatal("missing initial watch visibility")
+	}
+	win.SetWindowHidden(true)
+	if len(v.hidden) != 1 || !<-v.hidden {
+		t.Fatal("minimize did not reach the watch worker")
+	}
+	// A busy decoder may miss intermediate changes, but never the final restore.
+	win.SetWindowHidden(false)
+	win.SetWindowHidden(true)
+	win.SetWindowHidden(false)
+	if len(v.hidden) != 1 || <-v.hidden {
+		t.Fatal("stale watch visibility after restore")
+	}
 	paint(16, 8, 235)
 	v.status.Set("")
 	sample := streamhud.Sample{Duration: "00:05:12", Transport: "UDP P2P", FPS: "2 fps", Bitrate: "639.4 Kbps", RTT: "27 ms", Interval: "31 ms", Loss: "0.0%", Resolution: "1920 × 1080"}

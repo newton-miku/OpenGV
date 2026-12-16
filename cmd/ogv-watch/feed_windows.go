@@ -17,6 +17,7 @@ import (
 // one-second statistics clock never wait for it to copy or upload a frame.
 type feed struct {
 	video                     *bridge.RetainedVideo
+	hidden                    <-chan bool
 	pool                      bridge.Pool
 	ready                     func()
 	report                    func(streamhud.Sample)

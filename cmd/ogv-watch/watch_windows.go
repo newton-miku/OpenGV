@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -251,14 +250,34 @@ func (f *feed) decodeFrames(ctx context.Context, queue <-chan desktopcore.Access
 	var requested time.Time
 	var refresh desktopcore.IdleRefresh
 	var needKey, shared bool
+	out := watchOutput{
+		closeTexture: func(handle uintptr) { syscall.CloseHandle(syscall.Handle(handle)) },
+		present: func(frame watchFrame) {
+			if frame.handle == 0 {
+				f.publish(f.pool.NV12(w, h, frame.pixels, &f.drawn, &f.presented))
+				return
+			}
+			f.publish(f.pool.New(w, h, frame.handle, frame.id, &f.drawn, &f.presented, func() { f.fallback.Store(true) }))
+			if !shared {
+				shared = true
+				log.Print("OpenGV shared D3D11 video")
+			}
+		},
+	}
+	defer out.discard()
 	retry := time.NewTicker(refreshInterval)
 	defer retry.Stop()
-	for {
+	for ctx.Err() == nil {
 		var body []byte
 		var retryNow, requestNow bool
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case hidden := <-f.hidden:
+			if ctx.Err() == nil {
+				out.setHidden(hidden)
+			}
+			continue
 		case au := <-queue:
 			data, key, request, err := watchUnit(&order, au)
 			if err != nil {
@@ -290,15 +309,11 @@ func (f *feed) decodeFrames(ctx context.Context, queue <-chan desktopcore.Access
 			handle, id, tw, th := dec.TakeTexture()
 			if handle != 0 {
 				if tw != w || th != h {
-					syscall.CloseHandle(syscall.Handle(handle))
+					out.closeTexture(handle)
 					dec.Pop()
 					return errDecode
 				}
-				f.publish(f.pool.New(w, h, handle, id, &f.drawn, &f.presented, func() { f.fallback.Store(true) }))
-				if !shared {
-					shared = true
-					log.Print("OpenGV shared D3D11 video")
-				}
+				out.put(watchFrame{handle: handle, id: id})
 			} else {
 				ptr, rw, rh, n, ok := dec.NextRawSized()
 				if !ok {
@@ -308,8 +323,7 @@ func (f *feed) decodeFrames(ctx context.Context, queue <-chan desktopcore.Access
 					dec.Pop()
 					return errDecode
 				}
-				pix := bytes.Clone(unsafe.Slice((*byte)(ptr), n))
-				f.publish(f.pool.NV12(w, h, pix, &f.drawn, &f.presented))
+				out.put(watchFrame{pixels: unsafe.Slice((*byte)(ptr), n)})
 			}
 			dec.Pop()
 			// Feeding an IDR is not proof of output: it may be buffered.
@@ -329,4 +343,5 @@ func (f *feed) decodeFrames(ctx context.Context, queue <-chan desktopcore.Access
 			}
 		}
 	}
+	return ctx.Err()
 }

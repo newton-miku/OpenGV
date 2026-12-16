@@ -216,6 +216,20 @@ func (c *stillWatchCodec) NextRawSized() (unsafe.Pointer, int, int, int, bool) {
 	return unsafe.Pointer(&c.pixels[0]), 2, 2, len(c.pixels), c.ready
 }
 
+func TestWatchStopWithQueuedWork(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	hidden := make(chan bool, 1)
+	hidden <- false
+	queue := make(chan desktopcore.AccessUnit, 1)
+	queue <- desktopcore.AccessUnit{ID: 1, Data: []byte{0, 0, 1, 0x65}}
+	cancel() // Both a restore and a frame are ready when the session ends.
+	f := feed{hidden: hidden}
+	err := f.decodeFrames(ctx, queue, nil, new(stillWatchCodec), 2, 2, false)
+	if !errors.Is(err, context.Canceled) || len(queue) != 1 || len(hidden) != 1 {
+		t.Fatal("decoder consumed queued work after cancellation", err)
+	}
+}
+
 type stillWatchLink struct {
 	stalledWatchLink
 	requests []time.Time
@@ -240,13 +254,14 @@ func TestWatchRefreshOnStillDesktop(t *testing.T) {
 	for _, scenario := range []string{
 		"missing first frame", "incomplete last frame", "late completion",
 		"buffered recovery", "renderer fallback", "throttled gap", "buffered key",
-		"incomplete replies", "buffered replies", "normal stream",
+		"incomplete replies", "buffered replies", "normal stream", "restore idle desktop",
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				f := &feed{video: new(bridge.RetainedVideo), ready: func() {}, report: func(streamhud.Sample) {}}
+				hidden := make(chan bool, 1)
+				f := &feed{video: new(bridge.RetainedVideo), hidden: hidden, ready: func() {}, report: func(streamhud.Sample) {}}
 				defer f.video.Close()
 				dec := new(stillWatchCodec)
 				link := &stillWatchLink{stalledWatchLink: stalledWatchLink{
@@ -326,6 +341,24 @@ func TestWatchRefreshOnStillDesktop(t *testing.T) {
 						t.Fatal("replacement unexpectedly produced pixels")
 					}
 					want = 3
+				case "restore idle desktop":
+					push(65532, 0x65)
+					first := f.video.Frame(nil, nil)
+					hidden <- true
+					synctest.Wait()
+					for id := 65533; id <= 65535; id++ {
+						dec.pixels[0] = byte(id)
+						push(uint16(id), 0x41)
+					}
+					if f.decoded.Load() != 1 || f.video.Dropped() != 0 {
+						t.Fatal("hidden decoder kept publishing to the renderer")
+					}
+					hidden <- false
+					synctest.Wait()
+					if f.decoded.Load() != 2 || f.video.Frame(nil, nil) == first {
+						t.Fatal("restore waited for a new packet")
+					}
+					want = 0
 				case "normal stream":
 					for id := 65528; id <= 65535; id++ {
 						nal := byte(0x41)

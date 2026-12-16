@@ -20,10 +20,12 @@ type viewer struct {
 	stats                       *ui.Signal[streamhud.Sample]
 	fullscreen, leaveFullscreen func()
 	preview                     chan previewState // demo only, one pending UI snapshot
+	hidden                      chan bool         // watch only, latest window visibility
 }
 
 func newViewer() *viewer {
-	return &viewer{status: ui.NewSignal("正在连接…"), visible: ui.NewSignal(true), stats: ui.NewSignal(streamhud.Sample{})}
+	return &viewer{status: ui.NewSignal("正在连接…"), visible: ui.NewSignal(true),
+		stats: ui.NewSignal(streamhud.Sample{}), hidden: make(chan bool, 1)}
 }
 
 func (v *viewer) toggle() { v.visible.Set(!v.visible.Peek()) }
@@ -34,22 +36,27 @@ func (v *viewer) end(message string) {
 	v.status.Set(message)
 }
 
+// The UI is the only sender. Replace a pending snapshot rather than
+// blocking on the producer or losing the final restore.
+func sendLatest[T any](ch chan T, next T) {
+	select {
+	case <-ch:
+	default:
+	}
+	ch <- next
+}
+
 func (v *viewer) view() {
 	ui.Shortcut(0, ui.KeyH, v.toggle)
+	hidden := ui.Current().WindowHidden()
 	if v.preview != nil {
 		paused := ui.NewSignal(false)
-		hidden := ui.Current().WindowHidden()
 		ui.Shortcut(0, ui.KeySpace, func() { paused.Set(!paused.Peek()) })
 		ui.Effect(func() {
-			next := previewState{paused: paused.Get(), hidden: hidden.Get()}
-			// The UI is the only sender. Replace a pending snapshot rather
-			// than blocking on the producer or losing the final restore.
-			select {
-			case <-v.preview:
-			default:
-			}
-			v.preview <- next
+			sendLatest(v.preview, previewState{paused: paused.Get(), hidden: hidden.Get()})
 		})
+	} else {
+		ui.Effect(func() { sendLatest(v.hidden, hidden.Get()) })
 	}
 	ui.Shortcut(0, ui.KeyF11, func() {
 		if v.fullscreen != nil {
