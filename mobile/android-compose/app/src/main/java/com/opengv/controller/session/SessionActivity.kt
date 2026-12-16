@@ -1683,68 +1683,54 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         clipRow(status.enabled, status.enabled || ready, note)
     }
 
-    private fun clearClipboard() {
+    private fun clearClipboard(): Boolean {
         clipRequest?.cancel()
         clipRequest = null
         lastClipApplied = ""
+        // Fence native sends before unregistering the platform listener. This
+        // call takes no I/O lock, including during a retry or surface teardown.
+        val stopped = client?.revokeClipboard() == true
         val listener = clipListener
         clipListener = null
         if (listener != null) runCatching { clipManager?.removePrimaryClipChangedListener(listener) }
         clipRow()
+        return stopped
     }
 
     private fun revokeClipboard() {
-        if (terminal() || client == null) clearClipboard()
-        else if (clipRequest?.on == true || ui.value.clipOn) setClipSync(false)
-        else if (clipRequest == null) clipRow()
+        if (clipRequest != null || ui.value.clipOn) clearClipboard() else clipRow()
     }
 
     private fun setClipSync(on: Boolean) {
-        val link = client ?: return clearClipboard()
-        val wasOn = ui.value.clipOn
-        if (on) {
-            if (clipRequest != null || wasOn || !ui.value.clipCanChange) return
+        val link = client ?: return revokeClipboard()
+        if (!on) {
+            val stopped = clearClipboard()
             val status = link.clipboardStatus()
-            if (status.available && status.enabled) return setClipSync(false)
-            if (!clipReady(link, decoderEpoch) || !status.available) {
-                return showClipStatus(link, status)
-            }
-        } else {
-            if (clipRequest?.on == false) return
-            clearClipboard() // Revoke locally before waiting for the control queue.
+            if (!stopped && !status.available) return clipRow(note = "本机已停止，未能确认会话状态")
+            return showClipStatus(link, status)
         }
-        val request = ClipboardRequest(on, decoderEpoch)
+        if (clipRequest != null || ui.value.clipOn || !ui.value.clipCanChange) return
+        val before = link.clipboardStatus()
+        if (before.enabled) return setClipSync(false)
+        val request = ClipboardRequest(decoderEpoch)
+        if (!request.canEnable(clipReady(link, decoderEpoch), before)) return showClipStatus(link, before)
         clipRequest = request
-        clipRow(wasOn, false, if (on) "正在开启…" else "正在关闭…")
-        link.setClipboardSync(request) { accepted ->
-            runOnUiThread {
-                if (clipRequest !== request || client !== link || !current(link.generation)) return@runOnUiThread
-                val status = link.clipboardStatus()
-                if (!on) {
-                    clipRequest = null
-                    if (!accepted && !status.available) {
-                        clipRow(note = "本机已停止，未能确认会话状态")
-                        return@runOnUiThread
-                    }
-                } else if (!clipReady(link, request.epoch) ||
-                    !request.confirm(accepted, status, System.currentTimeMillis()) ||
-                    !listenForCopies(link, request)) {
-                    if (accepted || status.enabled) setClipSync(false) else {
-                        clearClipboard()
-                        showClipStatus(link, status)
-                    }
-                    Toast.makeText(this, "未能开启剪贴板同步", Toast.LENGTH_SHORT).show()
-                    return@runOnUiThread
-                }
-                showClipStatus(link, status)
-            }
+        val accepted = link.enableClipboard(request)
+        val status = link.clipboardStatus()
+        if (!clipReady(link, request.epoch) ||
+            !request.confirm(accepted, status, System.currentTimeMillis()) ||
+            !listenForCopies(link, request)) {
+            setClipSync(false)
+            Toast.makeText(this, "未能开启剪贴板同步", Toast.LENGTH_SHORT).show()
+            return
         }
+        showClipStatus(link, status)
     }
 
     private fun activeClipStatus(link: Client, request: ClipboardRequest): ClipboardStatus? {
         if (clipRequest !== request || client !== link) return null
         val status = link.clipboardStatus()
-        if (request.cancelled || !clipReady(link, request.epoch) || !status.available || !status.enabled) {
+        if (!request.matches(status) || !clipReady(link, request.epoch)) {
             setClipSync(false)
             return null
         }
@@ -1773,7 +1759,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         return try {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
             val description = manager.primaryClipDescription ?: return null
-            if (!request.newCopy(description.timestamp) ||
+            if (!request.newCopy(description.timestamp, System.currentTimeMillis()) ||
                 !description.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN)) return null
             val clip = manager.primaryClip ?: return null
             if (clip.description.timestamp != description.timestamp || clip.itemCount == 0) return null
@@ -1782,7 +1768,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
     }
 
     private fun refreshClipboard() {
-        val link = client ?: return clearClipboard()
+        val link = client ?: return revokeClipboard()
         val request = clipRequest
         if (request == null) {
             val status = link.clipboardStatus()
@@ -1790,14 +1776,20 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
             if (status.available && status.enabled && !ui.value.clipOn) return setClipSync(false)
             return showClipStatus(link, status)
         }
-        if (clipListener == null) return // Pending toggle; polling is not consent.
+        if (clipListener == null) return
         val status = activeClipStatus(link, request) ?: return
         showClipStatus(link, status)
-        val text = link.nextClipboard()
-        if (text == lastClipApplied || !status.accepts(text) || !clipReady(link, request.epoch)) return
-        lastClipApplied = text
+        val text = link.nextClipboard(request)
+        if (text.isEmpty() || text == lastClipApplied) return
         try {
-            clipManager?.setPrimaryClip(ClipData.newPlainText("OpenGV", text))
+            val manager = clipManager ?: return
+            request.deliver(status, text,
+                prepare = { ClipData.newPlainText("OpenGV", it) },
+                current = { activeClipStatus(link, request) },
+            ) { data ->
+                lastClipApplied = text
+                manager.setPrimaryClip(data)
+            }
         } catch (_: Exception) {
             lastClipApplied = ""
         }

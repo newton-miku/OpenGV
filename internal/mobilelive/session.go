@@ -426,6 +426,9 @@ func (s *Session) Close() { s.shutdown(context.Canceled) }
 
 func (s *Session) shutdown(cause error) {
 	s.end.Do(func() {
+		// An earlier input write may still own wire. Invalidate clipboard
+		// work before waiting behind any senders already queued there.
+		s.RestrictClipboard()
 		s.wire.Lock()
 		s.mu.Lock()
 		alive := s.aliveLocked()
@@ -440,7 +443,6 @@ func (s *Session) shutdown(cause error) {
 		s.pending = nil
 		s.pendingQuality = nil
 		s.audio.queue = nil
-		s.clip.restrict()
 		s.mu.Unlock()
 		if alive {
 			if err := s.releaseHeld(); err != nil || pong == nil || s.write(proto.CtrlPing, nil) != nil {

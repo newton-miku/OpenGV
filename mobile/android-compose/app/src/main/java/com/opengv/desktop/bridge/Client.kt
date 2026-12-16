@@ -249,23 +249,16 @@ class Client private constructor(
     internal fun clipboardReady(e: Long) =
         api != null && running && e > 0L && epoch == e && presented
 
-    /** Enabling is picture-bound. Revocation only needs this live attempt, even during a switch. */
-    internal fun setClipboardSync(request: ClipboardRequest, completed: (Boolean) -> Unit) {
-        val a = api
-        if (a == null || !running) { completed(false); return }
-        try {
-            control.execute {
-                val ok = try {
-                    val status = if (request.on) clipboardStatus() else null
-                    running && request.canApply(clipboardReady(request.epoch), status) &&
-                        a.setClipboardSync(attempt, request.epoch, request.on)
-                } catch (_: Throwable) { false }
-                completed(ok && running)
-            }
-        } catch (_: java.util.concurrent.RejectedExecutionException) {
-            completed(false)
-        }
-    }
+    // Both switches run on the main looper. The native call only changes local
+    // state, so off can invalidate a send currently waiting on the wire lock.
+    internal fun enableClipboard(request: ClipboardRequest): Boolean = try {
+        running && clipboardReady(request.epoch) && !request.cancelled &&
+            api?.setClipboardSync(attempt, request.epoch, true) == true
+    } catch (_: Throwable) { false }
+
+    internal fun revokeClipboard(): Boolean = try {
+        api?.setClipboardSync(attempt, 0L, false) == true
+    } catch (_: Throwable) { false }
 
     internal fun sendClipboard(request: ClipboardRequest, text: String) {
         val a = api ?: return
@@ -274,10 +267,11 @@ class Client private constructor(
             control.execute {
                 val latest = request.take() ?: return@execute
                 // Encode off the UI thread and recheck the grant/byte ceiling at delivery.
-                if (!clipboardStatus().accepts(latest)) return@execute
+                val status = clipboardStatus()
+                if (!request.matches(status) || !status.accepts(latest)) return@execute
                 if (!clipboardReady(request.epoch) || request.cancelled) return@execute
                 try {
-                    a.sendClipboard(attempt, request.epoch, latest)
+                    a.sendClipboardForGrant(attempt, request.epoch, request.grant, latest)
                 } catch (_: Throwable) {
                     // Never retry a copy or log its contents.
                 }
@@ -287,8 +281,9 @@ class Client private constructor(
         }
     }
 
-    internal fun nextClipboard(): String = try {
-        if (running) api?.nextClipboard(attempt).orEmpty() else ""
+    internal fun nextClipboard(request: ClipboardRequest): String = try {
+        if (running && !request.cancelled)
+            api?.nextClipboardForGrant(attempt, request.epoch, request.grant).orEmpty() else ""
     } catch (_: Throwable) {
         ""
     }
@@ -302,6 +297,7 @@ class Client private constructor(
                 o.opt("available") as? Boolean, o.opt("enabled") as? Boolean,
                 o.opt("limit") as? Int ?: 0, o.optLong("sent", 0L),
                 o.optLong("received", 0L), o.optLong("rejected", 0L),
+                epoch = o.optLong("epoch", 0L), grant = o.optLong("grant", 0L),
             )
         } catch (_: Throwable) { ClipboardStatus() }
     }
@@ -353,7 +349,7 @@ class Client private constructor(
         val a = api
         if (a != null) {
             try {
-                a.disconnect(attempt)
+                a.disconnectAsync(attempt)
             } catch (_: Throwable) {
             }
             if (ownsApi) {

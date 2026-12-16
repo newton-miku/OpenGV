@@ -50,6 +50,8 @@ type audioView struct {
 type clipView struct {
 	Available bool  `json:"available"`
 	Enabled   bool  `json:"enabled"`
+	Epoch     int64 `json:"epoch"`
+	Grant     int64 `json:"grant"`
 	Pending   int   `json:"pending"`
 	Sent      int64 `json:"sent"`
 	Received  int64 `json:"received"`
@@ -83,6 +85,9 @@ type liveStream interface {
 	setClipboard(int64, bool) bool
 	nextClipboard() string
 	sendClipboard(int64, string) bool
+	RestrictClipboard()
+	NextClipboardForGrant(int64, int64) string
+	SendClipboardForGrant(int64, int64, string) bool
 }
 
 type connector func(context.Context, *account.Client, string, string, string, string, string, func(string), func(context.Context, liveStream) error) error
@@ -272,6 +277,11 @@ func (c *Client) stopAttemptLocked(a *attempt, why string) (liveStream, context.
 		return nil, nil
 	}
 	l, stop := a.live, a.stop
+	if l != nil {
+		// State only. A sender that already resolved this attempt must lose
+		// its grant even if graceful close is blocked on a prior wire write.
+		l.RestrictClipboard()
+	}
 	a.live = nil
 	a.state = "closed"
 	a.message = why
@@ -288,17 +298,31 @@ func cleanStream(l liveStream, stop context.CancelFunc) {
 }
 
 func (c *Client) Disconnect(id int64) {
+	c.disconnect(id, false)
+}
+
+// DisconnectAsync detaches the exact attempt and revokes its clipboard before
+// returning. Held-key release and transport close can then run off the UI thread.
+func (c *Client) DisconnectAsync(id int64) {
+	c.disconnect(id, true)
+}
+
+func (c *Client) disconnect(id int64, async bool) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	a := c.attempt
-	if a == nil || a.id != id {
+	if a == nil || a.id != id || a.state == "closed" {
 		c.mu.Unlock()
 		return
 	}
 	l, stop := c.stopAttemptLocked(a, "已断开")
 	c.mu.Unlock()
+	if async && l != nil {
+		go cleanStream(l, stop)
+		return
+	}
 	cleanStream(l, stop)
 }
 
@@ -461,8 +485,8 @@ func (c *Client) ClipboardStatus(id int64) string {
 	return string(b)
 }
 
-// SetClipboardSync requires a current presented epoch to opt in. The same
-// live attempt can always opt out, even while a new display is loading.
+// SetClipboardSync changes local state only, without taking the wire lock.
+// Opt-in requires a presented epoch. The same live attempt can always opt out.
 func (c *Client) SetClipboardSync(id, epoch int64, on bool) bool {
 	l := c.stream(id)
 	return l != nil && l.setClipboard(epoch, on)
@@ -481,4 +505,20 @@ func (c *Client) NextClipboard(id int64) string {
 func (c *Client) SendClipboard(id, epoch int64, text string) bool {
 	l := c.stream(id)
 	return l != nil && l.sendClipboard(epoch, text)
+}
+
+// NextClipboardForGrant consumes text only for the clipboard grant observed
+// by this listener. Grant and epoch are local metadata, never sent to the host.
+func (c *Client) NextClipboardForGrant(id, epoch, grant int64) string {
+	if l := c.stream(id); l != nil {
+		return l.NextClipboardForGrant(epoch, grant)
+	}
+	return ""
+}
+
+// SendClipboardForGrant rejects a delayed call from a previous opt-in even
+// when the same attempt and picture are already enabled again.
+func (c *Client) SendClipboardForGrant(id, epoch, grant int64, text string) bool {
+	l := c.stream(id)
+	return l != nil && l.SendClipboardForGrant(epoch, grant, text)
 }

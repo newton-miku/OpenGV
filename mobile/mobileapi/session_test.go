@@ -76,6 +76,16 @@ func (s *testStream) nextClipboard() string {
 func (s *testStream) sendClipboard(epoch int64, text string) bool {
 	return s.admissible(epoch) && text != ""
 }
+func (s *testStream) RestrictClipboard() {}
+func (s *testStream) NextClipboardForGrant(epoch, grant int64) string {
+	if grant != 1 || !s.admissible(epoch) {
+		return ""
+	}
+	return s.nextClipboard()
+}
+func (s *testStream) SendClipboardForGrant(epoch, grant int64, text string) bool {
+	return grant == 1 && s.sendClipboard(epoch, text)
+}
 
 type dialRequest struct {
 	ctx    context.Context

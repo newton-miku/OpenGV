@@ -43,7 +43,7 @@ func (s sessionAdapter) audioState() audioView {
 
 func (s sessionAdapter) clipState() clipView {
 	v := s.ClipboardSync()
-	return clipView{Available: v.Available, Enabled: v.Enabled, Pending: v.Pending, Sent: v.Sent,
+	return clipView{Available: v.Available, Enabled: v.Enabled, Epoch: v.Epoch, Grant: v.Grant, Pending: v.Pending, Sent: v.Sent,
 		Received: v.Received, Rejected: v.Rejected, Limit: v.Limit}
 }
 

@@ -26,7 +26,7 @@ type clipboardState struct {
 	reported   bool
 	restricted bool
 	enabled    bool
-	revision   uint64 // invalidates work waiting on the wire, including off -> on
+	revision   int64 // local grant generation, including off -> on and epoch changes
 	pending    []string
 	last       string // last text handed to the local consumer, not the queue tail
 	sent       int64
@@ -38,6 +38,8 @@ type clipboardState struct {
 type ClipboardStatus struct {
 	Available bool  `json:"available"`
 	Enabled   bool  `json:"enabled"`
+	Epoch     int64 `json:"epoch"`
+	Grant     int64 `json:"grant"`
 	Pending   int   `json:"pending"`
 	Sent      int64 `json:"sent"`
 	Received  int64 `json:"received"`
@@ -62,8 +64,8 @@ func (c *clipboardState) restrict() {
 	c.discard()
 }
 
-// RestrictClipboard binds a watch-only LAN admission before the session
-// is published. Unlike opting out, no later request can reverse it.
+// RestrictClipboard permanently blocks the session at watch-only admission
+// or teardown. It only touches local state and never waits for wire.
 func (s *Session) RestrictClipboard() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -87,17 +89,20 @@ func (s *Session) SetClipboardSync(on bool) bool {
 }
 
 // SetClipboardSyncAt checks the caller's presentation and changes consent
-// under the same lock. Revoking this session never requires a fresh frame.
+// under the same lock. The UI can revoke even while a sender waits for wire.
+// Keep this path state-only: no wire lock, callbacks or transport writes.
 func (s *Session) SetClipboardSyncAt(epoch int64, on bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.aliveLocked() || on && (epoch != s.state.Epoch || !s.clipboardReadyLocked()) {
 		return false
 	}
-	s.clip.enabled = on
-	if !on {
+	if on && !s.clip.enabled {
+		s.clip.revision++
+	} else if !on {
 		s.clip.discard()
 	}
+	s.clip.enabled = on
 	return true
 }
 
@@ -108,16 +113,37 @@ func (s *Session) ClipboardSync() ClipboardStatus {
 	if !s.aliveLocked() {
 		return ClipboardStatus{Limit: s.clipboardLimit()}
 	}
+	ready := s.clipboardReadyLocked()
+	var grant int64
+	if ready && s.clip.enabled {
+		grant = s.clip.revision
+	}
 	return ClipboardStatus{
-		Available: s.clipboardReadyLocked(), Enabled: s.clip.enabled, Pending: len(s.clip.pending),
+		Available: ready, Enabled: s.clip.enabled, Epoch: s.state.Epoch, Grant: grant, Pending: len(s.clip.pending),
 		Sent: s.clip.sent, Received: s.clip.received, Rejected: s.clip.rejected, Limit: s.clipboardLimit(),
 	}
 }
 
 // NextClipboard pops the oldest remote text for the current presentation.
 func (s *Session) NextClipboard() string {
+	return s.nextClipboard(0, 0)
+}
+
+// NextClipboardForGrant never consumes a later grant's queue. Zero is reserved
+// for the legacy unscoped entry point above, not a valid Android grant.
+func (s *Session) NextClipboardForGrant(epoch, grant int64) string {
+	if epoch <= 0 || grant <= 0 {
+		return ""
+	}
+	return s.nextClipboard(epoch, grant)
+}
+
+func (s *Session) nextClipboard(epoch, grant int64) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if grant != 0 && (epoch != s.state.Epoch || grant != s.clip.revision) {
+		return ""
+	}
 	if !s.clipboardActiveLocked() || len(s.clip.pending) == 0 {
 		return ""
 	}
@@ -135,12 +161,21 @@ func (s *Session) SendClipboard(text string) bool {
 // SendClipboardAt rechecks consent and presentation after any earlier control
 // writes. Oversized or stale text is a local refusal, not a transport failure.
 func (s *Session) SendClipboardAt(epoch int64, text string) bool {
+	return s.sendClipboardAt(epoch, 0, text)
+}
+
+// SendClipboardForGrant also fences a caller preempted before it reached Go.
+func (s *Session) SendClipboardForGrant(epoch, grant int64, text string) bool {
+	return grant > 0 && s.sendClipboardAt(epoch, grant, text)
+}
+
+func (s *Session) sendClipboardAt(epoch, grant int64, text string) bool {
 	if text == "" || len(text) > s.clipboardLimit() {
 		return false
 	}
 	s.mu.Lock()
 	revision := s.clip.revision
-	allowed := epoch == s.state.Epoch && s.clipboardActiveLocked()
+	allowed := (grant == 0 || grant == revision) && epoch == s.state.Epoch && s.clipboardActiveLocked()
 	s.mu.Unlock()
 	if !allowed || strings.IndexByte(text, 0) >= 0 || !utf8.ValidString(text) {
 		return false

@@ -123,14 +123,79 @@ func TestClipboardStatusAndAttemptScope(t *testing.T) {
 	}
 	check(id+1, false, false)
 	check(id, true, true)
+	var active clipView
+	if err := json.Unmarshal([]byte(c.ClipboardStatus(id)), &active); err != nil || active.Epoch != e || active.Grant <= 0 {
+		t.Fatal("missing clipboard epoch or grant")
+	}
+	p.reports <- nat.DesktopMessage{Type: proto.CtrlClipText, Payload: proto.Blob([]byte("synthetic"))}
+	until = time.Now().Add(time.Second)
+	for s.ClipboardSync().Pending == 0 && time.Now().Before(until) {
+		time.Sleep(time.Millisecond)
+	}
+	if c.NextClipboardForGrant(id+1, e, active.Grant) != "" || c.NextClipboardForGrant(id, e, active.Grant+1) != "" ||
+		c.NextClipboardForGrant(id, e, active.Grant) != "synthetic" || !c.SendClipboardForGrant(id, e, active.Grant, "synthetic") {
+		t.Fatal("grant-bound dequeue or echo suppression failed")
+	}
 	if !c.SetClipboardSync(id, 0, false) || c.SendClipboard(id, e, "off") {
 		t.Fatal("same-attempt opt-out required the current epoch")
 	}
 	check(id, true, false)
+	if !c.SetClipboardSync(id, e, true) || c.SendClipboardForGrant(id, e, active.Grant, "delayed") {
+		t.Fatal("re-enabled stream accepted an old listener")
+	}
+	check(id, true, true)
 	s.RestrictClipboard()
 	check(id, false, false)
 	if c.SetClipboardSync(id, e, true) {
 		t.Fatal("adapter overrode restricted scope")
+	}
+}
+
+type slowClipboardClose struct {
+	testStream
+	revoked, closing, release chan struct{}
+}
+
+func (s *slowClipboardClose) RestrictClipboard() { close(s.revoked) }
+func (s *slowClipboardClose) Close() {
+	close(s.closing)
+	<-s.release
+}
+
+func TestClipboardDisconnectDetachesBeforeCleanup(t *testing.T) {
+	old := &slowClipboardClose{revoked: make(chan struct{}), closing: make(chan struct{}), release: make(chan struct{})}
+	stopped := make(chan struct{})
+	c := &Client{attempt: &attempt{id: 1, lan: true, state: "streaming", live: old, stop: func() { close(stopped) }}}
+	returned := make(chan struct{})
+	go func() { c.DisconnectAsync(1); close(returned) }()
+	defer func() {
+		close(old.release)
+		deadline(t, stopped)
+	}()
+	deadline(t, returned)
+	deadline(t, old.closing)
+	select {
+	case <-old.revoked:
+	default:
+		t.Fatal("cleanup began before local revocation")
+	}
+	if c.stream(1) != nil {
+		t.Fatal("old attempt still published")
+	}
+	c.DisconnectAsync(1)
+	select {
+	case <-stopped:
+		t.Fatal("repeated disconnect cancelled a graceful close")
+	default:
+	}
+	fresh := &testStream{}
+	c.mu.Lock()
+	c.attempt = &attempt{id: 2, lan: true, state: "streaming", live: fresh}
+	c.mu.Unlock()
+	c.DisconnectAsync(1)
+	if c.SendClipboardForGrant(1, 7, 1, "late") || c.NextClipboardForGrant(1, 7, 1) != "" ||
+		c.SetClipboardSync(1, 0, false) || c.stream(2) != fresh || fresh.calls.Load() != 0 {
+		t.Fatal("old listener or cleanup reached the replacement attempt")
 	}
 }
 
