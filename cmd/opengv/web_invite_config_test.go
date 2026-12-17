@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"opengv/internal/hostedinvite"
 )
 
 func TestWebInviteConfigExplicitEmptyIsNotDefault(t *testing.T) {
@@ -27,6 +29,43 @@ func TestWebInviteConfigExplicitEmptyIsNotDefault(t *testing.T) {
 			t.Fatal("ambiguous config flag lookup")
 		}
 	}
+}
+
+func TestWebInviteConfigDeploymentPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	exe := func() (string, error) { return filepath.Join(dir, "fixture.exe"), nil }
+	sidecar := filepath.Join(dir, webInviteConfigName)
+	missing := filepath.Join(dir, "missing.json")
+	embedded := hostedinvite.Config{ViewerBase: "https://viewer.example.org/", HostSignal: "wss://signal.example.org/v1/host"}
+	var empty hostedinvite.Config
+	check := func(explicit string, builtIn, want hostedinvite.Config, wantErr error) {
+		t.Helper()
+		got, err := loadWebInviteConfigFrom(explicit, exe, builtIn)
+		if got != want || !errors.Is(err, wantErr) {
+			t.Fatalf("unexpected deployment selection (error %v, want %v)", err, wantErr)
+		}
+	}
+	check(missing, embedded, empty, errWebInviteNoConfig)
+	check("", empty, empty, errWebInviteNoConfig)
+	check("", embedded, embedded, nil)
+	check("", hostedinvite.Config{ViewerBase: embedded.ViewerBase}, empty, errWebInviteConfig)
+	check("", hostedinvite.Config{HostSignal: embedded.HostSignal}, empty, errWebInviteConfig)
+	check("", hostedinvite.Config{ViewerBase: embedded.ViewerBase, HostSignal: "wss://signal.example.org/wrong"}, empty, errWebInviteConfig)
+
+	if err := os.WriteFile(sidecar, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check("", embedded, empty, errWebInviteConfig)
+	check(sidecar, embedded, empty, errWebInviteConfig)
+
+	const local = `{"viewerBase":"https://local.example.org/ui/","hostSignal":"wss://local.example.org/v1/host"}`
+	if err := os.WriteFile(sidecar, []byte(local), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fileConfig := hostedinvite.Config{ViewerBase: "https://local.example.org/ui/", HostSignal: "wss://local.example.org/v1/host"}
+	check("", embedded, fileConfig, nil)
+	check(sidecar, embedded, fileConfig, nil)
+	check(missing, embedded, empty, errWebInviteNoConfig)
 }
 
 func TestWebInviteConfigLookupAndValidation(t *testing.T) {

@@ -29,7 +29,7 @@ var (
 // option is a usage error, not permission to use a different deployment.
 func registerWebInviteConfig(fs *flag.FlagSet) *string {
 	var path string
-	fs.Func("web-invite-config", "网页协助部署配置（默认只读取程序旁的 opengv-webinvite.json）", func(s string) error {
+	fs.Func("web-invite-config", "网页协助部署配置（默认读取程序旁的 opengv-webinvite.json，缺失时使用内置配置）", func(s string) error {
 		if s == "" {
 			return errors.New("必须指定网页协助部署配置路径")
 		}
@@ -53,22 +53,28 @@ func webInviteConfigPath(explicit string, executable func() (string, error)) (st
 }
 
 func loadWebInviteConfig(explicit string) (hostedinvite.Config, error) {
+	return loadWebInviteConfigFrom(explicit, os.Executable, hostedinvite.Config{
+		ViewerBase: webInviteViewerBase,
+		HostSignal: webInviteHostSignal,
+	})
+}
+
+func loadWebInviteConfigFrom(explicit string, executable func() (string, error), embedded hostedinvite.Config) (hostedinvite.Config, error) {
 	var cfg hostedinvite.Config
-	p, err := webInviteConfigPath(explicit, os.Executable)
+	p, err := webInviteConfigPath(explicit, executable)
 	if err != nil {
 		return cfg, err
 	}
 	f, err := os.Open(p)
 	if errors.Is(err, os.ErrNotExist) {
-		// No file: try embedded config from build-time ldflags
-		if webInviteViewerBase != "" && webInviteHostSignal != "" {
-			cfg.ViewerBase = webInviteViewerBase
-			cfg.HostSignal = webInviteHostSignal
-			if cfg.Validate() == nil {
-				return cfg, nil
-			}
+		// Only a missing default file permits switching to the embedded deployment.
+		if explicit != "" || (embedded.ViewerBase == "" && embedded.HostSignal == "") {
+			return cfg, errWebInviteNoConfig
 		}
-		return cfg, errWebInviteNoConfig
+		if embedded.Validate() != nil {
+			return cfg, errWebInviteConfig
+		}
+		return embedded, nil
 	}
 	if err != nil {
 		return cfg, errWebInviteConfig

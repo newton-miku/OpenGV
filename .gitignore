@@ -1,9 +1,34 @@
 # Binaries and executables
+/*.exe
+/OpenGV.exe.sig
+*.dpapi
+*.opengv-previous
+.opengv-update-*.tmp
+/OpenGV.sha256
 bin/*.exe
 bin/*.log
 bin/*.rollback
 bin/*.json
 *.rollback
+
+# Linux server outputs from go build, Make and CI
+/ogv-accountd
+/ogv-invitesignal
+/ogv-p2pcheck
+/ogv-webcontroller
+/ogvctl
+/opengv-server
+/opengv-server-linux-amd64
+/opengv-server-linux-arm64
+/bin/ogv-accountd
+/bin/ogv-invitesignal
+/bin/ogv-p2pcheck
+/bin/ogv-webcontroller
+/bin/ogvctl
+/bin/opengv-server
+/bin/opengv-server-linux-amd64
+/bin/opengv-server-linux-arm64
+/bin/SHA256SUMS.txt
 
 # Build outputs
 dist/
@@ -48,6 +73,18 @@ node_modules/
 
 # Runtime secrets (never commit)
 OpenGV-runtime/
+.env
+.env.local
+.env.*.local
+.env.production
+
+# Local signing keys and keystores
+*.pfx
+*.p12
+*.jks
+*.keystore
+/mobile/android/keystore.properties
+/mobile/android/key.properties
 
 # Operational deployment files (contain server IPs / service paths)
 # Only *.example and *.service.example are committed for reference
@@ -56,6 +93,7 @@ deploy/nginx-ogv-account.conf
 deploy/opengv-accountd.service
 deploy/opengv-server.service
 deploy/server.env
+deploy/turn-bandwidth.env
 deploy/turn-secret
 deploy/admin-password
 deploy/invite-host-key
@@ -85,4 +123,7 @@ reports/
 *.swp
 
 # Local deployment endpoints
+/opengv-webinvite.json
 /config/opengv-webinvite.json
+/deploy/opengv-webinvite.json
+/deploy/hosted-invite/opengv-webinvite.json

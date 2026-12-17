@@ -5,15 +5,25 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   build-windows-client:
     name: Build Windows client
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
+      - name: Validate version used by the updater
+        shell: pwsh
+        run: |
+          $number = '(?:0|[1-9][0-9]*)'
+          if ($env:GITHUB_REF_NAME.Length -gt 48 -or $env:GITHUB_REF_NAME -cnotmatch "\Av$number\.$number\.$number(?:-(?:alpha|beta|rc)\.?$number)?\z") {
+            throw 'Expected vMAJOR.MINOR.PATCH with an optional alpha, beta or rc number'
+          }
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -24,35 +34,84 @@ jobs:
           echo "C:\ProgramData\mingw64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
         shell: powershell
       - name: Build OpenGV.exe
-        run: |
-          $env:CGO_ENABLED = "1"
-          $env:GOOS = "windows"
-          $env:GOARCH = "amd64"
-          $env:OGV_ACCOUNT_URL = "${{ secrets.OGV_ACCOUNT_URL }}"
-          $env:OGV_PROTO_RELEASE = "${{ secrets.OGV_DESKTOP_PROTOCOL_RELEASE }}"
-          $env:OGV_VIEWER_BASE = "${{ secrets.OGV_VIEWER_BASE }}"
-          $env:OGV_HOST_SIGNAL = "${{ secrets.OGV_HOST_SIGNAL }}"
-          # Force static linking of GCC runtime DLLs via exact-filename -l: syntax.
-          # CGO_LDFLAGS env var bypasses Go's flag security allowlist (which rejects -l:name.a).
-          $env:CGO_LDFLAGS = "-Wl,-Bstatic -l:libstdc++.a -l:libwinpthread.a -l:libgcc_eh.a -l:libgcc.a -Wl,-Bdynamic"
-          $ldflags = "-s -w -H windowsgui -X main.version=$env:GITHUB_REF_NAME"
-          if ($env:OGV_ACCOUNT_URL)  { $ldflags += " -X main.accountServerURL=$env:OGV_ACCOUNT_URL" }
-          if ($env:OGV_PROTO_RELEASE) { $ldflags += " -X main.desktopProtocolRelease=$env:OGV_PROTO_RELEASE" }
-          if ($env:OGV_VIEWER_BASE)   { $ldflags += " -X `"main.webInviteViewerBase=$env:OGV_VIEWER_BASE`"" }
-          if ($env:OGV_HOST_SIGNAL)   { $ldflags += " -X `"main.webInviteHostSignal=$env:OGV_HOST_SIGNAL`"" }
-          ./tools/build-video.ps1 -LinkFlags $ldflags
         shell: pwsh
+        env:
+          CGO_ENABLED: "1"
+          GOOS: windows
+          GOARCH: amd64
+          CGO_LDFLAGS: -Wl,-Bstatic -l:libstdc++.a -l:libwinpthread.a -l:libgcc_eh.a -l:libgcc.a -Wl,-Bdynamic
+          # Optional public settings. Anything embedded in the client is readable.
+          OGV_ACCOUNT_URL: ${{ secrets.OGV_ACCOUNT_URL }}
+          OGV_PROTO_RELEASE: ${{ secrets.OGV_DESKTOP_PROTOCOL_RELEASE }}
+          OGV_VIEWER_BASE: ${{ secrets.OGV_VIEWER_BASE }}
+          OGV_HOST_SIGNAL: ${{ secrets.OGV_HOST_SIGNAL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Go splits -ldflags again. Keep each public value a single unquoted word.
+          function Assert-PublicEndpoint([string]$value, [string]$scheme, [string]$pathPattern) {
+            $uri = $null
+            $label = '[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+            $authority = "(?:$label(?:\.$label)*|\[[A-Fa-f0-9:.]+\])(?::[0-9]+)?"
+            if ($value.Length -gt 2048 -or $value -match '[^\x21-\x7e]|["''\\?#]|%(00|09|0a|0d|5c)' -or
+                $value -cnotmatch "\A${scheme}://${authority}${pathPattern}\z" -or
+                -not [Uri]::TryCreate($value, [UriKind]::Absolute, [ref]$uri) -or
+                -not $uri.IsWellFormedOriginalString() -or $uri.Host.Length -gt 253 -or $uri.Port -eq 0) {
+              throw "Invalid public $scheme endpoint for this release"
+            }
+          }
+          if ([bool]$env:OGV_VIEWER_BASE -xor [bool]$env:OGV_HOST_SIGNAL) {
+            throw 'Set both OGV_VIEWER_BASE and OGV_HOST_SIGNAL or leave both unset'
+          }
+          if ($env:OGV_PROTO_RELEASE -and $env:OGV_PROTO_RELEASE -cnotmatch '\A[01]\z') {
+            throw 'OGV_DESKTOP_PROTOCOL_RELEASE must be unset, 0 or 1'
+          }
+          $ldflags = "-s -w -H windowsgui -X main.version=$env:GITHUB_REF_NAME"
+          if ($env:GITHUB_REPOSITORY -eq 'newton-miku/OpenGV') {
+            if (-not $env:OGV_ACCOUNT_URL) { throw 'Missing public account origin for the official update channel' }
+            $ldflags += ' -X main.updateSource=github'
+          }
+          if ($env:OGV_ACCOUNT_URL) {
+            Assert-PublicEndpoint $env:OGV_ACCOUNT_URL 'https' '/?'
+            $ldflags += " -X main.accountServerURL=$env:OGV_ACCOUNT_URL"
+          }
+          if ($env:OGV_PROTO_RELEASE) { $ldflags += " -X main.desktopProtocolRelease=$env:OGV_PROTO_RELEASE" }
+          if ($env:OGV_VIEWER_BASE) {
+            Assert-PublicEndpoint $env:OGV_VIEWER_BASE 'https' '(/.*)?'
+            Assert-PublicEndpoint $env:OGV_HOST_SIGNAL 'wss' '/v1/host'
+            $ldflags += " -X main.webInviteViewerBase=$env:OGV_VIEWER_BASE -X main.webInviteHostSignal=$env:OGV_HOST_SIGNAL"
+          }
+          ./tools/build-video.ps1 -LinkFlags $ldflags
+      - name: Prepare Windows update signer
+        if: github.repository == 'newton-miku/OpenGV'
+        shell: pwsh
+        run: |
+          go test -mod=readonly ./tools/sign-update ./internal/appupdate
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go build -mod=readonly -trimpath -o "$env:RUNNER_TEMP/sign-update.exe" ./tools/sign-update
+      - name: Sign Windows update
+        if: github.repository == 'newton-miku/OpenGV'
+        shell: pwsh
+        env:
+          OGV_UPDATE_ED25519_SEED: ${{ secrets.OGV_UPDATE_ED25519_SEED }}
+        run: '& "$env:RUNNER_TEMP/sign-update.exe"'
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-client
-          path: OpenGV.exe
+          path: |
+            OpenGV.exe
+            OpenGV.exe.sig
+          if-no-files-found: error
 
   build-linux-servers:
     name: Build Linux server binaries
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -71,14 +130,23 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: linux-servers
-          path: dist/
+          if-no-files-found: error
+          path: |
+            dist/ogv-accountd
+            dist/ogv-invitesignal
+            dist/ogv-webcontroller
+            dist/ogvctl
+            dist/ogv-p2pcheck
+            dist/opengv-server-linux-amd64
+            dist/opengv-server-linux-arm64
 
   release:
     name: Create GitHub Release
     needs: [build-windows-client, build-linux-servers]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: windows-client
@@ -88,7 +156,13 @@ jobs:
           name: linux-servers
           path: release/
       - name: Rename Windows binary
-        run: mv release/OpenGV.exe "release/OpenGV-${GITHUB_REF_NAME}-windows-amd64.exe"
+        run: |
+          name="release/OpenGV-${GITHUB_REF_NAME}-windows-amd64.exe"
+          mv release/OpenGV.exe "$name"
+          if [[ "$GITHUB_REPOSITORY" == "newton-miku/OpenGV" ]]; then
+            test "$(wc -c < release/OpenGV.exe.sig)" -eq 64
+            mv release/OpenGV.exe.sig "$name.sig"
+          fi
       - name: Rename Linux binaries
         run: |
           TAG=${GITHUB_REF_NAME}
@@ -112,6 +186,7 @@ jobs:
             | 文件 | 说明 |
             |------|------|
             | `OpenGV-*-windows-amd64.exe` | Windows 客户端（被控端 / 控制端）|
+            | `OpenGV-*-windows-amd64.exe.sig` | 客户端自动校验的 Ed25519 签名，无需手动运行 |
             | `opengv-server-*-linux-{amd64,arm64}` | Linux 统一服务端（账号、可选邀请信令与 UDP TURN） |
             | `ogv-accountd-*-linux-amd64` | Linux 账户服务 |
             | `ogv-invitesignal-*-linux-amd64` | Linux 信令服务 |
@@ -120,12 +195,14 @@ jobs:
             | `ogv-p2pcheck-*-linux-amd64` | Linux NAT/P2P 检查工具 |
 
             ### 快速开始
-            参见 [hosted-web-quickstart.md](docs/hosted-web-quickstart.md)
+            旧版本请先手动下载 Windows EXE。自 v0.4.6-beta2 起，点「主菜单 → 检查更新」即可查看进度和重启安装。
+            [软件更新说明](https://github.com/newton-miku/OpenGV/blob/${{ github.ref_name }}/docs/software-updates.md) · [网页邀请](https://github.com/newton-miku/OpenGV/blob/${{ github.ref_name }}/docs/hosted-web-quickstart.md)
 
             ### 变更
             见 [完整提交历史](https://github.com/newton-miku/OpenGV/commits/${{ github.ref_name }})
           files: |
             release/OpenGV-*-windows-amd64.exe
+            release/OpenGV-*-windows-amd64.exe.sig
             release/opengv-server-*-linux-*
             release/ogv-*-linux-amd64
             release/ogvctl-*-linux-amd64

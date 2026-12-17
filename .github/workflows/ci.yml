@@ -19,6 +19,8 @@ jobs:
         with:
           node-version: 24
       - run: python3 mobile/native/check.py
+      - run: python3 -B tools/test_update_mygo.py
+      - run: go test ./internal/appupdate ./tools/sign-update
       - run: go test ./internal/desktopcore ./internal/streamhud ./mobile/mobileapi
       - run: go test -race ./internal/nat -run '^Test(DirectPeer|SwitchLink|PacedDirectFrame)'
       - run: python3 tools/test_hosted_viewer_assets.py
@@ -58,7 +60,7 @@ jobs:
           $env:CGO_ENABLED = "1"
           $env:CC = "gcc"
           $env:CXX = "g++"
-          go test ./cmd/benchmark-encode/ ./internal/frameclock/ ./internal/desktopui/ ./internal/desktopcore/ ./internal/streamhud/ ./internal/shortcut/ ./internal/mediapref/ ./tools/windows-preview/ github.com/egoist/mygo/opengvbridge
+          go test ./cmd/benchmark-encode/ ./internal/frameclock/ ./internal/desktopui/ ./internal/desktopcore/ ./internal/deviceprofilecollector/ ./internal/streamhud/ ./internal/shortcut/ ./internal/mediapref/ ./internal/appupdate/ ./internal/systemproxy/ ./tools/windows-preview/ github.com/egoist/mygo/opengvbridge
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Exercise decoder decisions and compile the synthetic NVENC
           # fixture, but never require a GPU or acquire the runner desktop.
@@ -73,7 +75,8 @@ jobs:
           $tests = @(
             'TestPresenter.*', 'TestLiveSessionPresenter.*', 'TestLiveDisplayPresenter.*', 'TestSessionFitBounds.*', 'TestSessionInitialBounds.*'
             'TestPresentIntervals.*', 'TestSessionReleaseRegression.*', 'TestSessionLAN.*', 'TestSessionTailProbeExpiry'
-            'TestSessionLoopbackMetricsScope', 'TestLoopback(Pipeline|Reference|Sparse).*', 'TestSessionRepair.*', 'TestSessionReadback.*', 'TestUHDRepairFixture.*', 'TestUHDPlaybackGate'
+            'TestSessionLoopbackMetricsScope', 'TestLoopback(Pipeline|Reference|Sparse).*', 'TestSessionRepair.*', 'TestSessionReadback.*', 'TestUHDRepairFixture.*', 'TestUHDPlayback.*'
+            'TestStartup.*', 'TestDeviceProfile.*', 'TestSoftwareUpdate.*', 'TestMainWindowLockAcrossProcesses', 'TestWebInviteConfig.*'
             'TestIsolationProfile', 'TestIsolationSessionArgs', 'TestIsolationFixtureBuild', 'TestResidentTray.*'
             'TestRemoteClipboard.*', 'TestSyncClipboard.*', 'TestClipboardWarning.*', 'TestAppWindowLANScopeDoesNotSyncClipboard', 'TestWatchClientRejectsClipboardHeader'
             'TestLiveSessionAssemblerWindowAndWrap', 'TestLiveSessionReceiveCounters', 'TestLiveSessionVideoOrderRecoversAtKeyframe'
@@ -153,7 +156,9 @@ jobs:
             bin/SHA256SUMS.txt
 
   package-windows:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    # Check the main client's stable MyGo overlay on PRs too. Only
+    # publish unconfigured artifacts from pushes to master.
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
     runs-on: windows-latest
     permissions:
       contents: read
@@ -176,6 +181,7 @@ jobs:
           ./tools/build-video.ps1 -LinkFlags $flags
           (Get-FileHash OpenGV.exe).Hash + '  OpenGV.exe' | Set-Content -Encoding ascii OpenGV.sha256
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         with:
           name: OpenGV-unconfigured-windows-amd64-${{ github.run_number }}
           path: |
