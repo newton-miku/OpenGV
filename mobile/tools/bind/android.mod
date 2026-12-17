@@ -5,7 +5,7 @@ go 1.27.3
 tool golang.org/x/mobile/cmd/gobind
 
 require (
-	github.com/egoist/mygo v0.11.1
+	github.com/egoist/mygo v0.11.2-0.20261213140746-f94f6f9d7fe4
 	github.com/huin/goupnp v1.3.0
 	github.com/pion/ice/v4 v4.4.9
 	github.com/pion/logging v0.2.4

@@ -3,7 +3,7 @@ module opengv
 go 1.27.3
 
 require (
-	github.com/egoist/mygo v0.11.1
+	github.com/egoist/mygo v0.11.2-0.20261213140746-f94f6f9d7fe4
 	github.com/huin/goupnp v1.3.0
 	github.com/pion/ice/v4 v4.4.9
 	github.com/pion/logging v0.2.4
@@ -33,6 +33,7 @@ require (
 	github.com/wlynxg/anet v0.0.5 // indirect
 	golang.org/x/crypto v0.57.0 // indirect
 	golang.org/x/image v0.46.0 // indirect
+	golang.org/x/mod v0.41.0
 	golang.org/x/net v0.59.0 // indirect
 	golang.org/x/sys v0.48.0 // indirect
 	golang.org/x/text v0.43.0 // indirect
