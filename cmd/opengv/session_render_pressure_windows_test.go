@@ -2,8 +2,51 @@ package main
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"opengv/internal/media"
 )
+
+func TestSessionReadbackPressureHandoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l, s := sharedTestLink(), readbackServer()
+		defer l.gapTimer.Stop()
+		l.started = time.Now()
+		plan := readbackBudget(l.started, s.FPS)
+		offer := func() {
+			plan.completed(l, s, readNormally, media.ReadbackPlain, 1, time.Now(), true, 0)
+		}
+		check := func(want int) {
+			t.Helper()
+			if got := l.readbackQueueLimit(5); got != want {
+				t.Fatalf("after %v got %d slots, want %d", time.Since(l.started), got, want)
+			}
+		}
+		time.Sleep(300 * time.Millisecond)
+		offer()
+		check(readbackRegular)
+		l.clearReadbackRoom()
+		l.pressureReadback.Store(true)
+		check(liveQueueDepth)
+		offer()
+		check(readbackHandoff)
+		time.Sleep(readbackProgress - 1)
+		check(readbackHandoff)
+		time.Sleep(1)
+		check(liveQueueDepth)
+		time.Sleep(time.Second - time.Since(l.started) - 1)
+		offer()
+		check(readbackHandoff)
+		time.Sleep(1)
+		check(readbackRegular)
+		offer()
+		check(readbackRegular)
+		l.presenter.minimized = true
+		offer()
+		check(liveQueueDepth)
+	})
+}
 
 // Use the actual shared delivery checks, not a simulated clock tick
 // without output. Starvation must require continuous, visible production.

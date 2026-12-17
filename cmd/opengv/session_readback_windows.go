@@ -41,6 +41,7 @@ const (
 const (
 	readbackProgress = 40 * time.Millisecond
 	readbackRegular  = liveQueueDepth + 2
+	readbackHandoff  = readbackRegular + 2
 	readbackSpike    = 60 * time.Millisecond
 	readbackQuiet    = 200 * time.Millisecond
 	readbackDrain    = 32 * time.Millisecond
@@ -70,6 +71,13 @@ func (l *liveLink) readbackQueueLimit(queued int) int {
 	}
 	if now >= until {
 		return liveQueueDepth
+	}
+	// The first staging reads can overlap work already submitted to
+	// the shared surfaces. Use two more of the existing startup slots
+	// while readback is making progress, only in the first second.
+	// Never wait for a successor or extend the 40 ms progress deadline.
+	if l.pressureReadback.Load() && now < int64(time.Second) {
+		return readbackHandoff
 	}
 	// With renewed output, allow a brief, non-growing drain. Do not
 	// extend a stopped decoder's deadline or a previous spike's budget.
