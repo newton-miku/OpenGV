@@ -1020,9 +1020,7 @@ struct Enc {
         return false;
     }
 
-    int encodeAsync(const BYTE* nv, size_t nvSize, int* isKey, int* outLen, uint64_t tag) {
-        out.clear(); *isKey = 0; *outLen = 0;
-        if (!hwCtx || !hwTex[0] || nvSize == 0) return 0;
+    bool submitAsync(const BYTE* nv, uint64_t tag) {
         // 先收掉已完成输出（异步 MFT 有 1-3 帧流水延迟，绝不阻塞等待）
         pump();
         // 第一个关键帧出来之前，每帧都向 MFT 请求 IDR：NVENC 有时第一帧给的是 P 帧，
@@ -1040,9 +1038,9 @@ struct Enc {
         QueryPerformanceCounter(&q0);
         hwCtx->UpdateSubresource(tex, 0, nullptr, nv, w, 0);
         Cm<IMFMediaBuffer> buf;
-        if (FAILED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), tex, 0, FALSE, &buf))) return 0;
+        if (FAILED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), tex, 0, FALSE, &buf))) return false;
         Cm<IMFSample> s;
-        if (FAILED(MFCreateSample(&s)) || FAILED(s->AddBuffer(buf.get()))) return 0;
+        if (FAILED(MFCreateSample(&s)) || FAILED(s->AddBuffer(buf.get()))) return false;
         const uint64_t stamp = stampSample(s.get());
         HRESULT pin = E_FAIL;
         for (int tries = 0; tries < 4; ++tries) {
@@ -1067,10 +1065,18 @@ struct Enc {
             }
         }
         (void)q1; (void)q2;
-        if (FAILED(pin)) return 0;
-        ++pinOkStat;
-        ++outCount;
+        return SUCCEEDED(pin);
+    }
+
+    // The pump can drain a previous picture before we allocate a sample or
+    // while ProcessInput is rejecting this one. Publish those bytes exactly
+    // once, with their own timestamp evidence, even on a failed submission.
+    int finishAsync(bool accepted, int* isKey, int* outLen) {
+        if (accepted) ++pinOkStat;
+        *isKey = 0;
         *outLen = (int)out.size();
+        if (!*outLen) return 0;
+        ++outCount;
         // out 前面通常还有 AUD(9)/SPS(7)/PPS(8)，要扫到第一个 VCL NAL 才知道是不是 IDR
         if (out.size() > 4) {
             int t = firstVclType(out);
@@ -1078,6 +1084,12 @@ struct Enc {
         }
         if (!gotIDR && hasIDR(out)) gotIDR = true;
         return *outLen;
+    }
+
+    int encodeAsync(const BYTE* nv, size_t nvSize, int* isKey, int* outLen, uint64_t tag) {
+        out.clear();
+        const bool accepted = hwCtx && hwTex[0] && nv && nvSize && submitAsync(nv, tag);
+        return finishAsync(accepted, isKey, outLen);
     }
 
     bool open(UINT width, UINT height, UINT f, UINT kbps) {

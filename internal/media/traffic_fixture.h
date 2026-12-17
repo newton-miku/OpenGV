@@ -1,5 +1,23 @@
 // Included only by the opt-in ogv_traffic_test build of native.cc.
 // Scripted source, private D3D11 texture, no duplication interface or display.
+// Simulate a completed IDR from the pump and four failed attempts to
+// submit the next picture. No output may be replayed on another failure.
+int ogv_test_async_drain() {
+    Enc e;
+    e.out = {0,0,0,1,0x65,0x11};
+    e.batch.append(37);
+    int key = 0, len = 0;
+    if (e.finishAsync(false, &key, &len) != 6 || !key || len != 6 || !e.gotIDR ||
+        e.batch.tag != 37 || e.outCount != 1 || e.pinOkStat != 0 || e.inCount != 0) return 0;
+    e.async = true;
+    if (e.encodeRaw(nullptr, 0, &key, &len, 38) || key || len || e.batch.have || e.outCount != 1) return 0;
+    e.out = {0,0,1,0x41,0x22};
+    e.batch.append(39);
+    e.batch.append(40);
+    return e.finishAsync(true, &key, &len) == 5 && !key && len == 5 && !e.batch.tag &&
+        e.pinOkStat == 1 && e.outCount == 2;
+}
+
 // A fixed mosaic with tile edges, gradients, fine texture and per-tile chroma.
 // All three scenes start with exactly this picture, including the first IDR.
 static std::vector<BYTE> backdrop(UINT w, UINT h) {

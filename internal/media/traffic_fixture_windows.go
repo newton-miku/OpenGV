@@ -4,9 +4,12 @@ package media
 
 /*
 #cgo CXXFLAGS: -DOGV_TRAFFIC_TEST
+int ogv_test_async_drain(void);
 int ogv_test_repaint(int uhd, unsigned scene, unsigned i, int compare);
 */
 import "C"
+
+func preservesAsyncDrain() bool { return C.ogv_test_async_drain() != 0 }
 
 // TestRepaint submits a generated NV12 texture and returns exact equality
 // from the real pitched readback. Only built for the isolated host fixture.
