@@ -164,7 +164,7 @@ test("bad receipts, unrecognized messages and corrupt envelopes fail closed with
         if (mode === "non-invite") return response(200, seal(body, r.requestId, "x".repeat(117)));
         const env = seal(body, r.requestId); env.box = (env.box[0] === "A" ? "B" : "A") + env.box.slice(1); return response(200, env);
       }, cancel: () => response(204) });
-    fill(h, id); h.press("join"); await until(() => detail(h) === "deviceNetwork");
+    fill(h, id); h.press("join"); await until(() => detail(h) === "deviceNetwork", mode);
     assert.equal(calls(h, "status").length, mode === "untrusted-receipt" ? 0 : 1);
     assert.equal(calls(h, "cancel").length, ["network", "unknown-message"].includes(mode) ? 1 : 0);
     assert.equal(h.join.disabled, false); assert.equal(h.sockets.length + h.peers.length + h.timers.size, 0); privateUI(h, r.accessToken);

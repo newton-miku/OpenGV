@@ -1,6 +1,6 @@
 // Entirely synthetic, in memory. No real socket, media capture, native input or other device.
 import { createHmac, webcrypto } from "node:crypto";
-import { setImmediate as yieldTurn } from "node:timers/promises";
+import { setImmediate as yieldTurn, setTimeout as delay } from "node:timers/promises";
 import { mount } from "../../web/hosted-invite/app.mjs";
 const enc = b => Buffer.from(b).toString("base64url");
 const material = n => Uint8Array.from({ length: n }, (_, i) => (i * 17 + n) & 255);
@@ -11,9 +11,14 @@ export const completeOffer = ["v=0", "s=synthetic complete offer", "a=end-of-can
 export const answer = ["v=0", "s=synthetic answer", "中文 SDP / preserve bytes", ""].join(CRLF);
 export const mac = (kind, body, r = room) => createHmac("sha256", Buffer.from(secret, "base64url"))
   .update(["opengv-web-v1", kind, r, body].join(String.fromCharCode(10)), "utf8").digest("base64url");
-export async function until(fn) {
-  for (let i = 0; i < 500; ++i) { if (fn()) return; await yieldTurn(); }
-  throw Error("synthetic transition did not settle");
+export async function until(fn, label = "synthetic transition") {
+  // WebCrypto runs outside the fake window clock. Hundreds of event loop
+  // turns can finish before its worker is scheduled on a shared runner.
+  const deadline = performance.now() + 3000;
+  while (!fn()) {
+    if (performance.now() >= deadline) throw Error(label + " did not settle within 3s");
+    await delay(1);
+  }
 }
 class Events {
   listeners = new Map();
