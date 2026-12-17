@@ -62,7 +62,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Exercise decoder decisions and compile the synthetic NVENC
           # fixture, but never require a GPU or acquire the runner desktop.
-          go test -count=1 -tags ogv_readback_test,ogv_traffic_test ./internal/media/ ./internal/host/ ./cmd/opengv/ -run '^Test(Readback.*|NVEncFrameBudget|FrameActivityTinyRect|ClipboardOnlyChangesSinceConnection)$'
+          go test -count=1 -tags ogv_readback_test,ogv_traffic_test ./internal/media/ ./internal/host/ ./cmd/opengv/ -run '^Test(Readback.*|NVEncFrameBudget|FrameActivityTinyRect|AsyncDrainOnRejectedInput|ClipboardOnlyChangesSinceConnection)$'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:OGV_TEST_MEDIA_NATIVE = '1'
           go test -count=1 -run '^TestClipboardNativeOwnership$' ./internal/winapi/
@@ -113,7 +113,7 @@ jobs:
           $env:CXX = "g++"
           go test -count=1 ./internal/mobilelive/ ./internal/mobiledial/ ./internal/lanlink/ ./mobile/mobileapi/
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test -count=1 ./internal/host/ -run "SmartMouse|DesktopInput|VideoTiming|TestVideoInteraction|TestPreview|TestTinyRepaint|TestStill|TestPeerReport|TestAdaptiveHost|TestVideoTail|TestVideoRepair"
+          go test -count=1 ./internal/host/ -run "SmartMouse|DesktopInput|VideoTiming|TestVideoInteraction|TestPreview|TestTinyRepaint|TestStill|TestMFTTail|TestPeerReport|TestAdaptiveHost|TestVideoTail|TestVideoRepair|TestVideoSendStop"
         shell: powershell
       - name: go test (non-CGO packages)
         run: |
