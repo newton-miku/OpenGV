@@ -983,6 +983,23 @@ func (s *session) videoLoop() {
 	s.runVideoLoop(s.configureEncoder, s.restartAtLimit)
 }
 
+// Disconnect closes inputLocalDone before control teardown sets stop.
+// Watch-only sessions have the same signal. Never wait for input cleanup
+// or take a lock shared with a blocked control writer on the video path.
+func (s *session) videoStopped() bool {
+	if s.stop.Load() || (s.h != nil && s.h.closing.Load()) {
+		return true
+	}
+	select {
+	case <-s.inputLocalDone:
+		return true
+	case <-s.inputPeerDone:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *session) closeVideoTransport() {
 	// Close without taking wmu: the periodic writer may be blocked in I/O.
 	if s.desktop != nil {
@@ -1020,16 +1037,16 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 	var invalidCaptures int
 	var cadence captureCadence
 	var captured, coalesced, replayed, in, out, bytes, sent uint64
-	for !s.stop.Load() {
+	for !s.videoStopped() {
 		select {
 		case req := <-s.modeCh:
-			if s.stop.Load() {
+			if s.videoStopped() {
 				return
 			}
 			s.applyMode(req)
 			continue
 		case req := <-s.dispCh:
-			if s.stop.Load() || !s.switchDisplay(req) {
+			if s.videoStopped() || !s.switchDisplay(req) {
 				return
 			}
 			continue
@@ -1062,6 +1079,9 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 		if d := cadence.reserve(time.Now(), s.h.fps.Load()); d > 0 {
 			time.Sleep(d)
 		}
+		if s.videoStopped() {
+			return
+		}
 		var fr media.Frame
 		var damage frameDamage
 		wait := s.pacing.captureWaitMS(s.needsIDR || requestedIDR || s.requestIDR.Load())
@@ -1071,6 +1091,9 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 			damage = s.pacingDamage(activity)
 		} else {
 			fr = s.cap.NextFrame(wait)
+		}
+		if s.videoStopped() {
+			return
 		}
 		if fr.Lost {
 			if s.h.webInvite {
@@ -1125,6 +1148,9 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 		case replayFrame:
 			// Never save a borrowed pointer in Go or use the previous display.
 			fr = s.cap.LastFrame()
+			if s.videoStopped() {
+				return
+			}
 			if fr.P == nil || fr.Len <= 0 {
 				continue
 			}
@@ -1133,6 +1159,9 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 		}
 		in++
 		nal, outputSeq := s.encodeVideo(fr, forceKey)
+		if s.videoStopped() {
+			return
+		}
 		if len(nal) == 0 {
 			continue
 		}
@@ -1309,7 +1338,10 @@ func (s *session) encodeVideo(fr media.Frame, forceKey bool) ([]byte, uint64) {
 // still requests an IDR on loss; the sender must not retire a dropped tail.
 func (s *session) sendFragments(nal []byte) bool {
 	if s.desktop != nil {
-		return s.desktop.sendVideo(s, nal)
+		if s.videoStopped() {
+			return false
+		}
+		return s.desktop.sendVideo(s, nal) && !s.videoStopped()
 	}
 	var write func([]byte, *net.UDPAddr) (int, error)
 	if s.h != nil && s.h.vid != nil {
@@ -1319,7 +1351,7 @@ func (s *session) sendFragments(nal []byte) bool {
 }
 
 func (s *session) sendUDPFragments(nal []byte, write func([]byte, *net.UDPAddr) (int, error)) bool {
-	if len(nal) == 0 || len(nal) > 65535*proto.VideoMTU { // FragCount is uint16
+	if s.videoStopped() || len(nal) == 0 || len(nal) > 65535*proto.VideoMTU { // FragCount is uint16
 		return false
 	}
 	id := s.frameID
@@ -1338,6 +1370,9 @@ func (s *session) sendUDPFragments(nal []byte, write func([]byte, *net.UDPAddr) 
 	}
 	for i := 0; i < count; i++ {
 		if i > 0 && i%burst == 0 {
+			if s.videoStopped() {
+				return false
+			}
 			time.Sleep(time.Millisecond)
 		}
 		off := i * proto.VideoMTU
@@ -1352,9 +1387,18 @@ func (s *session) sendUDPFragments(nal []byte, write func([]byte, *net.UDPAddr) 
 		binary.LittleEndian.PutUint16(hdr[8:], uint16(chunk))
 		copy(bin[:10], hdr)
 		copy(bin[10:10+chunk], nal[off:off+chunk])
+		// Check after pacing, immediately before each write. A datagram
+		// already past this check cannot be recalled.
+		if s.videoStopped() {
+			return false
+		}
 		if n, err := write(bin[:10+chunk], s.vidAddr); err != nil || n != 10+chunk {
 			return false
 		}
+	}
+	// Revocation during the final write must not publish a tail or repair.
+	if s.videoStopped() {
+		return false
 	}
 	if s.allowVideoTail() {
 		s.videoTailV1 = uint32(id) + 1 // widen before adding: 65535 maps to 65536
@@ -1510,11 +1554,11 @@ func (s *session) replyDisplaySwitch(id, status uint32) bool {
 func (s *session) reopenCapture(device string, attempts int, delay time.Duration) bool {
 	s.closePipeline()
 	var err error
-	for i := 0; i < attempts && !s.stop.Load(); i++ {
+	for i := 0; i < attempts && !s.videoStopped(); i++ {
 		if err = s.openPipeline(device); err == nil {
 			return true
 		}
-		if i+1 < attempts && !s.stop.Load() {
+		if i+1 < attempts && !s.videoStopped() {
 			time.Sleep(delay)
 		}
 	}
