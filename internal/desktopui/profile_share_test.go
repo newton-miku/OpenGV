@@ -7,6 +7,73 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+func TestDeviceProfileNoticeBeforeActions(t *testing.T) {
+	for _, tc := range []struct {
+		name, action string
+		nav          int
+		want         []string
+	}{
+		{"startup", "立即登录", navDevices, []string{"每次登录", "恢复登录"}},
+		{"login", "登录", navAccount, []string{"每次登录", "恢复登录"}},
+		{"register", "注册新账户", navAccount, []string{"注册成功", "自动登录"}},
+		{"reset", "重置密码并登录", navAccount, []string{"重置密码", "自动登录"}},
+		{"protocol and guest", "允许他人远程协助", navRemote, []string{"恢复登录", "开启访客接收"}},
+		{"security", guestAccessLabel, navSettings, []string{"访客接收"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &App{Nav: tc.nav, SettingsTab: settingsSecurityTab}
+			p := &a.Account
+			p.Configured, p.Profile.Automatic = true, true
+			p.loginName, p.password = "fixture", "test-password"
+			p.resetMode, p.resetCode = tc.name == "reset", "123456"
+			var action string
+			p.OnLogin = func(string, string) { action = "登录" }
+			p.OnRegister = func(string, string) { action = "注册新账户" }
+			p.OnForgot = func(string) {}
+			p.OnReset = func(string, string, string) { action = "重置密码并登录" }
+			p.Desktop.Guest.OnSet = func(on bool) {
+				if on {
+					action = tc.action
+				}
+			}
+			w := ui.NewTester(a.View, 680, 560)
+			w.SetScale(1.25)
+			w.Frame()
+			var notice string
+			for _, s := range w.Texts() {
+				if strings.Contains(s, "UUID") {
+					notice = s
+				}
+			}
+			for _, key := range append(tc.want, "自动", "上报一次", "管理员", "设备类型", "系统", "版本", "主板", "CPU", "显卡", "物理内存", "一个网卡 MAC", "OpenGV 随机生成的本机 UUID") {
+				if !strings.Contains(notice, key) {
+					t.Fatalf("missing %q before %s: %q", key, tc.action, notice)
+				}
+			}
+			if action != "" || p.Profile.OnShare != nil || w.HasText("仅在点击时") || w.HasText("仅用于同步") || w.HasText("手动更新设备信息") {
+				t.Fatal("rendering started an action or offered a misleading choice")
+			}
+			n, ok := w.Find(notice)
+			b, found := w.Find(tc.action)
+			if tc.nav == navSettings {
+				// The settings row also has a static caption with this label.
+				b = qualityNode(t, w, ui.RoleButton, tc.action).Bounds
+			}
+			if !ok || !found || n.W <= 0 || n.H <= 0 || n.X < 240 || n.X+n.W > 680 || n.Y < 48 || n.Y+n.H > b.Y+1 || b.Y+b.H > 560 || b.X+b.W > 680 {
+				t.Fatalf("notice must fit before the action: notice=%v %s=%v", n, tc.action, b)
+			}
+			w.ClickAt(b.X+b.W/2, b.Y+b.H/2)
+			if tc.nav == navDevices {
+				if a.Nav != navAccount || action != "" {
+					t.Fatal("opening login submitted it")
+				}
+			} else if action != tc.action {
+				t.Fatalf("action = %q, want %q", action, tc.action)
+			}
+		})
+	}
+}
+
 func TestDeviceProfileManualConsentUI(t *testing.T) {
 	const button = "同意并共享本机设备信息"
 	for _, guest := range []bool{false, true} {

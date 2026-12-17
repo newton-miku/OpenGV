@@ -64,6 +64,21 @@ func (t *residentTray) closeAction() mainCloseAction {
 	return hideToTray
 }
 
+// Listen even without a tray icon. These events cover close-to-tray, the
+// taskbar fallback, the title bar and native minimize commands alike.
+func bindMainWindowPrivacy(w interface {
+	OnHide(func()) func()
+	OnMinimize(func()) func()
+	Invalidate()
+}, app *desktopui.App) {
+	mask := func() {
+		app.HideSensitiveDisplays()
+		w.Invalidate()
+	}
+	w.OnHide(mask)
+	w.OnMinimize(mask)
+}
+
 // Hidden and minimized are independent states. Setting foreground alone
 // cannot bring back a window hidden by the close-to-tray handler.
 func revealMainWindow(w *mygo.Window) {

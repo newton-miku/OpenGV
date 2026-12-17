@@ -113,6 +113,7 @@ func (a *App) settingsGuestAccess(c *ui.Context) {
 	if !g.Busy && (!a.Account.Busy || g.Enabled) {
 		toggle = func() { g.OnSet(!g.Enabled) }
 	}
+	a.Account.profileNotice(c, profileGuest)
 	settingsRow(c, iconLock, guestAccessLabel, "未登录本机的设备 ID 接收；对方须提供有效设备密码或由本机逐次同意。", g.Enabled, toggle)
 	if g.Status != "" {
 		ui.Text(c, g.Status).Padding(4, 8).FillWidth().FontSize(12).TextColor(colTxt2)

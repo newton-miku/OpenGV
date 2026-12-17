@@ -73,6 +73,8 @@ If fullscreen is unavailable or denied, expand the session to fill the browser w
 
 Download Windows x64 builds from [Releases](../../releases). Compare `Get-FileHash .\OpenGV.exe -Algorithm SHA256` with the corresponding entry in SHA256SUMS.txt. A checksum is not a publisher signature. If Windows warns about an unknown publisher or SmartScreen reputation, verify the source and signature; do not disable protection.
 
+Official Windows builds from **v0.4.6-beta2** support [in-app updates](docs/software-updates.md). Use **主菜单 → 检查更新** to check now or restart when ready. By default, OpenGV checks and downloads when idle and installs on a normal exit. Closing to the system tray keeps the app running. Turn this off under **设置 → 常规 → 自动更新**. Earlier builds need one manual upgrade.
+
 **No window or tray icon on first launch?** Launch once. If startup stalls for 12 seconds after diagnostics begin, look for a startup notice. Check `%LOCALAPPDATA%\OpenGV\startup.log` for the original process ID and last stage; `existing-instance` is a later launch, not the original failure. The trace contains UTC timestamps, process IDs, elapsed times and stage names only. If no new trace appears, report that along with the exact Windows warning and build version. An empty `OpenGV-go-host.log` from older builds does not establish that the UI started.
 
 **Closing and upgrading:** With a registered tray icon, × hides the main window. If Windows cannot confirm registration, the window minimizes to the taskbar instead. Launching again restores the running instance rather than switching versions. Before upgrading, end remote sessions and choose **主菜单 → 退出 OpenGV** (Main menu → Exit OpenGV) or **退出** (Exit) from the tray menu.

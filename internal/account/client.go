@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"opengv/internal/systemproxy"
 )
 
 var ErrService = errors.New("账户服务暂不可用")
@@ -33,7 +35,7 @@ func NewClient(raw string, devHTTP bool) (*Client, error) {
 		return nil, errors.New("账户服务要求 HTTPS；开发 HTTP 仅用于本机回环")
 	}
 	return &Client{origin: u.Scheme + "://" + u.Host, http: &http.Client{
-		Transport:     accountTransport(),
+		Transport:     systemproxy.Transport(),
 		Timeout:       8 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil

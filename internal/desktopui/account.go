@@ -92,6 +92,7 @@ func (p *AccountPage) submitReset() {
 
 func (p *AccountPage) resetForm(c *ui.Context) {
 	ui.Text(c, "找回密码").FontSize(16).Bold().TextColor(colTxt)
+	p.profileNotice(c, "重置密码后会自动登录。"+profileLogin)
 	user := strings.TrimSpace(p.loginName)
 	accountInput(c.Key("reset-name"), &p.loginName, "注册邮箱", false, p.sendReset)
 	var send func()
@@ -179,6 +180,7 @@ func (a *App) accountPage(c *ui.Context) {
 						ui.Text(c, "登录账户以使用设备 ID 远控").FontSize(11).TextColor(ui.RGBA(255, 255, 255, 0.72))
 					})
 				})
+				p.profileNotice(c, "注册成功后会自动登录。"+profileLogin)
 				accountInput(c.Key("account-name"), &p.loginName, "邮箱", false, p.submit)
 				accountInput(c.Key("account-password"), &p.password, "账户密码", true, p.submit)
 				var submit func()
@@ -204,7 +206,7 @@ func (a *App) accountPage(c *ui.Context) {
 						}
 					})
 				}
-				ui.Text(c, "注册请使用 QQ、163、Gmail、Outlook 等常见邮箱作为账号，密码 8–128 位，只能使用英文字母、数字和英文符号（不能含空格），且至少包含两种字符类型。账户由管理员开通或自助创建，仅用于同步设备列表，不会开启桌面共享。").FontSize(12).TextColor(colTxt2).FillWidth()
+				ui.Text(c, "注册请使用 QQ、163、Gmail、Outlook 等常见邮箱作为账号，密码 8–128 位，只能使用英文字母、数字和英文符号（不能含空格），且至少包含两种字符类型。账户由管理员开通或自助创建。").FontSize(12).TextColor(colTxt2).FillWidth()
 				p.profileSharing(c.Key("device-profile"))
 			default:
 				ui.Row(c.Key("account-logged-header")).FillWidth().MinHeight(80).Shrink(0).Radius(6).

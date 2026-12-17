@@ -73,7 +73,7 @@ func (s *deviceProfileShare) setTarget(t *profileTarget) {
 		s.cancel = nil
 	}
 	s.target = t
-	s.page.Profile = desktopui.ProfileShareControls{}
+	s.page.Profile = desktopui.ProfileShareControls{Automatic: s.autoShare}
 	if t != nil {
 		// Bind consent to the rendered identity, not whichever target happens
 		// to be current when a queued click is delivered.
@@ -132,7 +132,7 @@ func (s *deviceProfileShare) share(t *profileTarget) {
 			s.page.Profile.Busy = false
 			switch {
 			case err == nil:
-				s.page.Profile.Status = "已共享本机设备信息。再次更新需手动点击。"
+				s.page.Profile.Status = "已共享本机设备信息。"
 			case errors.Is(err, account.ErrProfileUnavailable):
 				s.page.Profile.Status = "此服务器暂不支持共享设备信息。"
 			case errors.Is(err, account.ErrSession):

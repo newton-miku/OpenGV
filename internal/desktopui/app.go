@@ -121,6 +121,7 @@ type App struct {
 	Settings          Settings
 	About             string
 	Version           string
+	Updates           SoftwareUpdates
 	Window            WindowControls
 	OnQuit            func() // explicit application exit, independent of close-to-tray
 	Account           AccountPage
@@ -215,19 +216,25 @@ func (a *App) HasInboundSession() bool { return a.outboundBlocked() }
 // ShowSettings opens the settings page, the way the tray's 远控选项 item does.
 func (a *App) ShowSettings() { a.setNav(navSettings) }
 
+// HideSensitiveDisplays runs on the UI thread. Leave the active receivers
+// and their actual passwords alone so the user can reveal them again.
+func (a *App) HideSensitiveDisplays() {
+	a.hideAssistanceSecrets()
+	a.Account.Desktop.idShowTemporary = false
+}
+
 func (a *App) setNav(n int) {
 	if a.keyEditor.open {
 		a.closeKeyboardEdit()
 	}
 	a.firstUseNavChanged(n)
 	a.partnerPassword = ""
-	a.Account.Desktop.idShowTemporary = false
+	a.HideSensitiveDisplays()
 	a.Account.Desktop.idNewPermanent = ""
 	a.Nav = n
 	a.Inbox.close()
 	a.closeSessionSwitcher()
 	a.assistExpanded = false
-	a.hideAssistanceSecrets()
 	a.deviceMenuOpen = false
 	a.deviceInfoOpen = false
 	a.openStatus = detailSessionKey{}
@@ -554,6 +561,23 @@ func (a *App) titleBar(c *ui.Context, showBrand bool) {
 	actions := []appMenuAction{
 		{"设置", iconSettings, func() { a.setNav(navSettings) }},
 		{"关于", iconInfo, func() { a.setNav(navAbout) }},
+	}
+	if u := &a.Updates; u.OnCheck != nil {
+		label := "检查更新"
+		switch {
+		case u.OnRestart != nil:
+			label = "更新已就绪"
+		case u.Busy:
+			label = "查看更新进度"
+		case u.OnDownload != nil:
+			label = "发现新版本"
+		}
+		actions = append(actions, appMenuAction{label, iconRefresh, func() {
+			a.setNav(navAbout)
+			if !u.Busy && u.OnDownload == nil && u.OnRestart == nil {
+				u.OnCheck()
+			}
+		}})
 	}
 	if a.OnQuit != nil {
 		actions = append(actions, appMenuAction{"退出 OpenGV", iconDisconnect, a.OnQuit})
@@ -1214,6 +1238,7 @@ func deviceListHeading(c *ui.Context, label string) {
 
 func (a *App) devicesPage(c *ui.Context) {
 	ui.Text(c, "全部设备").FontSize(24).Bold().TextColor(colTxt)
+	a.Account.profileNotice(c, profileLogin)
 	space(c, 20)
 	assistCard(c, func() {
 		ui.Row(c).FillWidth().Height(82).PaddingX(22).Gap(12).AlignItems(ui.Center).Children(func() {
@@ -1541,9 +1566,13 @@ func portRow(c *ui.Context, protocol, port, usage string, header bool) {
 func (a *App) aboutPage(c *ui.Context) {
 	pageHeader(c, "关于 OpenGV", "开源远程桌面与游戏串流工具")
 	space(c, 16)
-	ui.Box(c).FillWidth().Height(126).Radius(14).Gradient(colHero1, colHero2, 115).
+	hero := ui.Box(c).FillWidth().Height(126).Radius(14).Shrink(0)
+	if a.Updates.OnCheck != nil {
+		hero.Height(92).Radius(14, 14, 0, 0)
+	}
+	hero.Gradient(colHero1, colHero2, 115).
 		Shadow(0, 8, 22, 0, ui.RGBA(0x2D, 0x6B, 0xFF, 0.16)).Children(func() {
-		ui.Row(c).Fill().Padding(20, 22).AlignItems(ui.Center).Gap(16).Children(func() {
+		ui.Row(c).Fill().Padding(12, 22).AlignItems(ui.Center).Gap(16).Children(func() {
 			ui.Box(c).Size(58, 58).Radius(16).Background(ui.RGBA(0xFF, 0xFF, 0xFF, 0.18)).
 				Center().Children(func() {
 				ui.Text(c, "↗").FontSize(30).Bold().TextColor(colWhite)
@@ -1571,6 +1600,21 @@ func (a *App) aboutPage(c *ui.Context) {
 			})
 		})
 	})
+	if a.Updates.OnCheck != nil {
+		a.Updates.aboutRow(c.Key("software-update"))
+		// Keep the update action visible when a session notice takes up space.
+		ui.Scroll(c.Key("about-details")).Grow(1).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
+			aboutDetails(c)
+		})
+		space(c, 8)
+	} else {
+		aboutDetails(c)
+		ui.Spacer(c)
+	}
+	ui.Text(c, "OpenGV · 开源远程桌面").FontSize(8).TextColor(colTxt3)
+}
+
+func aboutDetails(c *ui.Context) {
 	space(c, 16)
 	ui.Text(c, "技术栈").FontSize(11).Bold().TextColor(colTxt)
 	space(c, 8)
@@ -1616,6 +1660,4 @@ func (a *App) aboutPage(c *ui.Context) {
 			})
 		}
 	})
-	ui.Spacer(c)
-	ui.Text(c, "OpenGV · 开源远程桌面").FontSize(8).TextColor(colTxt3)
 }

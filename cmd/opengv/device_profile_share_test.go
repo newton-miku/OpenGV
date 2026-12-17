@@ -294,11 +294,11 @@ func TestDeviceProfileLifecycleLoopback(t *testing.T) {
 	}
 }
 
-// TestDeviceProfileAutoShareOnBind verifies that autoShare:true causes share() to
-// fire automatically when setTarget is called with a valid target, and that
-// manual re-share still works. autoShare:false (the default) must never auto-collect.
+// Exercise the UI projection before a target exists, on account restoration,
+// and across guest leases. The zero-value manual policy remains click-only.
 func TestDeviceProfileAutoShareOnBind(t *testing.T) {
-	ctx := t.Context()
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
 	future := time.Now().Add(time.Hour)
 	done := make(chan func(), 8)
 	post := func(f func()) { done <- f }
@@ -319,30 +319,60 @@ func TestDeviceProfileAutoShareOnBind(t *testing.T) {
 	t1 := &profileTarget{ctx: ctx, token: account.NewSecret(), expires: future}
 	s1.setTarget(t1)
 	s1.workers.Wait()
-	if collects.Load() != 0 || sends.Load() != 0 {
+	if p1.Profile.Automatic || collects.Load() != 0 || sends.Load() != 0 {
 		t.Fatal("autoShare:false must not collect on setTarget")
 	}
 
-	// autoShare:true — fires once automatically for a valid target
-	p2 := &desktopui.AccountPage{}
+	app := &desktopui.App{Nav: desktopui.NavDevices}
+	p2 := &app.Account
 	s2 := &deviceProfileShare{page: p2, post: post, api: api, collect: collect, autoShare: true}
-	t2 := &profileTarget{ctx: ctx, token: account.NewSecret(), expires: future}
-	s2.setTarget(t2)
-	// share() sets Busy inline then posts exactly one result callback
-	(<-done)()
-	s2.workers.Wait()
-	if collects.Load() != 1 || sends.Load() != 1 {
-		t.Fatalf("autoShare:true must collect+send once on setTarget; got collects=%d sends=%d", collects.Load(), sends.Load())
+	c := &accountController{ctx: ctx, page: p2, profile: s2, update: post}
+	defer c.pausePoll()
+	c.bind()
+	w := ui.NewTester(app.View, 920, 680)
+	if !w.HasText("恢复登录") || !w.HasText("MAC") || p2.Profile.OnShare != nil || collects.Load() != 0 {
+		t.Fatal("first frame must disclose reporting without collecting")
 	}
-	if p2.Profile.Busy {
-		t.Fatal("profile still busy after auto-share")
+	check := func(want int32) {
+		t.Helper()
+		s2.workers.Wait()
+		w.Frame()
+		if !p2.Profile.Automatic || p2.Profile.Busy || collects.Load() != want || sends.Load() != want {
+			t.Fatalf("want %d completed reports, collected %d, sent %d", want, collects.Load(), sends.Load())
+		}
 	}
-
-	// manual re-share still works after auto-share
-	p2.Profile.OnShare()
-	(<-done)()
-	s2.workers.Wait()
-	if collects.Load() != 2 || sends.Load() != 2 {
-		t.Fatal("manual re-share must still work after auto-share")
+	c.useAccount(account.NewSecret(), future, account.Snapshot{Username: "fixture", DeviceID: "123456789"}, true)
+	awaitDesktopFixture(t, ctx, done, "automatic report on restore")()
+	check(1)
+	if err := w.Click("账户"); err != nil {
+		t.Fatal(err)
+	}
+	if !w.HasText("当前账户设备") || w.HasText("仅在点击时") || w.HasText("需手动点击") || w.HasText("同意并共享") {
+		t.Fatal("automatic sharing described as manual consent")
+	}
+	if err := w.Click("手动更新设备信息"); err != nil {
+		t.Fatal(err)
+	}
+	awaitDesktopFixture(t, ctx, done, "manual update")()
+	check(2)
+	c.clearSession("")
+	check(2)
+	if !w.HasText("恢复登录") || w.HasText("手动更新设备信息") {
+		t.Fatal("logout lost advance notice or retained the old action")
+	}
+	key, err := account.NewViewKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int32{3, 4} {
+		g := &profileTarget{ctx: ctx, token: account.NewSecret(), guestKey: key, expires: future}
+		g.renewed(time.Now())
+		s2.setTarget(g)
+		awaitDesktopFixture(t, ctx, done, "guest registration")()
+		g.renewed(time.Now())
+		s2.setTarget(g)
+		check(want)
+		s2.clearGuest()
+		check(want)
 	}
 }

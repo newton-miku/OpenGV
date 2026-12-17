@@ -43,6 +43,14 @@ func (a *App) assistancePage(c *ui.Context) {
 	ui.Text(c, "远程协助").FontSize(24).Bold().TextColor(colTxt)
 	a.firstUseHomeCard(c.Key("first-use-guide"))
 	space(c, 16)
+	// Protocol launches start here, so a saved login can also resume here.
+	if !a.AssistDemo {
+		when := profileLogin
+		if a.Account.Username == "" && a.Account.Desktop.Guest.OnSet != nil {
+			when = "每次成功开启访客接收、登录或恢复登录后"
+		}
+		a.Account.profileNotice(c, when)
+	}
 	a.assistLocalCard(c.Key("assistance-local"))
 	if a.Account.Configured && !a.AssistDemo {
 		d := &a.Account.Desktop

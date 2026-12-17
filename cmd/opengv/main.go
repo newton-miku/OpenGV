@@ -281,6 +281,7 @@ func main() {
 	}
 	const mainWidth, mainHeight = 920, 680
 	var tray *residentTray
+	var updates *updateController
 	var mainWindowErr error
 	startup.mark("ui-init")
 	mygo.App.WhenReady(func() {
@@ -297,9 +298,13 @@ func main() {
 		})
 		startup.mark("bind-window")
 		w.OnReadyToShow(func() { startup.mark("first-frame") })
-		w.OnShow(func() { startup.mark("shown") })
+		w.OnShow(func() {
+			startup.mark("shown")
+			notifyUpdateStarted()
+		})
 		// A user may intentionally minimize to tray before the first paint.
 		w.OnHide(func() { startup.finish("hidden") })
+		bindMainWindowPrivacy(w, a)
 		if mainWindowErr = installFixedMainWindow(w.NativeHandle(), func() {
 			// Queue outside the subclass callback, just like other UI updates.
 			w.Update(func() {
@@ -345,6 +350,9 @@ func main() {
 			joinInvite := func() {}
 			if !preview {
 				joinInvite = attachWebInvite(ctx, w, a, *webInviteConfig)
+				if !*accountDevHTTP && !*assistDevLoopback {
+					updates = attachUpdates(ctx, w.Update, a, sessions, tray.quit)
+				}
 			}
 			stopAssistance = func() { cancel(); joinInvite(); <-finished; accountDone(); announcementsDone() }
 			if !preview {
@@ -373,6 +381,7 @@ func main() {
 	if stopAssistance != nil {
 		stopAssistance()
 	}
+	updates.finish(err == nil, releaseMain)
 	if err != nil {
 		log.Fatal(err)
 	}

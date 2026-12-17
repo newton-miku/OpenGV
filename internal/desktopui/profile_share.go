@@ -9,10 +9,25 @@ import (
 // Presentation only: the action is supplied by the controller while a login
 // or receiving guest lease is active. Rendering never triggers collection.
 type ProfileShareControls struct {
-	Busy    bool
-	Status  string
-	Active  func() bool // read-only; lease or login may expire between render and click
-	OnShare func()
+	Automatic bool // known before login and independent of the current target
+	Busy      bool
+	Status    string
+	Active    func() bool // read-only; lease or login may expire between render and click
+	OnShare   func()
+}
+
+const (
+	profileFields = "设备类型、系统和版本、主板、CPU、显卡、物理内存、一个网卡 MAC 和 OpenGV 随机生成的本机 UUID。"
+	profileLogin  = "每次登录或启动时恢复登录成功后"
+	profileGuest  = "每次成功开启访客接收后"
+)
+
+// The policy is visible before there is a valid target or a share button.
+func (p *AccountPage) profileNotice(c *ui.Context, when string) {
+	if p.Configured && p.Profile.Automatic {
+		ui.Text(c, when+"，OpenGV 会自动收集并尝试向本服务上报一次本机设备信息，供管理员查看。包括"+profileFields).
+			FillWidth().MinWidth(0).Shrink(0).FontSize(12).TextColor(colTxt2)
+	}
 }
 
 func (p *AccountPage) profileSharing(c *ui.Context) {
@@ -20,24 +35,30 @@ func (p *AccountPage) profileSharing(c *ui.Context) {
 	if !p.Configured || s.Active == nil || !s.Active() || s.OnShare == nil {
 		return
 	}
-	scope := "当前账户设备"
+	scope, when := "当前账户设备", profileLogin
 	if p.Username == "" {
 		g := &p.Desktop.Guest
 		if !g.Enabled || g.Busy || g.DeviceID == "" {
 			return
 		}
-		scope = "当前访客设备"
+		scope, when = "当前访客设备", profileGuest
 	}
 	ui.Column(c).FillWidth().Gap(6).Padding(8).Radius(5).Background(colField).AlignItems(ui.Stretch).Children(func() {
-		ui.Text(c, "共享本机设备信息（可选）").FontSize(14).Bold().TextColor(colTxt)
-		ui.Text(c, "仅在点击时收集，并发送给此服务的管理员，归入"+scope+"。内容包括设备类型、系统和版本、主板、CPU、显卡、物理内存、一个网卡 MAC 和 OpenGV 随机生成的本机 UUID。不会自动更新。").FontSize(12).TextColor(colTxt2).FillWidth()
+		label := "手动更新设备信息"
+		if s.Automatic {
+			ui.Text(c, scope+" · 自动上报").FontSize(14).Bold().TextColor(colTxt)
+			p.profileNotice(c, when)
+		} else {
+			ui.Text(c, "共享本机设备信息（可选）").FontSize(14).Bold().TextColor(colTxt)
+			ui.Text(c, "仅在点击时收集，并发送给此服务的管理员，归入"+scope+"。内容包括"+profileFields+"不会自动更新。").FontSize(12).TextColor(colTxt2).FillWidth()
+			label = "同意并共享本机设备信息"
+			if strings.HasPrefix(s.Status, "已共享") {
+				label = "重新共享本机设备信息"
+			}
+		}
 		run := s.OnShare
 		if p.Busy || s.Busy {
 			run = nil
-		}
-		label := "同意并共享本机设备信息"
-		if strings.HasPrefix(s.Status, "已共享") {
-			label = "重新共享本机设备信息"
 		}
 		ui.Row(c).FillWidth().Children(func() { accountButton(c.Key("share-once"), label, run, false) })
 		if s.Status != "" {

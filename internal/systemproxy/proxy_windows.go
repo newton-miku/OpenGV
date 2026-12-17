@@ -1,4 +1,4 @@
-package account
+package systemproxy
 
 import (
 	"golang.org/x/sys/windows/registry"
@@ -10,9 +10,9 @@ import (
 	"strings"
 )
 
-// Keep explicit Go proxy settings and bypasses authoritative. Only the
-// account client uses the current user's manual Windows HTTPS proxy.
-func accountTransport() http.RoundTripper {
+// Transport uses the manual Windows HTTPS proxy only in the absence
+// of explicit Go proxy settings and bypasses.
+func Transport() http.RoundTripper {
 	for _, name := range []string{"HTTPS_PROXY", "NO_PROXY"} {
 		if os.Getenv(name) != "" {
 			return nil

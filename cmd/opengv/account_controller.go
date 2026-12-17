@@ -35,20 +35,22 @@ func attachAccount(ctx context.Context, w *mygo.Window, a *desktopui.App, devHTT
 		ctx: ctx, api: client, page: &a.Account, update: w.Update,
 		installation: loadAccountInstallation, deviceName: a.Self.Name, identityChanged: identityChanged,
 	}
-	// 用户要求默认共享设备信息：登录或访客注册成功后自动上报一次，
+	// 用户要求默认共享设备信息：登录（含恢复）或访客注册成功后自动上报一次，
 	// 之后仍可手动重新共享（见 profile_share.go 的按钮文案）。
 	c.profile = &deviceProfileShare{page: c.page, post: c.publish, api: client, collect: deviceprofilecollector.Collect, autoShare: true}
 	c.bind()
 	c.vault = openAccountVault(accountServerURL)
 	key := reuseGuestDeviceKey(loadGuestDeviceKey)
 	c.guestDisplay = newGuestDisplayIdentity(ctx, c.page, c.publish, key, accountServerURL, guestIDReservation(client, lookupGuestID))
+	// Both launch pages disclose automatic reporting. Draw the notice before
+	// even a fast saved login can bind a profile, including on ICE errors.
+	w.OnReadyToShow(c.restoreAccount)
 	options, err := ice.initialOptions()
 	if iceErr != nil {
 		err = iceErr
 	}
 	if err != nil {
 		a.Account.Desktop.Status = "公网远控配置有误：" + err.Error()
-		c.restoreAccount()
 		return func() { c.authWorkers.Wait(); c.guestDisplay.workers.Wait(); c.profile.workers.Wait() }
 	}
 	d := &accountDesktopController{ctx: ctx, app: a, api: client, update: w.Update, ice: ice, options: options, devHTTP: devHTTP,
@@ -65,8 +67,6 @@ func attachAccount(ctx context.Context, w *mygo.Window, a *desktopui.App, devHTT
 	d.guestKey, d.guestDisplay = key, c.guestDisplay
 	c.desktop = d
 	d.bind()
-	// Restore the account first; a signed-out startup only looks up a display label.
-	c.restoreAccount()
 	return func() {
 		c.authWorkers.Wait()
 		d.workers.Wait()
@@ -118,6 +118,7 @@ type accountController struct {
 
 func (c *accountController) bind() {
 	c.page.Configured = true
+	c.page.Profile.Automatic = c.profile != nil && c.profile.autoShare
 	c.page.OnLogin = c.login
 	c.page.OnRegister = c.register
 	c.page.OnForgot = c.forgot

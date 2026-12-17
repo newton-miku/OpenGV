@@ -86,6 +86,10 @@ func (a *App) settingsGeneral(c *ui.Context) {
 			}
 		})
 	})
+	if a.Updates.OnCheck != nil {
+		space(c, 10)
+		a.updateSettings(c.Key("basic-updates"))
+	}
 	space(c, 10)
 	settingsCard(c, func() {
 		ui.Column(c.Key("basic-guide")).FillWidth().MinWidth(0).Padding(14, 8).Gap(7).AlignItems(ui.Start).Children(func() {
