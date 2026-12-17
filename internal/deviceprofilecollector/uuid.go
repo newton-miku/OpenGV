@@ -65,7 +65,7 @@ func readUUID(path string) (string, error) {
 	if !st.Mode().IsRegular() || st.Size() > 64 {
 		return "", nil
 	}
-	f, err := os.Open(path)
+	f, err := openUUID(path)
 	if err != nil {
 		return "", err
 	}
