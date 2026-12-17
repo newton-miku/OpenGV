@@ -27,19 +27,38 @@ const (
 // This measures the viewer, not the encoder or the monitor. Only generated
 // pixels are sent; the process and the local loopback sockets are test-owned.
 // Set OGV_TEST_UHD_STRICT=1 to gate the post-startup playback intervals.
-func TestMyGoUHDPlayback(t *testing.T) { runUHD(t, false) }
+func TestMyGoUHDPlayback(t *testing.T) { runUHD(t, false, false) }
 
 // TestMyGoUHDRecovery loses the last fragment of two different P pictures,
 // with an explicitly requested IDR and a run of intact pictures in between.
-func TestMyGoUHDRecovery(t *testing.T) { runUHD(t, true) }
+func TestMyGoUHDRecovery(t *testing.T) { runUHD(t, true, false) }
 
-func runUHD(t *testing.T, gaps bool) {
+// Keep the fixed-path gates independent. Pressure runs require a real
+// transition and the same post-startup checks as uninterrupted playback.
+func TestMyGoUHDPressurePlayback(t *testing.T) {
+	requireUHDPressure(t)
+	runUHD(t, false, true)
+}
+
+func requireUHDPressure(t *testing.T) {
+	t.Helper()
+	if os.Getenv("OGV_TEST_UHD_PRESSURE") != "1" {
+		t.Skip("requires sustained renderer pressure on the test GPU")
+	}
+	if os.Getenv("OGV_DISABLE_SHARED_VIDEO") == "1" {
+		t.Fatal("pressure playback requires sharing at session start")
+	}
+	t.Setenv("OGV_TEST_UHD_STRICT", "1")
+}
+
+func runUHD(t *testing.T, gaps, pressure bool) {
 	t.Helper()
 	if os.Getenv("OGV_TEST_UHD_PLAYBACK") != "1" || os.Getenv("OGV_MYGO_TEST_CLIENT") == "" {
 		t.Skip("needs the video build and an interactive Windows GPU desktop")
 	}
 	src := newUHDSource(t)
 	src.gaps = gaps
+	src.pressure = pressure
 	if v := os.Getenv("OGV_TEST_UHD_SAMPLES"); v != "" && !gaps {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < uhdMinSamples || n > 300 {
@@ -67,6 +86,7 @@ type uhdSource struct {
 	restart  chan time.Time
 	requests atomic.Uint32
 	gaps     bool
+	pressure bool             // require a verified switch, never set by the fixed-path fixtures
 	latency  [2]time.Duration // written by play; read after the sender exits
 	repair   *uhdRepair
 }
@@ -289,7 +309,13 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 	}
 	timed := 0
 	prev := data[0]
-	checkUHDPath(t, data[len(data)-1])
+	if src.pressure {
+		if err := checkUHDPressureTrace(data); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		checkUHDPath(t, data[len(data)-1])
+	}
 	var merged, steady uint64
 	for _, cur := range data {
 		if cur.ReadbackSteady > cur.ReadbackMerged {
@@ -298,6 +324,9 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 		merged += cur.ReadbackMerged
 		steady += cur.ReadbackSteady
 		if p := cur.Pipeline; p != nil {
+			if src.pressure {
+				t.Logf("UHD fallback %.2fs active=%t shared=%d NV12=%d boot=%d Hz=%d", float64(cur.ElapsedMS)/1000, p.PressureReadback, p.SharedPresents, p.NV12Presents, p.BootNV12Presents, p.WindowHz)
+			}
 			if p.BusyMaps > p.Maps || p.Feed.N != p.Worker.N || p.MapWait.N != p.Copy.N {
 				t.Fatalf("inconsistent local pipeline sample: %+v", p)
 			}
@@ -311,7 +340,8 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 			}
 			if p.SpikeDepth != 0 {
 				t.Logf("UHD readback spike %.2fs depth=%d", float64(cur.ElapsedMS)/1000, p.SpikeDepth)
-				if p.SpikeDepth <= readbackRegular || p.SpikeDepth > readbackRegular+readbackBurstLimit || os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1" {
+				if p.SpikeDepth <= readbackRegular || p.SpikeDepth > readbackRegular+readbackBurstLimit ||
+					os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1" && !(src.pressure && p.PressureReadback) {
 					t.Fatalf("invalid spike depth: %d", p.SpikeDepth)
 				}
 			}
@@ -325,7 +355,7 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 	}
 	t.Logf("Readback merges during warmup: %d; under steady pressure: %d", merged-steady, steady)
 	maxSteady := readbackBurstLimit + int(data[len(data)-1].ElapsedMS)*src.fps/4000
-	if merged-steady > 4 || steady > uint64(maxSteady) || (merged > 0 && os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1") {
+	if merged-steady > 4 || steady > uint64(maxSteady) || (merged > 0 && !src.pressure && os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1") {
 		t.Fatal("readback optimization outside its admission or budget")
 	}
 	t.Logf("UHD initial %.2fs totals receive/decode/submit/draw/present = %d/%d/%d/%d/%d; queue=%d; replaced=%d",

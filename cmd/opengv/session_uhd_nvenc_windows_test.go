@@ -68,6 +68,16 @@ func nvencPlaybackSource(t *testing.T, name string, codec byte, seconds, sample 
 // checks as the MF source. Only the requested codec is available; the
 // fixture never supplies AVC to cover a decoder fallback.
 func TestMyGoUHDNVENC(t *testing.T) {
+	runNVPlayback(t, false)
+}
+
+func TestMyGoUHDNVENCPressure(t *testing.T) {
+	requireUHDPressure(t)
+	runNVPlayback(t, true)
+}
+
+func runNVPlayback(t *testing.T, pressure bool) {
+	t.Helper()
 	if os.Getenv("OGV_TEST_NV_MOVIE") != "1" {
 		t.Skip("set OGV_TEST_NV_MOVIE=1 on an interactive desktop with NVENC")
 	}
@@ -102,6 +112,7 @@ func TestMyGoUHDNVENC(t *testing.T) {
 	}{{"h264", 0}, {"hevc", proto.HEVC}, {"av1", proto.AV1}} {
 		t.Run(item.name, func(t *testing.T) {
 			movie := nvencPlaybackSource(t, item.name, item.codec, duration, sample)
+			movie.pressure = pressure
 			defer func() { t.Logf("NV_STREAM %s requests_including_initial=%d", item.name, movie.requests.Load()) }()
 			runMyGoSource(t, false, false, false, true, nil, movie)
 		})

@@ -7,6 +7,73 @@ import (
 	"time"
 )
 
+// A readback frame alone could be a boot image or an import failure.
+// Require the worker's explicit signal and continuing non-boot NV12
+// presents after the switch. Counts are sampled on different threads.
+func checkUHDPressureTrace(data []loopbackReading) error {
+	var switched bool
+	var first, latest uint64
+	for i, r := range data {
+		p := r.Pipeline
+		if p == nil || p.BootNV12Presents > 1 || p.BootNV12Presents > p.NV12Presents {
+			return fmt.Errorf("invalid DXGI counters at sample %d", i)
+		}
+		if !p.PressureReadback {
+			if switched || r.ReadbackMerged != 0 || p.SpikeDepth != 0 || p.NV12Presents != p.BootNV12Presents {
+				return fmt.Errorf("unverified readback at sample %d", i)
+			}
+			continue
+		}
+		if !switched {
+			switched = true
+			first = p.NV12Presents
+		}
+		if p.NV12Presents < latest {
+			return fmt.Errorf("readback count regressed at sample %d", i)
+		}
+		latest = p.NV12Presents
+	}
+	if !switched || latest <= first || latest <= 1 {
+		return fmt.Errorf("no sustained automatic NV12 presentation (switched=%t, first=%d, last=%d)", switched, first, latest)
+	}
+	return nil
+}
+
+func TestUHDPlaybackPressureEvidence(t *testing.T) {
+	for _, issue := range []string{"", "missing", "boot only", "forced", "late", "reverted", "regressed", "no progress", "early merge", "unexpected spike"} {
+		t.Run(issue, func(t *testing.T) {
+			start := pipelineReading{BootNV12Presents: 1, NV12Presents: 1}
+			change := pipelineReading{PressureReadback: true, BootNV12Presents: 1, NV12Presents: 3}
+			end := change
+			end.NV12Presents = 8
+			data := []loopbackReading{{Pipeline: &start}, {Pipeline: &change}, {Pipeline: &end}}
+			switch issue {
+			case "missing":
+				data[0].Pipeline = nil
+			case "boot only":
+				change.NV12Presents, end.NV12Presents = 1, 1
+			case "forced":
+				start.NV12Presents = 2
+			case "late":
+				change = start
+			case "reverted":
+				end = start
+			case "regressed":
+				end.NV12Presents = 2
+			case "no progress":
+				end = change
+			case "early merge":
+				data[0].ReadbackMerged = 1
+			case "unexpected spike":
+				start.SpikeDepth = 6
+			}
+			if err := checkUHDPressureTrace(data); (err != nil) != (issue != "") {
+				t.Fatalf("unexpected evidence decision: %v", err)
+			}
+		})
+	}
+}
+
 // checkUHDPresentation has already validated the cumulative counters and
 // readback budget. The first report includes decoder startup; use it only
 // as a baseline. IDR requests, gaps and merges belong to individual windows.

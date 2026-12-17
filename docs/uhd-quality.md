@@ -279,8 +279,20 @@ foreach ($mode in 'cold','wake') {
 - 每种编码都须在前 109 帧内触发 `PressureReadback`。`NV_PRESSURE` 中须有 `NV12 > boot`（`NV12Presents > BootNV12Presents`），共享与 NV12 呈现之和须等于总呈现数。允许共享呈现数为零，仅首图读回无法通过。
 - `wake` 还要求静止期间心跳继续、画面计数不变。第 12 秒只发最后一张依赖帧，`NV_WAKE_VIEW` 的接收、解码、呈现各增加 1，新增呈现必须是 NV12，无新增关键帧请求。冷启动通过不能代替唤醒验收。逐帧 NV12 摘要另由 `TestAV1IdleDelivery` 检查。
 
-仅核对压力判定与设置限制可运行以下无窗口测试，无法据此确认 GPU 路径。
+**持续播放压力专项** 使用同一增强版 EXE。它要求实际发生自动切换，切换状态不能回退，且后续采样必须继续呈现 NV12 新图。查看 `UHD fallback` 各窗口的路径和累计呈现计数。测试还会执行正常的严格播放检查。若全程保持共享纹理，这项专项不会通过，应同时查看普通路径的结果。
 
 ```powershell
-go test -count=1 -v ./cmd/opengv -run '^TestSessionReadbackPressure(Evidence|RespectsSettings)$'
+$env:OGV_DISABLE_SHARED_VIDEO = '0'
+$env:OGV_TEST_UHD_PRESSURE = '1'
+$env:OGV_TEST_UHD_PLAYBACK = '1'
+$env:OGV_TEST_UHD_FPS = '144'
+$env:OGV_TEST_UHD_SAMPLES = '15'
+$env:OGV_TEST_NV_MOVIE = '1'
+go test -tags ogv_traffic_test -count=1 -timeout=6m -v ./cmd/opengv -run '^TestMyGoUHD(PressurePlayback|NVENCPressure)$'
+```
+
+仅核对压力判定、设置限制与测试计数逻辑可运行以下无窗口测试，无法据此确认 GPU 路径。
+
+```powershell
+go test -count=1 -v ./cmd/opengv -run '^Test(SessionReadbackPressure.*|UHDPlaybackPressureEvidence)$'
 ```
