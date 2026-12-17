@@ -141,6 +141,12 @@ func TestRejectMalformedHandshakeAndInputFields(t *testing.T) {
 	}
 }
 
+// Inject a complete unit for decoder tests, bypassing wire fragmentation.
+func (s *Session) ingest(u desktopcore.AccessUnit, loss bool) error {
+	_, _, err := s.ingestUnit(u, loss)
+	return err
+}
+
 func feed(t *testing.T, s *Session, id uint16, data []byte) {
 	t.Helper()
 	if err := s.ingest(desktopcore.AccessUnit{ID: id, Data: data}, false); err != nil {

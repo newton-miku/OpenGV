@@ -65,50 +65,83 @@ func (s *Session) lostLocked() {
 }
 
 func (s *Session) readVideo() error {
-	var assembler desktopcore.Assembler // one owner; copies borrowed datagrams
+	var assembler desktopcore.Assembler // owned only by this reader
+	// Keep the change itself: Rendered may clear s.pending before the next read.
+	var staged *displayChange
 	for {
 		packet, err := s.link.ReadVideoFragment(s.ctx)
 		if err != nil {
 			return err
 		}
+		if staged != nil {
+			if s.stageFragment(staged, &assembler, packet) {
+				continue
+			}
+			staged = nil
+		}
 		u, evicted, valid := assembler.Push(packet)
 		if u.Data == nil && valid && evicted == 0 {
 			continue
 		}
-		if err := s.ingest(u, !valid || evicted != 0); err != nil {
+		var acceptedKey bool
+		staged, acceptedKey, err = s.ingestUnit(u, !valid || evicted != 0)
+		if err != nil {
 			return err
+		}
+		if acceptedKey {
+			assembler.DiscardBefore(u.ID)
 		}
 	}
 }
 
-func (s *Session) ingest(u desktopcore.AccessUnit, loss bool) error {
+// Only after staging an AU can a receipt independently accept an IDR. Either
+// stage this packet before replay (loss is ignored while awaiting the reply),
+// or retire the replayed key's predecessors before Push can evict them.
+func (s *Session) stageFragment(c *displayChange, a *desktopcore.Assembler, packet []byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c.reply.ID != 0 {
+		if c.started {
+			a.DiscardBefore(c.lastIDR)
+		}
+		return false
+	}
+	if s.pending == c && s.aliveLocked() {
+		if u, _, _ := a.Push(packet); u.Data != nil {
+			c.remember(u)
+		}
+	}
+	return true
+}
+
+func (s *Session) ingestUnit(u desktopcore.AccessUnit, loss bool) (staged *displayChange, acceptedKey bool, err error) {
 	s.wire.Lock()
 	defer s.wire.Unlock()
 	s.mu.Lock()
 	if !s.aliveLocked() {
 		s.mu.Unlock()
-		return nil // closing: allow the control reader to drain through Pong
+		return nil, false, nil // closing: allow the control reader to drain through Pong
 	}
 	if c := s.pending; c != nil && c.reply.ID == 0 {
 		if u.Data != nil {
 			c.remember(u) // UDP/unordered media may beat the ordered switch receipt
+			staged = c
 		}
 		s.mu.Unlock()
-		return nil
+		return staged, false, nil
 	}
 	if loss {
 		s.lostLocked()
 	}
-	var err error
 	if u.Data != nil {
-		err = s.acceptLocked(u)
+		acceptedKey, err = s.acceptLocked(u)
 	}
 	quiet := !s.state.InputEnabled
 	s.mu.Unlock()
 	if err == nil && quiet {
 		err = s.releaseHeld()
 	}
-	return err
+	return nil, acceptedKey, err
 }
 
 // A current, non-VCL AU may announce CSD before the IDR. Unlike a P-frame,
@@ -125,20 +158,21 @@ func dependentVCL(b []byte) bool {
 	return false
 }
 
-func (s *Session) acceptLocked(u desktopcore.AccessUnit) error {
+// acceptedKey is true only after a validated IDR has entered the codec queue.
+func (s *Session) acceptLocked(u desktopcore.AccessUnit) (acceptedKey bool, err error) {
 	v := &s.video
 	key := proto.HasAnnexBIDR(u.Data)
 	if c := s.pending; c != nil && !c.started {
 		if !desktopcore.FrameAtOrAfter(u.ID, c.from) {
-			return nil // do not let pre-boundary CSD configure the new decoder
+			return false, nil // do not let pre-boundary CSD configure the new decoder
 		}
 		if !key && dependentVCL(u.Data) {
-			return nil // a dependent AU can complete before the eligible IDR
+			return false, nil // a dependent AU can complete before the eligible IDR
 		}
 	}
 	decode, gap := v.order.Accept(u.ID, key)
 	if !decode && !gap {
-		return nil // late or duplicate; do not rewind the parameter-set cache
+		return false, nil // late or duplicate; do not rewind the parameter-set cache
 	}
 	if gap {
 		s.lostLocked()
@@ -149,10 +183,10 @@ func (s *Session) acceptLocked(u desktopcore.AccessUnit) error {
 		s.lostLocked() // malformed/skipped reference breaks the decode chain
 	}
 	if !decode || f == nil {
-		return nil
+		return false, nil
 	}
 	if f.Width != v.width || f.Height != v.height {
-		return fmt.Errorf("视频配置尺寸 %d × %d 与协商结果 %d × %d 不一致", f.Width, f.Height, v.width, v.height)
+		return false, fmt.Errorf("视频配置尺寸 %d × %d 与协商结果 %d × %d 不一致", f.Width, f.Height, v.width, v.height)
 	}
 	packed := &Frame{Width: f.Width, Height: f.Height, Key: f.Key, Data: f.Data, SPS: f.SPS, PPS: f.PPS}
 	pressure := len(v.queue) >= maxFrames || v.bytes+packed.bytes() > maxBytes
@@ -160,23 +194,23 @@ func (s *Session) acceptLocked(u desktopcore.AccessUnit) error {
 	if pressure || change {
 		if !f.Key {
 			s.lostLocked() // never emit deltas after intentionally dropping a reference
-			return nil
+			return false, nil
 		}
 		// This IDR already passed the gate and can start the replacement queue.
 		s.rotateLocked()
-	}
-	if f.Key {
-		v.needKey = false
-		v.sps, v.pps = bytes.Clone(f.SPS), bytes.Clone(f.PPS)
-		if s.pending != nil {
-			s.pending.started = true
-		}
 	}
 	v.lastPTS = max(v.lastPTS+1, time.Since(v.since).Microseconds())
 	packed.Epoch, packed.TimeUs = s.state.Epoch, v.lastPTS
 	v.queue = append(v.queue, packed)
 	v.bytes += packed.bytes()
-	return nil
+	if f.Key {
+		v.needKey = false
+		v.sps, v.pps = bytes.Clone(f.SPS), bytes.Clone(f.PPS)
+		if c := s.pending; c != nil {
+			c.started, c.lastIDR = true, u.ID
+		}
+	}
+	return f.Key, nil
 }
 
 // NextFrame does not wait for video, decoder space or I/O. Issuing one AU

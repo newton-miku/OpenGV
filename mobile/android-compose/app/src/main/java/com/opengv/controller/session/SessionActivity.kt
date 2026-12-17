@@ -114,13 +114,9 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
     private var captureAttempt = 0L
     private var activationHeld = false
     private val motion = RelativeMotion { dx, dy -> client?.relativeMove(captureEpoch, dx, dy) }
-    private val buttons = HeldKeys { button, down -> client?.mouseButton(button.toLong(), down) }
-    private val mouse = PhysicalMouse { button, down -> buttonEdge(1, button, down) }
+    private val buttons = HeldMouseButtons { button, down -> client?.mouseButton(button.toLong(), down) }
+    private val mouse = PhysicalMouse(buttons::physical)
 
-    private fun buttonEdge(owner: Int, button: Long, down: Boolean) {
-        val code = button.toInt()
-        if (down) buttons.press(owner, code, code) else buttons.release(owner, code)
-    }
     /** 拖拽期间按住的是哪个键：右键操作模式开启期间左键全部换成右键。 */
     private var dragButton = 1L
     /** 单指按下但还没进入拖拽；双指落下会整体撤销。 */
@@ -375,10 +371,10 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                         onShowPointer = { on -> ui.value = ui.value.copy(showPointerButtons = on) },
                         onPip = { enterPip() },
                         onMouseButton = { button, down ->
-                            if (inputReady() && ui.value.inputOn) buttonEdge(0, button.toLong(), down)
+                            if (!down || pointerReady()) buttons.floating(button, down)
                         },
                         onWheel = { step ->
-                            if (inputReady() && ui.value.inputOn) client?.wheel(step.toLong())
+                            if (pointerReady()) client?.wheel(step.toLong())
                         },
                         onCcPage = { page ->
                             ui.value = ui.value.copy(ccPage = page)
@@ -472,6 +468,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                                 return@add
                             }
                             list.add(VkKey(id, label, vk, mods, 0.10f + 0.105f * (n % 8), 0.35f + 0.16f * (n / 8), kind))
+                            if (!ui.value.vkEditing) resetInput()
                             VkStore.setEnabled(this@SessionActivity, true)
                             ui.value = ui.value.copy(vkKeys = list, vkEditing = true, vkOn = true)
                             VkStore.save(this@SessionActivity, list)
@@ -489,8 +486,8 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                         onVkPress = { key, down ->
                             if (!down || (pointerReady() && ui.value.vkOn && !ui.value.demo)) {
                                 when (key.kind) {
-                                    VkKind.LEFT -> buttonEdge(-key.id, 1L, down)
-                                    VkKind.RIGHT -> buttonEdge(-key.id, 2L, down)
+                                    VkKind.LEFT -> buttons.mapped(key.id, 1, down)
+                                    VkKind.RIGHT -> buttons.mapped(key.id, 2, down)
                                     VkKind.STICK -> if (down) heldKeys.press(-key.id, key.vk, key.vk)
                                         else heldKeys.release(-key.id, key.vk)
                                     VkKind.KEY -> heldKeys.mapped(key.id, key.vk, Mods.normalize(key.mods), down)
@@ -999,17 +996,20 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
             s.videoH > 0
     }
 
-    /** Keys and typed text are input too: they wait for the same gate. */
+    /** Check current state even for callbacks from an overlay being disposed. Never gate releases. */
+    private fun remoteInputReady() = inputReady() && ui.value.inputOn && !ui.value.mappingEditorOpen
+
     private fun sendKey(code: Int, modifiers: Int) {
-        if (!inputReady() || !ui.value.inputOn) return
+        if (!remoteInputReady()) return
         client?.key(code.toLong(), modifiers.toLong(), true)
         client?.key(code.toLong(), modifiers.toLong(), false)
     }
 
-    private fun keyboardReady() = inputReady() && ui.value.inputOn && !ui.value.demo &&
+    private fun keyboardReady() = remoteInputReady() && !ui.value.demo &&
         ui.value.panel == PANEL_KEYBOARD && hasWindowFocus() && !isInPictureInPictureMode
 
     internal fun openPanel(panel: Int) {
+        if (ui.value.mappingEditorOpen && panel != PANEL_NONE && panel != PANEL_VK) return
         resetInput()
         ui.value = ui.value.copy(panel = panel, ccPage = CC_HUB)
         refreshGameLayout(force = true)
@@ -1057,8 +1057,8 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
 
     private fun pointerReady(): Boolean {
         val s = ui.value
-        return inputReady() && s.inputOn && s.panel == PANEL_NONE && s.guidePage < 0 &&
-            !s.vkEditing && !isInPictureInPictureMode && hasWindowFocus()
+        return remoteInputReady() && s.panel == PANEL_NONE && s.guidePage < 0 &&
+            !isInPictureInPictureMode && hasWindowFocus()
     }
 
     private fun resetInput() {
@@ -1074,7 +1074,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         pendingLeft = false
         twoActive = false
         suppressTap = false
-        if (dragging) buttonEdge(0, dragButton, false)
+        if (dragging) buttons.gesture(dragButton, false)
         dragging = false
         mouse.reset()
     }
@@ -1250,7 +1250,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                 cancelLongPress(v)
                 pendingLeft = false
                 if (dragging) {
-                    buttonEdge(0, dragButton, false)
+                    buttons.gesture(dragButton, false)
                     dragging = false
                 } else if (suppressTap) {
                     suppressTap = false
@@ -1259,8 +1259,8 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                     (trackpad || rect.contains(event.x, event.y))) {
                     // UU：单指轻点 = 左键单击；右键操作模式开启期间左键全部换成右键，不自动复位。
                     val button = if (ui.value.rightClick) 2L else 1L
-                    buttonEdge(0, button, true)
-                    buttonEdge(0, button, false)
+                    buttons.gesture(button, true)
+                    buttons.gesture(button, false)
                 }
             }
         }
@@ -1286,7 +1286,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
         pendingLeft = false
         dragButton = if (ui.value.rightClick) 2L else 1L
         dragging = true
-        buttonEdge(0, dragButton, true)
+        buttons.gesture(dragButton, true)
     }
 
     /**
@@ -1301,7 +1301,7 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                 suppressTap = true
                 twoMoved = dragging || moved
                 if (dragging) {
-                    buttonEdge(0, dragButton, false)
+                    buttons.gesture(dragButton, false)
                     dragging = false
                 }
                 twoActive = true
@@ -1392,8 +1392,8 @@ class SessionActivity : ComponentActivity(), View.OnTouchListener {
                 if (!twoMoved && event.eventTime - twoDownAt < 300L &&
                     hypot(event.getRawX(0) - twoStartX, event.getRawY(0) - twoStartY) <= slop &&
                     hypot(event.getRawX(1) - twoStartX2, event.getRawY(1) - twoStartY2) <= slop) {
-                    buttonEdge(0, 2L, true)
-                    buttonEdge(0, 2L, false)
+                    buttons.gesture(2L, true)
+                    buttons.gesture(2L, false)
                 }
                 // 剩下那根手指继续时不当成单击，指针也不跳。
                 suppressTap = true

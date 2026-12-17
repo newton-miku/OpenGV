@@ -1,4 +1,4 @@
-"""Offline Android bookmark and pointer checks with a local JDK and Gradle distribution."""
+"""Offline Android bookmark, pointer and input queue checks with a local JDK and Gradle distribution."""
 import argparse
 import os
 from pathlib import Path
@@ -17,6 +17,7 @@ here = Path(__file__).resolve().parent
 data = here.parent / "app/src/main/java/com/opengv/controller/data"
 session = data.parent / "session"
 bridge = data.parents[1] / "desktop/bridge"
+bridge_tests = here.parent / "app/src/test/java/com/opengv/desktop/bridge"
 with tempfile.TemporaryDirectory(prefix="opengv-favorite-check-", dir=args.temp_parent) as temp:
     subprocess.run([str(java), "-cp", str(lib / "*"), "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler",
                     "-no-stdlib", "-no-reflect", "-classpath", str(stdlib), "-d", temp,
@@ -25,9 +26,12 @@ with tempfile.TemporaryDirectory(prefix="opengv-favorite-check-", dir=args.temp_
                     str(data / "AccountDirectoryRecords.kt"), str(data / "AccountDirectoryPolicy.kt"),
                     str(session / "StreamMeter.kt"), str(bridge / "QualityTarget.kt"),
                     str(session / "PhysicalMouse.kt"), str(bridge / "InputOutbox.kt"),
+                    str(bridge_tests / "InputOutboxCheck.kt"),
                     str(here / "package/PointerCheck.kt"), str(bridge / "ClipboardSync.kt"),
                     str(here / "package/ClipboardCheck.kt")], check=True)
     subprocess.run([str(java), "-cp", temp + os.pathsep + str(stdlib), "PointerCheckKt"], check=True)
+    subprocess.run([str(java), "-cp", temp + os.pathsep + str(stdlib),
+                    "com.opengv.desktop.bridge.InputOutboxCheckKt"], check=True)
     subprocess.run([str(java), "-cp", temp + os.pathsep + str(stdlib),
                     "com.opengv.desktop.bridge.ClipboardCheckKt"], check=True)
     subprocess.run([str(java), "-cp", temp + os.pathsep + str(stdlib),

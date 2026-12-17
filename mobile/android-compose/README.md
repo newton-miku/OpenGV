@@ -73,7 +73,13 @@ Android 10（API 29）及以上的 ARM64 手机或平板可通过本客户端连
 
 **控制中心 → 安全 → 同步剪贴板** 默认关闭。仅完整控制会话、远端允许且当前画面已呈现时可开。开启成功后只监听前台新复制的纯文本，不读取手机原有内容。切屏、失去窗口焦点或离开会话后停止本机监听并请求关闭；再次进入须重新开启。开关不代表远端系统已经写入成功。文本上限按 UTF-8 字节计算，局域网直连 1 MiB，账号通道 8 KiB，超限不截断。仅观看、受限协助和演示会话不可用。不支持图片或文件剪贴板。
 
-离线回归：在仓库根目录运行 `python mobile/android-compose/checks/check-device-home --jdk <JDK目录> --gradle <Gradle目录>` 检查本机收藏、实体鼠标、输入队列、剪贴板开关和过期请求处理。模拟器请另按下方步骤运行 `SessionSmoke`；除本机演示外还会使用测试进程内的局域网回环，不依赖真实电脑、账号或公网。
+### 本地离线回归
+
+在仓库根目录运行 `python mobile/android-compose/checks/check-device-home --jdk <JDK目录> --gradle <Gradle目录>`，检查本机收藏、实体鼠标、输入队列、剪贴板开关和过期请求处理。脚本使用本地 JDK 和 Gradle 发行包中的 Kotlin 编译器，无需构建 APK 或启动模拟器。如果 JDK 无法写入系统临时目录，可追加 `--temp-parent <已有的可写目录>`。
+
+脚本会自动运行 `InputOutboxCheck.kt`，检查满队列时的键鼠释放顺序、快速重按、队列上限和重新授权后的输入隔离。看到 `Input outbox release checks passed` 表示该项通过。任一检查失败，脚本都会以非零退出码结束。
+
+模拟器请另按下方步骤运行 `SessionSmoke`。除本机演示外还会使用测试进程内的局域网回环，不依赖真实电脑、账号或公网。
 
 离线构建可传 `-PogvPhonePreview=true -PogvAbi=arm64 -PogvMobileApi=<经验证的本地 ARM64 AAR 绝对路径>` 运行 `:app:assembleDebug`。结构和签名验证不能代替经授权的真机首次呈现、输入和跨公网连接实测。
 

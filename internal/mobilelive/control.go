@@ -245,6 +245,7 @@ type displayChange struct {
 	reply   proto.DisplaySwitchResult
 	from    uint16
 	started bool
+	lastIDR uint16 // valid when started, including a key accepted during replay
 	tail    []desktopcore.AccessUnit
 	bytes   int
 }
@@ -314,7 +315,7 @@ func (s *Session) receipt(r proto.DisplaySwitchResult) error {
 		if !desktopcore.FrameAtOrAfter(u.ID, c.from) {
 			continue
 		}
-		if err := s.acceptLocked(u); err != nil {
+		if _, err := s.acceptLocked(u); err != nil {
 			return err
 		}
 	}

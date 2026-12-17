@@ -34,7 +34,7 @@ type Assembler struct {
 	newest       uint16
 	started      bool
 	pending      map[uint16]*partialFrame
-	done         map[uint16]bool // true: completed, false: displaced by byte pressure
+	done         map[uint16]bool // true: completed, false: displaced or superseded
 }
 
 // Push returns a complete access unit, the number of incomplete frames
@@ -126,6 +126,24 @@ func (a *Assembler) Push(datagram []byte) (unit AccessUnit, evicted uint64, vali
 	p.got++
 	p.bytes += len(payload)
 	return unit, evicted, valid
+}
+
+// DiscardBefore retires older fragments after the consumer accepts a complete
+// replacement frame. A delayed acceptance outside the window is a no-op.
+// Receivers that count late completions and evictions leave this unused.
+func (a *Assembler) DiscardBefore(id uint16) {
+	if !a.done[id] {
+		return
+	}
+	// Walk only the older part of the current window, including gaps whose
+	// first fragment may still arrive. Push expires these marks on advance.
+	for age := uint16(frameWindow); age > a.newest-id; age-- {
+		old := a.newest - age
+		if !a.done[old] {
+			a.discard(old)
+			a.done[old] = false
+		}
+	}
 }
 
 func (a *Assembler) hasNewerComplete(id uint16) bool {

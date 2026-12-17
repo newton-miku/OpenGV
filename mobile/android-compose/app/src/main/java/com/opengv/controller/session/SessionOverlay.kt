@@ -146,6 +146,10 @@ private fun stateText(ui: SessionUi): Pair<String, Color> = when (ui.state) {
 private val SessionUi.live: Boolean
     get() = state == SessionState.STREAMING || state == SessionState.INVALIDATED
 
+/** Both the mapping sheet and the drag canvas are local-only. */
+internal val SessionUi.mappingEditorOpen: Boolean
+    get() = vkEditing || panel == PANEL_VK
+
 private val barTextStyle = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium)
 private val barNoteStyle = TextStyle(fontSize = 11.sp)
 private val barAutoSize = TextAutoSize.StepBased(minFontSize = 6.sp, maxFontSize = 12.sp)
@@ -426,8 +430,9 @@ fun SessionOverlay(
     var annotationWidth by remember { mutableStateOf(1) }
     val annotationStrokes = remember { mutableStateListOf<AnnotationStroke>() }
     var activeAnnotationStroke by remember { mutableStateOf<AnnotationStroke?>(null) }
-    // UU 的 screen_toolbar：常驻 60dp，面板永远停在工具条内侧；面板开着时工具条不收起。
-    val toolbarOn = live && (ui.overlayOn || ui.panel != PANEL_NONE)
+    // 编辑映射时只保留本地编辑控件，暂停标注，避免遮挡「完成布局」或误发快捷键。
+    val toolbarOn = live && !ui.mappingEditorOpen && (ui.overlayOn || ui.panel != PANEL_NONE)
+    val drawing = annotating && !ui.mappingEditorOpen
     val barInset = if (toolbarOn) 60.dp else 0.dp
     BackHandler(enabled = (live && ui.vkEditing) || ui.panel != PANEL_NONE || (live && !ui.overlayOn)) {
         when {
@@ -440,7 +445,7 @@ fun SessionOverlay(
     Box(Modifier.fillMaxSize()) {
         if (live && (annotating || annotationStrokes.isNotEmpty() || activeAnnotationStroke != null)) {
             AnnotationLayer(
-                enabled = annotating,
+                enabled = drawing,
                 strokes = annotationStrokes,
                 activeStroke = activeAnnotationStroke,
                 // Overlay coordinates stay screen-relative while the UU toolbar auto-hides/shows.
@@ -472,7 +477,7 @@ fun SessionOverlay(
         val visibleKeys = remember(layout, ui.vkEditing, ui.pointerLocked, ui.demo) {
             if (ui.vkEditing || ui.pointerLocked || ui.demo) layout else layout.filterNot { it.kind == VkKind.LOOK }
         }
-        if (live && !annotating && ui.vkOn && visibleKeys.isNotEmpty() &&
+        if (live && !drawing && ui.vkOn && visibleKeys.isNotEmpty() &&
             ui.guidePage < 0 && ui.panel == PANEL_NONE && (ui.inputOn || ui.vkEditing || ui.demo)) {
             androidx.compose.runtime.key(ui.gameTag.takeUnless { ui.vkEditing }, ui.pointerLocked && !ui.vkEditing) {
                 VkLayer(visibleKeys, ui.vkEditing, onVkMove, onVkLook, onVkPress)
@@ -483,7 +488,7 @@ fun SessionOverlay(
                 }
             }
         }
-        val pointerButtonsOn = live && !annotating && ui.showPointerButtons &&
+        val pointerButtonsOn = live && !ui.mappingEditorOpen && !annotating && ui.showPointerButtons &&
             ui.mouseMode == MOUSE_TRACKPAD && ui.panel == PANEL_NONE
         SessionTopBar(
             ui, onToggleInput, onDisconnect,

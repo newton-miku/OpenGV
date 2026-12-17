@@ -36,7 +36,8 @@ class Client private constructor(
     @Volatile private var running = true
     @Volatile private var epoch = 0L
     @Volatile private var presented = false
-    @Volatile private var inputEnabled = false
+    @Volatile private var inputGrant = InputGrant()
+    @Volatile private var confirmedGrant: InputGrant? = null
     @Volatile private var textInput = false
     @Volatile private var gameTag = ""
     @Volatile private var relativeEpoch = 0L
@@ -54,7 +55,10 @@ class Client private constructor(
     @Volatile private var qRequestedKbps = 0
     @Volatile private var qRequestedFps = 0
 
-    private val outbox = InputOutbox()
+    private val outbox = InputOutbox(isCurrent = ::currentInput)
+    // Background workers only. A down already past its grant check must finish
+    // before native disable releases held input and the same epoch can reopen.
+    private val inputWire = Any()
     private val control = Executors.newSingleThreadExecutor { r ->
         Thread(r, "ogv-control").apply { isDaemon = true }
     }
@@ -115,7 +119,6 @@ class Client private constructor(
 
     /** The surface went away: stop sending input until the screen asks again. */
     fun invalidate(reason: String?) {
-        inputEnabled = false
         setControl(false)
     }
 
@@ -164,7 +167,11 @@ class Client private constructor(
     }
 
     fun setControl(on: Boolean, completed: (Boolean) -> Unit = {}) {
-        if (!on) outbox.clear()
+        if (!on) {
+            // Stop local offers first. Native SetInput(false) releases already written downs.
+            inputGrant = InputGrant()
+            outbox.clear()
+        }
         val a = api
         if (a == null) { completed(running); return }
         val e = epoch
@@ -172,11 +179,17 @@ class Client private constructor(
             android.util.Log.i("OgvBridge", "setControl on=" + on + " rejected epoch=" + e + " running=" + running)
             completed(false); return
         }
+        val grant = inputGrant
         try {
             control.execute {
-                val ok = try { running && a.setInput(attempt, e, on) } catch (_: Exception) { false }
+                val ok = try {
+                    synchronized(inputWire) { running && a.setInput(attempt, e, on) }
+                } catch (_: Exception) { false }
+                // A late enable receipt only updates its own grant. A status snapshot
+                // alone cannot reopen input while SetInput(false) waits for the wire.
+                if (on && ok) grant.epoch = e
                 android.util.Log.i("OgvBridge", "setControl on=" + on + " epoch=" + e + " ok=" + ok + " epochNow=" + epoch + " presented=" + presented + " running=" + running)
-                completed(ok && running && epoch == e)
+                completed(ok && running && epoch == e && (!on || inputGrant === grant))
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
             completed(false)
@@ -185,10 +198,11 @@ class Client private constructor(
 
     // One FIFO for Unicode commits, key releases and subsequent Enter presses.
     fun sendText(expectedEpoch: Long, text: String, complete: (Boolean) -> Unit) {
-        if (!running || api == null || !inputEnabled || !presented || !textInput ||
-            expectedEpoch <= 0L || expectedEpoch != epoch || text.isEmpty() || text.length > 4096 ||
+        val grant = inputGrant
+        if (api == null || !currentInput(expectedEpoch, grant) || !textInput ||
+            text.isEmpty() || text.length > 4096 ||
             text.toByteArray().size > 4096 || !Charsets.UTF_8.newEncoder().canEncode(text) ||
-            !outbox.offer(Edge("text", 0, 0, expectedEpoch, TextCommit(text, complete)))) {
+            !outbox.offer(Edge("text", 0, 0, expectedEpoch, TextCommit(text, complete), grant))) {
             complete(false)
         }
     }
@@ -313,7 +327,7 @@ class Client private constructor(
 
     fun currentGame(e: Long) = if (gameScene(e)) gameTag else ""
 
-    fun gameScene(e: Long) = running && e > 0 && relativeEpoch == e && epoch == e && presented && inputEnabled
+    fun gameScene(e: Long) = relativeEpoch == e && currentInput(e, inputGrant)
 
     fun relativeMove(e: Long, dx: Long, dy: Long) {
         if (gameScene(e)) offer("relative", dx, dy, e)
@@ -321,8 +335,10 @@ class Client private constructor(
 
     fun mouseMove(x: Long, y: Long) = offer(KIND_MOVE, x, y)
 
-    fun mouseButton(button: Long, down: Boolean) =
+    fun mouseButton(button: Long, down: Boolean) {
+        if (button !in 1L..3L) return
         offer(KIND_BUTTON, button, if (down) 1L else 0L)
+    }
 
     fun wheel(step: Long) {
         if (step == 0L) return
@@ -333,13 +349,15 @@ class Client private constructor(
     /** modifiers is a [Mods] flag mask; legacy virtual-key masks are mapped first. */
     fun key(code: Long, modifiers: Long, down: Boolean) {
         if (code < 1L || code > 255L) return
+        val e = epoch
+        val grant = inputGrant
         val mods = modifierList(Mods.normalize(modifiers.toInt()).toLong())
         if (down) {
-            for (m in mods) offer(KIND_KEY, m, 1L)
-            offer(KIND_KEY, code, 1L)
+            for (m in mods) offer(KIND_KEY, m, 1L, e, grant)
+            offer(KIND_KEY, code, 1L, e, grant)
         } else {
-            offer(KIND_KEY, code, 0L)
-            for (m in mods.asReversed()) offer(KIND_KEY, m, 0L)
+            offer(KIND_KEY, code, 0L, e, grant)
+            for (m in mods.asReversed()) offer(KIND_KEY, m, 0L, e, grant)
         }
     }
 
@@ -372,10 +390,15 @@ class Client private constructor(
         return out
     }
 
-    private fun offer(kind: String, p1: Long, p2: Long, targetEpoch: Long = epoch) {
+    private fun currentInput(edge: Edge) = currentInput(edge.epoch, edge.grant)
+
+    private fun currentInput(e: Long, grant: InputGrant?) =
+        running && presented && e > 0L && e == epoch && grant === confirmedGrant && grant === inputGrant
+
+    private fun offer(kind: String, p1: Long, p2: Long, targetEpoch: Long = epoch, grant: InputGrant = inputGrant) {
         if (api == null || !running) return
-        val edge = Edge(kind, p1, p2, targetEpoch)
-        if (!outbox.offer(edge)) {
+        val edge = Edge(kind, p1, p2, targetEpoch, grant = grant)
+        if (!outbox.offer(edge) && currentInput(edge)) {
             dropped++
             if (dropped == 1 || dropped % 200 == 0) {
                 android.util.Log.w("OgvBridge", "input queue full, dropped=$dropped kind=" + edge.kind)
@@ -391,19 +414,17 @@ class Client private constructor(
             } catch (_: InterruptedException) {
                 null
             } ?: continue
-            val valid = running && inputEnabled && presented && edge.epoch > 0L && edge.epoch == epoch
             val commit = edge.text
-            if (commit != null) {
-                val ok = try { valid && textInput && a.sendText(attempt, edge.epoch, commit.value) }
-                    catch (_: Exception) { false }
-                commit.complete(ok)
-                continue
-            }
-            if (!valid) continue
-            try {
-                a.input(attempt, edge.epoch, edge.kind, edge.p1, edge.p2)
-            } catch (_: Throwable) {
-            }
+            val ok = try {
+                synchronized(inputWire) {
+                    when {
+                        !currentInput(edge) -> false
+                        commit != null -> textInput && a.sendText(attempt, edge.epoch, commit.value)
+                        else -> a.input(attempt, edge.epoch, edge.kind, edge.p1, edge.p2)
+                    }
+                }
+            } catch (_: Throwable) { false }
+            if (commit != null) commit.complete(ok)
         }
     }
 
@@ -416,6 +437,9 @@ class Client private constructor(
         var lastPresented = false
         var lastInput = false
         while (running) {
+            // Associate the status with the grant that was active BEFORE the poll.
+            val grant = inputGrant
+            val grantedEpoch = grant.epoch
             val raw = try {
                 a.status(attempt)
             } catch (_: Throwable) {
@@ -431,9 +455,21 @@ class Client private constructor(
                 continue
             }
             val phase = o.optString("phase")
-            epoch = o.optLong("epoch", 0L)
-            presented = o.optBoolean("presented", false)
-            inputEnabled = o.optBoolean("inputEnabled", false)
+            val nextEpoch = o.optLong("epoch", 0L)
+            val nextPresented = o.optBoolean("presented", false)
+            val inputEnabled = o.optBoolean("inputEnabled", false)
+            val confirmed = grant.takeIf {
+                inputEnabled && nextPresented && nextEpoch > 0 && nextEpoch == grantedEpoch
+            }
+            if (epoch != nextEpoch || (confirmedGrant != null && confirmedGrant !== confirmed)) {
+                // Go releases held input on a display or decode reset. Reservations
+                // and unsent commits must not survive into the next grant.
+                confirmedGrant = null
+                outbox.clear()
+            }
+            epoch = nextEpoch
+            presented = nextPresented
+            confirmedGrant = confirmed
             textInput = o.optBoolean("textInputV1", false)
             gameTag = o.optString("gameTag", "")
             relativeEpoch = if (o.optBoolean("relativeMouse", false)) epoch else 0L
@@ -493,6 +529,7 @@ class Client private constructor(
                 if (pulled == 0) sleepQuiet(4)
             } else if (mapped == Bridge.STATE_FAILED || mapped == Bridge.STATE_CLOSED) {
                 running = false
+                outbox.clear()
             } else {
                 sleepQuiet(60)
             }

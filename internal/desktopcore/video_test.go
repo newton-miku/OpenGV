@@ -133,6 +133,56 @@ func TestAssemblerMetadataWindowBound(t *testing.T) {
 	}
 }
 
+func TestAssemblerDiscardBefore(t *testing.T) {
+	var a Assembler
+	push := func(id, idx, count uint16, data, want string) {
+		t.Helper()
+		u, n, valid := a.Push(frag(id, idx, count, []byte(data)))
+		if !valid || n != 0 || string(u.Data) != want || want != "" && u.ID != id {
+			t.Fatalf("id=%d valid=%t evicted=%d unit=%v", id, valid, n, u)
+		}
+	}
+	push(65533, 0, 1, "done", "done")
+	push(65535, 0, 2, "old", "")
+	push(0, 1, 2, "ey", "")
+	push(1, 1, 2, "b", "")
+	a.DiscardBefore(0) // still incomplete
+	if a.pendingBytes != 6 {
+		t.Fatal("discarded before key completion")
+	}
+	push(0, 0, 2, "k", "key")
+	a.DiscardBefore(0)
+	a.DiscardBefore(0)
+	push(65535, 1, 2, "late", "")
+	push(65534, 0, 2, "unseen", "")
+	push(65529, 0, 2, "window edge", "")
+	if a.pendingBytes != 1 || len(a.pending) != 1 || !a.done[65533] || !a.done[0] ||
+		a.done[65535] || len(a.done)+len(a.pending) > frameWindow+1 {
+		t.Fatalf("pending=%d bytes=%d done=%v", len(a.pending), a.pendingBytes, a.done)
+	}
+	if _, n, valid := a.Push(frag(65535, 2, 2, []byte("bad"))); valid || n != 0 {
+		t.Fatal("retirement hid malformed fragment header")
+	}
+	push(1, 0, 2, "a", "ab")
+	push(9, 0, 2, "x", "")
+	a.DiscardBefore(0) // replay after the entire older window expired
+	if len(a.done) != 1 || a.pendingBytes != 1 {
+		t.Fatalf("stale marks or lost successor: done=%v bytes=%d", a.done, a.pendingBytes)
+	}
+	push(9, 1, 2, "y", "xy")
+}
+
+func TestReceiverStillCountsSupersededPartial(t *testing.T) {
+	var r Receiver
+	q := make(chan AccessUnit, 1)
+	r.Push(frag(101, 0, 2, []byte{1}), q)
+	r.Push(frag(102, 0, 1, []byte{0, 0, 1, 0x65}), q)
+	v, c, e, d := r.Push(frag(110, 0, 2, []byte{2}), q)
+	if !v || c || e != 1 || d != 0 || r.TakePressureDrops() != 0 || len(q) != 1 || (<-q).ID != 102 {
+		t.Fatalf("valid=%t completed=%t evicted=%d dropped=%d", v, c, e, d)
+	}
+}
+
 func TestOrderRecoveryAndEpoch(t *testing.T) {
 	var o Order
 	check := func(id uint16, key, wantDecode, wantRequest bool, wantLast uint16) {

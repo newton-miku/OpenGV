@@ -1,5 +1,23 @@
 package com.opengv.controller.session
 
+/** Each source holds its own buttons. Only the last release goes to the host. */
+internal class HeldMouseButtons(send: (Int, Boolean) -> Unit) {
+    private val held = HeldKeys(send)
+
+    fun gesture(button: Long, down: Boolean) = edge(0, button.toInt(), down)
+    fun physical(button: Long, down: Boolean) = edge(1, button.toInt(), down)
+    fun floating(button: Int, down: Boolean) = edge(2, button, down)
+    fun mapped(id: Int, button: Int, down: Boolean) {
+        if (id > 0) edge(-id, button, down)
+    }
+
+    private fun edge(owner: Int, button: Int, down: Boolean) {
+        if (down) held.press(owner, button, button) else held.release(owner, button)
+    }
+
+    fun reset() = held.reset()
+}
+
 /** Android primary/secondary/tertiary masks map to wire buttons 1/2/3.
  * DOWN and BUTTON_PRESS can describe the same transition. A move never
  * starts a drag by itself, especially after returning from a local panel.

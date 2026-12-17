@@ -93,7 +93,7 @@ fun KeyboardPanel(
         return m
     }
 
-    /** 清除未锁定的修饰态（按普通键 / 切换布局时调用）。 */
+    /** 切页不消耗一次性修饰键，留给下一次普通按键（如 Ctrl → 更多 → F5）。 */
     fun clearUnlocked() {
         val once = modStates.filterValues { it == UuModState.ONCE }.keys.filterNot { it in previous }
         once.forEach { modStates.remove(it) }
@@ -104,11 +104,9 @@ fun KeyboardPanel(
             key.code == UuVk.HIDE -> onClose()
             key.code == UuVk.SYMBOL -> {
                 panel = if (panel == UuPanel.SYMBOL) UuPanel.MAIN else UuPanel.SYMBOL
-                clearUnlocked()
             }
             key.code == UuVk.MORE -> {
                 panel = if (panel == UuPanel.FN) UuPanel.MAIN else UuPanel.FN
-                clearUnlocked()
             }
             key.style == UuKeyStyle.DISABLED || key.code == 0 -> Unit
             UuVk.isModifier(key.code) -> {

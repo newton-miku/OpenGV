@@ -1,4 +1,5 @@
 import com.opengv.controller.session.HeldKeys
+import com.opengv.controller.session.HeldMouseButtons
 import com.opengv.controller.session.SaverPolicy
 import com.opengv.controller.session.StreamMeter
 import com.opengv.controller.session.StreamSample
@@ -104,7 +105,52 @@ private fun checkPresentationWindows() {
     feed(window(30, late = 30), expect = 0) // Both mean and P95 confirm continuing pressure.
 }
 
+private fun checkMouseSources() {
+    val edges = mutableListOf<Int>()
+    val buttons = HeldMouseButtons { button, down -> edges += if (down) button else -button }
+    for (button in 1..2) {
+        // A tap on the picture must not end a hold on the floating button.
+        buttons.floating(button, true)
+        buttons.gesture(button.toLong(), true)
+        buttons.gesture(button.toLong(), false)
+        check(edges == listOf(button))
+        buttons.floating(button, false)
+        check(edges == listOf(button, -button))
+        edges.clear()
+
+        // Reversing the order must also preserve a gesture drag.
+        buttons.gesture(button.toLong(), true)
+        buttons.floating(button, true)
+        buttons.floating(button, false)
+        check(edges == listOf(button))
+        buttons.gesture(button.toLong(), false)
+        check(edges == listOf(button, -button))
+        edges.clear()
+    }
+
+    buttons.floating(1, true)
+    buttons.mapped(-2, 1, false) // Invalid mapping IDs cannot release a floating button.
+    check(edges == listOf(1))
+    buttons.physical(1L, true)
+    buttons.mapped(1, 1, true)
+    buttons.floating(1, false)
+    buttons.physical(1L, false)
+    check(edges == listOf(1))
+    buttons.mapped(1, 1, false)
+    check(edges == listOf(1, -1))
+    edges.clear()
+
+    // Editor entry resets all holds. Later cancellation callbacks are harmless.
+    buttons.floating(3, true)
+    buttons.physical(3L, true)
+    buttons.reset()
+    buttons.floating(3, false)
+    buttons.physical(3L, false)
+    check(edges == listOf(3, -3))
+}
+
 fun main() {
+    checkMouseSources()
     val directions = mutableListOf<Int>()
     val stick = com.opengv.controller.session.StickDirections { vk, pressed ->
         directions += if (pressed) vk else -vk
