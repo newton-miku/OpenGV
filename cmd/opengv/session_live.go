@@ -298,6 +298,7 @@ type liveLink struct {
 	readbackSpare                atomic.Int64              // one short spike after proven, uncongested catch-up
 	sharedUntil                  atomic.Int64              // elapsed ns, separate from forced CPU readback
 	sharedProgress               atomic.Int64              // last confirmed delivery within a bounded burst
+	pressureReadback             atomic.Bool               // session-local, independent of a failed texture import
 	gapTimer                     *time.Timer               // producer arms it, decoder receives; LAN control only
 	repair                       *lanRepair                // nil outside bound LAN control sessions
 	hostTail                     atomic.Pointer[liveHostTail]
@@ -905,6 +906,7 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 		pressure := l.receiver.TakePressureDrops()
 		if trace != nil {
 			pipeline := trace.sample(pressure)
+			pipeline.PressureReadback = l.pressureReadback.Load()
 			r := loopbackReading{
 				Pipeline:  &pipeline,
 				ElapsedMS: now.Sub(l.started).Milliseconds(), Received: c, Decoded: d, Submitted: submitted, Coalesced: coalesced, Drawn: drawn, Presented: lastPresented,

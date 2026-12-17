@@ -73,7 +73,7 @@ func (l *liveLink) readVideo(ctx context.Context, read sessionPacketReader, unit
 		// second chance to retain its references. Never renew either lease.
 		if canRelieve && len(units) >= liveQueueDepth-1 && (!warming || l.receiver.QueueLimit < sharedQueueDepth) {
 			var limit int
-			if l.presenter.allowGPU {
+			if l.presenter.allowGPU && !l.pressureReadback.Load() {
 				limit = l.sharedQueueLimit(len(units))
 			} else {
 				limit = l.readbackQueueLimit(len(units))
@@ -85,12 +85,13 @@ func (l *liveLink) readVideo(ctx context.Context, read sessionPacketReader, unit
 		valid, completed, evicted, dropped := desktopcore.PushAs(&l.receiver, packet, units, l.asSessionUnit)
 		if canRelieve && !warming && completed && l.presenter.pipeline != nil {
 			depth := len(units)
-			if l.presenter.allowGPU && l.receiver.QueueLimit > liveQueueDepth && depth > liveQueueDepth {
+			sharing := l.presenter.allowGPU && !l.pressureReadback.Load()
+			if sharing && l.receiver.QueueLimit > liveQueueDepth && depth > liveQueueDepth {
 				p := l.presenter.pipeline
 				p.mu.Lock()
 				p.interval.SharedDepth = max(p.interval.SharedDepth, depth)
 				p.mu.Unlock()
-			} else if !l.presenter.allowGPU && depth > readbackRegular {
+			} else if !sharing && depth > readbackRegular {
 				p := l.presenter.pipeline
 				p.mu.Lock()
 				p.interval.SpikeDepth = max(p.interval.SpikeDepth, depth)
@@ -459,8 +460,9 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			waiting = time.Now()
 		}
 		gpu, _ := dec.(*media.Decoder)
+		readbackOnly := l.pressureReadback.Load()
 		if gpu != nil && l.presenter.allowGPU {
-			gpu.ShareFrames(shown && !l.presenter.fallbackGPU.Load())
+			gpu.ShareFrames(shown && !readbackOnly && !l.presenter.fallbackGPU.Load())
 		}
 		startDecode := l.frameClock.Now()
 		if shared.period != 0 && !u.reordered && u.held == 0 {
@@ -483,7 +485,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		}
 		if canWrite && transition == nil && (initial ||
 			(part == readNormally || part == readNext && gpu != nil) && shown && lastPath == "d3d11" &&
-				(!l.presenter.allowGPU || l.presenter.fallbackGPU.Load())) {
+				(readbackOnly || !l.presenter.allowGPU || l.presenter.fallbackGPU.Load())) {
 			n, _ := sessionNV12Size(loanW, loanH)
 			loan = l.presenter.reserveNV12(n)
 		}
@@ -521,10 +523,27 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				valid := textureOutput && outputs == 1 && lastPath == "d3d11" && !failed &&
 					transition == nil && !waitingForPicture && !recoveryIDRPending && !buffered.pending() &&
 					lastW == int(server.Width) && lastH == int(server.Height)
-				shared.completed(l, server, startDecode, l.frameClock.Now().Sub(startDecode), len(units), valid)
+				queued := len(units)
+				shared.completed(l, server, startDecode, l.frameClock.Now().Sub(startDecode), queued, valid)
+				if u.reordered || u.held != 0 {
+					shared.progress = sharedRenderProgress{}
+				} else if shared.starved(l, u.queuedAt, queued) {
+					// Keep the MFT and its references. The current texture is
+					// valid, so this is not a failed import needing a new IDR.
+					shared.clear(l)
+					shared = sharedQueuePlan{}
+					l.pressureReadback.Store(true)
+					plan = readbackBudget(l.started, server.FPS)
+					log.Print("OpenGV shared video stalled, switching to D3D11 NV12 readback")
+				}
 			}
-			if plan.minAge != 0 {
+			if plan.minAge != 0 && !textureOutput {
 				active := current == 0 || current == proto.AV1 && startDecode.Add(feedTime).Before(plan.until) && lastW == int(server.Width) && lastH == int(server.Height)
+				// HEVC is never paired. A proven single output still earns
+				// the ordinary, expiring readback queue allowance.
+				if readbackOnly {
+					active = lastW == int(server.Width) && lastH == int(server.Height)
+				}
 				eligible := lastPath == "d3d11" && active && !failed && transition == nil &&
 					requests.pictures >= fastRecoveryPictures && !waitingForPicture && !recoveryIDRPending && !buffered.pending()
 				merge = plan.completed(l, server, part, result, outputs, startDecode.Add(feedTime), eligible, len(units))

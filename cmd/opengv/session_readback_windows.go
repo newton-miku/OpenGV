@@ -20,8 +20,8 @@ const (
 	readNext
 )
 
-// Only for forced NV12 on an admitted high-rate LAN. A stalled decoder,
-// shared textures (including their fallback) and WAN paths never qualify.
+// Only for forced NV12 or a proven renderer stall on an admitted high-rate
+// LAN. A failed texture import and WAN paths never qualify.
 type readbackPlan struct {
 	until, recent, refill time.Time
 	quietSince            time.Time
@@ -84,7 +84,11 @@ func (l *liveLink) newReadbackPlan(s proto.ServerInfo, prefer bool) readbackPlan
 		s.FPS < 120 || s.FPS > 240 || uint64(s.Width)*uint64(s.Height) < 3840*2160 {
 		return readbackPlan{}
 	}
-	return readbackPlan{until: l.frameClock.Now().Add(time.Second), minAge: 2 * time.Second / time.Duration(s.FPS), left: 4}
+	return readbackBudget(l.frameClock.Now(), s.FPS)
+}
+
+func readbackBudget(start time.Time, fps uint32) readbackPlan {
+	return readbackPlan{until: start.Add(time.Second), minAge: 2 * time.Second / time.Duration(fps), left: readbackBurstLimit}
 }
 
 // The first second retains the original four-attempt ceiling. Afterwards
@@ -192,6 +196,10 @@ func (l *liveLink) checkReadbackSettings(server proto.ServerInfo) bool {
 	}
 	defer l.presenter.mu.Unlock()
 	stable := l.presenter.stableStreamLocked(server)
+	if l.pressureReadback.Load() {
+		stable = stable && !l.presenter.closed && !l.presenter.minimized &&
+			l.presenter.model.quality.authorized && len(l.presenter.displayRequests) == 0
+	}
 	if !stable {
 		l.clearReadbackRoom()
 	}

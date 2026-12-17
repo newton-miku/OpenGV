@@ -28,6 +28,7 @@ type sharedQueuePlan struct {
 	marginal time.Duration
 	rebound  bool // one fast recovery only, re-earned by a full healthy run
 	verified bool // previous output was delivered in a stable visible session
+	progress sharedRenderProgress
 }
 
 func (l *liveLink) uhdHardwareCandidate(server proto.ServerInfo, prefer bool) bool {
@@ -45,11 +46,43 @@ func (l *liveLink) newSharedQueuePlan(server proto.ServerInfo, prefer bool) shar
 
 func (p *sharedQueuePlan) clear(l *liveLink) {
 	if p.period != 0 {
+		p.progress = sharedRenderProgress{}
 		p.good, p.marginal, p.rebound = 0, 0, false
 		p.verified = false
 		l.sharedUntil.Store(0)
 		l.sharedProgress.Store(0)
 	}
+}
+
+// A saturated GPU can accept shared blits for hundreds of milliseconds
+// while the consumer barely runs, then block ProcessInput/Output for longer
+// than the entire FIFO. Count distinct images consumed by the renderer.
+// Unlike a Present hook this counter also exists in ordinary Go builds.
+type sharedRenderProgress struct {
+	start, last time.Time
+	drawn       uint64
+	outputs     int
+}
+
+func (p *sharedQueuePlan) starved(l *liveLink, arrival time.Time, queued int) bool {
+	r := &p.progress
+	if !p.verified || p.period <= 0 || arrival.IsZero() || queued > 1 || p.last.Before(arrival) ||
+		p.last.Sub(arrival) >= sharedQueueLease || l.presenter.fallbackGPU.Load() {
+		*r = sharedRenderProgress{}
+		return false
+	}
+	drawn := l.presenter.drawn.Load()
+	gap := arrival.Sub(r.last)
+	if r.start.IsZero() || gap < 0 || gap > 5*p.period || drawn < r.drawn || drawn-r.drawn >= 2 {
+		*r = sharedRenderProgress{start: arrival, drawn: drawn}
+	}
+	r.last = arrival
+	r.outputs++
+	// Do not infer a stall from a slow source, an inactive desktop, an
+	// isolated scheduling delay or the very first surface allocation.
+	elapsed := arrival.Sub(r.start)
+	return r.outputs >= 24 && elapsed >= 200*time.Millisecond &&
+		elapsed <= time.Duration(r.outputs)*p.period*3/2
 }
 
 // Before spawning workers, reserve just the channel slots. The decoder

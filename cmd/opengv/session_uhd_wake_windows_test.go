@@ -95,16 +95,29 @@ func readWakeRecording(t *testing.T, name string, codec byte) []wakePicture {
 }
 
 func TestMyGoUHDWake(t *testing.T) {
-	runUHDWake(t, false)
+	runUHDWake(t, false, false)
 }
 
 // Repeat the very same start in isolation for investigating sporadic cold
 // decoder pressure. Never treat this shorter test as wake verification.
 func TestMyGoUHDColdStart(t *testing.T) {
-	runUHDWake(t, true)
+	runUHDWake(t, true, false)
 }
 
-func runUHDWake(t *testing.T, startOnly bool) {
+// A pressure run must actually enter automatic readback. Do not accept a
+// mixed path in either of the ordinary DXGI checks above.
+func TestMyGoUHDPressureWake(t *testing.T) {
+	mode := os.Getenv("OGV_TEST_PRESSURE_WAKE")
+	if mode != "cold" && mode != "wake" {
+		t.Skip("requires a saturated GPU and the private wake recording")
+	}
+	if os.Getenv("OGV_DISABLE_SHARED_VIDEO") == "1" {
+		t.Fatal("pressure recovery requires sharing at session start")
+	}
+	runUHDWake(t, mode == "cold", true)
+}
+
+func runUHDWake(t *testing.T, startOnly, pressure bool) {
 	t.Helper()
 	exe := os.Getenv("OGV_MYGO_TEST_CLIENT")
 	dir := os.Getenv("OGV_TEST_NV_WAKE_DIR")
@@ -179,12 +192,26 @@ func runUHDWake(t *testing.T, startOnly bool) {
 				}
 			}
 			t.Logf("NV_BOOT %s first recv/dec/merge/drop=%d/%d/%d/%d keys=%d", item.name, before.Received, before.Decoded, merged, dropped, key0)
+			checkPath := func(r loopbackReading) bool {
+				if !pressure {
+					return checkUHDPath(t, r)
+				}
+				p := r.Pipeline
+				if p == nil || !p.PressureReadback || p.NV12Presents <= p.BootNV12Presents ||
+					p.NV12Presents+p.SharedPresents != r.Presented {
+					t.Fatalf("missing automatic NV12 presentation: %+v", p)
+				}
+				t.Logf("NV_PRESSURE %s shared=%d NV12=%d boot=%d", item.name, p.SharedPresents, p.NV12Presents, p.BootNV12Presents)
+				return false
+			}
 			if before.Decoded+merged != 109 || dropped != 0 || key0 != 0 || merged > 4 ||
-				merged != 0 && (item.codec == proto.HEVC || os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1") {
+				merged != 0 && (item.codec == proto.HEVC || !pressure && os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1") {
 				t.Fatal("lost reference before idle")
 			}
+			if pressure || startOnly {
+				checkPath(before)
+			}
 			if startOnly {
-				checkUHDPath(t, before)
 				s.close(t)
 				return
 			}
@@ -198,7 +225,10 @@ func runUHDWake(t *testing.T, startOnly bool) {
 			after := s.wait(t, "after wake", func(a, b loopbackReading) bool {
 				return b.Received == 110 && b.Presented > before.Presented && sameMinimizeFrames(a, b)
 			})
-			shared := checkUHDPath(t, after)
+			shared := checkPath(after)
+			if pressure && after.Pipeline.NV12Presents != before.Pipeline.NV12Presents+1 {
+				t.Fatal("expected exactly one new NV12 picture on wake")
+			}
 			t.Logf("NV_WAKE_VIEW %s initial recv/dec/present=%d/%d/%d bytes_final=%d wake recv/dec/present=%d/%d/%d requests startup=%d later=%d beacons=%d shared=%t", item.name, before.Received, before.Decoded, before.Presented, frames[109].size, after.Received-before.Received, after.Decoded-before.Decoded, after.Presented-before.Presented, key0, keys.Load()-key0, beacons.Load(), shared)
 			if after.Decoded != before.Decoded+1 || after.Presented != before.Presented+1 || keys.Load() != key0 {
 				t.Fatal("bad wake output")

@@ -33,6 +33,7 @@ type pipelineReading struct {
 	Repair                                                  string `json:",omitempty"`
 	RepairAgeUS, RepairRTTUS                                int64  `json:",omitempty"`
 	PressureDrops                                           uint64
+	PressureReadback                                        bool           `json:",omitempty"`
 	FirstEviction                                           *queueEviction `json:",omitempty"`
 	SharedPresents, NV12Presents                            uint64         // cumulative, DXGI callbacks only
 	BootNV12Presents                                        uint64         // subset: the one unshared initial image
