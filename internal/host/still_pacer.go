@@ -10,7 +10,8 @@ type stillPacer struct {
 	spacing         [2]time.Duration // recent change intervals containing exact repaints
 	lastOffer       time.Time
 	latest          uint64 // capture sequence, not an encoder call or network packet count
-	changes, stride uint8  // contiguous real changes since and before the last offer
+	changes, stride uint8  // contiguous real changes in the current and previous full interval
+	fullStrides     uint8  // consecutive matching full intervals, modulo 2*3*5
 	pending         bool
 	sawRepaint      bool
 }
@@ -22,9 +23,13 @@ const (
 	stillPoll = 32 * time.Millisecond
 )
 
+func (p *stillPacer) clearStride() {
+	p.changes, p.stride, p.fullStrides = 0, 0, 0
+}
+
 func (p *stillPacer) clearBurst() {
 	p.area, p.since = [4]int32{}, time.Time{}
-	p.changes, p.stride = 0, 0
+	p.clearStride()
 	p.spacing, p.sawRepaint = [2]time.Duration{}, false
 }
 
@@ -34,6 +39,25 @@ func (p *stillPacer) tagCapture() {
 		p.latest++ // zero means uncorrelated output
 	}
 	p.pending = true // even an immediately offered input may still be in flight
+}
+
+// A fixed stride visits every phase of cycles of length 2, 3, 4 and 5
+// exactly when it shares none of their prime factors.
+func aliasesShortCycle(n int) bool {
+	return n%2 == 0 || n%3 == 0 || n%5 == 0
+}
+
+// Advance one acquisition at most, and only after a full dense interval.
+// At 40 Hz always alternating 8 and 7 advances by 15, locking out phases
+// of both 3- and 5-frame cycles. Wait for a block whose total is coprime
+// to all short periods (8+8+7 = 23). Never hold an already due offer.
+func (p *stillPacer) earlyOffer(age, gap time.Duration) bool {
+	if p.stride < 6 || p.changes != p.stride-1 ||
+		age < stillTick-min(gap+time.Nanosecond, 34*time.Millisecond) {
+		return false
+	}
+	span := int(p.fullStrides)*int(p.stride) + int(p.changes)
+	return aliasesShortCycle(int(p.stride)) && !aliasesShortCycle(span)
 }
 
 // encode only coalesces after a sustained burst in the exact same small rect.
@@ -48,10 +72,10 @@ func (p *stillPacer) encode(now time.Time, area [4]int32, priority bool) bool {
 	gap := now.Sub(p.recent)
 	if p.area != area || p.recent.IsZero() || gap < 0 || gap > stillGap {
 		p.area, p.since, p.sawRepaint = area, now, false
-		p.changes, p.stride = 0, 0
+		p.clearStride()
 	}
 	if p.sawRepaint {
-		p.changes, p.stride = 0, 0
+		p.clearStride()
 		// A single interval underestimates a 2:3 cadence. Age a longer
 		// interval out after two changes, or immediately on dense motion.
 		p.spacing[0], p.spacing[1] = gap, p.spacing[0]
@@ -62,20 +86,23 @@ func (p *stillPacer) encode(now time.Time, area [4]int32, priority bool) bool {
 	if p.changes < 255 {
 		p.changes++
 	}
-	// A 200 ms sample at 60 Hz can otherwise show only odd source
-	// frames, making a two-state indicator look frozen. Following an
-	// even, dense stride, take the previous phase one acquisition early
-	// if the next change is due at the deadline. Never postpone a
-	// sample, and don't extrapolate across intervening repaints.
 	age := now.Sub(p.lastOffer)
-	early := p.stride >= 6 && p.stride%2 == 0 && p.changes == p.stride-1 &&
-		age >= stillTick-min(gap+time.Nanosecond, 34*time.Millisecond)
-	if now.Sub(p.since) < stillArm || p.lastOffer.IsZero() || age >= stillTick || early {
+	if now.Sub(p.since) < stillArm || p.lastOffer.IsZero() {
+		p.clearStride()
+	} else if age >= stillTick {
+		if p.stride != p.changes {
+			p.fullStrides = 0
+		}
 		p.stride, p.changes = p.changes, 0
-		p.lastOffer = now
-		return true
+		// Dropping 30 full intervals preserves divisibility by 2, 3 and 5.
+		p.fullStrides = (p.fullStrides + 1) % (2 * 3 * 5)
+	} else if p.earlyOffer(age, gap) {
+		p.clearStride() // require a full interval before advancing again
+	} else {
+		return false
 	}
-	return false
+	p.lastOffer = now
+	return true
 }
 
 // repaint never starts or extends a run of changed pixels. Between changes
