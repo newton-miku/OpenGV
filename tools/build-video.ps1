@@ -74,6 +74,33 @@ Add-VideoOverlay "$module/internal/scene/scene.go" 'type Image struct {' 'type I
 Add-VideoOverlay "$d/d3d11.go" 'type Renderer struct {' 'type Renderer struct { videoPresent func(bool);'
 Add-VideoOverlay "$d/d3d11.go" 'drawn, err := r.drawFrame(s)' 'r.videoPresent=nil; drawn, err := r.drawFrame(s)'
 Add-VideoOverlay "$d/video.go" 'surfaceView(img *scene.Image, s *scene.Surface) uintptr {' 'surfaceView(img *scene.Image, s *scene.Surface) (view uintptr) { if img.VideoPresent!=nil {defer func(){if view!=0 {r.videoPresent=img.VideoPresent} else {img.VideoPresent(false)}}()};'
+if (!$RetainedViewer) {
+ # Keep MyGo's frame latency token, resize and explicit uncapped paths.
+ # With a busy GPU, waiting two refreshes after a successful video
+ # present can halve the cadence. A high frame-cost estimate can also
+ # switch video to sync interval 1 for many subsequent frames.
+ $fast='if r.cost.fits() && r.lat.ready() {'
+ $video=@'
+if r.videoPresent != nil && r.lat.ready() {
+    if err := r.present(0); err != nil { return err }
+    period := r.cost.refreshPeriod()
+    r.awaitDisplay(period/2, period)
+    return nil
+}
+'@
+ Add-VideoOverlay "$d/d3d11.go" $fast ($video+[Environment]::NewLine+$fast)
+ # A pending frame already waited for its token. Wake the producer
+ # normally, without asking DXGI to wait for a further vertical blank.
+ $pending='if err := r.present(1); err != nil && r.failed == nil {'
+ $resume=@'
+if r.videoPresent != nil {
+    if err := r.present(0); err != nil && r.failed == nil { r.failed = err }
+    r.woke()
+    return
+}
+'@
+ Add-VideoOverlay "$d/d3d11.go" $pending ($resume+[Environment]::NewLine+$pending)
+}
 foreach ($file in 'd3d11.go','uncapped.go') {
  Add-VideoOverlay "$d/$file" 'r.held = r.ctx1 != 0 && uint32(hr) != dxgiStatusOccluded' 'if r.videoPresent!=nil && hr==0 {r.videoPresent(true);r.videoPresent=nil};r.held = r.ctx1 != 0 && uint32(hr) != dxgiStatusOccluded'
 }
