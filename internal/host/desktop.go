@@ -187,7 +187,7 @@ func (s *session) desktopControlLoop(ctx context.Context) error {
 				s.gameLayout.Store(true)
 			}
 		case proto.CtrlKeyframe:
-			s.requestIDR.Store(true)
+			s.requestIDR.fromPeer()
 		case proto.CtrlDisplaySwitch:
 			req, err := proto.ParseDisplaySwitchRequest(m.Payload)
 			if err != nil {
@@ -324,7 +324,7 @@ func (l *desktopMediaLink) sendVideo(s *session, nal []byte) bool {
 	// Capture/encode can block while ICE is reselected. Drop an AU from the
 	// high-rate direct encoder; the next video iteration reopens at the cap.
 	if l.relayMaxKbps > 0 && s.h.bitrate.Load() > int32(l.relayMaxKbps) && s.relayLimit() > 0 {
-		s.requestIDR.Store(true)
+		s.requestIDR.fromTransport()
 		return false
 	}
 	id := s.frameID
@@ -335,7 +335,7 @@ func (l *desktopMediaLink) sendVideo(s *session, nal []byte) bool {
 	}
 	if err := nat.WriteProfileVideo(l.peer, l.ctx, id, nal, kbps, fps); err != nil {
 		if errors.Is(err, nat.ErrDesktopBackpressure) {
-			s.requestIDR.Store(true)
+			s.requestIDR.fromTransport()
 		} else {
 			l.peer.Close()
 		}

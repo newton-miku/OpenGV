@@ -1,6 +1,33 @@
 package host
 
-import "time"
+import (
+	"sync/atomic"
+	"time"
+)
+
+// Peer requests and local send failures can arrive together. Only the former
+// can restart an exhausted idle drain. Otherwise backpressure on the final
+// replay would buy another full round of retries on a motionless desktop.
+type keyframeRequests struct{ flags atomic.Uint32 }
+
+const (
+	peerKey uint32 = 1 << iota
+	transportKey
+)
+
+func (r *keyframeRequests) Load() bool     { return r.flags.Load() != 0 }
+func (r *keyframeRequests) fromPeer()      { r.flags.Or(peerKey) }
+func (r *keyframeRequests) fromTransport() { r.flags.Or(transportKey) }
+
+// Only the video worker owns the budget. Coalesce duplicate requests while
+// a drain is still in progress, even if the previous IDR remains latched.
+func (r *keyframeRequests) take(p *streamPacing) bool {
+	flags := r.flags.Swap(0)
+	if flags&peerKey != 0 && p.keyRetries >= maxTailRetries {
+		p.keyRetries = 0
+	}
+	return flags != 0
+}
 
 // Preference resolution is local to the sender; only interactive sessions
 // may coalesce frames. This does not extend any negotiated capability.
@@ -39,7 +66,7 @@ type streamPacing struct {
 	enabled, verified     bool
 	allowTail             bool // the session may re-evaluate eligibility on a real backend change
 	tailOnly              bool // hardware MFT can return the previous picture even without coalescing
-	hardwareMFT           bool // actual transform, not inferred from a preference
+	hardwareMFT           bool // actual transform, retained while retries are paused
 	receiptPoll           bool // one short wait after a delayed exact repaint
 	lostReceipt           bool // ask for a clean key once, never on every untagged batch
 	interactiveUntil      time.Time
@@ -48,9 +75,11 @@ type streamPacing struct {
 	repeatSince, repeatAt time.Time
 	patchSince            time.Time // exact repaints of one tiny area, even across isolated changes
 	retries               int       // timeout replays for the current capture tag
+	keyRetries            int       // idle drain attempts for a latched MFT recovery request
 }
 
 func (p *streamPacing) start(preferred, watchOnly, webInvite bool) {
+	p.hardwareMFT, p.lostReceipt, p.keyRetries = false, false, 0
 	p.enabled = stillPreviewEnabled(preferred, watchOnly) && !webInvite
 	// Resolve the actual encoder on the first offer, before any write. No
 	// DXGI activity metadata or frame suppression when pacing is off.
@@ -66,7 +95,7 @@ func (p *streamPacing) tracking() bool { return p.enabled || p.tailOnly }
 // Don't keep polling fast on a cache miss or an unresponsive encoder.
 func (p *streamPacing) captureWaitMS(needKey bool) int {
 	wait := p.waitMS()
-	if !p.tracking() || p.latest == 0 || p.retries >= maxTailRetries {
+	if !p.tracking() || p.latest == 0 || p.retries >= maxTailRetries || p.keyRetries >= maxTailRetries {
 		return wait
 	}
 	const poll = int(stillPoll / time.Millisecond)
@@ -97,6 +126,7 @@ func (p *streamPacing) newSource() {
 	p.resetSource() // never reuse tags across a display or encoder reopen
 	p.verified, p.retries, p.interactiveUntil = false, 0, time.Time{}
 	p.hardwareMFT, p.lostReceipt, p.receiptPoll = false, false, false
+	p.keyRetries = 0
 	p.receiptUntil = time.Time{}
 	p.pointerAt = time.Time{}
 	p.repeatSince, p.repeatAt, p.patchSince = time.Time{}, time.Time{}, time.Time{}
@@ -106,6 +136,7 @@ func (p *streamPacing) newSource() {
 // the input is unchanged, the new reference needs full-speed refinement.
 // Do not reset attribution or discard an outstanding delayed picture.
 func (p *streamPacing) keyWritten() {
+	p.keyRetries = 0
 	p.repeatSince, p.repeatAt, p.patchSince = time.Time{}, time.Time{}, time.Time{}
 	p.pointerAt = time.Time{}
 	p.clearBurst()
@@ -167,6 +198,9 @@ func (p *streamPacing) useNVENC() {
 // MFT can retain pictures longer than the tail budget, even after a receipt.
 func (p *streamPacing) useLegacyMFT(hardware bool) bool {
 	if !p.tracking() {
+		if !hardware {
+			p.hardwareMFT = false // abandon any paused hardware tail
+		}
 		return false
 	}
 	p.hardwareMFT = hardware
@@ -186,6 +220,31 @@ func (p *streamPacing) choose(now time.Time, fresh, timeout bool, damage frameDa
 	p.receiptPoll = false
 	if !probeTimeout {
 		p.receiptUntil = time.Time{}
+	}
+	if p.hardwareMFT && p.allowTail && p.lostReceipt {
+		// A matching P picture can settle the tail while the worker
+		// still needs the IDR. Bound this drain separately so neither
+		// replays nor P pictures can keep the request alive forever.
+		if !needKey {
+			p.keyRetries = 0
+		} else if timeout && !fresh && !p.pending {
+			if p.keyRetries >= maxTailRetries {
+				return skipFrame
+			}
+			p.keyRetries++
+			return replayFrame
+		}
+		if fresh {
+			// Offer known duplicates at full cadence without granting
+			// an exhausted or pending picture another retry budget.
+			if damage.identical {
+				p.lastOffer = now
+				return offerFrame
+			}
+			// The normal tail-only path has no activity metadata.
+			// Every unclassified acquisition needs its own tag.
+			p.tailOnly = true
+		}
 	}
 	if !p.tracking() {
 		if fresh {
@@ -244,7 +303,12 @@ func (p *streamPacing) choose(now time.Time, fresh, timeout bool, damage frameDa
 		}
 	} else if timeout && (needKey || p.flush(now, hot)) {
 		if p.pending && p.retries >= maxTailRetries {
+			// Fence old receipts at sourceBase and stop fast polling.
+			// The untagged recovery IDR may emerge on the next capture.
+			// It must neither settle that capture nor request a second IDR.
+			resume := p.hardwareMFT && p.allowTail
 			p.disable()
+			p.hardwareMFT, p.lostReceipt = resume, resume
 			return recoverFrame
 		}
 		p.retries = min(p.retries+1, maxTailRetries)

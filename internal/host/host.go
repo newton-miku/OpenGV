@@ -135,7 +135,7 @@ type session struct {
 	watchOnly              bool // fixed by the first control message
 	limitedAssist          bool
 	lanDeviceID            string // display label snapshotted after admission
-	requestIDR             atomic.Bool
+	requestIDR             keyframeRequests
 	codecMask, activeCodec byte
 	codecKey               bool
 	onlyAVC                atomic.Bool
@@ -1109,7 +1109,7 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 			}
 			continue
 		}
-		requestedIDR = s.requestIDR.Swap(false) || requestedIDR
+		requestedIDR = s.requestIDR.take(&s.pacing) || requestedIDR
 		now := time.Now()
 		needKey := requestedIDR || s.needsIDR
 		fresh := fr.P != nil && fr.Len > 0
@@ -1142,7 +1142,7 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 			}
 			continue
 		case recoverFrame:
-			log.Printf("Video tail tracking disabled: final output unconfirmed; requesting IDR")
+			log.Printf("Video tail retries exhausted, requesting IDR")
 			requestedIDR, forceKey = true, true
 			fallthrough
 		case replayFrame:
@@ -1839,13 +1839,13 @@ func (s *session) controlLoop() {
 				return
 			}
 			s.onlyAVC.Store(true)
-			s.requestIDR.Store(true)
+			s.requestIDR.fromPeer()
 		case proto.CtrlVideoRepair:
 			if !s.readRepair() {
 				return
 			}
 		case proto.CtrlKeyframe:
-			s.requestIDR.Store(true)
+			s.requestIDR.fromPeer()
 
 		case proto.CtrlPing:
 			if err := s.send(proto.CtrlPong, nil); err != nil {
