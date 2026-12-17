@@ -338,7 +338,7 @@ func runMyGoSource(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedi
 	if err := ctrl.SetDeadline(time.Time{}); err != nil {
 		t.Fatal(err)
 	}
-	t.Log("TCP authorization, UDP media handshake, video decode and NV12 presentation observed")
+	t.Log("TCP authorization, UDP media handshake, video decode and first image observed")
 	if os.Getenv("OGV_TEST_COMPACT") == "1" && !probeInput && !watchOnly && apps == nil && uhd == nil && !switchDisplays && len(tagged) == 0 {
 		resizeMyGoFixture(t, cmd.Process.Pid, hwnd)
 	}
@@ -370,8 +370,8 @@ func runMyGoSource(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedi
 		if !strings.Contains(output.String(), "OpenGV DXGI video presented") {
 			t.Fatal("no successful DXGI output")
 		}
-		if shared := strings.Contains(output.String(), "OpenGV shared D3D11 video"); shared != (os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1") {
-			t.Fatal("unexpected GPU sharing path", shared)
+		if err := checkUHDPathLog(output.String(), uhd.pressure, os.Getenv("OGV_DISABLE_SHARED_VIDEO") == "1"); err != nil {
+			t.Fatal(err)
 		}
 	} else if apps != nil {
 		checkDesktopKeys(t, cmd.Process.Pid, hwnd, inputEvents)

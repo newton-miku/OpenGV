@@ -15,7 +15,7 @@ func TestSessionReadbackPressureHandoff(t *testing.T) {
 		l.started = time.Now()
 		plan := readbackBudget(l.started, s.FPS)
 		offer := func() {
-			plan.completed(l, s, readNormally, media.ReadbackPlain, 1, time.Now(), true, 0)
+			plan.completed(l, s, readNormally, media.ReadbackPlain, 1, time.Time{}, time.Now(), true, 0)
 		}
 		check := func(want int) {
 			t.Helper()

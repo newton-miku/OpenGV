@@ -12,14 +12,14 @@ import (
 func TestLoopbackPipelineIntervals(t *testing.T) {
 	const ms = time.Millisecond
 	var p loopbackPipeline
-	p.record(17*ms, 20*ms, media.ReadbackTiming{Wait: 7 * ms, Copy: 2 * ms, Maps: 2, Busy: 1})
+	p.record(17*ms, 20*ms, media.ReadbackTiming{Wait: 7 * ms, Copy: 2 * ms, Unmap: ms, Maps: 2, Busy: 1})
 	for i := 1; i < 20; i++ {
 		p.record(ms, 2*ms, media.ReadbackTiming{})
 	}
 	got := p.sample(4)
 	if got.FirstFeedUS != 17000 || got.PressureDrops != 4 || got.BusyMaps != 1 || got.Maps != 2 ||
 		got.Feed != (stageReading{20, 1000, 17000}) || got.Worker != (stageReading{20, 2000, 20000}) ||
-		got.MapWait != (stageReading{1, 0, 7000}) || got.Copy != (stageReading{1, 0, 2000}) {
+		got.MapWait != (stageReading{1, 0, 7000}) || got.Copy != (stageReading{1, 0, 2000}) || got.Unmap != (stageReading{1, 0, 1000}) {
 		t.Fatalf("first sample: %+v", got)
 	}
 	if next := p.sample(0); next != (pipelineReading{}) {
@@ -31,6 +31,31 @@ func TestLoopbackPipelineIntervals(t *testing.T) {
 	if next := p.sample(0); next.FirstFeedUS != 0 || next.Feed != (stageReading{512, 3000, 3000}) {
 		t.Fatalf("ring or first-feed reset: %+v", next)
 	}
+}
+
+func TestLoopbackPipelineEviction(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var p loopbackPipeline
+		p.record(5*time.Millisecond, 6*time.Millisecond, media.ReadbackTiming{})
+		p.beginWorker(time.Now())
+		time.Sleep(53 * time.Millisecond)
+		p.eviction(time.Second, 8, 3, false)
+		time.Sleep(time.Millisecond)
+		p.eviction(time.Second, 11, 9, false)
+		r := p.sample(1).FirstEviction
+		if r == nil || r.Completed != 8 || r.Limit != 3 || r.LastFeedUS != 5000 || r.LastWorkerUS != 6000 || r.InFlightUS != 53000 {
+			t.Fatalf("first eviction conflated a running worker and the last completed one: %+v", r)
+		}
+		p.eviction(2*time.Second, 12, 3, false)
+		if e := p.sample(1).FirstEviction; e == nil || e.InFlightUS != 54000 || e.LastFeedUS != 0 {
+			t.Fatalf("worker crossing sample boundary: %+v", e)
+		}
+		p.record(54*time.Millisecond, 54*time.Millisecond, media.ReadbackTiming{})
+		p.eviction(3*time.Second, 13, 3, false)
+		if e := p.sample(1).FirstEviction; e == nil || e.InFlightUS != 0 || e.LastFeedUS != 54000 {
+			t.Fatalf("retained completed worker: %+v", e)
+		}
+	})
 }
 
 func TestLoopbackPipelinePresentation(t *testing.T) {
@@ -72,6 +97,17 @@ func TestLoopbackPipelinePresentation(t *testing.T) {
 		r = p.sample(0)
 		if expectedUHDPath(&r, true) || expectedUHDPath(&r, false) {
 			t.Fatal("mixed DXGI path approved after startup")
+		}
+		for _, shared := range []bool{true, false} {
+			q := pipelineReading{PressureReadback: true}
+			if shared {
+				q.SharedPresents = 5
+			} else {
+				q.NV12Presents = 5
+			}
+			if expectedUHDPath(&q, shared) {
+				t.Fatal("a pressure switch passed a fixed-path test")
+			}
 		}
 		var ordered loopbackPipeline
 		f.pipeline, later.pipeline = &ordered, &ordered

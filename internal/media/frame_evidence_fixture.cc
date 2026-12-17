@@ -86,6 +86,17 @@ static void pictureEvidence() {
     const Bytes trail{0,0,1,2,1,0xd0,9,0xe0,0x22,0xca,0x50,0xbb,0xf1,0x15,0x1e,0x44,0x80};
     pictureEdges(hasHEVCPicture, join(join(config, sei), idr));
     pictureEdges(hasHEVCPicture, trail);
+    pictureEdges(hevcReadbackInter, trail);
+    auto interHEVC = [](const Bytes& b) { return hevcReadbackInter(b.data(), b.size()); };
+    assert(!interHEVC(idr) && !interHEVC(join(sei, trail)) && !interHEVC(join(trail, trail)));
+    assert(!interHEVC(join({0,0,1,0x46,1,0x30}, trail)));
+    for (unsigned b = 0; b < 256; ++b) {
+        auto candidate = trail;
+        candidate[3] = uint8_t(b);
+        assert(interHEVC(candidate) == (b == 2));
+        candidate = trail; candidate[5] = uint8_t(b);
+        assert(interHEVC(candidate) == ((b & 0xf8) == 0xd0));
+    }
     assert(!hevc(config) && !hevc(sei) && !hevc(join(config, sei)));
     assert(!hevc(join(config, trail))); // I-only AUD with a P slice
     const Bytes params(config.begin()+8, config.end());
@@ -112,6 +123,10 @@ static void pictureEvidence() {
     }
     Bytes next = trail; next[5] &= 0x7f;
     assert(!hevc(next) && hevc(join(trail, next)));
+    assert(interHEVC(join(trail, next)) && !interHEVC(next));
+    auto mismatch = next;
+    mismatch[3] = 0;
+    assert(!interHEVC(join(trail, mismatch)));
     assert(!hevc(join(idr, next)) && !hevc(join(trail, trail)));
     bad = idr; bad.back() = 0; assert(!hevc(bad)); // zeros/escapes aren't payload
     for (uint8_t escaped : Bytes{0,1,2,3})

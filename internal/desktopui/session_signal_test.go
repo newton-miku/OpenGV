@@ -1,6 +1,7 @@
 package desktopui
 
 import (
+	"bytes"
 	"image"
 	"image/color"
 	"image/draw"
@@ -237,6 +238,74 @@ func TestSessionHUDUsesLetterbox(t *testing.T) {
 			if !ok || r.W != 96 || r.H != 136 || r.X != 694 || r.Y != 434 {
 				t.Fatalf("wrong corner %v: %v", mode, r)
 			}
+		}
+	}
+}
+
+func TestSessionHUDSingleRowLetterbox(t *testing.T) {
+	// Below the 40 DIP title, the fitted image spans [60, 510).
+	// The 20 DIP bottom margin fits one row even in a regular window.
+	f := newMouseFixture()
+	pic := image.NewRGBA(image.Rect(0, 0, 160, 90))
+	draw.Draw(pic, pic.Bounds(), image.White, image.Point{}, draw.Src)
+	f.Frame, f.FrameWidth, f.FrameHeight = ui.NewBitmap(pic), 160, 90
+	w := f.w
+	w.SetSize(800, 530)
+	w.SetWindowActive(true)
+	click := func() SessionInput {
+		t.Helper()
+		f.events = nil
+		w.ClickAt(600, 480)
+		if len(f.events) != 2 || f.events[0].Event.Kind != ui.InputPointerDown ||
+			f.events[1].Event.Kind != ui.InputPointerUp || !f.events[0].Inside {
+			t.Fatalf("click did not reach video: %+v", f.events)
+		}
+		return f.events[0]
+	}
+	for _, scale := range []float32{1, 1.25, 1.5, 2} {
+		w.SetScale(scale)
+		f.setStatsVisible(false)
+		w.Frame()
+		canvas, ok := w.Find("远程画面")
+		if !ok || w.HasText("会话统计") {
+			t.Fatalf("scale %g: unexpected canvas or HUD", scale)
+		}
+		before := click()
+		img := w.Image()
+		start, end := img.PixOffset(0, int(60*scale)), img.PixOffset(0, int(510*scale))
+		video := bytes.Clone(img.Pix[start:end])
+		f.setStatsVisible(true)
+		w.Frame()
+		r, ok := w.Find("会话统计")
+		if !ok || r.H != 16 || r.Y < 510 || r.Y+r.H > 530 || r.X < 0 || r.X+r.W > 800 {
+			t.Fatalf("scale %g: HUD outside single-row letterbox: %+v", scale, r)
+		}
+		for _, label := range []string{"60 fps", "18.4 Mbps", "12 ms", "0.2% loss"} {
+			cell, ok := w.Find(label)
+			if !ok || cell.Y < r.Y || cell.Y+cell.H > r.Y+r.H || cell.X < r.X || cell.X+cell.W > r.X+r.W {
+				t.Fatalf("scale %g: %q at %+v outside HUD %+v", scale, label, cell, r)
+			}
+		}
+		if got, ok := w.Find("远程画面"); !ok || got != canvas {
+			t.Fatalf("scale %g: HUD shifted canvas from %+v to %+v", scale, canvas, got)
+		}
+		if !bytes.Equal(video, w.Image().Pix[start:end]) {
+			t.Fatalf("scale %g: HUD changed video pixels", scale)
+		}
+		if after := click(); after.X != before.X || after.Y != before.Y {
+			t.Fatalf("scale %g: HUD changed click from %d,%d to %d,%d", scale, before.X, before.Y, after.X, after.Y)
+		}
+		centers := 0
+		for _, n := range w.AccessAll() {
+			if n.Name == "控制中心" && (n.Role == ui.RoleMenuButton || n.Role == ui.RoleButton) {
+				centers++
+				if n.Offscreen || n.Bounds.Y+n.Bounds.H > SessionTitleBarHeight {
+					t.Fatalf("control center outside title bar: %+v", n.Bounds)
+				}
+			}
+		}
+		if centers != 1 {
+			t.Fatalf("scale %g: got %d control centers, want 1", scale, centers)
 		}
 	}
 }

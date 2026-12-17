@@ -309,9 +309,11 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 	}
 	timed := 0
 	prev := data[0]
+	// A failed path assertion must not hide independent playback failures.
+	// Keep the selected gate strict even if the worker switched mid-run.
 	if src.pressure {
 		if err := checkUHDPressureTrace(data); err != nil {
-			t.Fatal(err)
+			t.Error(err)
 		}
 	} else {
 		checkUHDPath(t, data[len(data)-1])
@@ -324,14 +326,17 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 		merged += cur.ReadbackMerged
 		steady += cur.ReadbackSteady
 		if p := cur.Pipeline; p != nil {
-			if src.pressure {
+			if src.pressure || p.PressureReadback {
 				t.Logf("UHD fallback %.2fs active=%t shared=%d NV12=%d boot=%d Hz=%d", float64(cur.ElapsedMS)/1000, p.PressureReadback, p.SharedPresents, p.NV12Presents, p.BootNV12Presents, p.WindowHz)
+			}
+			if e := p.FirstEviction; e != nil {
+				t.Logf("UHD first drop at_ms=%d completed=%d limit=%d warm=%t running_us=%d last_feed_us=%d last_worker_us=%d", e.AtMS, e.Completed, e.Limit, e.Warm, e.InFlightUS, e.LastFeedUS, e.LastWorkerUS)
 			}
 			if p.BusyMaps > p.Maps || p.Feed.N != p.Worker.N || p.MapWait.N != p.Copy.N {
 				t.Fatalf("inconsistent local pipeline sample: %+v", p)
 			}
-			t.Logf("UHD pipeline %.2fs first_us=%d maps=%d busy=%d pressure=%d IDRs=%d (n:p95/max us) feed=%s worker=%s map=%s nativeCopy=%s handoff=%s ui=%s toDXGI=%s",
-				float64(cur.ElapsedMS)/1000, p.FirstFeedUS, p.Maps, p.BusyMaps, p.PressureDrops, p.IDRRequests, p.Feed, p.Worker, p.MapWait, p.Copy, p.Handoff, p.UIWait, p.ToPresent)
+			t.Logf("UHD pipeline %.2fs first_us=%d maps=%d busy=%d pressure=%d IDRs=%d (n:p95/max us) feed=%s worker=%s map=%s nativeCopy=%s unmap=%s handoff=%s ui=%s toDXGI=%s",
+				float64(cur.ElapsedMS)/1000, p.FirstFeedUS, p.Maps, p.BusyMaps, p.PressureDrops, p.IDRRequests, p.Feed, p.Worker, p.MapWait, p.Copy, p.Unmap, p.Handoff, p.UIWait, p.ToPresent)
 			if p.SharedDepth != 0 {
 				t.Logf("UHD shared spike %.2fs depth=%d", float64(cur.ElapsedMS)/1000, p.SharedDepth)
 				if p.SharedDepth <= liveQueueDepth || p.SharedDepth > sharedQueueDepth || os.Getenv("OGV_DISABLE_SHARED_VIDEO") == "1" {
@@ -342,7 +347,7 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 				t.Logf("UHD readback spike %.2fs depth=%d", float64(cur.ElapsedMS)/1000, p.SpikeDepth)
 				if p.SpikeDepth <= readbackRegular || p.SpikeDepth > readbackRegular+readbackBurstLimit ||
 					os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1" && !(src.pressure && p.PressureReadback) {
-					t.Fatalf("invalid spike depth: %d", p.SpikeDepth)
+					t.Errorf("invalid spike depth: %d", p.SpikeDepth)
 				}
 			}
 			if p.Skipped != 0 || p.Throttled != 0 || p.ReferenceWaitUS > 0 {
@@ -356,7 +361,7 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 	t.Logf("Readback merges during warmup: %d; under steady pressure: %d", merged-steady, steady)
 	maxSteady := readbackBurstLimit + int(data[len(data)-1].ElapsedMS)*src.fps/4000
 	if merged-steady > 4 || steady > uint64(maxSteady) || (merged > 0 && !src.pressure && os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1") {
-		t.Fatal("readback optimization outside its admission or budget")
+		t.Error("readback optimization outside its admission or budget")
 	}
 	t.Logf("UHD initial %.2fs totals receive/decode/submit/draw/present = %d/%d/%d/%d/%d; queue=%d; replaced=%d",
 		float64(prev.ElapsedMS)/1000, prev.Received, prev.Decoded, prev.Submitted, prev.Drawn, prev.Presented, prev.QueueDrops, prev.Coalesced)
@@ -400,7 +405,7 @@ func checkUHDPath(t *testing.T, last loopbackReading) bool {
 	t.Logf("UHD DXGI shared=%d NV12=%d", p.SharedPresents, p.NV12Presents)
 	t.Logf("UHD viewer mode %d Hz; initial NV12 presents=%d", p.WindowHz, p.BootNV12Presents)
 	if !expectedUHDPath(p, os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1") {
-		t.Fatal("unexpected or mixed DXGI path")
+		t.Errorf("unexpected or mixed DXGI path (pressure switch=%t)", p.PressureReadback)
 	}
 	return shared
 }
@@ -408,6 +413,9 @@ func checkUHDPath(t *testing.T, last loopbackReading) bool {
 // Only an explicitly marked first image can precede the shared path.
 // Never exempt whichever NV12 happens to be first in a trace.
 func expectedUHDPath(p *pipelineReading, shared bool) bool {
+	if p.PressureReadback {
+		return false
+	}
 	if shared {
 		return p.SharedPresents > 0 && p.BootNV12Presents <= 1 && p.NV12Presents == p.BootNV12Presents
 	}

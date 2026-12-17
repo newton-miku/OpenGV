@@ -73,9 +73,9 @@ func (t *liveDecodeTail) drain(result media.ReadbackResult, outputs uint64, trac
 		}
 		t.unmatched -= min(t.unmatched, extra)
 	}
-	// Restoring a paired AV1 predecessor is not proof that the final
+	// Restoring a paired predecessor is not proof that the final
 	// picture reached the presenter. Give it the same quiet guard as AVC.
-	if t.unmatched > 0 || picture && (codec == 0 && (outputs == 0 || uncertain) || codec == proto.AV1 && t.restored) {
+	if t.unmatched > 0 || picture && (codec == 0 && (outputs == 0 || uncertain) || t.restored) {
 		// Restart the quiet interval, not the idle retry budget.
 		t.since = time.Now()
 	}

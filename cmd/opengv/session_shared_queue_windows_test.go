@@ -391,6 +391,68 @@ func TestSessionReadbackSharedOneShot(t *testing.T) {
 	})
 }
 
+func TestSessionReadbackSharedOverrunBoundary(t *testing.T) {
+	for _, scenario := range []string{"deadline", "switch", "fallback", "empty", "second stall"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l, s := sharedTestLink(), readbackServer()
+				defer l.gapTimer.Stop()
+				p := l.newSharedQueuePlan(s, true)
+				for range sharedQueueProof {
+					at := time.Now()
+					time.Sleep(time.Millisecond)
+					p.completed(l, s, at, time.Millisecond, 0, true)
+				}
+				time.Sleep(p.period)
+				at := time.Now()
+				p.begin(l, at, at)
+				check := func(queued, want int) {
+					t.Helper()
+					if got := l.sharedQueueLimit(queued); got != want {
+						t.Fatalf("after %v with %d queued: limit=%d want=%d", time.Since(at), queued, got, want)
+					}
+				}
+				time.Sleep(sharedQueueLease)
+				check(5, liveQueueDepth) // expired without an existing burst
+				l.receiver.QueueLimit = sharedQueueDepth
+				check(liveQueueDepth-1, liveQueueDepth)
+				check(liveQueueDepth, sharedQueueDepth)
+				time.Sleep(sharedQueueOverrun - 1)
+				check(6, sharedQueueDepth)
+				queued := 6
+				switch scenario {
+				case "deadline":
+					time.Sleep(1)
+				case "switch":
+					l.presenter.displayRequests = make(chan int, 1)
+					l.presenter.displayRequests <- 1
+				case "fallback":
+					l.presenter.fallbackGPU.Store(true)
+				case "empty":
+					queued = 0
+				}
+				if scenario != "empty" && scenario != "second stall" {
+					check(6, liveQueueDepth)
+				}
+				p.completed(l, s, at, time.Since(at), queued, true)
+				if l.sharedFlight.Load() != 0 {
+					t.Fatal("completed call still in flight")
+				}
+				l.presenter.fallbackGPU.Store(false)
+				l.presenter.displayRequests = nil
+				if scenario == "second stall" {
+					p.begin(l, time.Now(), at.Add(p.period))
+					check(queued, sharedQueueDrain)
+					time.Sleep(sharedQueueLease - 1)
+					check(queued, sharedQueueDrain)
+					time.Sleep(1)
+				}
+				check(6, liveQueueDepth)
+			})
+		})
+	}
+}
+
 func TestSessionReadbackSharedProvenRecovery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l, s := sharedTestLink(), readbackServer()
@@ -671,6 +733,7 @@ func TestSessionReadbackSharedReferenceSpikes(t *testing.T) {
 		{"late third pause", 144, 0, false, false},
 		{"jitter before pause", 144, 0, false, false},
 		{"two draining calls", 144, 0, false, false},
+		{"late delivery before next packet", 144, 0, false, false},
 		{"sustained overload", 144, 0, false, true},
 		{"not shared", 144, 41 * time.Millisecond, true, true},
 		{"decoder stopped", 144, 95 * time.Millisecond, false, true},
@@ -727,6 +790,14 @@ func TestSessionReadbackSharedReferenceSpikes(t *testing.T) {
 						{7345, 16010}, {7760, 526}, {22187, 7099}, {10210, 898}, {11346, 36346},
 						{2178, 18742}, {7390, 400}, {7084, 400}, {5637, 400}, {4067, 400}, {7689, 400},
 						{4811, 400}, {14834, 400}, {4343, 400}, {979, 400},
+					}
+				case "late delivery before next packet":
+					// A 53.725 ms worker was the last *completed* one at
+					// an eviction in the HEVC trace. Model six arrivals
+					// followed by a packet just after it starts draining.
+					burst = [][2]int{
+						{6944, 53725}, {6944, 400}, {6944, 400}, {6944, 400},
+						{6944, 400}, {6944, 400}, {6944, 400}, {12136, 400},
 					}
 				case "sustained overload":
 					for range 70 {
@@ -799,6 +870,78 @@ func TestSessionReadbackSharedReferenceSpikes(t *testing.T) {
 					}
 				} else if peak <= liveQueueDepth || peak > sharedQueueDepth || decoded != len(pics) || drops != 0 || maxWait >= sharedQueueLease {
 					t.Fatal("short driver interruption broke the reference chain")
+				}
+			})
+		})
+	}
+}
+
+// One slow Feed can outlive its original grant. Unlike the compound
+// bursts above, a 65 ms interruption at 144 Hz puts the oldest AU over
+// 50 ms behind. Exercise actual assembly and order with no recovery IDR.
+func TestSessionReadbackSharedInFlight(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fps   uint32
+		delay time.Duration
+		fail  bool
+	}{
+		{"release HEVC peak", 144, 65309 * time.Microsecond, false},
+		{"120 Hz", 120, 66 * time.Millisecond, false},
+		{"physically full", 165, 65 * time.Millisecond, true},
+		{"stopped", 120, 82 * time.Millisecond, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l, s := sharedTestLink(), readbackServer()
+				defer l.gapTimer.Stop()
+				s.FPS = tc.fps
+				q := make(chan sessionAccessUnit, l.prepareVideoQueue(s, true))
+				p := l.newSharedQueuePlan(s, true)
+				pics := readbackBurst(65505, "I"+strings.Repeat("P", 63)+"Z")
+				var peak, accepted int
+				var maxWait time.Duration
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					var order desktopcore.Order
+					for u := range q {
+						if ok, _ := order.Accept(u.id, sessionHasIDR(u.data)); !ok {
+							p.clear(l)
+							continue
+						}
+						start := time.Now()
+						p.begin(l, start, u.queuedAt)
+						maxWait = max(maxWait, start.Sub(u.queuedAt))
+						delay := 400 * time.Microsecond
+						if u.id == pics[30].id {
+							delay = tc.delay
+						}
+						time.Sleep(delay)
+						p.completed(l, s, start, delay, len(q), true)
+						accepted++
+					}
+				}()
+				i := 0
+				err := l.readVideo(t.Context(), func(context.Context) ([]byte, error) {
+					peak = max(peak, len(q))
+					if i == len(pics) {
+						return nil, io.EOF
+					}
+					time.Sleep(p.period)
+					u := pics[i]
+					i++
+					return liveTestFragment(u.id, 0, 1, u.data), nil
+				}, q)
+				close(q)
+				<-done
+				drops := l.receiver.TakePressureDrops()
+				t.Logf("peak=%d wait=%v accepted=%d/%d drops=%d", peak, maxWait, accepted, len(pics), drops)
+				if !errors.Is(err, io.EOF) || peak > sharedQueueDepth || (drops > 0) != tc.fail || (accepted != len(pics)) != tc.fail {
+					t.Fatal("unexpected bounded recovery")
+				}
+				if !tc.fail && (maxWait != tc.delay-p.period || peak != int(tc.delay/p.period)) {
+					t.Fatal("delayed the decoder or did not exercise the expected peak")
 				}
 			})
 		})

@@ -21,6 +21,17 @@ func TestAV1IdleDelivery(t *testing.T) {
 	if os.Getenv("OGV_TEST_AV1_IDLE") != "1" {
 		t.Skip("requires NVENC and a D3D11 AV1 decoder")
 	}
+	testModernReadback(t, proto.AV1)
+}
+
+func TestHEVCReadbackDelivery(t *testing.T) {
+	if os.Getenv("OGV_TEST_HEVC_READBACK") != "1" {
+		t.Skip("requires NVENC and a D3D11 HEVC decoder")
+	}
+	testModernReadback(t, proto.HEVC)
+}
+
+func testModernReadback(t *testing.T, codec byte) {
 	t.Chdir(t.TempDir())
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -43,7 +54,7 @@ func TestAV1IdleDelivery(t *testing.T) {
 				t.Fatal("missing synthetic texture", i)
 			}
 			if i == 0 {
-				if !NvencOpenFormat(fps, 60000, proto.AV1) {
+				if !NvencOpenFormat(fps, 60000, codec) {
 					t.Fatal(NvencErr())
 				}
 				defer NvencClose()
@@ -64,9 +75,9 @@ func TestAV1IdleDelivery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Match the worker's one native decoder: open AV1 over the
+			// Match the worker's one native decoder: open over the
 			// as-yet unused AVC bootstrap, without closing it in between.
-			d, err := OpenModernDecoder(w, h, fps, true, proto.AV1)
+			d, err := OpenModernDecoder(w, h, fps, true, codec)
 			if err != nil {
 				avc.Close()
 				t.Fatal(err)

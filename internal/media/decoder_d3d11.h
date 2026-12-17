@@ -325,10 +325,13 @@ struct DecoderDevice {
                 catch (const std::bad_alloc&) { hr = E_OUTOFMEMORY; }
             }
         } else hr = MF_E_INVALIDMEDIATYPE;
+        if (timing) QueryPerformanceCounter(&copied);
         context->Unmap(staging.get(), 0);
         if (timing) {
-            QueryPerformanceCounter(&copied);
+            LARGE_INTEGER unmapped{};
+            QueryPerformanceCounter(&unmapped);
             timing->copyTicks += copied.QuadPart - mapped.QuadPart;
+            timing->unmapTicks += unmapped.QuadPart - copied.QuadPart;
         }
         if (FAILED(hr) || FAILED(hr = device->GetDeviceRemovedReason())) return hr;
         lastSurface = {td.BindFlags, subresource, td.ArraySize, map.RowPitch};

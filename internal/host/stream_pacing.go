@@ -75,7 +75,7 @@ type streamPacing struct {
 	repeatSince, repeatAt time.Time
 	patchSince            time.Time // exact repaints of one tiny area, even across isolated changes
 	retries               int       // timeout replays for the current capture tag
-	keyRetries            int       // idle drain attempts for a latched MFT recovery request
+	keyRetries            int       // idle replays for a latched hardware MFT IDR request
 }
 
 func (p *streamPacing) start(preferred, watchOnly, webInvite bool) {
@@ -211,6 +211,16 @@ func (p *streamPacing) useLegacyMFT(hardware bool) bool {
 	return true
 }
 
+// A matching P picture can settle the tail without satisfying a latched
+// IDR request. Bound idle replays separately, even with intact receipts.
+func (p *streamPacing) retryIdleKey() frameChoice {
+	if p.keyRetries >= maxTailRetries {
+		return skipFrame
+	}
+	p.keyRetries++
+	return replayFrame
+}
+
 // Every fresh frame is classified; a periodic keyframe is a priority only
 // when there are pixels to send. It must not manufacture ordinary idle frames.
 func (p *streamPacing) choose(now time.Time, fresh, timeout bool, damage frameDamage, input, needKey, periodic bool) frameChoice {
@@ -221,36 +231,29 @@ func (p *streamPacing) choose(now time.Time, fresh, timeout bool, damage frameDa
 	if !probeTimeout {
 		p.receiptUntil = time.Time{}
 	}
-	if p.hardwareMFT && p.allowTail && p.lostReceipt {
-		// A matching P picture can settle the tail while the worker
-		// still needs the IDR. Bound this drain separately so neither
-		// replays nor P pictures can keep the request alive forever.
-		if !needKey {
-			p.keyRetries = 0
-		} else if timeout && !fresh && !p.pending {
-			if p.keyRetries >= maxTailRetries {
-				return skipFrame
-			}
-			p.keyRetries++
-			return replayFrame
+	mftTail := p.hardwareMFT && p.allowTail
+	if !needKey {
+		p.keyRetries = 0
+	}
+	if mftTail && p.lostReceipt && fresh {
+		// Offer known duplicates at full cadence without granting
+		// an exhausted or pending picture another retry budget.
+		if damage.identical {
+			p.lastOffer = now
+			return offerFrame
 		}
-		if fresh {
-			// Offer known duplicates at full cadence without granting
-			// an exhausted or pending picture another retry budget.
-			if damage.identical {
-				p.lastOffer = now
-				return offerFrame
-			}
-			// The normal tail-only path has no activity metadata.
-			// Every unclassified acquisition needs its own tag.
-			p.tailOnly = true
-		}
+		// The normal tail-only path has no activity metadata.
+		// Every unclassified acquisition needs its own tag.
+		p.tailOnly = true
 	}
 	if !p.tracking() {
 		if fresh {
 			return offerFrame
 		}
 		if timeout && needKey {
+			if mftTail {
+				return p.retryIdleKey()
+			}
 			return replayFrame
 		}
 		return skipFrame
@@ -302,13 +305,15 @@ func (p *streamPacing) choose(now time.Time, fresh, timeout bool, damage frameDa
 			return offerFrame
 		}
 	} else if timeout && (needKey || p.flush(now, hot)) {
+		if mftTail && !p.pending {
+			return p.retryIdleKey()
+		}
 		if p.pending && p.retries >= maxTailRetries {
 			// Fence old receipts at sourceBase and stop fast polling.
 			// The untagged recovery IDR may emerge on the next capture.
 			// It must neither settle that capture nor request a second IDR.
-			resume := p.hardwareMFT && p.allowTail
 			p.disable()
-			p.hardwareMFT, p.lostReceipt = resume, resume
+			p.hardwareMFT, p.lostReceipt = mftTail, mftTail
 			return recoverFrame
 		}
 		p.retries = min(p.retries+1, maxTailRetries)

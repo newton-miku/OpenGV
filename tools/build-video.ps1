@@ -1,6 +1,9 @@
 # Build against a pinned MyGo version without changing the module cache.
-param([string]$Output, [string]$LinkFlags='-H windowsgui', [switch]$RetainedViewer)
+param([string]$Output, [string]$LinkFlags='-H windowsgui', [switch]$RetainedViewer, [switch]$TestRenderStall)
 $ErrorActionPreference='Stop'
+if ($TestRenderStall -and ($RetainedViewer -or $Output -notlike '*.test.exe')) {
+ throw 'A render-stall fixture requires a separate main client output ending in .test.exe'
+}
 $temp=New-Item -ItemType Directory -Path (Join-Path $env:TEMP ('ogv-overlay-'+[guid]::NewGuid()))
 try {
 $mod=Join-Path $temp.FullName 'video.mod'
@@ -105,6 +108,16 @@ foreach ($file in 'd3d11.go','uncapped.go') {
  Add-VideoOverlay "$d/$file" 'r.held = r.ctx1 != 0 && uint32(hr) != dxgiStatusOccluded' 'if r.videoPresent!=nil && hr==0 {r.videoPresent(true);r.videoPresent=nil};r.held = r.ctx1 != 0 && uint32(hr) != dxgiStatusOccluded'
 }
 Add-VideoOverlay "$PSScriptRoot/../internal/mygobridge/video_windows.go" '// Present callback' 'img.VideoPresent = callback'
+if ($TestRenderStall) {
+ # Stall only the UI consumer, once, on an authorized loopback with
+ # diagnostics enabled. Do not inject decoder output or force fallback.
+ $window="$PSScriptRoot/../cmd/opengv/session_window.go"
+ Add-VideoOverlay $window '"sync"' ('"sync"'+[Environment]::NewLine+'"time"')
+ Add-VideoOverlay $window 'var pool bridge.Pool' 'var pool bridge.Pool; var stallOnce sync.Once'
+ $hook='pool.OnPresented = next.mark.hook(onSharedPresented, true)'
+ $stall='if next.mark != nil { stallOnce.Do(func(){ log.Print("OpenGV test render stall 420 ms"); time.Sleep(420*time.Millisecond) }) }'
+ Add-VideoOverlay $window $hook ($stall+[Environment]::NewLine+$hook)
+}
 $overlay=Join-Path $temp.FullName 'overlay.json'
 [IO.File]::WriteAllText($overlay,(@{Replace=$files}|ConvertTo-Json))
 # Exercise the patched callback, not just the ordinary no-overlay Go build.

@@ -711,6 +711,89 @@ func TestSessionReadbackAV1Admission(t *testing.T) {
 	}
 }
 
+func TestSessionReadbackModernSteady(t *testing.T) {
+	now := time.Unix(100, 0)
+	hevc := []byte{0, 0, 0, 1, 2, 1, 0xd0, 9, 0xe0, 0x22, 0xca, 0x50, 0xbb, 0xf1, 0x15, 0x1e, 0x44, 0x80}
+	av1 := make([]byte, 4+24+2+24)
+	copy(av1, []byte{0x12, 0, 0x1a, 24, 0x30})
+	av1[28], av1[29] = 0x22, 24
+	for _, test := range []struct {
+		name  string
+		codec byte
+		raw   []byte
+	}{
+		{"hevc", proto.HEVC, hevc},
+		{"av1", proto.AV1, av1},
+	} {
+		for _, reason := range []string{"ok", "forced", "gap", "key", "wrong codec", "expired", "cold", "reordered", "not inter", "too new"} {
+			t.Run(test.name+"/"+reason, func(t *testing.T) {
+				plan := readbackBudget(now.Add(-time.Second), 144)
+				plan.pressurePairs = reason != "forced"
+				plan.recent = now.Add(-time.Millisecond)
+				budget := liveKeyframeBudget{pictures: fastRecoveryPictures}
+				v := make([]sessionAccessUnit, 3)
+				for i := range v {
+					v[i] = sessionAccessUnit{id: 65535 + uint16(i), queuedAt: now.Add(-10 * time.Millisecond),
+						data: proto.PackVideo(test.codec, false, test.raw)}
+				}
+				switch reason {
+				case "gap":
+					v[1].id++
+				case "key":
+					v[1].data = proto.PackVideo(test.codec, true, test.raw)
+				case "wrong codec":
+					v[1].data = proto.PackVideo(test.codec^3, false, test.raw)
+				case "expired":
+					plan.recent = now.Add(-readbackProgress - 1)
+				case "cold":
+					plan.until = now.Add(1)
+				case "reordered":
+					v[1].reordered = true
+				case "not inter":
+					if test.codec == proto.HEVC {
+						v[1].data[5+6] = 0xd8
+					} else {
+						v[1].data[5+4] = 0x10
+					}
+				case "too new":
+					v[0].queuedAt = now
+				}
+				q := readbackQueue(v[1:])
+				var got []readbackPart
+				err := plan.dispatch(now, v[0], q, budget, test.codec, func(u sessionAccessUnit, part readbackPart) error {
+					if u.id != v[len(got)].id {
+						t.Fatal("order changed")
+					}
+					got = append(got, part)
+					return nil
+				})
+				if err != nil || len(got)+len(q) != len(v) {
+					t.Fatalf("lost AU: %v %v", got, err)
+				}
+				if reason == "ok" {
+					if !slices.Equal(got, []readbackPart{readHead, readNext}) || plan.credits != readbackBurstLimit-1 || plan.left != readbackBurstLimit {
+						t.Fatalf("no bounded steady replacement: %+v %+v", got, plan)
+					}
+				} else if slices.ContainsFunc(got, func(part readbackPart) bool { return part != readNormally }) {
+					t.Fatalf("unsafe dispatch: %+v", got)
+				}
+			})
+		}
+	}
+}
+
+func TestSessionReadbackHEVCTail(t *testing.T) {
+	var tail liveDecodeTail
+	tail.drain(media.ReadbackTail, 1, false, proto.HEVC, []byte{0, 0, 0, 1, 2, 1, 0xd0})
+	if !tail.pending() || tail.since.IsZero() {
+		t.Fatal("restored predecessor hid the missing final HEVC picture")
+	}
+	tail.drain(media.ReadbackPlain, 1, false, proto.HEVC, []byte{0, 0, 1, 70, 1, 0x30})
+	if !tail.since.IsZero() || !tail.pending() {
+		t.Fatal("AUD must settle the idle guard without re-enabling pairs")
+	}
+}
+
 func TestSessionReadbackAV1Tail(t *testing.T) {
 	var tail liveDecodeTail
 	tail.drain(media.ReadbackTail, 1, false, proto.AV1, []byte{0x12, 0, 0x1a})

@@ -33,7 +33,7 @@ unsigned int ogv_dec_recovery_hr(void);
 
 // Optional local diagnostics, aggregated over one synchronous decoder feed.
 typedef struct OgvReadbackTiming {
-    int64_t waitTicks, copyTicks, frequency;
+    int64_t waitTicks, copyTicks, unmapTicks, frequency;
     unsigned int maps, busy;
     int result, direct;
 } OgvReadbackTiming;
@@ -143,7 +143,7 @@ inline bool codedTail(const uint8_t* p, size_t n, bool hevc) {
 }
 } // namespace evidence_detail
 
-inline bool hasHEVCPicture(const uint8_t* p, size_t n) {
+inline bool probeHEVCPicture(const uint8_t* p, size_t n, bool interOnly) {
     if (!p || n > maxEvidenceBytes) return false;
     size_t pos = 0, zeros = 0;
     auto skipZeros = [&] {
@@ -163,6 +163,10 @@ inline bool hasHEVCPicture(const uint8_t* p, size_t n) {
         if (units == maxEvidenceUnits || n-pos < 3 || (p[pos] & 0x81) || p[pos+1] != 1) return false;
         const unsigned type = p[pos] >> 1;
         pos += 2;
+        // The readback path only accepts the low-delay NVENC subset:
+        // TRAIL_R, PPS 0, first slice_type ue(1), then only matching
+        // continuations (validated below). No AUD, parameters or SEI.
+        if (interOnly && (type != 1 || (!units && (p[pos] & 0xf8) != 0xd0))) return false;
         const size_t start = pos;
         size_t end = n, escapes = 0, escapedByte = 0;
         // Consume the whole Annex B unit, excluding trailing_zero_8bits.
@@ -229,6 +233,14 @@ inline bool hasHEVCPicture(const uint8_t* p, size_t n) {
         } else if (first || picture != int(type)) return false; // matching continuations only
     }
     return picture >= 0;
+}
+
+inline bool hasHEVCPicture(const uint8_t* p, size_t n) {
+    return probeHEVCPicture(p, n, false);
+}
+
+inline bool hevcReadbackInter(const uint8_t* p, size_t n) {
+    return probeHEVCPicture(p, n, true);
 }
 
 inline bool hasAV1Picture(const uint8_t* p, size_t n) {

@@ -14,8 +14,8 @@ import (
 // ReadbackTiming is local CPU wall time, not GPU execution time. A feed
 // may drain multiple pictures or none. Only successful maps are timed.
 type ReadbackTiming struct {
-	Wait, Copy time.Duration
-	Maps, Busy uint32
+	Wait, Copy, Unmap time.Duration
+	Maps, Busy        uint32
 }
 
 // FeedTimed runs the very same feed as Feed or FeedReadbackPair, with
@@ -65,7 +65,12 @@ func feedReadback(au []byte, request C.int, dst []byte, w, h int, timed bool) (R
 	var timing ReadbackTiming
 	if t.frequency > 0 && t.maps > 0 {
 		scale := float64(time.Second) / float64(t.frequency)
-		timing = ReadbackTiming{Wait: time.Duration(float64(t.waitTicks) * scale), Copy: time.Duration(float64(t.copyTicks) * scale), Maps: uint32(t.maps), Busy: uint32(t.busy)}
+		timing = ReadbackTiming{
+			Wait:  time.Duration(float64(t.waitTicks) * scale),
+			Copy:  time.Duration(float64(t.copyTicks) * scale),
+			Unmap: time.Duration(float64(t.unmapTicks) * scale),
+			Maps:  uint32(t.maps), Busy: uint32(t.busy),
+		}
 	}
 	return ReadbackResult(t.result), t.direct != 0, timing
 }
@@ -85,8 +90,8 @@ const (
 )
 
 // FeedReadbackPair submits one AU on the decoder's locked worker. Set
-// deferCurrent only for forced D3D11 NV12 readback when two complete,
-// consecutive AVC P or supported AV1 inter pictures are ready. AV1
+// deferCurrent only for admitted D3D11 NV12 readback when two complete,
+// consecutive AVC P or supported HEVC/AV1 inter pictures are ready. Modern
 // candidates are rechecked natively, including the successor and timestamps.
 // After Held or Plain, submit the second AU immediately with false. Ordinary
 // Feed or another true cannot replace a held picture. On Aborted, recheck

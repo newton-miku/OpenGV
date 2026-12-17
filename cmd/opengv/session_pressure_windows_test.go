@@ -113,7 +113,7 @@ func TestSessionReadbackProgressRequiresEvidence(t *testing.T) {
 		l := &liveLink{started: time.Now(), presenter: &livePresenter{}}
 		var p readbackPlan
 		progress := func() {
-			p.completed(l, readbackServer(), readNormally, media.ReadbackPlain, 1, time.Now(), true, 0)
+			p.completed(l, readbackServer(), readNormally, media.ReadbackPlain, 1, time.Time{}, time.Now(), true, 0)
 		}
 		progress()
 		until := l.readbackUntil.Load()
@@ -127,11 +127,11 @@ func TestSessionReadbackProgressRequiresEvidence(t *testing.T) {
 		if l.readbackUntil.Load() != until {
 			t.Fatal("a busy UI renewed or cancelled a valid lease")
 		}
-		p.completed(l, readbackServer(), readHead, media.ReadbackHeld, 0, time.Now(), true, 0)
+		p.completed(l, readbackServer(), readHead, media.ReadbackHeld, 0, time.Time{}, time.Now(), true, 0)
 		if l.readbackUntil.Load() != until {
 			t.Fatal("held predecessor counted as progress or failure")
 		}
-		p.completed(l, readbackServer(), readNext, media.ReadbackTail, 1, time.Now(), false, 0)
+		p.completed(l, readbackServer(), readNext, media.ReadbackTail, 1, time.Time{}, time.Now(), false, 0)
 		if l.readbackUntil.Load() != 0 {
 			t.Fatal("uncertain successor retained extra slots")
 		}
@@ -143,7 +143,7 @@ func TestSessionReadbackProgressRequiresEvidence(t *testing.T) {
 		}
 		l.presenter.model.quality.appliedFPS = 144
 		progress()
-		p.completed(l, readbackServer(), readNormally, media.ReadbackPlain, 0, time.Now(), false, 0)
+		p.completed(l, readbackServer(), readNormally, media.ReadbackPlain, 0, time.Time{}, time.Now(), false, 0)
 		if l.readbackUntil.Load() != 0 {
 			t.Fatal("an ordinary AU without output retained extra slots")
 		}
@@ -155,7 +155,7 @@ func TestSessionReadbackSpikeExpiry(t *testing.T) {
 		l := &liveLink{started: time.Now(), presenter: &livePresenter{}}
 		p := readbackPlan{proven: true}
 		progress := func(n int) {
-			p.completed(l, readbackServer(), readNormally, media.ReadbackPlain, 1, time.Now(), true, n)
+			p.completed(l, readbackServer(), readNormally, media.ReadbackPlain, 1, time.Time{}, time.Now(), true, n)
 		}
 		progress(0)
 		for i := 0; i < 10; i++ {
@@ -201,7 +201,7 @@ func TestSessionReadbackSpikeMustRearm(t *testing.T) {
 				l := &liveLink{started: time.Now(), presenter: &livePresenter{}}
 				p := readbackPlan{proven: true}
 				progress := func(n int) {
-					p.completed(l, readbackServer(), readNormally, media.ReadbackPlain, 1, time.Now(), true, n)
+					p.completed(l, readbackServer(), readNormally, media.ReadbackPlain, 1, time.Time{}, time.Now(), true, n)
 				}
 				progress(0)
 				for range 10 {
@@ -217,7 +217,7 @@ func TestSessionReadbackSpikeMustRearm(t *testing.T) {
 				case "revoked":
 					l.clearReadbackRoom()
 				case "unproven":
-					p.completed(l, readbackServer(), readNext, media.ReadbackBoth, 2, time.Now(), true, 3)
+					p.completed(l, readbackServer(), readNext, media.ReadbackBoth, 2, time.Time{}, time.Now(), true, 3)
 				}
 				progress(0)
 				for range 10 {

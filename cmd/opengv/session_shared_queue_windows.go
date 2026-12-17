@@ -14,6 +14,10 @@ const (
 	sharedQueueDepth = 9
 	sharedQueueLease = 50 * time.Millisecond
 	sharedQueueProof = 8
+	// A single driver call may straddle the deadline. Cover at most
+	// one extra 60 Hz refresh plus scheduling jitter, without growing
+	// the nine-slot FIFO or extending the original renewal deadline.
+	sharedQueueOverrun = 18 * time.Millisecond
 	// Seven arrivals fit one 50 ms lease at 144 Hz. Even when an
 	// earlier burst consumed the full grant, real progress can
 	// protect those references, never regrowing to the full nine.
@@ -50,6 +54,7 @@ func (p *sharedQueuePlan) clear(l *liveLink) {
 		p.good, p.marginal, p.rebound = 0, 0, false
 		p.verified = false
 		l.sharedUntil.Store(0)
+		l.sharedFlight.Store(0)
 		l.sharedProgress.Store(0)
 	}
 }
@@ -166,7 +171,9 @@ func (p *sharedQueuePlan) begin(l *liveLink, start, arrival time.Time) {
 	}
 	if p.good == sharedQueueProof && p.marginal == 0 && idle > 0 && idle <= 2*p.period && age <= 2*p.period &&
 		until == last+int64(sharedQueueLease) {
-		l.sharedUntil.Store(until + int64(min(idle, p.period)))
+		until += int64(min(idle, p.period))
+		l.sharedUntil.Store(until)
+		l.sharedFlight.Store(until)
 	}
 }
 
@@ -199,6 +206,15 @@ func (p *sharedQueuePlan) completed(l *liveLink, server proto.ServerInfo, start 
 		}
 	}
 	p.verified = checked && elapsed >= 0 && elapsed < sharedQueueLease
+	if flight := l.sharedFlight.Load(); flight != 0 {
+		// Publish actual catch-up before dropping the in-flight marker.
+		// A late delivery can protect a drain, never train throughput
+		// or reset the original deadline. No credit for an empty FIFO.
+		if checked && queued > 0 && now >= flight && now-flight < int64(sharedQueueOverrun) {
+			l.sharedProgress.Store(now)
+		}
+		l.sharedFlight.Store(0)
+	}
 	if queued == 0 && l.sharedProgress.Load() != 0 {
 		l.sharedProgress.Store(0)
 	}
@@ -249,6 +265,14 @@ func (l *liveLink) sharedQueueLimit(queued int) int {
 	if until := l.sharedUntil.Load(); until > 0 && !l.presenter.fallbackGPU.Load() {
 		now := int64(l.frameClock.Now().Sub(l.started))
 		if now >= 0 && now < until && until-now <= int64(sharedQueueLease) {
+			return sharedQueueDepth
+		}
+		// The worker started on time with no older AU in front of it.
+		// Only retain a burst already using the grant. A quiet stream,
+		// a pending switch and a second stall cannot reopen the FIFO.
+		if now >= until && now-until < int64(sharedQueueOverrun) && queued >= liveQueueDepth &&
+			l.receiver.QueueLimit == sharedQueueDepth && l.sharedFlight.Load() == until &&
+			len(l.presenter.displayRequests) == 0 {
 			return sharedQueueDepth
 		}
 		// Never jump straight from a retiring burst to dropping its head.

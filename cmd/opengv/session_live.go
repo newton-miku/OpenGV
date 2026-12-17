@@ -297,6 +297,7 @@ type liveLink struct {
 	readbackUntil                atomic.Int64              // elapsed ns since started; only while steady readback is making progress
 	readbackSpare                atomic.Int64              // one short spike after proven, uncongested catch-up
 	sharedUntil                  atomic.Int64              // elapsed ns, separate from forced CPU readback
+	sharedFlight                 atomic.Int64              // grant held by one in-flight AU on a proven, idle worker
 	sharedProgress               atomic.Int64              // last confirmed delivery within a bounded burst
 	pressureReadback             atomic.Bool               // session-local, independent of a failed texture import
 	gapTimer                     *time.Timer               // producer arms it, decoder receives; LAN control only

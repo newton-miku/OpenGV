@@ -465,6 +465,9 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			gpu.ShareFrames(shown && !readbackOnly && !l.presenter.fallbackGPU.Load())
 		}
 		startDecode := l.frameClock.Now()
+		if trace != nil {
+			trace.beginWorker(startDecode)
+		}
 		if shared.period != 0 && !u.reordered && u.held == 0 {
 			shared.begin(l, startDecode, u.queuedAt)
 		}
@@ -534,19 +537,27 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 					shared = sharedQueuePlan{}
 					l.pressureReadback.Store(true)
 					plan = readbackBudget(l.started, server.FPS)
+					plan.pressurePairs = true
 					log.Print("OpenGV shared video stalled, switching to D3D11 NV12 readback")
 				}
 			}
 			if plan.minAge != 0 && !textureOutput {
-				active := current == 0 || current == proto.AV1 && startDecode.Add(feedTime).Before(plan.until) && lastW == int(server.Width) && lastH == int(server.Height)
-				// HEVC is never paired. A proven single output still earns
-				// the ordinary, expiring readback queue allowance.
+				// The next AU can start only after the drain and handoff.
+				// Keep these costs out of the separate Feed measurement.
+				finished := l.frameClock.Now()
+				active := current == 0 || current == proto.AV1 && finished.Before(plan.until) && lastW == int(server.Width) && lastH == int(server.Height)
+				// After a renderer stall all three codecs can earn the
+				// ordinary, expiring allowance through actual output.
 				if readbackOnly {
 					active = lastW == int(server.Width) && lastH == int(server.Height)
 				}
 				eligible := lastPath == "d3d11" && active && !failed && transition == nil &&
 					requests.pictures >= fastRecoveryPictures && !waitingForPicture && !recoveryIDRPending && !buffered.pending()
-				merge = plan.completed(l, server, part, result, outputs, startDecode.Add(feedTime), eligible, len(units))
+				arrival := u.queuedAt
+				if u.reordered || u.held != 0 {
+					arrival = time.Time{}
+				}
+				merge = plan.completed(l, server, part, result, outputs, arrival, finished, eligible, len(units))
 			}
 			l.decodeStats.recordFeed(outputs, feedTime, u, startDecode, merge)
 			if trace != nil {
@@ -803,12 +814,13 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				transition.remember(u)
 				continue
 			}
-			// A forced AV1 readback can accumulate a backlog during first
-			// surface creation too. Share only the cold AVC budget, never
-			// the steady merge credits, and require the exact UHD geometry.
+			// Forced AV1 may use the cold budget. For modern codecs only
+			// automatic fallback can use steady credits. Never pair an
+			// unconfirmed size or a decoder with an outstanding picture.
 			if plan.minAge > 0 && len(units) >= liveQueueDepth-1 && shown && !failed &&
-				(current == 0 || current == proto.AV1 && l.codecMask&proto.AV1 != 0 && requests.pictures >= 2 &&
-					buffered.unmatched == 0 && lastW == int(server.Width) && lastH == int(server.Height) && l.frameClock.Now().Before(plan.until)) &&
+				(current == 0 || (current == proto.AV1 || current == proto.HEVC && plan.pressurePairs) &&
+					l.codecMask&current != 0 && requests.pictures >= 2 && buffered.unmatched == 0 &&
+					lastW == int(server.Width) && lastH == int(server.Height)) &&
 				lastPath == "d3d11" && transition == nil && len(displayRequests) == 0 &&
 				!waitingForPicture && !recoveryIDRPending && !buffered.pending() &&
 				u.id == order.Last()+1 && l.checkReadbackSettings(server) {

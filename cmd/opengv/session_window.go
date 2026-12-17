@@ -110,8 +110,9 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 				// Ordinary go builds keep Window.Update. The video overlay in
 				// preview and CI builds can repaint without rebuilding the view.
 				if post, ok := any(c.Services()).(videoPoster); ok {
+					notify := videoNotifications(ctx, &worker, post.PostVideo)
 					p.mu.Lock()
-					p.scheduleVideo = post.PostVideo
+					p.scheduleVideo = notify
 					if app, ok := any(c.Services()).(interface{ PostApp(func()) }); ok {
 						p.postApp = app.PostApp
 					}

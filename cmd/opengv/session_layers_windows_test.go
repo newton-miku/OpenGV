@@ -1,12 +1,64 @@
 package main
 
 import (
+	"context"
 	"sync"
 	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+func TestPresenterSlowWakeKeepsLatest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var workers sync.WaitGroup
+		var posts int
+		var shown []byte
+		var last string
+		var pixelsOnly bool
+		p := &livePresenter{
+			apply: func(m liveSessionModel, f liveFrame) []byte {
+				last = m.status
+				shown = append(shown, f.pix[0])
+				return nil
+			},
+		}
+		p.scheduleVideo = videoNotifications(ctx, &workers, func(drain func() bool) {
+			posts++
+			// The UI may even process a notification before the OS
+			// returns to the caller of the native post.
+			time.Sleep(82 * time.Millisecond)
+			pixelsOnly = drain()
+			time.Sleep(82 * time.Millisecond)
+		})
+		start := time.Now()
+		for i := byte(1); i <= 12; i++ {
+			p.frame(2, 2, []byte{i, 0, 0, 0, 0, 0}, nil)
+			time.Sleep(time.Second / 144)
+		}
+		synctest.Wait()
+		if time.Since(start) >= 84*time.Millisecond || posts != 1 || len(shown) != 1 || shown[0] != 12 {
+			t.Fatalf("decoder waited for wake or queued old pixels: %v, %d, %v", time.Since(start), posts, shown)
+		}
+		p.frame(2, 2, []byte{13, 0, 0, 0, 0, 0}, nil)
+		p.update(func(m *liveSessionModel) { m.status = "ready" })
+		p.frame(2, 2, []byte{14, 0, 0, 0, 0, 0}, nil)
+		time.Sleep(164 * time.Millisecond)
+		synctest.Wait()
+		if posts != 2 || pixelsOnly || last != "ready" || len(shown) != 2 || shown[1] != 14 {
+			t.Fatalf("pending model or pixels lost: %d, %q, %v", posts, last, shown)
+		}
+		p.frame(2, 2, make([]byte, 6), nil)
+		p.close()
+		cancel()
+		workers.Wait()
+		if posts != 2 || len(shown) != 2 {
+			t.Fatal("posted after closing the viewer")
+		}
+	})
+}
 
 func TestPresenterLayerCadence(t *testing.T) {
 	var queued func()

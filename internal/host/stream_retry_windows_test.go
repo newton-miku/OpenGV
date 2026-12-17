@@ -46,6 +46,88 @@ func exhaustMFTTail(t *testing.T, preferred bool) (streamPacing, time.Time) {
 	return p, at
 }
 
+// After a successful initial IDR the worker can send attributable P pictures
+// while a peer refresh stays latched. Only a written IDR clears that request.
+func TestMFTTailOrdinaryRefresh(t *testing.T) {
+	for _, preferred := range []bool{false, true} {
+		var p streamPacing
+		p.start(preferred, false, false)
+		at := time.Unix(1, 0)
+		if p.choose(at, true, false, frameDamage{}, false, true, false) != offerFrame || p.useLegacyMFT(true) {
+			t.Fatal("missing initial hardware submission")
+		}
+		tag := p.latest
+		p.keyWritten()
+		if !p.written(tag) || p.pending || p.lostReceipt {
+			t.Fatal("initial IDR did not settle")
+		}
+
+		var requests keyframeRequests
+		requested := false
+		timeout := func(wantWait int, want frameChoice) {
+			t.Helper()
+			// The worker checks for requests before capture, but only consumes
+			// them after capture. A new round can start on a 200 ms wait.
+			wait := p.captureWaitMS(requested || requests.Load())
+			at = at.Add(time.Duration(wait) * time.Millisecond)
+			requested = requests.take(&p) || requested
+			got := p.choose(at, false, true, frameDamage{}, false, requested, false)
+			if wait != wantWait || got != want {
+				t.Fatalf("preferred=%t wait=%dms choice=%d, want %dms/%d; pending=%t lostReceipt=%t retries=%d keyRetries=%d",
+					preferred, wait, got, wantWait, want, p.pending, p.lostReceipt, p.retries, p.keyRetries)
+			}
+			if got == replayFrame {
+				p.cached(at)
+			}
+		}
+
+		for round := 0; round < 2; round++ {
+			requests.fromPeer()
+			for i := 0; i < maxTailRetries; i++ {
+				if round > 0 && i == 1 {
+					requests.fromPeer() // duplicate during an active round
+				}
+				wait := 32
+				if round > 0 && i == 0 {
+					wait = 200
+				}
+				timeout(wait, replayFrame)
+				if !p.written(tag) || p.latest != tag || p.pending || p.lostReceipt {
+					t.Fatal("cached P picture changed the confirmed tail")
+				}
+			}
+			if round > 0 {
+				requests.fromTransport() // backpressure cannot renew the round
+			}
+			for range 2 * maxTailRetries {
+				timeout(200, skipFrame)
+			}
+			if p.retries != 0 || !p.tracking() || !p.verified {
+				t.Fatal("idle refresh consumed tail retries or discarded attribution")
+			}
+		}
+
+		// A late P picture must not settle a new capture. Its own tail
+		// still gets every retry, without renewing the stuck IDR request.
+		at = at.Add(time.Second)
+		if p.choose(at, true, false, frameDamage{}, false, requested, false) != offerFrame ||
+			p.latest == tag || !p.pending || p.enabled != preferred {
+			t.Fatal("exhausted idle refresh blocked a new capture")
+		}
+		next := p.latest
+		for range maxTailRetries {
+			if !p.written(tag) || !p.pending {
+				t.Fatal("late P picture retired the new tail")
+			}
+			timeout(32, replayFrame)
+		}
+		if p.latest != next || !p.written(next) || p.pending || p.lostReceipt {
+			t.Fatal("the new tail did not settle on its final attempt")
+		}
+		timeout(200, skipFrame)
+	}
+}
+
 func TestMFTTailNextIsolatedChange(t *testing.T) {
 	for _, preferred := range []bool{false, true} {
 		p, at := exhaustMFTTail(t, preferred)

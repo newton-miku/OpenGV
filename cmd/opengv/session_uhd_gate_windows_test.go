@@ -7,6 +7,43 @@ import (
 	"time"
 )
 
+// The shared log is emitted on the first successful shared Present, not
+// the first texture delivery. A stalled renderer can switch before that
+// happens. Require the explicit switch log AND checkUHDPressureTrace.
+func checkUHDPathLog(log string, pressure, forced bool) error {
+	shared := strings.Contains(log, "OpenGV shared D3D11 video")
+	switched := strings.Contains(log, "OpenGV shared video stalled, switching to D3D11 NV12 readback")
+	if switched != pressure || pressure && forced || !pressure && shared == forced {
+		return fmt.Errorf("unexpected GPU path: pressure=%t forced=%t shared_present=%t switched=%t", pressure, forced, shared, switched)
+	}
+	return nil
+}
+
+func TestUHDPlaybackPathLog(t *testing.T) {
+	const shared = "OpenGV shared D3D11 video\n"
+	const switched = "OpenGV shared video stalled, switching to D3D11 NV12 readback\n"
+	for _, tc := range []struct {
+		log                     string
+		pressure, forced, valid bool
+	}{
+		{shared, false, false, true},
+		{"", false, true, true},
+		{shared, false, true, false},
+		{"", false, false, false},
+		{shared + switched, true, false, true},
+		{switched, true, false, true},
+		{switched, true, true, false},
+		{switched, false, true, false},
+		{shared + switched, false, false, false},
+		{shared, true, false, false},
+		{"", true, false, false},
+	} {
+		if err := checkUHDPathLog(tc.log, tc.pressure, tc.forced); (err == nil) != tc.valid {
+			t.Fatalf("log decision for %+v: %v", tc, err)
+		}
+	}
+}
+
 // A readback frame alone could be a boot image or an import failure.
 // Require the worker's explicit signal and continuing non-boot NV12
 // presents after the switch. Counts are sampled on different threads.

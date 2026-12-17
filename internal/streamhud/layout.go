@@ -23,8 +23,8 @@ func Fit(width, height, w, h float32) Layout {
 
 // Placed accepts the actual scaled image, including fill, stretch and
 // original size. Budget for eight readings to avoid jumping as RTT expires.
-// For narrow views prefer four measurements to obscuring a third of the
-// height. A sufficiently wide black band can host all eight in two lines.
+// Prefer four readings in a single row when the bottom margin fits only
+// one row, even if the viewport is large enough for the full corner HUD.
 func Placed(width, height, w, h float32) Layout {
 	const fullHeight = 2*Padding + 8*RowHeight
 	small := width < 5*Width || height < 3*fullHeight
@@ -37,7 +37,7 @@ func Placed(width, height, w, h float32) Layout {
 			if bottom >= 2*RowHeight+2 {
 				return Layout{Band: true}
 			}
-			if small && bottom >= RowHeight+2 {
+			if bottom >= RowHeight+2 {
 				return Layout{Compact: true, Band: true}
 			}
 		}

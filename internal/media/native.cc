@@ -1518,7 +1518,7 @@ struct Dec {
     bool onDevice = false, deviceInputSeen = false, recoveryPending = false;
     HRESULT recoveryHR = S_OK, lastDeviceHR = S_OK;
     ULONGLONG waitingSince = 0;
-    ULONGLONG lastAV1Output = 0;
+    ULONGLONG lastModernOutput = 0;
     unsigned inputsWithoutSurface = 0;
     static constexpr unsigned maxProbeInputs = 32, maxFirstFrameMs = 1500;
 
@@ -1798,10 +1798,12 @@ struct Dec {
     }
 
     bool canDeferReadback(const unsigned char* data, int len) const {
-        // Never divert an AV1 idle wake, a sequence header, an unshown
-        // picture or an unfamiliar packetization into the paired path.
-        const bool inter = format == VideoFormat::AV1 && lastAV1Output &&
-            GetTickCount64() - lastAV1Output < 500 && ogv_media::av1ReadbackInter(data, size_t(len));
+        // Both modern AUs must be ordinary inter pictures on an active
+        // decoder. Keep idle wakeups, parameter changes and unknown layouts
+        // on the ordinary path regardless of the caller's request.
+        const bool inter = lastModernOutput && GetTickCount64() - lastModernOutput < 500 &&
+            ((format == VideoFormat::AV1 && ogv_media::av1ReadbackInter(data, size_t(len))) ||
+             (format == VideoFormat::HEVC && ogv_media::hevcReadbackInter(data, size_t(len))));
         return onDevice && (format == VideoFormat::AVC || inter) && path == OGV_DEC_D3D11 && !hw.share &&
             uint64_t(w) * h >= 3840u * 2160u && hw.staging && frames.empty() && !inputsWithoutSurface && !recoveryPending && SUCCEEDED(recoveryHR);
     }
@@ -1836,7 +1838,7 @@ struct Dec {
             // D3D11 decoder with no older pending input or output. Do not
             // add a wire AU, advance frame stats, or wait for another Feed.
             const bool av1 = onDevice && format == VideoFormat::AV1;
-            const bool wake = av1 && lastAV1Output && GetTickCount64() - lastAV1Output >= 500 &&
+            const bool wake = av1 && lastModernOutput && GetTickCount64() - lastModernOutput >= 500 &&
                 path == OGV_DEC_D3D11 && !inputsWithoutSurface && frames.empty() && !recoveryPending;
             const auto prior = outCount;
             HRESULT hr = submit(data, len, nullptr, target);
@@ -1847,7 +1849,7 @@ struct Dec {
                 static const BYTE delimiter[] = {0x12, 0x00}; // sized, empty OBU_TEMPORAL_DELIMITER
                 hr = submit(delimiter, sizeof(delimiter), nullptr, target, true);
             }
-            if (av1 && outCount != prior) lastAV1Output = GetTickCount64();
+            if (format != VideoFormat::AVC && outCount != prior) lastModernOutput = GetTickCount64();
             checkProgress(FAILED(hr) ? hr : hw.device->GetDeviceRemovedReason(), GetTickCount64());
             return onDevice ? R::Plain : R::Aborted;
         }
@@ -1870,8 +1872,8 @@ struct Dec {
             if (SUCCEEDED(hr)) hr = queuePicture(std::move(older), true);
         }
         if (result != R::Held) slot.stamp = -1;
-        if (format == VideoFormat::AV1 && SUCCEEDED(hr) && (outCount != prior || result == R::Held))
-            lastAV1Output = GetTickCount64();
+        if (format != VideoFormat::AVC && SUCCEEDED(hr) && (outCount != prior || result == R::Held))
+            lastModernOutput = GetTickCount64();
         // Both maps use the normal timeout. No sample reference survives
         // submit, so a failure can rebuild the decoder immediately.
         checkProgress(hr, GetTickCount64());
@@ -1911,7 +1913,7 @@ struct Dec {
             }
         }
         mft.reset(); hw.close(); frames.clear(); std::vector<BYTE>().swap(spare); stream = {}; layout = {};
-        lastAV1Output = waitingSince = 0; inputsWithoutSurface = 0;
+        lastModernOutput = waitingSince = 0; inputsWithoutSurface = 0;
     }
 
     void close() {
