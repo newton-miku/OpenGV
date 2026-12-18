@@ -9,8 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo/ui"
-
 	"opengv/internal/desktopui"
 	"opengv/internal/hostedinvite"
 )
@@ -107,7 +105,7 @@ func TestWebInviteControllerForegroundLifecycle(t *testing.T) {
 				},
 			})
 			t.Cleanup(func() { cancel(); released(); c.workers.Wait() })
-			w := ui.NewTester(a.View, 920, 680)
+			w := newControllerWindow(t, a.View, 920, 680)
 			if loads.Load() != 0 || starts.Load() != 0 || opens.Load() != 0 {
 				t.Fatal("binding must not load config, signal or open native host")
 			}
@@ -121,7 +119,7 @@ func TestWebInviteControllerForegroundLifecycle(t *testing.T) {
 			}
 			old, staleStop := c.current, a.WebInvite.Stop
 			close(join) // synthetic verified join; no socket or device access
-			q.until(t, func() bool { w.Frame(); return w.HasText("同意网页协助") })
+			q.until(t, func() bool { w.publish(); return w.HasText("同意网页协助") })
 			if a.WebInvite.State != "waiting" || a.WebInvite.URL != "" || a.WebInvite.Message != inviteWaitingMessage || decisions.Load() != 0 || opens.Load() != 1 || reveals.Load() != 1 {
 				t.Fatal("claim must clear the link, reveal the window and wait for manual approval")
 			}
@@ -134,7 +132,7 @@ func TestWebInviteControllerForegroundLifecycle(t *testing.T) {
 			}
 			if allow {
 				q.until(t, func() bool { return a.WebInvite.State == "connected" })
-				w.Frame()
+				w.publish()
 				if !w.HasText("网页协助已连接") || a.RemoteAssistEnabled || a.RemoteAssistCode != "" {
 					t.Fatal("foreground web status missing or polluted LAN state")
 				}
@@ -209,7 +207,7 @@ func TestWebInviteControllerConflictAndConfigFailures(t *testing.T) {
 		t.Fatal("account role conflict did not revoke the URL immediately")
 	}
 	q.until(t, func() bool { return a.WebInvite.State == "closed" })
-	w := ui.NewTester(a.View, 920, 680)
+	w := newControllerWindow(t, a.View, 920, 680)
 	if !w.HasText("文件会话进行中") || !strings.Contains(a.WebInvite.Message, "其他协助会话") || strings.Contains(a.WebInvite.Message, "credentials") {
 		t.Fatal("web cleanup changed another role or exposed raw provider text")
 	}

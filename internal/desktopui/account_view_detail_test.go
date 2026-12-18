@@ -2,7 +2,6 @@ package desktopui
 
 import (
 	"errors"
-	"github.com/egoist/mygo/ui"
 	"testing"
 )
 
@@ -26,7 +25,7 @@ func TestAccountViewDetailRoutes(t *testing.T) {
 	}
 	v.OnConnect = func(string) { t.Fatal("watch invoked remote control") }
 	a.OnWatch = func(string, string) error { t.Fatal("account watch invoked LAN"); return nil }
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	accountClick(t, w, "观看模式")
 	if requests != 1 {
 		t.Fatalf("toolbar issued %d requests", requests)
@@ -53,7 +52,7 @@ func TestAccountViewDetailRoutes(t *testing.T) {
 		t.Fatal("recall before first frame")
 	}
 	v.OutgoingPhase = DesktopStreaming
-	w = ui.NewTester(a.View, 920, 680)
+	w = newTestWindow(t, a.View, 920, 680)
 	if !w.HasText("观看中") || w.HasText("控制中") {
 		t.Fatal("watch stream is not visibly distinguished from control")
 	}

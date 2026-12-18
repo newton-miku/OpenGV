@@ -21,7 +21,7 @@ func attachAssistance(ctx context.Context, w *mygo.Window, app *desktopui.App, l
 		}
 		w.FlashFrame(pending && !w.IsFocused())
 	}
-	return bindAssistance(ctx, app, w.Update, func() (*host.Host, error) {
+	return bindAssistance(ctx, app, desktopui.Updater(w), func() (*host.Host, error) {
 		return host.StartLANAssistance(loopback, func() (func(), error) { return acquireSessionRole(true) }, deviceID)
 	})
 }

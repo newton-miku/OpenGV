@@ -78,7 +78,7 @@ func validSessionAxis(origin, size, minimum int) bool {
 
 // fitSessionWindow is a one-shot UI-thread action, not a resize constraint.
 func fitSessionWindow(w *mygo.Window, s *desktopui.Session) {
-	if w == nil || s == nil || s.Ended || s.DisplayBusy || s.Frame == nil || s.FrameWidth <= 0 || s.FrameHeight <= 0 {
+	if w == nil || s == nil || s.Ended || s.DisplayBusy || (!s.NativeVideo && s.Frame == nil) || s.FrameWidth <= 0 || s.FrameHeight <= 0 {
 		return
 	}
 	if w.IsDestroyed() || !w.IsVisible() || w.IsMinimized() || w.IsMaximized() ||

@@ -47,7 +47,7 @@ func (w *sessionReleaseWire) WriteControl(_ context.Context, typ uint32, body []
 func (w *sessionReleaseWire) drain(t *testing.T) []proto.InputEvent {
 	t.Helper()
 	marker := desktopui.SessionInput{
-		Event:  ui.InputEvent{Kind: ui.InputPointerMove, Pointer: ui.PointerMouse, Button: -1},
+		Event:  ui.InputEvent{Kind: desktopui.InputPointerMove, Pointer: ui.PointerMouse, Button: -1},
 		Inside: true, Rel: true, DX: 1,
 	}
 	if !w.q.handle(marker) {
@@ -108,9 +108,9 @@ func TestSessionReleaseRegressionTransitions(t *testing.T) {
 				}
 				s.Ended = true
 			}
-			w := ui.NewTester(s.View, 960, 640)
+			w := newControllerWindow(t, s.View, 960, 640)
 			w.SetFocused(true)
-			w.ClickAt(480, 340)
+			w.ClickAt(ui.Point{X: 480, Y: 340})
 			w.CodeDown(0, ui.CodeKeyW)
 			w.CodeDown(ui.Ctrl, ui.CodeControlLeft)
 			up := proto.InputEvent{Type: proto.InKey, P1: 0x26, P2: 0x48, P3: 1, P4: 1}
@@ -124,7 +124,7 @@ func TestSessionReleaseRegressionTransitions(t *testing.T) {
 				if err := w.Click("控制中心"); err != nil {
 					t.Fatal(err)
 				}
-				if len(w.Menu()) == 0 {
+				if !slices.ContainsFunc(w.AccessAll(), func(a ui.AccessInfo) bool { return a.Role == ui.RoleMenu }) {
 					t.Fatal("control center did not open")
 				}
 			case "enter-fullscreen", "leave-fullscreen":
@@ -139,7 +139,7 @@ func TestSessionReleaseRegressionTransitions(t *testing.T) {
 				}
 			case "ended":
 				s.Ended = true // retain the last frame
-				w.Frame()
+				w.publish()
 			}
 			up.P3, ctrl.P3 = 0, 0
 			// Releases come from a map, in either order.
@@ -154,7 +154,7 @@ func TestSessionReleaseRegressionTransitions(t *testing.T) {
 			w.CodeUp(0, ui.CodeKeyB)
 			wire.expect(t) // restoring focus must not rearm the picture
 
-			w.ClickAt(480, 340)
+			w.ClickAt(ui.Point{X: 480, Y: 340})
 			w.CodeDown(ui.Ctrl, ui.CodeCapsLock)
 			if s.Ended {
 				wire.expect(t)
@@ -186,9 +186,9 @@ func TestSessionReleaseRegressionShiftEscape(t *testing.T) {
 	captured := false
 	s.OnCaptureMouse = func(on bool) bool { captured = on; return true }
 	s.SetMouseScene(true, time.Now().Add(time.Minute))
-	w := ui.NewTester(s.View, 960, 640)
+	w := newControllerWindow(t, s.View, 960, 640)
 	w.SetFocused(true)
-	w.ClickAt(480, 340)
+	w.ClickAt(ui.Point{X: 480, Y: 340})
 	w.CodeDown(ui.Shift, ui.CodeShiftLeft)
 	shift := proto.InputEvent{Type: proto.InKey, P1: 0xa0, P2: 0x2a, P3: 1}
 	wire.expect(t, shift)
@@ -199,7 +199,7 @@ func TestSessionReleaseRegressionShiftEscape(t *testing.T) {
 		t.Fatal("Shift+Esc did not release capture")
 	}
 
-	w.ClickAt(480, 340)
+	w.ClickAt(ui.Point{X: 480, Y: 340})
 	w.CodeUp(0, ui.CodeShiftLeft)
 	w.CodeUp(0, ui.CodeEscape)
 	wire.expect(t)
@@ -231,23 +231,23 @@ func TestSessionReleaseRegressionShortcutAndRepeat(t *testing.T) {
 		}
 		return true
 	}
-	w := ui.NewTester(s.View, 960, 640)
+	w := newControllerWindow(t, s.View, 960, 640)
 	w.SetFocused(true)
-	w.ClickAt(480, 340)
-	w.KeyDown(ui.KeyA)
-	w.KeyDown(ui.KeyF3)
-	w.ClickAt(480, 340)
+	w.ClickAt(ui.Point{X: 480, Y: 340})
+	w.KeyPress(0, ui.KeyA)
+	w.KeyPress(0, ui.KeyF3)
+	w.ClickAt(ui.Point{X: 480, Y: 340})
 	w.KeyRepeat(0, ui.KeyF3)
-	w.KeyUp(ui.KeyF3)
+	w.KeyUp(0, ui.KeyF3)
 	w.KeyRepeat(0, ui.KeyA)
-	w.KeyUp(ui.KeyA)
+	w.KeyUp(0, ui.KeyA)
 	if calls != 1 || len(keys) != 1 || keys[0].Key != ui.KeyA || keys[0].Kind != ui.InputKeyDown {
 		t.Fatalf("fullscreen calls=%d; forwarded keys across reset: %+v", calls, keys)
 	}
 	keys = nil
-	w.KeyDown(ui.KeyA)
+	w.KeyPress(0, ui.KeyA)
 	w.KeyRepeat(0, ui.KeyA)
-	w.KeyUp(ui.KeyA)
+	w.KeyUp(0, ui.KeyA)
 	if len(keys) != 3 || keys[0].Kind != ui.InputKeyDown || !keys[1].Repeat || keys[2].Kind != ui.InputKeyUp {
 		t.Fatalf("fresh press/repeat/release after reset: %+v", keys)
 	}

@@ -33,11 +33,11 @@ func TestSessionUnobstructedVideo(t *testing.T) {
 		}
 		return true
 	}
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	w.SetFocused(true)
 	for _, mode := range []string{"window", "fullscreen", "hidden"} {
 		full, s.controlBarHidden = mode == "fullscreen", mode == "hidden"
-		w.Frame()
+		w.refresh()
 		if w.HasText("控制中心") != (mode == "window") || w.HasText("远控选项") || !w.HasText("会话统计") {
 			t.Fatalf("%s: unexpected chrome: %q", mode, w.Texts())
 		}
@@ -49,13 +49,17 @@ func TestSessionUnobstructedVideo(t *testing.T) {
 				}
 			}
 			before := clicks
-			w.ClickAt(float32(x), 608)
+			w.ClickAt(ui.Point{X: float32(x), Y: 608})
 			if clicks != before+1 {
 				t.Fatalf("%s: click at %d lost", mode, x)
 			}
 		}
 	}
 }
+
+// MoveTo ends with a 16 ms frame and Advance ends with another.
+// Keep boundary checks at the intended time since the pointer entered.
+const hoverFrameTime = 2 * 16 * time.Millisecond
 
 func TestSessionRecallTitleBar(t *testing.T) {
 	for _, full := range []bool{true, false} {
@@ -66,7 +70,7 @@ func TestSessionRecallTitleBar(t *testing.T) {
 		s.Shortcuts = shortcut.Defaults()
 		s.Shortcuts.ControlBar, s.Shortcuts.Fullscreen = shortcut.Unbound, shortcut.Unbound
 		var keys []ui.InputEvent
-		w := shortcutInputWindow(s, &keys)
+		w := shortcutInputWindow(t, s, &keys)
 		initial, ok := w.Find("远程画面")
 		if !ok || initial.Y != 0 || initial.H != 640 {
 			t.Fatal(initial)
@@ -77,22 +81,22 @@ func TestSessionRecallTitleBar(t *testing.T) {
 				t.Fatal("unexpected title", w.Texts())
 			}
 		}
-		w.Move(45, 1)
+		w.MoveTo(ui.Point{X: 45, Y: 1})
 		w.Advance(titleDwell * 2)
 		hidden()
-		w.Move(480, 1)
-		w.Advance(titleDwell - time.Millisecond)
+		w.MoveTo(ui.Point{X: 480, Y: 1})
+		w.Advance(titleDwell - hoverFrameTime - time.Millisecond)
 		hidden()
-		w.Move(480, 300)
+		w.MoveTo(ui.Point{X: 480, Y: 300})
 		w.Advance(titleDwell)
 		hidden()
-		w.Press(480, 300)
-		w.Move(480, 1)
+		w.Press(ui.Point{X: 480, Y: 300}, 0)
+		w.MoveTo(ui.Point{X: 480, Y: 1})
 		w.Advance(titleDwell * 2)
 		hidden()
-		w.Release(480, 1)
-		w.Move(480, 300)
-		w.Move(480, 1)
+		w.Release(ui.Point{X: 480, Y: 1})
+		w.MoveTo(ui.Point{X: 480, Y: 300})
+		w.MoveTo(ui.Point{X: 480, Y: 1})
 		w.Advance(titleDwell)
 		if !w.HasText("控制中心") {
 			t.Fatal("no recovery path without shortcuts", w.Texts())
@@ -103,11 +107,11 @@ func TestSessionRecallTitleBar(t *testing.T) {
 		if err := w.Click("控制中心"); err != nil {
 			t.Fatal(err)
 		}
-		w.Move(620, 100)
+		w.MoveTo(ui.Point{X: 620, Y: 100})
 		if !w.HasText("控制中心") || !s.menuOpen || s.inputArmed {
 			t.Fatal("menu anchor lost or leaking input", w.Texts())
 		}
-		if err := w.ChooseMenuItem("远控选项"); err != nil {
+		if err := w.chooseMenuItem("远控选项"); err != nil {
 			t.Fatal(err)
 		}
 		w.Frame()
@@ -115,25 +119,25 @@ func TestSessionRecallTitleBar(t *testing.T) {
 			t.Fatal("missing options or still armed")
 		}
 		hidden()
-		w.Move(480, 1)
+		w.MoveTo(ui.Point{X: 480, Y: 1})
 		w.Advance(titleDwell)
 		hidden()
 		if err := w.Click("关闭选项"); err != nil {
 			t.Fatal(err)
 		}
-		w.Move(480, 1)
+		w.MoveTo(ui.Point{X: 480, Y: 1})
 		w.Advance(titleDwell)
 		if err := w.Click("连接信息"); err != nil {
 			t.Fatal(err)
 		}
-		w.Move(550, 98)
+		w.MoveTo(ui.Point{X: 550, Y: 98})
 		if !s.open || !w.HasText("设备 ID") {
 			t.Fatal("lost information anchor")
 		}
 		w.Key(0, ui.KeyEscape)
-		w.Move(480, 300)
+		w.MoveTo(ui.Point{X: 480, Y: 300})
 		hidden()
-		w.Move(480, 1)
+		w.MoveTo(ui.Point{X: 480, Y: 1})
 		w.Advance(titleDwell)
 		if err := w.Click("控制中心"); err != nil {
 			t.Fatal(err)
@@ -142,10 +146,10 @@ func TestSessionRecallTitleBar(t *testing.T) {
 		if !full {
 			path = []string{"窗口", "显示标题栏"}
 		}
-		if err := w.ChooseMenuItem(path...); err != nil {
+		if err := w.chooseMenuItem(path...); err != nil {
 			t.Fatal(err)
 		}
-		w.Move(480, 300)
+		w.MoveTo(ui.Point{X: 480, Y: 300})
 		w.Frame()
 		if !s.ControlBarVisible() || !w.HasText("控制中心") {
 			t.Fatal("did not restore title")
@@ -161,7 +165,7 @@ func TestSessionRecallAtResizeBorder(t *testing.T) {
 			s.IsFullscreen = func() bool { return mode == "fullscreen" }
 			s.Window.IsMaximized = func() bool { return mode == "maximized" }
 			var keys []ui.InputEvent
-			w := shortcutInputWindow(s, &keys)
+			w := shortcutInputWindow(t, s, &keys)
 			var forwarded int
 			s.OnInput = func(in SessionInput) bool {
 				if in.Event.Kind == ui.InputPointerDown {
@@ -170,32 +174,32 @@ func TestSessionRecallAtResizeBorder(t *testing.T) {
 				return true
 			}
 			w.SetWindowActive(false)
-			w.Move(480, 1)
+			w.MoveTo(ui.Point{X: 480, Y: 1})
 			w.Advance(2 * titleDwell)
 			if s.peekTitle {
 				t.Fatal("inactive window recalled title")
 			}
-			w.Move(480, 280)
+			w.MoveTo(ui.Point{X: 480, Y: 280})
 			w.SetWindowActive(true)
-			w.Move(480, 12)
+			w.MoveTo(ui.Point{X: 480, Y: 12})
 			w.Advance(2 * titleDwell)
 			if got := w.HasText("控制中心"); got != (mode == "hidden") {
 				t.Fatalf("unexpected recall below the resize border: %v", got)
 			}
 			if mode != "hidden" {
-				w.Move(480, 1)
+				w.MoveTo(ui.Point{X: 480, Y: 1})
 				w.Advance(2 * titleDwell)
 			}
 			if !w.HasText("控制中心") {
 				t.Fatal("missing title")
 			}
 			// Press blank title space, not a named button.
-			w.ClickAt(598, 22)
+			w.ClickAt(ui.Point{X: 598, Y: 22})
 			if forwarded != 0 || s.inputArmed {
 				t.Fatalf("recalled title leaked %d clicks", forwarded)
 			}
-			w.Move(480, 280)
-			w.ClickAt(598, 22)
+			w.MoveTo(ui.Point{X: 480, Y: 280})
+			w.ClickAt(ui.Point{X: 598, Y: 22})
 			if forwarded != 1 {
 				t.Fatal("hidden title still captured input")
 			}
@@ -209,16 +213,16 @@ func TestSessionNoRecallDuringGame(t *testing.T) {
 	s.setMousePolicy(mouseGame)
 	s.controlBarHidden = true
 	var keys []ui.InputEvent
-	w := shortcutInputWindow(s, &keys)
-	w.ClickAt(480, 300)
-	w.Move(480, 1)
+	w := shortcutInputWindow(t, s, &keys)
+	w.ClickAt(ui.Point{X: 480, Y: 300})
+	w.MoveTo(ui.Point{X: 480, Y: 1})
 	w.Advance(2 * titleDwell)
 	if !s.mouse.captured || w.HasText("控制中心") {
 		t.Fatal("game capture was interrupted")
 	}
 	w.Key(ui.Shift, ui.KeyEscape)
-	w.Move(480, 300)
-	w.Move(480, 1)
+	w.MoveTo(ui.Point{X: 480, Y: 300})
+	w.MoveTo(ui.Point{X: 480, Y: 1})
 	w.Advance(titleDwell)
 	if s.mouse.captured || !w.HasText("控制中心") {
 		t.Fatal("controls unreachable after game release")
@@ -238,13 +242,13 @@ func TestSessionCenterCapabilities(t *testing.T) {
 	s.OnOpenTerminal = func() { tools++ }
 	s.OnOpenPortMap, s.OnOpenFiles = s.OnOpenTerminal, s.OnOpenTerminal
 	var keys []ui.InputEvent
-	w := shortcutInputWindow(s, &keys)
+	w := shortcutInputWindow(t, s, &keys)
 	choose := func(enabled bool, path ...string) {
 		t.Helper()
 		if err := w.Click("控制中心"); err != nil {
 			t.Fatal(err)
 		}
-		err := w.ChooseMenuItem(path...)
+		err := w.chooseMenuItem(path...)
 		if enabled && err != nil {
 			t.Fatal(path, err)
 		}
@@ -320,13 +324,13 @@ func TestSessionCenterPreview(t *testing.T) {
 		}
 		s.FrameWidth, s.FrameHeight = 900, 360
 	}
-	w := ui.NewTester(s.View, 1200, 520)
+	w := newTestWindow(t, s.View, 1200, 520)
 	w.SetScale(1.25)
-	w.Move(420, 240)
+	w.MoveTo(ui.Point{X: 420, Y: 240})
 	w.Frame()
 	workspacePreview(t, "OGV_TITLE_PREVIEW", w.Image())
 	for _, size := range [][2]int{{1200, 520}, {800, 480}, {960, 640}} {
-		w.SetSize(size[0], size[1])
+		w.Resize(float32(size[0]), float32(size[1]))
 		w.Frame()
 		if err := w.Click("控制中心"); err != nil {
 			t.Fatal(err)
@@ -357,7 +361,7 @@ func TestSessionNarrowTitle(t *testing.T) {
 		s.OnSelectDisplay = func(int) {}
 		s.OnAppWindows = func() {}
 		s.Stats.Duration = "100:58:59"
-		w := ui.NewTester(s.View, 784, 462)
+		w := newTestWindow(t, s.View, 784, 462)
 		for _, scale := range []float32{1, 1.25, 1.5, 2} {
 			w.SetScale(scale)
 			w.Frame()

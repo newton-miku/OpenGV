@@ -9,6 +9,7 @@ import (
 	"os"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"opengv/internal/shortcut"
 )
@@ -72,7 +73,7 @@ func checkKeyboardPencilPaint(t *testing.T, img *image.RGBA, r ui.Rect, scale fl
 }
 
 // Pick the text in THIS pencil's row: several actions legitimately start with Ctrl.
-func checkKeyboardListCaps(t *testing.T, w *ui.Tester, img *image.RGBA, scale float32, pen ui.Rect, expected []string) {
+func checkKeyboardListCaps(t *testing.T, w *testWindow, img *image.RGBA, scale float32, pen ui.Rect, expected []string) {
 	t.Helper()
 	caps := make([]ui.AccessInfo, 0, len(expected))
 	for _, n := range w.AccessAll() {
@@ -120,7 +121,7 @@ func TestLongestKeyboardLegendStaysInsideRow(t *testing.T) {
 		for _, scale := range []float32{1, 1.5} {
 			t.Run(fmt.Sprintf("%d-%g", width, scale), func(t *testing.T) {
 				a := &App{Settings: Settings{Shortcuts: bindings}, OnKeyboardPreferences: func(shortcut.Bindings, bool) error { t.Fatal("render wrote preferences"); return nil }}
-				w := basicSettingsWindow(a, width, 680, scale)
+				w := basicSettingsWindow(t, a, width, 680, scale)
 				clickQuality(t, w, "键盘")
 				pen := qualityNode(t, w, ui.RoleButton, "设置快捷键：切换全屏").Bounds
 				checkKeyboardListCaps(t, w, w.Image(), scale, pen, []string{"Ctrl", "Alt", "Shift", "Delete"})
@@ -134,12 +135,12 @@ func TestKeyboardFieldsVisibleAndAligned(t *testing.T) {
 		for _, scale := range []float32{1, 1.5} {
 			t.Run(fmt.Sprintf("%d-%g", width, scale), func(t *testing.T) {
 				a := &App{OnKeyboardPreferences: func(shortcut.Bindings, bool) error { t.Fatal("render wrote preferences"); return nil }}
-				w := basicSettingsWindow(a, width, 680, scale)
+				w := basicSettingsWindow(t, a, width, 680, scale)
 				w.SetFocused(true)
-				w.SetPreferences(ui.Preferences{Accent: ui.RGB(0, 0, 0)})
+				w.SetPreferences(ui.Preferences{Accent: s.RGB(0, 0, 0)})
 				clickQuality(t, w, "键盘")
 				absentControl(t, w, ui.RoleButton, "保存快捷键")
-				w.Move(1, 1)
+				w.MoveTo(ui.Point{X: 1, Y: 1})
 				w.Frame()
 				img := w.Image()
 				backdropBefore := img.RGBAAt(8, 8).R
@@ -168,10 +169,10 @@ func TestKeyboardFieldsVisibleAndAligned(t *testing.T) {
 				// An independently seeded preference mimics reopening an explicitly unassigned action.
 				defaults.Fullscreen = shortcut.Unbound
 				a.Settings.Shortcuts = defaults
-				w.Frame()
+				w.refresh()
 				openKeyboardEditor(t, w, shortcut.Fullscreen)
 				checkKeyboardDraft(t, w, "未设置", false)
-				w.Move(1, 1)
+				w.MoveTo(ui.Point{X: 1, Y: 1})
 				w.Frame()
 				checkKeyboardDialogLayout(t, w, width, scale, backdropBefore)
 				if preview {
@@ -182,7 +183,7 @@ func TestKeyboardFieldsVisibleAndAligned(t *testing.T) {
 	}
 }
 
-func checkKeyboardDialogLayout(t *testing.T, w *ui.Tester, width int, scale float32, before uint8) {
+func checkKeyboardDialogLayout(t *testing.T, w *testWindow, width int, scale float32, before uint8) {
 	t.Helper()
 	panel := qualityNode(t, w, ui.RoleDialog, shortcut.Fullscreen.Label()).Bounds
 	field := qualityNode(t, w, ui.RoleButton, "录入快捷键").Bounds

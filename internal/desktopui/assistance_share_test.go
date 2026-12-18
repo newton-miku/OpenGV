@@ -3,8 +3,6 @@ package desktopui
 import (
 	"strings"
 	"testing"
-
-	"github.com/egoist/mygo/ui"
 )
 
 func TestPasteAssistanceIsExplicitAndOnlyFillsFields(t *testing.T) {
@@ -17,9 +15,9 @@ func TestPasteAssistanceIsExplicitAndOnlyFillsFields(t *testing.T) {
 			t.Fatal("connect did not use the explicitly pasted credentials")
 		}
 	}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	w.SetClipboard("【OpenGV】请填写伙伴设备\r\n设备ID：296 942 792\r\n设备验证码：ABCD1234\r\n点击链接可直接发起远程协助：https://fixture.invalid/#private")
-	w.Frame()
+	w.refresh()
 	if a.RemotePartnerID != "" || a.partnerPassword != "" || calls != 0 {
 		t.Fatal("mount must not consume the clipboard or connect")
 	}

@@ -15,7 +15,7 @@ import (
 func TestTerminalStateSplitsLinesAndProgress(t *testing.T) {
 	st := &terminalState{}
 	st.appendData([]byte("Microsoft Windows\r\nC:\\>dir\r\nFILE.TXT"))
-	lines, partial, _, _ := st.snapshot()
+	lines, partial, _ := st.snapshot()
 	if len(lines) != 2 || lines[0] != "Microsoft Windows" || lines[1] != "C:\\>dir" {
 		t.Fatalf("lines = %q", lines)
 	}
@@ -23,7 +23,7 @@ func TestTerminalStateSplitsLinesAndProgress(t *testing.T) {
 		t.Fatalf("partial = %q", partial)
 	}
 	st.appendData([]byte("\rdone\r\n"))
-	lines, partial, _, _ = st.snapshot()
+	lines, partial, _ = st.snapshot()
 	if len(lines) != 3 || lines[2] != "done" || partial != "" {
 		t.Fatalf("progress rewrite failed: lines = %q partial = %q", lines, partial)
 	}
@@ -36,7 +36,7 @@ func TestTerminalStateKeepsScrollbackBounded(t *testing.T) {
 		b.WriteString("line\r\n")
 	}
 	st.appendData([]byte(b.String()))
-	lines, _, _, _ := st.snapshot()
+	lines, _, _ := st.snapshot()
 	if len(lines) != toolScrollback {
 		t.Fatalf("kept %d lines, want %d", len(lines), toolScrollback)
 	}
@@ -48,7 +48,7 @@ func TestHandleToolRoutesTerminalAndRejectsUnknown(t *testing.T) {
 	if err := l.handleTool(proto.CtrlTerminalData, []byte("hello\r\nwor")); err != nil {
 		t.Fatalf("terminal data: %v", err)
 	}
-	lines, partial, _, _ := p.ensureTerminal().snapshot()
+	lines, partial, _ := p.ensureTerminal().snapshot()
 	if len(lines) != 1 || lines[0] != "hello" || partial != "wor" {
 		t.Fatalf("lines = %q partial = %q", lines, partial)
 	}

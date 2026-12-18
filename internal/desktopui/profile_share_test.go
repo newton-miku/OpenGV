@@ -36,7 +36,7 @@ func TestDeviceProfileNoticeBeforeActions(t *testing.T) {
 					action = tc.action
 				}
 			}
-			w := ui.NewTester(a.View, 680, 560)
+			w := newTestWindow(t, a.View, 680, 560)
 			w.SetScale(1.25)
 			w.Frame()
 			var notice string
@@ -62,7 +62,7 @@ func TestDeviceProfileNoticeBeforeActions(t *testing.T) {
 			if !ok || !found || n.W <= 0 || n.H <= 0 || n.X < 240 || n.X+n.W > 680 || n.Y < 48 || n.Y+n.H > b.Y+1 || b.Y+b.H > 560 || b.X+b.W > 680 {
 				t.Fatalf("notice must fit before the action: notice=%v %s=%v", n, tc.action, b)
 			}
-			w.ClickAt(b.X+b.W/2, b.Y+b.H/2)
+			w.ClickAt(b.Center())
 			if tc.nav == navDevices {
 				if a.Nav != navAccount || action != "" {
 					t.Fatal("opening login submitted it")
@@ -89,7 +89,7 @@ func TestDeviceProfileManualConsentUI(t *testing.T) {
 		} else {
 			p.SetDirectory("fixture", nil)
 		}
-		w := ui.NewTester(a.View, 920, 680)
+		w := newTestWindow(t, a.View, 920, 680)
 		all := strings.Join(w.Texts(), " ")
 		destination := "当前账户设备"
 		if guest {
@@ -112,13 +112,13 @@ func TestDeviceProfileManualConsentUI(t *testing.T) {
 		}
 		p.Profile.Busy = false
 		p.Busy = true
-		w.Frame()
+		w.refresh()
 		row, ok = w.AccessByRole(ui.RoleButton, button)
 		if !ok || !row.Disabled {
 			t.Fatal("identity transition should disable share")
 		}
 		live = false
-		w.Frame()
+		w.refresh()
 		if w.HasText(button) {
 			t.Fatal("expired lease or session still offers sharing")
 		}
@@ -132,7 +132,7 @@ func TestDeviceProfileKeyboardConsentAtCompactWidth(t *testing.T) {
 		calls := 0
 		p.Profile.Active = func() bool { return true }
 		p.Profile.OnShare = func() { calls++; p.Profile.Busy = true }
-		w := ui.NewTester(p.profileSharing, panelWidth, 400)
+		w := newTestFragment(t, p.profileSharing, panelWidth, 400)
 		if r, ok := w.Find(label); !ok || r.W <= 0 || r.H <= 0 || r.X < 0 || r.X+r.W > panelWidth {
 			t.Fatalf("share button exceeds compact panel: %+v", r)
 		}
@@ -162,7 +162,7 @@ func TestDeviceProfileNoAnonymousOrUnconfiguredUI(t *testing.T) {
 		a.Account.Profile.Active = func() bool { return true }
 		a.Account.Profile.OnShare = func() { t.Fatal("anonymous collection") }
 		a.Account.Desktop.Guest = g
-		if w := ui.NewTester(a.View, 920, 680); w.HasText(button) {
+		if w := newTestWindow(t, a.View, 920, 680); w.HasText(button) {
 			t.Fatal("guest without a live lease offered sharing")
 		}
 	}
@@ -170,7 +170,7 @@ func TestDeviceProfileNoAnonymousOrUnconfiguredUI(t *testing.T) {
 	a.Account.SetDirectory("fixture", nil)
 	a.Account.Profile.Active = func() bool { return true }
 	a.Account.Profile.OnShare = func() { t.Fatal("unconfigured collection") }
-	if w := ui.NewTester(a.View, 920, 680); w.HasText(button) {
+	if w := newTestWindow(t, a.View, 920, 680); w.HasText(button) {
 		t.Fatal("unconfigured service offered sharing")
 	}
 }

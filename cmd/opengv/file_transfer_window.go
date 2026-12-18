@@ -156,9 +156,10 @@ func (c *fileTransferController) open() {
 		MinWidth: desktopui.FileTransferMinWidth, MinHeight: desktopui.FileTransferMinHeight,
 		TitleBarStyle: mygo.TitleBarHidden, HideWindowButtons: true,
 		TitleBarHeight: desktopui.FileTransferTitleBarHeight,
-		Content: ui.View(func(ctx *ui.Context) {
+		Content: ui.View(func() {
+			ctx := ui.Current()
 			ctx.SetTheme(ui.LightTheme())
-			c.view.View(ctx)
+			c.view.View()
 		}),
 	})
 	c.window = w
@@ -190,7 +191,7 @@ func (c *fileTransferController) update(action func()) {
 	if c.ctx.Err() != nil {
 		return
 	}
-	c.window.Update(func() {
+	desktopui.Update(c.window, func() {
 		if c.ctx.Err() != nil {
 			return
 		}

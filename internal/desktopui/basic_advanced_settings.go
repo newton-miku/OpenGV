@@ -3,6 +3,7 @@ package desktopui
 import (
 	"fmt"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -28,15 +29,14 @@ func (a *App) selectSettingsTab(tab int) {
 	a.FirstUseAdvancedChanged(tab == settingsAdvancedTab)
 }
 
-func settingsAction(c *ui.Context, label string, action func()) {
-	btn := ui.ButtonBase(c).Height(32).PaddingX(12).Shrink(0).Radius(6).Center().
-		Background(colField).Border(1, colLine).Label(label).Disabled(action == nil)
+func settingsAction(label string, run func()) {
+	btn := ui.ButtonBase().Style(s.Height(32), s.Padding(0, 12, 0, 12), s.NoShrink(true), s.Radius(6), s.Align(s.Center), s.Justify(s.Center), s.Background(colField), s.BorderWidth(1), s.BorderColor(colLine)).Label(label).Disabled(run == nil)
 	fg := colTxt3
-	if action != nil {
-		btn = btn.OnClick(action)
+	if run != nil {
+		btn = btn.OnClick(action(run))
 		fg = colTxt
 	}
-	btn.Children(func() { ui.Text(c, label).FontSize(12).TextColor(fg).NoWrap().PassThrough() })
+	btn.Children(func() { ui.Text(label).Style(s.FontSize(12), s.TextColor(fg), s.NoWrap(true)).PassThrough(true) })
 }
 
 // The summary is derived from committed preferences, never from advanced editor drafts.
@@ -51,7 +51,7 @@ func (a *App) basicQuality() (mode, note string) {
 	}
 }
 
-func (a *App) restoreQualityButton(c *ui.Context) {
+func (a *App) restoreQualityButton() {
 	if a.StreamQualityUnavailable || a.Settings.QualityKbps == 0 {
 		return
 	}
@@ -59,56 +59,59 @@ func (a *App) restoreQualityButton(c *ui.Context) {
 	if a.OnFollowHostQuality != nil {
 		run = a.followHostQuality
 	}
-	settingsAction(c, streamFollowLabel, run)
+	settingsAction(streamFollowLabel, run)
 }
 
-func (a *App) settingsGeneral(c *ui.Context) {
-	settingsCard(c, func() {
-		ui.Column(c.Key("basic-quality")).FillWidth().MinWidth(0).Padding(16, 8).Gap(9).AlignItems(ui.Stretch).Children(func() {
+func (a *App) settingsGeneral() {
+	settingsCard(func() {
+		ui.Column().Key("basic-quality").Style(s.Width(s.Fill), s.MinWidth(0), s.Padding(16, 8), s.Gap(9), s.Align(s.Stretch)).Children(func() {
 			mode, note := a.basicQuality()
-			ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "画质").FontSize(18).Bold().TextColor(colTxt)
-				ui.Box(c).Height(24).Shrink(0).PaddingX(9).Radius(6).Center().Background(colBluePale).Children(func() {
-					ui.Text(c, mode).FontSize(12).Bold().TextColor(colTxt).NoWrap()
+			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(10), s.Align(s.Center)).Children(func() {
+				ui.Text("画质").Style(s.FontSize(18), s.FontWeight(s.Bold), s.TextColor(colTxt))
+				ui.Box().Style(s.Height(24), s.NoShrink(true), s.Padding(0, 9, 0, 9), s.Radius(6), s.Align(s.Center), s.Justify(s.Center), s.Background(colBluePale)).Children(func() {
+					ui.Text(mode).Style(s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(colTxt), s.NoWrap(true))
 				})
 			})
-			ui.Text(c, note).FillWidth().MinWidth(0).FontSize(13).TextColor(colTxt2)
-			ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
-				settingsAction(c.Key("open-advanced"), openAdvancedLabel, func() { a.selectSettingsTab(settingsAdvancedTab) })
-				a.restoreQualityButton(c.Key("restore-auto"))
+			ui.Text(note).Style(s.Width(s.Fill), s.MinWidth(0), s.FontSize(13), s.TextColor(colTxt2))
+			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(8)).Children(func() {
+				settingsAction(openAdvancedLabel, func() { a.selectSettingsTab(settingsAdvancedTab) })
+				a.restoreQualityButton()
 			})
 			if note := a.streamDraft.feedback; !a.StreamQualityUnavailable && note != "" {
 				fg := colTxt2
 				if a.streamDraft.failed {
 					fg = colQualityError
 				}
-				ui.Text(c, note).FillWidth().FontSize(12).TextColor(fg)
+				ui.Text(note).Style(s.Width(s.Fill), s.FontSize(12), s.TextColor(fg))
 			}
 		})
 	})
 	if a.Updates.OnCheck != nil {
-		space(c, 10)
-		a.updateSettings(c.Key("basic-updates"))
+		space(10)
+		a.updateSettings()
 	}
-	space(c, 10)
-	settingsCard(c, func() {
-		ui.Column(c.Key("basic-guide")).FillWidth().MinWidth(0).Padding(14, 8).Gap(7).AlignItems(ui.Start).Children(func() {
-			ui.Text(c, "使用引导").FontSize(15).Bold().TextColor(colTxt)
+	space(10)
+	settingsCard(func() {
+		ui.Column().Key("basic-guide").Style(s.Width(s.Fill), s.MinWidth(0), s.Padding(14, 8), s.Gap(7), s.Align(s.Start)).Children(func() {
+			ui.Text("使用引导").Style(s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(colTxt))
 			note := "需要时再看，随时可以跳过。"
 			run := a.ReplayFirstUseGuide
 			if a.firstUseInterrupted() {
 				note, run = "请先处理当前请求或结束会话，再重看引导。", nil
 			}
-			ui.Text(c, note).FillWidth().MinWidth(0).FontSize(12).TextColor(colTxt2)
-			settingsAction(c.Key("replay"), replayGuideLabel, run)
+			ui.Text(note).Style(s.Width(s.Fill), s.MinWidth(0), s.FontSize(12), s.TextColor(colTxt2))
+			settingsAction(replayGuideLabel, run)
 		})
 	})
 }
 
-func (a *App) settingsAdvanced(c *ui.Context) {
-	a.FirstUseQualityTip(c.Key("quality-tip"))
-	settingsCard(c, func() {
-		a.streamQualitySettings(c.Key("stream-quality"))
-		a.mediaSettings(c.Key("local-media"))
+func (a *App) settingsAdvanced() {
+	appSection(a.FirstUseQualityTip)
+	settingsCard(func() {
+		ui.DynamicOn(func() [2]bool {
+			revision()
+			return [2]bool{a.StreamQualityUnavailable, a.OnStreamQuality != nil}
+		}, func(_ [2]bool) { a.streamQualitySettings() })
+		appSection(a.mediaSettings)
 	})
 }

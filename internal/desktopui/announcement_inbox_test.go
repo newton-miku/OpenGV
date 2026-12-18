@@ -3,8 +3,6 @@ package desktopui
 import (
 	"testing"
 	"time"
-
-	"github.com/egoist/mygo/ui"
 )
 
 func TestAnnouncementInboxReadEditAndExpiry(t *testing.T) {
@@ -23,7 +21,7 @@ func TestAnnouncementInboxReadEditAndExpiry(t *testing.T) {
 		}
 		a.Inbox.Read = map[string]uint64{id: version}
 	}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	click := func(label string) {
 		t.Helper()
 		if err := w.Click(label); err != nil {
@@ -48,7 +46,7 @@ func TestAnnouncementInboxReadEditAndExpiry(t *testing.T) {
 	}
 	a.Inbox.Items[0].Version = 2
 	a.Inbox.Items[0].Body = "更新后的内容"
-	w.Frame()
+	w.refresh()
 	if w.HasText("<b>纯文本</b>") || !w.HasText("公告 · 1 条未读") {
 		t.Fatal("an edited announcement did not return to the unread list")
 	}
@@ -57,7 +55,7 @@ func TestAnnouncementInboxReadEditAndExpiry(t *testing.T) {
 		t.Fatal("updated detail was not read independently")
 	}
 	a.Inbox.Items[0].Deadline = now.Add(-time.Second)
-	w.Frame()
+	w.refresh()
 	if !w.HasText("暂无公告") || w.HasText("更新后的内容") {
 		t.Fatal("local expiry did not remove the open detail")
 	}

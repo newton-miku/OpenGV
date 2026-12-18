@@ -1,6 +1,9 @@
 package desktopui
 
 import (
+	"unicode/utf8"
+
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"opengv/internal/proto"
 )
@@ -8,7 +11,7 @@ import (
 // Only the app proxy binds an IME. All transient state belongs to the click
 // which armed this surface: a menu, resize, blur or disconnect discards it.
 type appWindowKeys struct {
-	shape                ui.Cursor
+	shape                style.CursorShape
 	remote               ui.Rect                // normalized to the unscaled source window
 	pressed              map[shortcutKeyID]bool // true if a physical down reached OnInput
 	x, y                 float32
@@ -87,15 +90,17 @@ func (v *AppWindowView) keyboardInput(ev ui.InputEvent) bool {
 		k.pressed = make(map[shortcutKeyID]bool)
 	}
 	k.pressed[id] = physical
-	return true
+	// Taking a printable key suppresses its WM_CHAR on Windows. Leave it
+	// to the local input method, including repeats of a held letter.
+	return !v.localIME() || k.ignoreText || !appPrintableKey(ev)
 }
 
-var appCursors = [...]ui.Cursor{
-	proto.AppCursorArrow: ui.CursorDefault, proto.AppCursorText: ui.CursorText, proto.AppCursorPointer: ui.CursorPointer,
-	proto.AppCursorMove: ui.CursorMove, proto.AppCursorEW: ui.CursorResizeEW, proto.AppCursorNS: ui.CursorResizeNS,
-	proto.AppCursorNWSE: ui.CursorResizeNWSE, proto.AppCursorNESW: ui.CursorResizeNESW,
-	proto.AppCursorNotAllowed: ui.CursorNotAllowed, proto.AppCursorCrosshair: ui.CursorCrosshair,
-	proto.AppCursorWait: ui.CursorWait, proto.AppCursorProgress: ui.CursorProgress, proto.AppCursorHelp: ui.CursorHelp,
+var appCursors = [...]style.CursorShape{
+	proto.AppCursorArrow: style.CursorDefault, proto.AppCursorText: style.CursorText, proto.AppCursorPointer: style.CursorPointer,
+	proto.AppCursorMove: style.CursorMove, proto.AppCursorEW: style.CursorResizeEW, proto.AppCursorNS: style.CursorResizeNS,
+	proto.AppCursorNWSE: style.CursorResizeNWSE, proto.AppCursorNESW: style.CursorResizeNESW,
+	proto.AppCursorNotAllowed: style.CursorNotAllowed, proto.AppCursorCrosshair: style.CursorCrosshair,
+	proto.AppCursorWait: style.CursorWait, proto.AppCursorProgress: style.CursorProgress, proto.AppCursorHelp: style.CursorHelp,
 }
 
 // UpdateInputHints never arms the surface. Both hints expire with its focus.
@@ -111,9 +116,9 @@ func (v *AppWindowView) UpdateInputHints(n *proto.NativeWindowInfo) {
 
 // Prefer the remote system caret. Custom-drawn fields and older hosts fall
 // back to the last click. No text from the remote document is required.
-func (s *Session) compositionBounds(c *ui.Context) (ui.Rect, ui.Rect) {
+func (s *Session) compositionBounds(size ui.Size) (ui.Rect, ui.Rect) {
 	k := &s.appKeys
-	width, height := c.Size()
+	width, height := size.Width, size.Height
 	x, y := k.x, k.y
 	if r := k.remote; r.H > 0 {
 		sx, sy := s.videoScales(width, height)
@@ -122,9 +127,9 @@ func (s *Session) compositionBounds(c *ui.Context) (ui.Rect, ui.Rect) {
 	}
 	textWidth, offset := float32(0), float32(0)
 	if k.preedit != "" {
-		textWidth, _ = c.MeasureText(0, ui.Span{Text: k.preedit, Size: 14})
-		runes := []rune(k.preedit)
-		offset, _ = c.MeasureText(0, ui.Span{Text: string(runes[:max(0, min(k.caret, len(runes)))]), Size: 14})
+		layout := ui.ShapeText(k.preedit, style.FontSize(14), 0)
+		textWidth = layout.Width
+		offset, _, _ = layout.Caret(max(0, min(k.caret, len(layout.Runes))))
 	}
 	box := ui.Rect{W: min(width-8, textWidth+18), H: 26}
 	box.X = max(4, min(x-8, width-box.W-4))
@@ -133,10 +138,83 @@ func (s *Session) compositionBounds(c *ui.Context) (ui.Rect, ui.Rect) {
 	return box, caret
 }
 
-func (k *appWindowKeys) drawComposition(c *ui.Context, box, caret ui.Rect) {
-	ui.Box(c).Absolute().Left(box.X).Top(box.Y).Size(box.W, box.H).PaddingX(8).Center().Radius(5).
-		Background(colWhite).Border(1, colBlueD).Shadow(0, 2, 8, -2, colMenuShade).PassThrough().Children(func() {
-		ui.Text(c, k.preedit).SingleLine().FillWidth().FontSize(14).TextColor(colSessTitle).PassThrough()
+func drawComposition(text string, box, caret ui.Rect) {
+	ui.Box().Style(style.Position(style.Absolute), style.Left(box.X), style.Top(box.Y),
+		style.Width(box.W), style.Height(box.H), style.Padding(0, 8), style.Align(style.Center), style.Justify(style.Center),
+		style.Radius(5), style.Background(colWhite), style.BorderWidth(1), style.BorderColor(colBlueD),
+		style.Shadow(style.BoxShadow{Y: 2, Blur: 8, Spread: -2, Color: colMenuShade})).PassThrough(true).Children(func() {
+		ui.Text(text).Style(style.SingleLine(true), style.Width(style.Fill), style.FontSize(14), style.TextColor(colSessTitle)).PassThrough(true)
 	})
-	ui.Box(c).Absolute().Left(caret.X).Top(caret.Y+5).Size(1, 16).Background(colBlueD).PassThrough()
+	ui.Box().Style(style.Position(style.Absolute), style.Left(caret.X), style.Top(caret.Y+5), style.Width(1), style.Height(16), style.Background(colBlueD)).PassThrough(true)
 }
+
+// appTextClient exposes only the current preedit to the local input method.
+// A blur discards it. The remote application's document and clipboard are
+// never queried, and a disabled client cannot receive late commits.
+type appTextClient struct {
+	v *AppWindowView
+	// IMM can request the caret after the edit handler has returned.
+	// Keep the owning window's size available without a current context.
+	size ui.Reader[ui.Size]
+}
+
+func (a appTextClient) ReadOnly() bool {
+	s := &a.v.Surface
+	return !s.inputArmed || !s.inputSurface.Focused() || !s.acceptsInput() || !a.v.localIME()
+}
+
+func (a appTextClient) NoInputMethod() bool { return a.ReadOnly() }
+
+func (a appTextClient) TextForRange(r ui.TextInputRange) (string, ui.TextInputRange) {
+	p := a.v.Surface.appKeys.preedit
+	from := ui.UTF16ByteOffset(p, min(r.Start, r.End))
+	to := ui.UTF16ByteOffset(p, max(r.Start, r.End))
+	return p[from:to], ui.TextInputRange{Start: ui.UTF16Len(p[:from]), End: ui.UTF16Len(p[:to])}
+}
+
+func (a appTextClient) Selection() ui.TextInputSelection {
+	k := &a.v.Surface.appKeys
+	runes := []rune(k.preedit)
+	pos := ui.UTF16Len(string(runes[:max(0, min(k.caret, len(runes)))]))
+	return ui.TextInputSelection{Range: ui.TextInputRange{Start: pos, End: pos}}
+}
+
+func (a appTextClient) MarkedRange() (ui.TextInputRange, bool) {
+	p := a.v.Surface.appKeys.preedit
+	return ui.TextInputRange{End: ui.UTF16Len(p)}, p != ""
+}
+
+func (a appTextClient) ReplaceText(_ *ui.TextInputRange, text string) {
+	if !a.ReadOnly() {
+		k := &a.v.Surface.appKeys
+		wasComposing, rejected := k.preedit != "", k.rejected
+		a.v.keyboardInput(ui.InputEvent{Kind: ui.InputText, Text: text})
+		if wasComposing || rejected != k.rejected {
+			Refresh()
+		}
+	}
+}
+
+func (a appTextClient) SetMarkedText(_ *ui.TextInputRange, text string, selected ui.TextInputRange) {
+	if !a.ReadOnly() {
+		caret := utf8.RuneCountInString(text[:ui.UTF16ByteOffset(text, selected.End)])
+		a.v.keyboardInput(ui.InputEvent{Kind: ui.InputCompose, Text: text, Caret: caret})
+		Refresh()
+	}
+}
+
+func (a appTextClient) UnmarkText() {
+	k := &a.v.Surface.appKeys
+	if k.preedit != "" {
+		k.preedit, k.caret = "", 0
+		Refresh()
+	}
+}
+
+func (a appTextClient) BoundsForRange(r ui.TextInputRange) (ui.Rect, ui.TextInputRange, bool) {
+	_, caret := a.v.Surface.compositionBounds(a.size.Get())
+	return caret, r, true
+}
+
+// A pointer press acts on the remote window, never a local paste target.
+func (a appTextClient) IndexForPoint(ui.Point) (int, bool) { return 0, false }

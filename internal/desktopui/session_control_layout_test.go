@@ -18,7 +18,7 @@ func checkControlRow(t *testing.T, label string, r ui.Rect, width, height int) {
 	}
 }
 
-// ChooseMenuItem bypasses layout and hit testing. Exercise the actual rows,
+// Check the position and hit targets of the actual rows,
 // including the menu entry that shares its name with the full-screen title button.
 func TestSessionControlCenterSmallViewport(t *testing.T) {
 	for _, tc := range []struct {
@@ -44,7 +44,7 @@ func TestSessionControlCenterSmallViewport(t *testing.T) {
 			s.IsFullscreen = func() bool { return full }
 			s.OnFullscreen = func() { full = !full }
 			s.OnDisconnect = func() { exits++ }
-			w := ui.NewTester(s.View, tc.width, tc.height)
+			w := newTestWindow(t, s.View, tc.width, tc.height)
 			w.SetScale(tc.scale)
 			w.SetWindowActive(true)
 			// With two display tabs and the app picker, the full-width
@@ -59,7 +59,7 @@ func TestSessionControlCenterSmallViewport(t *testing.T) {
 			}
 			for _, action := range []string{"全屏", "退出全屏", exit} {
 				if full {
-					w.Move(float32(tc.width)/2, 1)
+					w.MoveTo(ui.Point{X: float32(tc.width) / 2, Y: 1})
 					w.Advance(titleDwell)
 				}
 				if err := w.Click("控制中心"); err != nil {
@@ -71,7 +71,7 @@ func TestSessionControlCenterSmallViewport(t *testing.T) {
 					t.Fatalf("missing %s menu row: %+v", action, r)
 				}
 				checkControlRow(t, action, r, tc.width, tc.height)
-				w.ClickAt(r.X+r.W/2, r.Y+r.H/2)
+				w.ClickAt(r.Center())
 				if s.menuOpen || full != (action == "全屏") {
 					t.Fatalf("%s: menu=%v full=%v exits=%d", action, s.menuOpen, full, exits)
 				}
@@ -90,23 +90,23 @@ func TestSessionControlCenterSubmenuBounds(t *testing.T) {
 	s.HostMaxFPS = 240
 	var fps int32
 	s.OnQualitySettings = func(_, f int32, _ uint32) { fps = f }
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	w.SetScale(1.25)
 	for _, size := range [][2]int{{784, 462}, {640, 360}, {568, 320}, {512, 288}, {480, 360}, {400, 320}, {280, 240}} {
 		if err := w.Click("控制中心"); err != nil {
 			t.Fatal(err)
 		}
 		// Resize with the menu open, then traverse two levels by pointer.
-		w.SetSize(size[0], size[1])
+		w.Resize(float32(size[0]), float32(size[1]))
 		w.Frame()
 		for _, label := range []string{"画质", "当前画质", "查看实时画质", "帧率", "240 fps"} {
 			r, _ := w.Find(label)
 			checkControlRow(t, label, r, size[0], size[1])
 			if label == "画质" || label == "帧率" {
-				w.Move(r.X+r.W/2, r.Y+r.H/2)
+				w.MoveTo(r.Center())
 			} else if label == "当前画质" && size[1] == 240 {
 				// The entire quality list cannot fit here; scroll to its last row.
-				w.Scroll(r.X+r.W/2, r.Y+r.H/2, 0, 1000)
+				w.Scroll(r.Center(), 0, 1000)
 			}
 		}
 		fps = 0
@@ -125,7 +125,7 @@ func TestSessionControlCenterShortScroll(t *testing.T) {
 	s.OnDisconnect = func() { exits++ }
 	s.Shortcuts = shortcut.Defaults()
 	s.Shortcuts.Disconnect = "Ctrl+Shift+Alt+Backspace"
-	w := ui.NewTester(s.View, 320, 240)
+	w := newTestWindow(t, s.View, 320, 240)
 	if err := w.Click("控制中心"); err != nil {
 		t.Fatal(err)
 	}
@@ -134,13 +134,13 @@ func TestSessionControlCenterShortScroll(t *testing.T) {
 	}
 	r, _ := w.Find("退出远控")
 	checkControlRow(t, "退出远控", r, 320, 240)
-	w.Scroll(r.X+r.W/2, r.Y+r.H/2, 0, 1000)
+	w.Scroll(r.Center(), 0, 1000)
 	tool, _ := w.Find("工具")
 	checkControlRow(t, "工具", tool, 320, 240)
 	// On a very narrow title bar, connection details must still be
 	// reachable from the control center without using the signal button.
 	security, _ := w.Find("安全")
-	w.Move(security.X+security.W/2, security.Y+security.H/2)
+	w.MoveTo(security.Center())
 	if err := w.Click("查看连接信息"); err != nil || !s.open || !w.HasText("设备 ID") {
 		t.Fatal("connection info", err)
 	}
@@ -166,11 +166,11 @@ func TestSessionCompactTitleHitTargets(t *testing.T) {
 		s.Stats.Bitrate = "74.7 Mbps"
 		s.Stats.RTT = "27 ms"
 		s.Stats.Network = SignalLowDelay
-		w := ui.NewTester(s.View, 784, 462)
+		w := newTestWindow(t, s.View, 784, 462)
 		w.SetScale(1.25)
 		w.SetWindowActive(true)
 		for _, size := range [][2]int{{680, 424}, {640, 360}, {568, 320}, {512, 288}, {476, 288}, {400, 280}, {320, 240}, {280, 240}} {
-			w.SetSize(size[0], size[1])
+			w.Resize(float32(size[0]), float32(size[1]))
 			w.Frame()
 			labels := []string{"全部显示屏"}
 			if !watch {
@@ -205,7 +205,7 @@ func TestSessionCompactTitleHitTargets(t *testing.T) {
 				t.Fatal(size, err)
 			}
 			selected = -1
-			if err := w.ChooseMenuItem("投影仪"); err != nil || selected != 2 {
+			if err := w.chooseMenuItem("投影仪"); err != nil || selected != 2 {
 				t.Fatal("switch", size, err)
 			}
 			if !watch {

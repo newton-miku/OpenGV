@@ -3,8 +3,6 @@ package desktopui
 import (
 	"strings"
 	"testing"
-
-	"github.com/egoist/mygo/ui"
 )
 
 func TestSessionMediaPathEvidence(t *testing.T) {
@@ -48,7 +46,7 @@ func TestSessionMediaPathsInWatchDetailsAndCopy(t *testing.T) {
 	s := sampleSession()
 	s.ViewOnly, s.ShowStats = true, true
 	s.Conn.Codec, s.Conn.DecoderPath = "H.264 · NVENC", "pending"
-	w := ui.NewTester(s.View, 960, 640) // No desktop, device or network session.
+	w := newTestWindow(t, s.View, 960, 640) // No desktop, device or network session.
 	require := func(want ...string) {
 		t.Helper()
 		for _, value := range want {
@@ -71,16 +69,16 @@ func TestSessionMediaPathsInWatchDetailsAndCopy(t *testing.T) {
 	click("连接信息")
 	require("观看模式", "被控端编码", "H.264 · NVENC", "本机解码", "检测中", "解码帧率", "画面提交帧率")
 	s.Conn.DecoderPath = "d3d11"
-	w.Frame()
+	w.refresh()
 	require("观看模式", "GPU: D3D11 硬解", "H.264 · NVENC", "58.5 fps", "1.5 帧/秒", "UDP")
 	s.Conn.DecoderPath = "system-memory"
-	w.Frame()
+	w.refresh()
 	require("系统内存")
 	if w.HasText("GPU: D3D11 硬解") {
 		t.Fatal("retained stale hardware path after rebuild")
 	}
 	click("控制中心")
-	if err := w.ChooseMenuItem("安全", "复制连接信息"); err != nil {
+	if err := w.chooseMenuItem("安全", "复制连接信息"); err != nil {
 		t.Fatal(err)
 	}
 	w.Frame()
@@ -90,7 +88,7 @@ func TestSessionMediaPathsInWatchDetailsAndCopy(t *testing.T) {
 		}
 	}
 	s.Ended = true
-	w.Frame()
+	w.refresh()
 	if !w.HasText("已停止") {
 		click("连接信息")
 	}
@@ -106,7 +104,7 @@ func TestSessionPreviewNeverClaimsMeasuredMedia(t *testing.T) {
 	s := sampleSession()
 	s.Preview, s.ShowStats = true, true
 	s.Conn.Codec, s.Conn.DecoderPath = "H.264 · NVENC", "d3d11"
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	if !w.HasText(sessionDemoMetrics) || w.HasText("未测量") || w.HasText("GPU: D3D11 硬解") || w.HasText("H.264 · NVENC") {
 		t.Fatalf("preview legend is missing or a synthetic path looks real: %q", w.Texts())
 	}

@@ -3,11 +3,11 @@ package main
 import (
 	"context"
 	"log"
+	"math"
 	"os"
 	"sync"
 
 	"github.com/egoist/mygo"
-	bridge "github.com/egoist/mygo/opengvbridge"
 	"github.com/egoist/mygo/ui"
 
 	"opengv/internal/desktopui"
@@ -16,18 +16,11 @@ import (
 	"opengv/internal/keymap"
 	"opengv/internal/media"
 	"opengv/internal/mediapref"
+	"opengv/internal/nativevideo"
 	"opengv/internal/power"
 	"opengv/internal/proto"
 	"opengv/internal/winapi"
 )
-
-// Keep one image source mounted. Only its UI-thread frame pointer changes;
-// each resulting scene retains its original image and presentation callback.
-type sessionSurface struct{ *bridge.Video }
-
-type videoPoster interface {
-	PostVideo(func() bool)
-}
 
 // runSessionWindow owns the UI lifetime for exactly one live peer.
 func runSessionWindow(addr, password string, viewOnly bool) error {
@@ -65,7 +58,8 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		reporter.out = os.Stdout
 		defer reporter.end()
 	}
-	ctx, cancel := context.WithCancel(parent)
+	uiLife, stopUI := context.WithCancel(parent)
+	ctx, cancel := context.WithCancel(uiLife)
 	if viewOnly {
 		tool = "" // A watching session has no control channel, so no tool window.
 	}
@@ -98,57 +92,24 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 				s.KeymapRules = table.Lines()
 			}
 		}
-		var w *mygo.Window
-		var displayed []byte // UI-thread NV12 planes borrowed by Bitmap until the next update.
-		var surface *sessionSurface
-		var mounted, drewVideo bool
 		var p *livePresenter
-		w = newSessionWindowWithView("OpenGV · "+label, s, func(c *ui.Context) {
-			s.View(c)
-			if !mounted && s.Frame != nil {
-				mounted = true
-				// Ordinary go builds keep Window.Update. The video overlay in
-				// preview and CI builds can repaint without rebuilding the view.
-				if post, ok := any(c.Services()).(videoPoster); ok {
-					notify := videoNotifications(ctx, &worker, post.PostVideo)
-					p.mu.Lock()
-					p.scheduleVideo = notify
-					if app, ok := any(c.Services()).(interface{ PostApp(func()) }); ok {
-						p.postApp = app.PostApp
-					}
-					p.mu.Unlock()
-				}
-			}
-			if reporter.out != nil && s.Frame != nil && !drewVideo {
-				drewVideo = true
-				// Run after the view's first video frame has gone through MyGo's
-				// render callback, not at decode or bitmap assignment time.
-				var thumbnail []byte
-				if directoryPreview {
-					thumbnail = makeDetailPreview(displayed, s.FrameWidth, s.FrameHeight)
-				}
-				w.Update(func() {
-					hwnd := w.NativeHandle()
-					if len(thumbnail) == 0 {
-						reporter.ready(hwnd)
-						return
-					}
-					// The parent drains its own pipe. Keep a large record off the render thread.
-					worker.Go(func() { defer clear(thumbnail); reporter.readyFrame(hwnd, thumbnail) })
-				})
-			}
-		})
-
-		var pool bridge.Pool
-		presentClock := frameclock.New()
-		onPresented := func() { p.presentGaps.record(presentClock.Now()) }
-		logShared := sync.OnceFunc(func() { log.Print("OpenGV shared D3D11 video") })
-		onSharedPresented := func() {
-			onPresented()
-			logShared()
+		layout := bindVideoLayout(s)
+		w := newSessionWindow("OpenGV · "+label, s)
+		hwnd := w.NativeHandle()
+		// The render thread may finish before Show has returned. Never publish
+		// a hidden HWND to the parent, or block presentation on window creation.
+		shown := make(chan struct{})
+		markShown := sync.OnceFunc(func() { close(shown) })
+		w.OnShow(markShown)
+		if w.IsVisible() {
+			markShown()
 		}
-		var displayedIndex int
-		var presented bool
+		renderer := nativevideo.New(hwnd)
+		layout.attach(renderer.SetLayout)
+		w.OnResize(renderer.Redraw)
+		presentClock := frameclock.New()
+		logShared := sync.OnceFunc(func() { log.Print("OpenGV shared D3D11 video") })
+		displayedIndex, width, height := -1, 0, 0
 		selectDisplay := func(index int) {
 			s.ResetInput()
 			if p.requestDisplay(index) {
@@ -170,6 +131,66 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 				s.QualityBusy = true
 			}
 		}
+		// All changes to controls are delivered through a separate, bounded
+		// model mailbox. Neither a blocked UI nor a slow native wake holds
+		// up decoding, drawing, or the next presentation.
+		updates := newModelMailbox(uiLife, &worker, desktopui.Updater(w), func(m liveSessionModel, frameW, frameH int) {
+			if w.IsDestroyed() {
+				return
+			}
+			if s.FrameWidth != frameW || s.FrameHeight != frameH || m.ended {
+				s.ResetInput()
+			}
+			s.FrameWidth, s.FrameHeight = frameW, frameH
+			if m.ended {
+				s.FrameWidth, s.FrameHeight = 0, 0
+			}
+			s.PeerName, s.DisplayName, s.Status = m.peerName, m.displayName, m.status
+			s.Conn, s.Stats, s.Ended, s.AudioReady = m.conn, m.stats, m.ended, m.audioReady
+			s.Displays, s.DisplayIndex = m.displays, m.displayIndex
+			s.DisplayBusy, s.DisplayNotice = m.displayBusy, m.displayNotice
+			s.SetMouseScene(m.smartMouse, m.mouseDeadline())
+			s.OnClipboardSync, s.ClipboardSyncOn, s.ClipboardLimit = nil, false, 0
+			s.ClipboardOverLimit = false
+			if m.clipboardLimit > 0 && !viewOnly && !m.limitedAssist && !m.ended {
+				epoch := p.clipEpoch.Load()
+				s.OnClipboardSync = p.setClipboardSync
+				s.ClipboardSyncOn, s.ClipboardOverLimit = epoch.enabled(), epoch.warned()
+				s.ClipboardLimit = m.clipboardLimit
+			}
+			if m.limitedAssist {
+				// Unsupported controls would end the entire LAN session, including proxies.
+				s.OnSetPrivacy, s.OnSendCtrlAltDel = nil, nil
+				s.OnRestartDevice, s.OnShutdownDevice = nil, nil
+				s.OnOpenTerminal, s.OnOpenPortMap, s.OnOpenFiles = nil, nil, nil
+			}
+			s.OnAppWindows = nil
+			if m.appWindowsV1 && m.videoReady && !m.ended && !viewOnly && p.apps != nil {
+				s.OnAppWindows = p.apps.showPicker
+			}
+			if m.ended {
+				p.apps.close()
+			}
+			s.PrivacyOn = m.privacy
+			m.projectQuality(s, viewOnly)
+			if s.QualityControl {
+				s.OnQuality = setQuality
+			} else {
+				s.OnQuality = nil
+			}
+			if s.QualitySettings {
+				s.OnQualitySettings = setQualitySettings
+				s.OnAutomaticQuality = p.requestAutomaticQuality
+			} else {
+				s.OnQualitySettings = nil
+				s.OnAutomaticQuality = nil
+			}
+			if m.displaySwitchV1 && m.videoReady && !m.ended && len(m.displays) > 1 {
+				s.OnSelectDisplay, s.OnSwitchDisplay = selectDisplay, nextDisplay
+			} else {
+				s.OnSelectDisplay, s.OnSwitchDisplay = nil, nil
+			}
+		})
 		p = &livePresenter{allowGPU: os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1",
 			input:            input,
 			qualityRequests:  make(chan proto.QualityChange, 1),
@@ -178,102 +199,87 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 			displayRequests:  make(chan int, 1),
 			schedule:         w.Update,
 			autoTool:         tool,
+			scheduleVideo:    renderer.Schedule,
+			postApp:          w.Update,
 			apply: func(m liveSessionModel, next liveFrame) []byte {
-				s.PeerName, s.DisplayName, s.Status = m.peerName, m.displayName, m.status
-				s.Conn, s.Stats, s.Ended, s.AudioReady = m.conn, m.stats, m.ended, m.audioReady
-				s.Displays, s.DisplayIndex = m.displays, m.displayIndex
-				s.DisplayBusy, s.DisplayNotice = m.displayBusy, m.displayNotice
-				s.SetMouseScene(m.smartMouse, m.mouseDeadline())
-				s.OnClipboardSync, s.ClipboardSyncOn, s.ClipboardLimit = nil, false, 0
-				s.ClipboardOverLimit = false
-				if m.clipboardLimit > 0 && !viewOnly && !m.limitedAssist && !m.ended {
-					epoch := p.clipEpoch.Load()
-					s.OnClipboardSync = p.setClipboardSync
-					s.ClipboardSyncOn, s.ClipboardOverLimit = epoch.enabled(), epoch.warned()
-					s.ClipboardLimit = m.clipboardLimit
-				}
-				if m.limitedAssist {
-					// Unsupported controls would end the entire LAN session, including proxies.
-					s.OnSetPrivacy, s.OnSendCtrlAltDel = nil, nil
-					s.OnRestartDevice, s.OnShutdownDevice = nil, nil
-					s.OnOpenTerminal, s.OnOpenPortMap, s.OnOpenFiles = nil, nil, nil
-				}
-				s.OnAppWindows = nil
-				if m.appWindowsV1 && m.videoReady && !m.ended && !viewOnly && p.apps != nil {
-					s.OnAppWindows = p.apps.showPicker
-				}
-				if m.ended {
-					p.apps.close()
-				}
-				s.PrivacyOn = m.privacy
-				m.projectQuality(s, viewOnly)
-				if s.QualityControl {
-					s.OnQuality = setQuality
-				} else {
-					s.OnQuality = nil
-				}
-				if s.QualitySettings {
-					s.OnQualitySettings = setQualitySettings
-					s.OnAutomaticQuality = p.requestAutomaticQuality
-				} else {
-					s.OnQualitySettings = nil
-					s.OnAutomaticQuality = nil
-				}
-				if m.displaySwitchV1 && m.videoReady && !m.ended && len(m.displays) > 1 {
-					s.OnSelectDisplay, s.OnSwitchDisplay = selectDisplay, nextDisplay
-				} else {
-					s.OnSelectDisplay, s.OnSwitchDisplay = nil, nil
-				}
 				if m.ended {
 					next.release()
-					s.ResetInput()
-					s.Frame, s.FrameWidth, s.FrameHeight = nil, 0, 0
-					surface, displayed = nil, nil
+					renderer.Clear()
+					updates.publish(m, 0, 0)
 					return next.pix
 				}
-				return p.applyVideo(next, m.displayIndex)
+				if next.hasImage() {
+					p.applyVideo(next, m.displayIndex)
+				}
+				updates.publish(m, width, height)
+				return nil
 			},
 			applyVideo: func(next liveFrame, index int) []byte {
-				if next.pix == nil && next.handle == 0 {
-					return nil
-				}
-				var source *bridge.Video
-				if next.handle != 0 {
-					pool.OnPresented = next.mark.hook(onSharedPresented, true)
-					source = pool.New(next.w, next.h, next.handle, next.textureID, &p.drawn, &p.presented, func() { p.fallbackGPU.Store(true) })
-				} else {
-					pool.OnPresented = next.mark.hook(onPresented, false)
-					source = pool.NV12(next.w, next.h, next.pix, &p.drawn, &p.presented)
-				}
-				if displayedIndex != index || s.FrameWidth != next.w || s.FrameHeight != next.h {
+				if width != next.w || height != next.h || displayedIndex != index {
 					p.presentGaps.reset()
 				}
-				if s.FrameWidth != next.w || s.FrameHeight != next.h {
-					s.ResetInput()
-				}
-				if surface == nil {
-					surface = &sessionSurface{}
-				}
-				surface.Video = source
-				s.Frame, s.FrameWidth, s.FrameHeight = surface, next.w, next.h
-				old := displayed
-				displayed = next.pix
-				if !presented {
-					presented = true
-					log.Printf("OpenGV first frame presented: %d × %d", next.w, next.h)
-				} else if displayedIndex != index {
-					log.Printf("OpenGV display %d presented: %d × %d", index+1, next.w, next.h)
-				}
-				displayedIndex = index
-				return old
+				width, height = next.w, next.h
+				shared := next.handle != 0
+				renderer.Submit(nativevideo.Frame{
+					Width: next.w, Height: next.h, NV12: next.pix, Handle: next.handle, TextureID: next.textureID,
+					Release: func() {
+						if next.pix != nil {
+							p.discardNV12(next.pix)
+						}
+					},
+					OnDrawn: func() { p.drawn.Add(1) },
+					OnFailure: func(err error) {
+						if shared {
+							if !p.fallbackGPU.Swap(true) {
+								log.Printf("OpenGV GPU 纹理导入失败，切换到 NV12: %v", err)
+							}
+							return
+						}
+						log.Printf("OpenGV 原生画面呈现失败: %v", err)
+						p.update(func(m *liveSessionModel) {
+							m.ended, m.status = true, "无法呈现远程画面，请检查显卡驱动后重试"
+						})
+						cancel()
+					},
+					OnPresented: next.mark.hook(func() {
+						p.presentGaps.record(presentClock.Now())
+						if shared {
+							logShared()
+						}
+						if p.presented.Add(1) == 1 {
+							log.Print("OpenGV DXGI video presented")
+							log.Printf("OpenGV first frame presented: %d × %d", next.w, next.h)
+							if reporter.out != nil {
+								var thumbnail []byte
+								if directoryPreview && next.pix != nil {
+									thumbnail = makeDetailPreview(next.pix, next.w, next.h)
+								}
+								worker.Go(func() {
+									defer clear(thumbnail)
+									select {
+									case <-ctx.Done():
+									case <-shown:
+										if ctx.Err() == nil {
+											reporter.readyFrame(hwnd, thumbnail)
+										}
+									}
+								})
+							}
+						} else if displayedIndex != index {
+							log.Printf("OpenGV display %d presented: %d × %d", index+1, next.w, next.h)
+						}
+						displayedIndex = index
+					}, shared),
+				})
+				return nil
 			},
 		}
 		if !viewOnly {
 			p.apps = newAppWorkspace(w, s, input)
 		}
 		// Blur still releases input, but only minimizing this desktop defers video.
-		w.OnMinimize(func() { p.setMinimized(true) })
-		w.OnRestore(func() { p.setMinimized(false) })
+		w.OnMinimize(func() { renderer.SetMinimized(true); p.setMinimized(true) })
+		w.OnRestore(func() { p.setMinimized(false); renderer.SetMinimized(false) })
 		s.OnAudioMute = p.audioMuted.Store
 		// Interaction switches travel over the live transport; the panel shows the
 		// peer's confirmation and stays disabled until a transport exists.
@@ -322,7 +328,9 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 			s.ResetInput()
 			p.apps.close()
 			p.close()
+			stopUI()
 			cancel()
+			renderer.Close()
 		})
 		// NativeHandle belongs to the UI thread. Capturing it does not probe any monitors.
 		if !viewOnly {
@@ -358,6 +366,7 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		})
 	})
 	err = mygo.App.Run()
+	stopUI()
 	cancel()
 	worker.Wait()
 	return err
@@ -401,10 +410,6 @@ func openDemoSession(frame ui.ImageSource, viewOnly bool) *mygo.Window {
 }
 
 func newSessionWindow(title string, s *desktopui.Session) *mygo.Window {
-	return newSessionWindowWithView(title, s, s.View)
-}
-
-func newSessionWindowWithView(title string, s *desktopui.Session, view func(*ui.Context)) *mygo.Window {
 	w := mygo.NewWindow(mygo.WindowOptions{
 		Title: title,
 		Width: sessionInitialWidth, Height: sessionInitialHeight, UseContentSize: true,
@@ -412,7 +417,8 @@ func newSessionWindowWithView(title string, s *desktopui.Session, view func(*ui.
 		TitleBarStyle: mygo.TitleBarHidden, HideWindowButtons: true,
 		TitleBarHeight: desktopui.SessionTitleBarHeight,
 		Hidden:         true,
-		Content:        ui.View(view),
+		Transparent:    s.NativeVideo,
+		Content:        ui.View(s.View),
 	})
 	// Bounds would flush MyGo's deferred Show. Measure while hidden, on the
 	// next UI turn so the view and its callbacks are ready before a resize.
@@ -429,14 +435,55 @@ func newSessionWindowWithView(title string, s *desktopui.Session, view func(*ui.
 	s.SetAlwaysOnTop, s.IsAlwaysOnTop = w.SetAlwaysOnTop, w.IsAlwaysOnTop
 	deactivate := func() {
 		s.Deactivate()
-		w.Invalidate()
+		desktopui.Invalidate(w)
 	}
 	w.OnBlur(deactivate)
 	w.OnMinimize(deactivate)
 	w.OnEnterFullScreen(deactivate)
 	w.OnLeaveFullScreen(deactivate)
-	w.OnMaximize(w.Invalidate)
-	w.OnUnmaximize(w.Invalidate)
-	w.Invalidate()
+	w.OnMaximize(func() { desktopui.Invalidate(w) })
+	w.OnUnmaximize(func() { desktopui.Invalidate(w) })
+	desktopui.Invalidate(w)
 	return w
+}
+
+// Window construction may synchronously mount the view and deliver its first
+// DPI and inset before a HWND exists. Keep the last layout on the UI thread
+// and replay it when the native presenter attaches.
+type videoLayout struct {
+	top   int
+	scale nativevideo.Scale
+	dpi   float32
+	set   func(int, nativevideo.Scale, float32)
+}
+
+func bindVideoLayout(s *desktopui.Session) *videoLayout {
+	l := &videoLayout{dpi: 1}
+	s.NativeVideo = true
+	s.OnVideoLayout = func(inset float32, fit ui.Fit, dpi float32) {
+		l.top = int(math.Round(float64(inset * dpi)))
+		l.scale, l.dpi = nativeScale(fit), dpi
+		if l.set != nil {
+			l.set(l.top, l.scale, l.dpi)
+		}
+	}
+	return l
+}
+
+func (l *videoLayout) attach(set func(int, nativevideo.Scale, float32)) {
+	l.set = set
+	set(l.top, l.scale, l.dpi)
+}
+
+func nativeScale(fit ui.Fit) nativevideo.Scale {
+	switch fit {
+	case ui.Cover:
+		return nativevideo.Cover
+	case ui.FillBox:
+		return nativevideo.Stretch
+	case ui.NaturalSize:
+		return nativevideo.Original
+	default:
+		return nativevideo.Contain
+	}
 }

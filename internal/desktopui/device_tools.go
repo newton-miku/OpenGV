@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -245,83 +246,97 @@ func (a *App) moveDeviceTool(id deviceToolID, delta int) {
 	}
 }
 
-func (a *App) moreToolsDialog(c *ui.Context) {
-	if a.Nav != navDevice || !a.moreToolsOpen {
-		return
-	}
-	width, height := c.Size()
-	panel := ui.DialogBase(c, &a.moreToolsOpen, func(back, panel ui.Element) {
-		back.Background(ui.RGBA(0, 0, 0, .32))
-		panel.Label("更多工具").Size(min(496, max(1, width-32)), min(600, max(1, height-32))).
-			Radius(8).Clip().Background(colWhite).Shadow(0, 14, 32, 0, ui.RGBA(0, 0, 0, .23))
-		ui.Column(c).Fill().MinHeight(0).AlignItems(ui.Stretch).Children(func() {
-			ui.Row(c).FillWidth().Height(71).Shrink(0).PaddingX(24).Gap(8).AlignItems(ui.Center).
-				BorderWidth(0, 0, 1, 0).BorderColor(colLine).Children(func() {
-				ui.Text(c, "更多工具").FontSize(19).TextColor(colTxt).MinWidth(0).Shrink(1).SingleLine()
-				ui.Spacer(c)
-				if !a.editingToolOrder {
-					deviceDialogButton(c.Key("sort"), "调整顺序", 80, 28, false, a.startToolOrderEdit)
-				} else {
-					ui.Text(c, "调整底部工具栏顺序").FontSize(12).TextColor(colTxt2).SingleLine()
-				}
-			})
-			ui.Scroll(c.Key("tool-list")).Grow(1).MinHeight(0).FillWidth().Children(func() {
-				ui.Column(c).FillWidth().Padding(16, 24).Gap(4).AlignItems(ui.Stretch).Children(func() {
-					order := a.deviceToolsOrder()
-					if a.editingToolOrder {
-						order = a.draftToolOrder
-					}
-					for i, id := range order {
-						a.deviceToolRow(c.Key(id), id, true, i, len(order))
-					}
-					if !a.editingToolOrder {
-						for _, id := range devicePowerTools {
-							a.deviceToolRow(c.Key(id), id, false, 0, 0)
+func (a *App) moreToolsDialog() {
+	c := ui.Current()
+	ui.Show(func() bool {
+		revision()
+		return a.Nav == navDevice && a.moreToolsOpen
+	}, func() {
+		open := ui.NewSignal(true)
+		ui.Watch(open.Get, func(show, _ bool) {
+			if !show {
+				a.closeMoreTools()
+				Refresh()
+			}
+		})
+		ui.DialogBase(open, func(back, panel ui.Element) {
+			back.Style(s.Background(s.RGBA(0, 0, 0, .32)))
+			panel.Label("更多工具").Style(s.Width(func() float32 { return min(496, max(1, c.Size().Get().Width-32)) }),
+				s.Height(func() float32 { return min(600, max(1, c.Size().Get().Height-32)) }),
+				s.Radius(8), s.Overflow(s.Clip), s.Background(colWhite),
+				s.Shadow(s.BoxShadow{Y: 14, Blur: 32, Color: s.RGBA(0, 0, 0, .23)}))
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0), s.Align(s.Stretch)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Height(71), s.NoShrink(true), s.Padding(0, 24, 0, 24), s.Gap(8), s.Align(s.Center), s.BorderColor(colLine), s.BorderWidth(0, 0, 1, 0)).Children(func() {
+					ui.Text("更多工具").Style(s.FontSize(19), s.TextColor(colTxt), s.MinWidth(0), s.Shrink(1), s.SingleLine(true))
+					ui.Spacer()
+					appSection(func() {
+						if !a.editingToolOrder {
+							deviceDialogButton("调整顺序", 80, 28, false, a.startToolOrderEdit)
+						} else {
+							ui.Text("调整底部工具栏顺序").Style(s.FontSize(12), s.TextColor(colTxt2), s.SingleLine(true))
 						}
-					}
+					})
+
 				})
-			})
-			ui.Row(c).FillWidth().Height(79).Shrink(0).PaddingX(24).Gap(8).AlignItems(ui.Center).
-				Background(colPage).BorderWidth(1, 0, 0, 0).BorderColor(colLine).Children(func() {
-				ui.Spacer(c)
-				if a.editingToolOrder {
-					deviceDialogButton(c.Key("cancel"), "取消", 88, 32, false, func() { a.endToolOrderEdit(false) })
-					deviceDialogButton(c.Key("save"), "保存顺序", 112, 32, true, func() { a.endToolOrderEdit(true) })
-				} else {
-					deviceDialogButton(c.Key("close"), "关闭更多工具", min(220, max(64, width-96)), 32, false, a.closeMoreTools)
-				}
+				ui.ScrollView().Key("tool-list").Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Padding(16, 24), s.Gap(4), s.Align(s.Stretch)).Children(func() {
+						appSection(func() {
+							order := a.deviceToolsOrder()
+							if a.editingToolOrder {
+								order = a.draftToolOrder
+							}
+							for i, id := range order {
+								a.deviceToolRow(id, true, i, len(order))
+							}
+							if !a.editingToolOrder {
+								for _, id := range devicePowerTools {
+									a.deviceToolRow(id, false, 0, 0)
+								}
+							}
+						})
+
+					})
+				})
+				ui.Row().Style(s.Width(s.Fill), s.Height(79), s.NoShrink(true), s.Padding(0, 24, 0, 24), s.Gap(8), s.Align(s.Center), s.Background(colPage), s.BorderColor(colLine), s.BorderWidth(1, 0, 0, 0)).Children(func() {
+					ui.Spacer()
+					appSection(func() {
+						if a.editingToolOrder {
+							deviceDialogButton("取消", 88, 32, false, func() { a.endToolOrderEdit(false) })
+							deviceDialogButton("保存顺序", 112, 32, true, func() { a.endToolOrderEdit(true) })
+						} else {
+							deviceDialogButton("关闭更多工具", min(220, max(64, c.Size().Get().Width-96)), 32, false, a.closeMoreTools)
+						}
+					})
+
+				})
 			})
 		})
 	})
-	if panel.Valid() && panel.Dismissed() {
-		a.closeMoreTools()
-	}
 }
 
-func deviceDialogButton(c *ui.Context, label string, w, h float32, primary bool, action func()) {
+func deviceDialogButton(label string, w, h float32, primary bool, run func()) {
 	bg, fg, border := colWhite, colTxt, colLine
 	if primary {
 		bg, fg, border = colBlueD, colWhite, colBlueD
 	}
-	b := ui.ButtonBase(c).Size(w, h).Shrink(0).Radius(4).Background(bg).Border(1, border).Center().Label(label).OnClick(action)
-	if !primary && (b.Hovered() || b.Focused()) {
-		b.Background(colField)
+	b := ui.ButtonBase().Style(s.Width(w), s.Height(h), s.NoShrink(true), s.Radius(4), s.Background(bg), s.BorderWidth(1), s.BorderColor(border), s.Align(s.Center), s.Justify(s.Center)).Label(label).OnClick(action(run))
+	if !primary {
+		b.Style(s.Hover(s.Background(colField)), s.Focused(s.Background(colField)))
 	}
 	text := label
 	if text == "关闭更多工具" {
 		text = "关闭"
 	}
-	b.Children(func() { ui.Text(c, text).FontSize(13).TextColor(fg).PassThrough() })
+	b.Children(func() { ui.Text(text).Style(s.FontSize(13), s.TextColor(fg)).PassThrough(true) })
 }
 
-func (a *App) deviceToolRow(c *ui.Context, id deviceToolID, pinned bool, i, total int) {
+func (a *App) deviceToolRow(id deviceToolID, pinned bool, i, total int) {
 	it, reason := a.availableDeviceTool(id)
 	if a.editingToolOrder {
-		ui.Row(c).FillWidth().Height(56).Shrink(0).PaddingX(16).Gap(12).AlignItems(ui.Center).
-			Radius(4).Background(colSide).Border(1, colLine).Children(func() {
-			chromeIcon(c, it.icon, 27, colTxt)
-			ui.Text(c, it.label).FontSize(14).TextColor(colTxt).MinWidth(0).Shrink(1).SingleLine()
-			ui.Spacer(c)
+		ui.Row().Key(id).Style(s.Width(s.Fill), s.Height(56), s.NoShrink(true), s.Padding(0, 16, 0, 16), s.Gap(12), s.Align(s.Center), s.Radius(4), s.Background(colSide), s.BorderWidth(1), s.BorderColor(colLine)).Children(func() {
+			chromeIcon(it.icon, 27, colTxt)
+			ui.Text(it.label).Style(s.FontSize(14), s.TextColor(colTxt), s.MinWidth(0), s.Shrink(1), s.SingleLine(true))
+			ui.Spacer()
 			var up, down func()
 			if i > 0 {
 				up = func() { a.moveDeviceTool(id, -1) }
@@ -329,8 +344,8 @@ func (a *App) deviceToolRow(c *ui.Context, id deviceToolID, pinned bool, i, tota
 			if i+1 < total {
 				down = func() { a.moveDeviceTool(id, 1) }
 			}
-			iconButton(c.Key("up"), "上移"+it.label, iconChevronUp, 34, 32, 18, false, up)
-			iconButton(c.Key("down"), "下移"+it.label, iconChevronDown, 34, 32, 18, false, down)
+			iconButton("上移"+it.label, iconChevronUp, 34, 32, 18, false, up)
+			iconButton("下移"+it.label, iconChevronDown, 34, 32, 18, false, down)
 		})
 		return
 	}
@@ -341,29 +356,28 @@ func (a *App) deviceToolRow(c *ui.Context, id deviceToolID, pinned bool, i, tota
 	if it.run == nil {
 		fg = colTxt2
 	}
-	row := ui.ButtonBase(c).FillWidth().Height(56).Shrink(0).Radius(4).Border(1, colLine).Background(bg).Label(it.label)
+	row := ui.ButtonBase().Key(id).Style(s.Width(s.Fill), s.Height(56), s.NoShrink(true), s.Radius(4), s.BorderWidth(1), s.BorderColor(colLine), s.Background(bg)).Label(it.label)
 	if it.run != nil {
-		row.OnClick(func() { a.closeMoreTools(); it.run() })
-		if row.Hovered() || row.Focused() {
-			row.Background(colBluePale).Border(1, colBlue)
-		}
+		row.OnClick(action(func() { a.closeMoreTools(); it.run() }))
+		highlight := s.Of(s.Background(colBluePale), s.BorderColor(colBlue))
+		row.Style(s.Hover(highlight), s.Focused(highlight))
 	} else {
 		// Disabled elements suppress tooltips. Render the reason as readable text instead.
 		row.Disabled(true).DimDisabled(false).Description(reason)
 	}
 	row.Children(func() {
-		ui.Row(c).Fill().PaddingX(16).Gap(15).AlignItems(ui.Center).PassThrough().Children(func() {
-			chromeIcon(c, it.icon, 28, fg)
+		ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(0, 16, 0, 16), s.Gap(15), s.Align(s.Center)).PassThrough(true).Children(func() {
+			chromeIcon(it.icon, 28, fg)
 			if it.run == nil {
-				ui.Column(c).Grow(1).MinWidth(0).Gap(3).AlignItems(ui.Start).PassThrough().Children(func() {
-					ui.Text(c, it.label).FontSize(14).TextColor(fg).SingleLine().PassThrough()
-					ui.Text(c, reason).FontSize(12).TextColor(colTxt2).SingleLine().PassThrough()
+				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3), s.Align(s.Start)).PassThrough(true).Children(func() {
+					ui.Text(it.label).Style(s.FontSize(14), s.TextColor(fg), s.SingleLine(true)).PassThrough(true)
+					ui.Text(reason).Style(s.FontSize(12), s.TextColor(colTxt2), s.SingleLine(true)).PassThrough(true)
 				})
 				return
 			}
-			ui.Text(c, it.label).FontSize(14).TextColor(fg).PassThrough()
-			ui.Spacer(c)
-			chromeIcon(c, deviceToolChevron, 16, fg)
+			ui.Text(it.label).Style(s.FontSize(14), s.TextColor(fg)).PassThrough(true)
+			ui.Spacer()
+			chromeIcon(deviceToolChevron, 16, fg)
 		})
 	})
 }

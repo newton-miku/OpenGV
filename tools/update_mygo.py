@@ -1,7 +1,6 @@
 """Check and download MyGo for both clients. Only --apply changes the locks."""
 import argparse
 from contextlib import ExitStack
-from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -12,27 +11,19 @@ import sys
 from tempfile import TemporaryDirectory
 
 MODULE = "github.com/egoist/mygo"
-BRIDGE = "internal/mygobridge/go.mod"
-TRACKS = {
-    0: ("go.mod", BRIDGE, "mobile/tools/bind/android.mod"),
-    1: ("internal/mygobridge/beta13.mod",),
-}
+LOCKS = ("go.mod", "mobile/tools/bind/android.mod")
 NUM = r"(0|[1-9][0-9]*)"
-STABLE = rf"v0\.{NUM}\.{NUM}"
-V0 = re.compile(rf"{STABLE}(?:-0\.([0-9]{{14}})-[0-9a-f]{{12}})?")
-V1 = re.compile(rf"v1\.{NUM}\.{NUM}(?:-beta\.{NUM})?")
+V1 = re.compile(rf"v1\.{NUM}\.{NUM}(?:-(alpha|beta|rc)\.{NUM})?")
 PIN = re.compile(rf"(?m)^[ \t]*(?:require[ \t]+)?{re.escape(MODULE)}[ \t]+(\S+)")
 
 
 def version_key(version):
-    """Order the supported Go versions, including numeric betas and v0 snapshots."""
-    match = V0.fullmatch(version) or V1.fullmatch(version)
+    """Compare v1 tags numerically. Prefer final over RC, beta and alpha."""
+    match = V1.fullmatch(version)
     if not match:
         raise ValueError(f"unsupported MyGo version {version!r}")
-    minor, patch, pre = match.groups()
-    if version.startswith("v0.") and pre:
-        datetime.strptime(pre, "%Y%m%d%H%M%S")
-    return int(version[1]), int(minor), int(patch), pre is None, int(pre or 0), version
+    minor, patch, pre, number = match.groups()
+    return int(minor), int(patch), ("alpha", "beta", "rc", None).index(pre), int(number or 0)
 
 
 def run(cwd, *args):
@@ -56,31 +47,19 @@ def query(cwd, command, revision):
 
 
 def upstream(cwd):
-    refs = run(cwd, "git", "ls-remote", "--heads", "--tags", "--refs", f"https://{MODULE}.git")
-    heads, stable, viewer = [], [], []
+    refs = run(cwd, "git", "ls-remote", "--tags", "--refs", f"https://{MODULE}.git", "refs/tags/v1.*")
+    tags = set()
     for line in refs.splitlines():
         sha, ref = line.split(maxsplit=1)
         if not re.fullmatch(r"[0-9a-f]{40}", sha) or sha == "0" * 40:
             raise ValueError("invalid upstream Git hash")
-        if ref == "refs/heads/v0":
-            heads.append(sha)
-        elif ref.startswith("refs/tags/"):
-            tag = ref.removeprefix("refs/tags/")
-            if V1.fullmatch(tag):
-                viewer.append(tag)
-            elif re.fullmatch(STABLE, tag):
-                stable.append(tag)
-    if len(heads) != 1 or not viewer:
-        raise ValueError("expected one v0 branch and at least one v1 release tag")
-    sha = heads[0]
-    info = query(cwd, ("list", "-m"), sha)
-    version = info["Version"]
-    origin = info.get("Origin", {})
-    if (not V0.fullmatch(version) or info.get("Query", sha) != sha
-            or not isinstance(origin, dict) or origin.get("Hash", sha) != sha
-            or (version not in stable and not version.endswith("-" + sha[:12]))):
-        raise ValueError(f"unexpected MyGo v0 resolution for {sha}: {version}")
-    return {0: max([version, *stable], key=version_key), 1: max(viewer, key=version_key)}
+        if ref.startswith("refs/tags/") and V1.fullmatch(tag := ref.removeprefix("refs/tags/")):
+            if tag in tags:
+                raise ValueError("duplicate MyGo tag")
+            tags.add(tag)
+    if not tags:
+        raise ValueError("no supported v1 release tag found")
+    return max(tags, key=version_key)
 
 
 def download(cwd, version):
@@ -98,15 +77,16 @@ def read(path):
     return path.read_bytes().decode("utf-8")
 
 
-def pin(cwd, path, text, major):
+def pin(cwd, path, text):
     # Let Go validate the directive, but edit only its version token to avoid
     # reformatting unrelated requirements, comments or line endings.
     mod = json.loads(run(cwd, "go", "mod", "edit", "-json", str(path)))
     versions = [r["Version"] for r in mod.get("Require") or [] if r["Path"] == MODULE]
-    if (len(versions) != 1 or PIN.findall(text) != versions or version_key(versions[0])[0] != major
+    if (len(versions) != 1 or PIN.findall(text) != versions or not V1.fullmatch(versions[0])
             or any(r["Old"]["Path"] == MODULE for r in mod.get("Replace") or [])):
-        raise ValueError(f"expected one unmodified v{major} MyGo requirement in {path}")
-    return versions[0]
+        raise ValueError(f"expected one unmodified v1 MyGo requirement in {path}")
+    excluded = {r["Version"] for r in mod.get("Exclude") or [] if r["Path"] == MODULE}
+    return versions[0], excluded
 
 
 def update_sum(text, sums):
@@ -148,32 +128,29 @@ def apply_changes(root, originals, changes):
 
 
 def update(root, apply=False):
-    originals, pins, changes = {}, {}, {}
+    originals, pins, excluded, changes = {}, {}, {}, {}
     with TemporaryDirectory() as cwd:
         # Bound module discovery even when TMPDIR lives inside another module.
         (Path(cwd) / "go.mod").write_text("module mygo-check\n", encoding="ascii")
-        for major, names in TRACKS.items():
-            for name in names:
-                path = root / name
-                originals[path] = read(path)
-                pins[path] = pin(cwd, path, originals[path], major)
-                checksum = path.with_suffix(".sum")
-                if name != BRIDGE or checksum.exists():
-                    originals[checksum] = read(checksum)
+        for name in LOCKS:
+            path = root / name
+            originals[path] = read(path)
+            pins[path], excluded[path] = pin(cwd, path, originals[path])
+            checksum = path.with_suffix(".sum")
+            originals[checksum] = read(checksum)
 
-        latest = upstream(cwd)
-        for major, names in TRACKS.items():
-            paths = [root / name for name in names]
-            current = [pins[p] for p in paths]
-            target = max([latest[major], *current], key=version_key)
-            sums = download(cwd, target)
-            print(f"MyGo v{major}: {', '.join(dict.fromkeys(current))} -> {target} (verified)")
-            for path in paths:
-                start, end = PIN.search(originals[path]).span(1)
-                changes[path] = originals[path][:start] + target + originals[path][end:]
-                checksum = path.with_suffix(".sum")
-                if checksum in originals:
-                    changes[checksum] = update_sum(originals[checksum], sums)
+        target = max([upstream(cwd), *pins.values()], key=version_key)
+        for path, versions in excluded.items():
+            if target in versions:
+                raise ValueError(f"MyGo {target} is excluded in {path}")
+        sums = download(cwd, target)
+        current = ', '.join(dict.fromkeys(pins.values()))
+        print(f"MyGo: {current} -> {target} (verified)")
+        for path in pins:
+            start, end = PIN.search(originals[path]).span(1)
+            changes[path] = originals[path][:start] + target + originals[path][end:]
+            checksum = path.with_suffix(".sum")
+            changes[checksum] = update_sum(originals[checksum], sums)
 
     changes = {p: text for p, text in changes.items() if text != originals[p]}
     if not changes:

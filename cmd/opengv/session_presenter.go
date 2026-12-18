@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -51,10 +50,10 @@ func (f liveFrame) release() {
 	}
 }
 
-// livePresenter separates the main thread from the decoder. There is at most
-// one pending UI callback: a slower renderer consumes the latest frame, not
+// livePresenter separates the render worker from the decoder. There is at most
+// one pending render callback: a slower renderer consumes the latest frame, not
 // a growing queue of older ones. The presented backing slice is returned by
-// apply only after the bitmap has stopped referring to it.
+// the owner only after the renderer has stopped referring to it.
 type livePresenter struct {
 	pipeline         *loopbackPipeline // set before starting playback workers; nil outside synthetic probes
 	presented        atomic.Uint64
@@ -80,7 +79,7 @@ type livePresenter struct {
 	spare            [2][]byte // retired UI frame and superseded pending frame
 	schedule         func(func())
 	postApp          func(func())      // Optional UI dispatch without refreshing the parent desktop.
-	scheduleVideo    func(func() bool) // Optional UI-thread paint-only mailbox; see build-video.ps1.
+	scheduleVideo    func(func() bool) // Latest-picture mailbox on the native render thread.
 	apply            func(liveSessionModel, liveFrame) []byte
 	// control forwards interaction switches to the live transport once it exists.
 	// The UI thread reads it through sendControl, so the handoff uses the mutex.
@@ -316,34 +315,6 @@ func (p *livePresenter) needsFlushLocked() bool {
 	return p.modelDirty || !p.minimized && p.pending.hasImage()
 }
 
-// Even an asynchronous window post can stall in the native wake call.
-// Keep it off the decoder's OS thread. Only the notification crosses this
-// channel: frames stay in pending, and flush still runs on the UI thread.
-func videoNotifications(ctx context.Context, workers *sync.WaitGroup, post func(func() bool)) func(func() bool) {
-	wake := make(chan func() bool, 1)
-	workers.Go(func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case drain := <-wake:
-				if ctx.Err() != nil {
-					return
-				}
-				post(drain)
-			}
-		}
-	})
-	return func(drain func() bool) {
-		// queued stays true until flush runs. Even if the UI drains
-		// before post returns, there can be only one more wake.
-		select {
-		case wake <- drain:
-		case <-ctx.Done():
-		}
-	}
-}
-
 // Always unlock before posting: a test scheduler can drain synchronously.
 func (p *livePresenter) postLocked() {
 	if p.queued || !p.needsFlushLocked() {
@@ -360,7 +331,7 @@ func (p *livePresenter) postLocked() {
 	}
 }
 
-// flush reports whether the already mounted video element is the only thing
+// flush reports whether the picture is the only thing
 // that changed. An intervening model update always wins, even on a busy UI.
 func (p *livePresenter) flush() bool {
 	p.mu.Lock()
@@ -395,7 +366,7 @@ func (p *livePresenter) flush() bool {
 	if old != nil || submit {
 		p.mu.Lock()
 		if submit {
-			p.submitted++ // Bitmap update only; this is not a monitor scan-out.
+			p.submitted++ // Submitted to renderer, not monitor scan-out.
 		}
 		p.recycleLocked(old)
 		p.mu.Unlock()
@@ -407,7 +378,7 @@ func (p *livePresenter) recycleLocked(buf []byte) {
 	if p.closed || cap(buf) == 0 {
 		return
 	}
-	// Alternating between one and two frames per UI tick can retire
+	// Alternating between one and two frames per draw can retire
 	// two buffers before the next Pop. Keep both without growing a queue.
 	if cap(buf) > cap(p.spare[0]) {
 		buf, p.spare[0] = p.spare[0], buf[:0]
@@ -423,7 +394,7 @@ func (p *livePresenter) frameCounts() (submitted, coalesced uint64) {
 	return p.submitted, p.coalesced
 }
 
-// close is called from the UI thread, like flush. Already queued callbacks
+// close is called from the UI thread. Already queued callbacks
 // and late worker updates then become no-ops.
 func (p *livePresenter) close() {
 	p.mu.Lock()

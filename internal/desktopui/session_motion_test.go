@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -15,31 +16,31 @@ func TestSessionPassivePointerRebuilds(t *testing.T) {
 	s := sampleSession()
 	s.ShowStats = true
 	s.Frame, s.FrameWidth, s.FrameHeight = sampleWindowFrame(true), 1080, 792
-	builds, moves := 0, 0
+	moves := 0
 	s.OnInput = func(in SessionInput) bool {
-		if in.Event.Kind == ui.InputPointerMove {
+		if in.Event.Kind == InputPointerMove {
 			moves++
 		}
 		return true
 	}
-	w := ui.NewTester(func(c *ui.Context) { builds++; s.View(c) }, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	w.SetFocused(true)
 	w.SetWindowActive(true)
 	for _, hidden := range []bool{false, true} {
 		s.ResetInput()
 		s.controlBarHidden = hidden
-		w.MoveOnDemand(300, 301)
-		w.Frame()
+		w.refresh()
+		w.MoveTo(ui.Point{X: 300, Y: 301})
 		for _, armed := range []bool{false, true} {
 			if armed {
-				w.ClickAt(300, 301)
+				w.ClickAt(ui.Point{X: 300, Y: 301})
 			}
-			first, before := builds, moves
+			first, before := w.Stats().Made, moves
 			for i := 0; i < 100; i++ {
-				w.MoveOnDemand(float32(351+i), 303)
+				w.MoveTo(ui.Point{X: float32(351 + i), Y: 303})
 			}
-			count := builds - first
-			t.Logf("hidden=%v armed=%v view builds=%d / moves=%d", hidden, armed, count, moves-before)
+			count := w.Stats().Made - first
+			t.Logf("hidden=%v armed=%v new nodes=%d / moves=%d", hidden, armed, count, moves-before)
 			if count != 0 || (armed && moves-before != 100) || (!armed && moves != before) {
 				t.Errorf("motion away from overlays should not rebuild the controls or lose input")
 			}
@@ -63,73 +64,73 @@ func TestSessionPassivePointerTransitions(t *testing.T) {
 		}
 		return true
 	}
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	w.SetFocused(true)
 	w.SetWindowActive(true)
-	w.MoveOnDemand(480, 330)
-	w.MoveOnDemand(904, 580)
+	w.MoveTo(ui.Point{X: 480, Y: 330})
+	w.MoveTo(ui.Point{X: 904, Y: 580})
 	if w.HasText("会话统计") {
 		t.Fatal("no hover invalidation")
 	}
-	w.MoveOnDemand(480, 330)
+	w.MoveTo(ui.Point{X: 480, Y: 330})
 	if !w.HasText("会话统计") {
 		t.Fatal("corner not restored")
 	}
-	w.MoveOnDemand(480, 12)
+	w.MoveTo(ui.Point{X: 480, Y: 12})
 	w.Advance(titleDwell)
 	if !w.HasText("控制中心") {
 		t.Fatal("no title invalidation")
 	}
-	w.MoveOnDemand(480, 330)
+	w.MoveTo(ui.Point{X: 480, Y: 330})
 	if w.HasText("控制中心") {
 		t.Fatal("title remained after leave")
 	}
-	w.Press(480, 330)
-	w.MoveOnDemand(904, 580)
+	w.Press(ui.Point{X: 480, Y: 330}, 0)
+	w.MoveTo(ui.Point{X: 904, Y: 580})
 	if w.HasText("会话统计") {
 		t.Fatal("corner obscures remote drag")
 	}
-	w.MoveOnDemand(480, 12)
+	w.MoveTo(ui.Point{X: 480, Y: 12})
 	w.Advance(titleDwell * 2)
 	if w.HasText("控制中心") {
 		t.Fatal("title opened during remote drag")
 	}
-	w.Release(480, 12)
-	w.MoveOnDemand(480, 330)
-	w.MoveOnDemand(480, 12)
-	w.ClickAt(480, 12)
+	w.Release(ui.Point{X: 480, Y: 12})
+	w.MoveTo(ui.Point{X: 480, Y: 330})
+	w.MoveTo(ui.Point{X: 480, Y: 12})
+	w.ClickAt(ui.Point{X: 480, Y: 12})
 	if presses != 2 || releases != 2 {
 		t.Fatal(presses, releases)
 	}
 }
 
-// Drive the normal surface tick, not Tester.Frame, which always rebuilds.
+// A synthetic bitmap update should only repaint the picture.
 // A move can look cheap in isolation but still turn the next video update
 // into a full layout, once per frame while the remote user moves a mouse.
 func TestSessionPassivePointerVideo(t *testing.T) {
 	s := sampleSession()
 	s.setVideoScale(sessionScaleStretch)
-	frame := image.NewRGBA(image.Rect(0, 0, 2, 2))
-	bitmap := ui.NewBitmap(frame)
+	bitmap := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 2, 2)))
 	s.Frame, s.FrameWidth, s.FrameHeight = bitmap, 2, 2
 	s.ShowStats = true
-	moves, builds := 0, 0
+	moves := 0
 	s.OnInput = func(in SessionInput) bool {
-		if in.Event.Kind == ui.InputPointerMove {
+		if in.Event.Kind == InputPointerMove {
 			moves++
 		}
 		return true
 	}
-	var services ui.Services
-	w := ui.NewTester(func(c *ui.Context) {
-		builds++
-		services = c.Services()
-		s.View(c)
+
+	var mods ui.Modifiers
+	w := newTestWindow(t, func() {
+		ui.Watch(ui.Current().Modifiers, func(v, _ ui.Modifiers) { mods = v })
+		s.View()
 	}, 640, 400)
 	w.SetFocused(true)
 	w.SetWindowActive(true)
-	w.ClickAt(200, 220)
-	tick := func(white bool) {
+	w.ClickAt(ui.Point{X: 200, Y: 220})
+	paint := func(white bool) {
+		frame := image.NewRGBA(image.Rect(0, 0, 2, 2))
 		for i := 0; i < len(frame.Pix); i += 4 {
 			v := byte(0)
 			if white {
@@ -138,40 +139,45 @@ func TestSessionPassivePointerVideo(t *testing.T) {
 			frame.Pix[i], frame.Pix[i+1], frame.Pix[i+2], frame.Pix[i+3] = v, v, v, 255
 		}
 		bitmap.Update(frame)
-		services.VideoChanged(true)
-		w.Advance(17 * time.Millisecond)
+	}
+	tick := func(white bool) {
+		paint(white)
+		w.Frame()
 		if (w.Image().RGBAAt(210, 210).R > 200) != white {
 			t.Fatal("stale video frame")
 		}
 	}
 	tick(false)
-	first, before := builds, moves
+	first, before := w.Stats().Made, moves
 	for i := 0; i < 60; i++ {
-		w.MoveOnDemand(float32(240+i), 205)
+		w.MoveTo(ui.Point{X: float32(240 + i), Y: 205})
 		tick(i%2 == 0)
 	}
-	t.Logf("60 frames with pointer motion: %d builds, %d moves", builds-first, moves-before)
-	if first != builds || moves-before != 60 {
+	t.Logf("60 frames with pointer motion: %d new nodes, %d moves", w.Stats().Made-first, moves-before)
+	if first != w.Stats().Made || moves-before != 60 {
 		t.Errorf("mixed video and pointer motion rebuilt the controls or lost input")
 	}
 	// A repaint queued *before* a passive move must also stay paint-only.
-	services.VideoChanged(true)
-	w.MoveOnDemand(308, 205)
-	if builds != first || moves-before != 61 {
-		t.Errorf("pending paint with input: builds=%d moves=%d", builds-first, moves-before)
+	paint(true)
+	w.MoveTo(ui.Point{X: 308, Y: 205})
+	if w.Stats().Made != first || moves-before != 61 {
+		t.Errorf("pending paint with input: new nodes=%d moves=%d", w.Stats().Made-first, moves-before)
 	}
-	// A non-motion input in the same batch must never be discarded.
-	first = builds
-	w.ModifiersBeforeMove()
+	// HoldModifiers runs a frame of its own in v1. Queue the repaint
+	// first and check that bindings still see the key-state change.
+	paint(false)
+	w.HoldModifiers(ui.Shift)
+	w.MoveTo(ui.Point{X: 334, Y: 214})
 	tick(true)
-	if builds == first {
+	if mods != ui.Shift {
 		t.Error("pending key-state change masked by video")
 	}
-	first = builds
-	services.VideoChanged(false)
-	w.MoveOnDemand(340, 215)
+	s.DisplayNotice = "测试切换"
+	w.ctx.Post(Refresh)
+	paint(false)
+	w.MoveTo(ui.Point{X: 340, Y: 215})
 	tick(false)
-	if builds == first {
+	if !w.HasText(s.DisplayNotice) {
 		t.Error("pending UI change masked by video")
 	}
 }
@@ -179,25 +185,25 @@ func TestSessionPassivePointerVideo(t *testing.T) {
 func TestSessionPassivePointerChord(t *testing.T) {
 	for _, game := range []bool{false, true} {
 		for _, order := range [][3]int{{0, 1, 2}, {1, 0, 2}, {2, 1, 0}, {2, 0, 1}, {1, 2, 0}, {0, 2, 1}} {
-			f := newMouseFixture()
+			f := newMouseFixture(t)
 			f.controlBarHidden = true
 			f.setVideoScale(sessionScaleStretch)
 			w := f.w
 			w.SetWindowActive(true)
 			f.scene(game)
-			w.ClickAt(480, 310)
+			w.ClickAt(ui.Point{X: 480, Y: 310})
 			f.events = nil
 			for _, b := range []int{1, 0, 2} {
-				w.PressButton(b, 480, 310)
+				w.PressButton(ui.Point{X: 480, Y: 310}, b, 1)
 			}
-			w.ReleaseButton(order[0], 480, 310)
-			w.ReleaseButton(order[1], 480, 310)
-			w.Move(480, 12)
+			w.ReleaseButton(ui.Point{X: 480, Y: 310}, order[0])
+			w.ReleaseButton(ui.Point{X: 480, Y: 310}, order[1])
+			w.MoveTo(ui.Point{X: 480, Y: 12})
 			w.Advance(titleDwell * 2)
 			if f.peekTitle {
 				t.Errorf("recalled with a button held: %v", order)
 			}
-			w.ReleaseButton(order[2], 1002, -23)
+			w.ReleaseButton(ui.Point{X: 1002, Y: -23}, order[2])
 			keys := []int{}
 			for _, in := range f.events {
 				switch in.Event.Kind {
@@ -216,8 +222,8 @@ func TestSessionPassivePointerChord(t *testing.T) {
 				t.Errorf("game=%v release %v: unbalanced mouse buttons %v", game, order, keys)
 			}
 			if !game {
-				w.Move(400, 312)
-				w.Move(480, 12)
+				w.MoveTo(ui.Point{X: 400, Y: 312})
+				w.MoveTo(ui.Point{X: 480, Y: 12})
 				w.Advance(titleDwell * 2)
 				if !f.peekTitle {
 					t.Fatal("press remained active after last up")
@@ -230,14 +236,14 @@ func TestSessionPassivePointerChord(t *testing.T) {
 func TestSessionPassivePointerCancelChord(t *testing.T) {
 	for _, game := range []bool{false, true} {
 		for _, blur := range []bool{false, true} {
-			f := newMouseFixture()
+			f := newMouseFixture(t)
 			w := f.w
 			w.SetWindowActive(true)
 			f.scene(game)
-			w.ClickAt(480, 320)
-			w.PressButton(1, 480, 320)
-			w.Press(480, 320)
-			w.PressButton(2, 480, 320)
+			w.ClickAt(ui.Point{X: 480, Y: 320})
+			w.PressButton(ui.Point{X: 480, Y: 320}, 1, 1)
+			w.Press(ui.Point{X: 480, Y: 320}, 0)
+			w.PressButton(ui.Point{X: 480, Y: 320}, 2, 1)
 			f.events = nil
 			if blur {
 				w.SetFocused(false)
@@ -245,14 +251,14 @@ func TestSessionPassivePointerCancelChord(t *testing.T) {
 			} else {
 				w.CancelPress()
 			}
-			w.Release(480, 320)
-			w.ReleaseButton(2, 480, 320)
-			w.ReleaseButton(1, 480, 320)
+			w.Release(ui.Point{X: 480, Y: 320})
+			w.ReleaseButton(ui.Point{X: 480, Y: 320}, 2)
+			w.ReleaseButton(ui.Point{X: 480, Y: 320}, 1)
 			if f.resets != 1 || f.inputArmed || f.mouse.gameButtons != 0 || f.mouse.captured || len(f.events) != 0 {
 				t.Fatalf("game=%v blur=%v: input remained after cancel: resets=%d armed=%v buttons=%d capture=%v events=%+v", game, blur, f.resets, f.inputArmed, f.mouse.gameButtons, f.mouse.captured, f.events)
 			}
 			f.scene(false)
-			w.ClickAt(480, 320)
+			w.ClickAt(ui.Point{X: 480, Y: 320})
 			if len(f.events) != 2 || f.events[0].Event.Kind != ui.InputPointerDown || f.events[1].Event.Kind != ui.InputPointerUp {
 				t.Fatalf("first click after cancel lost: %+v", f.events)
 			}
@@ -261,20 +267,20 @@ func TestSessionPassivePointerCancelChord(t *testing.T) {
 }
 
 func TestSessionPassivePointerChordOverTitle(t *testing.T) {
-	f := newMouseFixture()
+	f := newMouseFixture(t)
 	w := f.w
 	closes := 0
 	f.Window.Close = func() { closes++ }
 	w.SetWindowActive(true)
-	w.Frame()
-	w.ClickAt(480, 320)
+	w.refresh()
+	w.ClickAt(ui.Point{X: 480, Y: 320})
 	f.events = nil
-	w.PressButton(1, 480, 320)
+	w.PressButton(ui.Point{X: 480, Y: 320}, 1, 1)
 	// A second press over Close may neither end the session nor be
 	// delivered to the peer. Releasing outside must still end the drag.
-	w.Move(939, 20)
-	w.ClickAt(939, 20)
-	w.ReleaseButton(1, 1012, -12)
+	w.MoveTo(ui.Point{X: 939, Y: 20})
+	w.ClickAt(ui.Point{X: 939, Y: 20})
+	w.ReleaseButton(ui.Point{X: 1012, Y: -12}, 1)
 	var edges []int
 	for _, in := range f.events {
 		switch in.Event.Kind {
@@ -287,7 +293,7 @@ func TestSessionPassivePointerChordOverTitle(t *testing.T) {
 	if closes != 0 || f.resets != 0 || !slices.Equal(edges, []int{2, -2}) {
 		t.Fatalf("closed=%d resets=%d edges=%v", closes, f.resets, edges)
 	}
-	w.ClickAt(939, 20)
+	w.ClickAt(ui.Point{X: 939, Y: 20})
 	if closes != 1 {
 		t.Fatalf("ordinary close click not restored: %d", closes)
 	}
@@ -295,23 +301,23 @@ func TestSessionPassivePointerChordOverTitle(t *testing.T) {
 
 func TestSessionPassivePointerBlackBar(t *testing.T) {
 	for _, app := range []bool{false, true} {
-		f := newMouseFixture()
+		f := newMouseFixture(t)
 		w := f.w
 		f.controlBarHidden = true
 		v := &AppWindowView{Surface: *f.Session}
 		if app {
-			w = ui.NewTester(v.View, 960, 640)
+			w = newTestWindow(t, v.View, 960, 640)
 			w.SetFocused(true)
 		}
 		w.SetWindowActive(true)
-		w.Frame()
-		w.Press(480, 320)
-		w.Move(5, 320)
-		w.PressButton(1, 5, 320)
-		w.ReleaseButton(1, 5, 320)
-		w.Release(5, 320)
-		w.Move(480, 320)
-		w.MoveOnDemand(480, 3)
+		w.refresh()
+		w.Press(ui.Point{X: 480, Y: 320}, 0)
+		w.MoveTo(ui.Point{X: 5, Y: 320})
+		w.PressButton(ui.Point{X: 5, Y: 320}, 1, 1)
+		w.ReleaseButton(ui.Point{X: 5, Y: 320}, 1)
+		w.Release(ui.Point{X: 5, Y: 320})
+		w.MoveTo(ui.Point{X: 480, Y: 320})
+		w.MoveTo(ui.Point{X: 480, Y: 3})
 		w.Advance(2 * titleDwell)
 		if app && !v.barVisible || !app && !f.peekTitle {
 			t.Errorf("stale press suppressed local controls after a rejected press on the black bar, app=%v", app)
@@ -320,34 +326,34 @@ func TestSessionPassivePointerBlackBar(t *testing.T) {
 }
 
 func TestSessionPassivePointerResetDuringChord(t *testing.T) {
-	f := newMouseFixture()
+	f := newMouseFixture(t)
 	w := f.w
-	w.ClickAt(480, 320)
-	w.PressButton(1, 480, 320)
+	w.ClickAt(ui.Point{X: 480, Y: 320})
+	w.PressButton(ui.Point{X: 480, Y: 320}, 1, 1)
 	f.ResetInput()
-	w.ClickAt(480, 320)
+	w.ClickAt(ui.Point{X: 480, Y: 320})
 	f.events = nil
-	w.Move(5, 320)
-	w.ReleaseButton(1, 5, 320)
+	w.MoveTo(ui.Point{X: 5, Y: 320})
+	w.ReleaseButton(ui.Point{X: 5, Y: 320}, 1)
 	for _, in := range f.events {
-		if in.Event.Kind == ui.InputPointerUp || in.Event.Kind == ui.InputPointerMove && in.Event.Button >= 0 {
+		if in.Event.Kind == ui.InputPointerUp || in.Event.Kind == InputPointerMove && in.Event.Button >= 0 {
 			t.Fatalf("old gesture resumed after reset: %+v", in)
 		}
 	}
 }
 
 func TestSessionPassivePointerRawFallback(t *testing.T) {
-	f := newMouseFixture()
+	f := newMouseFixture(t)
 	w := f.w
 	f.ShowStats = true
 	f.scene(true)
-	w.ClickAt(480, 320)
-	if w.Cursor() != ui.CursorNone || w.HasText("会话统计") {
+	w.ClickAt(ui.Point{X: 480, Y: 320})
+	if w.Cursor() != style.CursorNone || w.HasText("会话统计") {
 		t.Fatal("not captured")
 	}
-	f.MouseUnavailable() // WM_INPUT, not a normal MyGo click
+	f.MouseUnavailable() // WM_INPUT, outside a MyGo handler, must request the refresh.
 	w.Advance(34 * time.Millisecond)
-	if w.Cursor() == ui.CursorNone || !w.HasText("会话统计") || !w.HasText("已恢复桌面指针") {
+	if w.Cursor() == style.CursorNone || !w.HasText("会话统计") || !w.HasText("已恢复桌面指针") {
 		t.Fatal("native capture failure did not restore cursor, HUD and notice", w.Texts())
 	}
 }

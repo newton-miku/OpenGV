@@ -31,11 +31,22 @@ Windows 0.4.2 的 `-shared-video` 模式先用 NV12 验证首帧，再用另一�
 
 ## Windows 低延迟显示与统计
 
-在仓库根目录执行 `./tools/build-video.ps1 -Output OpenGV.exe`。脚本用 MyGo 临时副本和 Go overlay 构建增强版。普通 `go build` 也支持共享纹理和绘制停滞检测，但没有增强版的视频呈现调度和 DXGI 计数。更新 MyGo 时需复查适配模块和脚本。
+Windows 主客户端和只读查看器都用 MyGo `v1.0.0-beta.14` 绘制 UI。每个视频窗口各有[独立的 D3D11 渲染线程](../internal/nativevideo/renderer_windows.go)和 DXGI 交换链。DirectComposition 将视频放在同一窗口的透明 UI 下方。普通构建和[脚本构建](../tools/build-video.ps1)都提供这些功能和 DXGI 呈现统计。
 
-默认先验证 NV12 首图，后续帧再由 D3D11 视频处理器转成共享 BGRA 纹理。目标槽忙时只试另外两个旧槽，既不等待，也不覆盖最近提交的槽。转换或导入失败、窗口请求 CPU 像素时可退回 NV12。`OGV_DISABLE_SHARED_VIDEO=1` 从启动起禁用共享，仍可用 D3D11 硬解。设为 `0` 或不设置时优先共享，仍允许压力切换。
+默认先验证 NV12 首图，随后尝试将硬解输出转成[共享 BGRA 纹理](../internal/media/shared_video.h)。目标槽忙时只试另外两个旧槽，既不等待，也不覆盖最近提交的槽。[渲染器](../internal/nativevideo/backend_windows.cpp)通过键控互斥锁同步共享纹理。在 GPU 上执行 `CopyResource`，保留可供重绘的副本。**共享帧无 CPU 回读，仍有 GPU 复制。** 这一结论不覆盖采集、起播首图或 NV12 回退。
 
-被控端按秒报告采集和编码。接收只计组装完成的帧。解码耗时用同一窗口的 Feed 总耗时除以输出帧数与已确认合并数之和。提交表示界面更新，绘制（`drawn`）按 MyGo 首次取用的不同图像计数。**DXGI 呈现只计交换链成功接受的新图**，重复重绘不重复计数，无法据此推算物理刷新或扫描输出。队列丢弃独立统计，只有拥堵丢弃参与自动降档，关键帧替换旧链和迟到帧除外。
+转换或导入失败时可退回 NV12。以 `OGV_DISABLE_SHARED_VIDEO=1` 启动可强制禁用共享，D3D11 硬解仍可用，像素先读回系统内存再上传。设为 `0` 或不设置时优先共享，主客户端在满足[渲染停顿条件](#共享纹理何时切到-nv12)时也可自动切换。
+
+被控端按秒报告采集和编码，主客户端按以下口径统计接收端各阶段。
+
+| 指标 | 计数时机 |
+| --- | --- |
+| 接收 / 解码 | 收齐并组装一帧 / 解码器实际出图。解码耗时用采样期内的 Feed 总耗时除以输出帧数与已确认读回合并数之和。 |
+| 提交 / 待提交帧替换 | [presenter](../cmd/opengv/session_presenter.go) 将新图提交给原生渲染器 / 等待提交的画面被新图替换。最小化时主动暂存的替换单独处理。 |
+| 绘制 `drawn` | D3D11 后端完成新图的绘制调用。此时 DXGI 仍可能忙。 |
+| 呈现 `presented` | DXGI 成功接受新图。重复重绘同一帧只计一次，显示器实际扫描次数需要另测。 |
+
+队列丢弃独立统计。只有拥堵丢弃参与自动降档，关键帧替换旧链和迟到帧除外。
 
 - 主客户端控制会话通常最多排队 3 帧。无论队列是否空闲，第一帧都立即可读。仅在协商 ≥90 fps 的局域网控制会话中，媒体注册通常最多等 120 ms 让解码器打开。首个数据报起 80 ms 内，队列可容纳约 60 ms 的帧数再加一帧，最多 16 帧，用于覆盖第一次 Feed 初始化硬解表面的开销，不等队满才解码。窗口结束后，新入队按 3 帧上限处理。0.4.6 对高刷 UHD 共享候选的起播和短暂驱动停顿有额外保护，见下节。单向账号观看仍使用自己的队列。
 - 暂存一个比其未收齐的参考帧先到的依赖帧，计入队列容量。局域网控制端等待参考帧 3 ms 后可请求关键帧，不清空仍有可能补齐的参考链。正常关键帧请求间隔至少 500 ms。只有近期实测 RTT ≤35 ms、上次请求后已至少 4 次出图、又独立断链，才可在间隔至少 100 ms 后提前一次；每 2 秒至多一次额外请求。
@@ -66,7 +77,7 @@ Windows 0.4.5 控制会话在无偏好文件时默认启用静态画面省流。
 
 - [窗口探测](../cmd/opengv/session_quality_window_windows.go)在移动、缩放、全屏、显示设备变化和还原时作废旧读数。空闲 750 ms 后由原采样节奏异步触发单次查询，最多一个在途；跨档要求两次相同档位。超过 2 秒的返回、过期代次或无效模式不直接改档。失败后按 1、2、4 秒退避，直到下次窗口事件。窗口移动不阻塞心跳，不抢占手动设置。
 - [切屏证据](../cmd/opengv/session_quality_source.go)使用现有 PeerInfo 的可选字段 `displaySwitchId` 与 `captureDisplay`（从 1 起）。Applied / Restored 回执成功写出后才绑定；Rejected 不替换旧绑定。接收端核对请求、索引和首帧尺寸，允许编码报告先到。不改变固定长度切屏报文，未带标识时不会把旧显示器的刷新率套在新屏上。详见[使用说明](windows-stream-quality.md#换屏后会怎样)。
-- 测试命令：先按下文构建增强版并设置 `OGV_MYGO_TEST_CLIENT`，再用 `$env:OGV_TEST_SOURCE_HZ='1'` 配合 `go test -count=1 -v ./cmd/opengv -run '^TestMyGoDisplaySwitchLoopback$'`。需本机屏幕至少 60 Hz。Windows 实窗回环中以本机 165 Hz、合成对端 60 → 30 → 60 Hz 核对拒绝、还原、新屏、丢首帧及补帧，首个降档回执为 2.5 Mbps / 30 fps；切回时静止画面不触发升档。实际跨两台物理屏幕的拖动、拔插及可变刷新率仍需真机测试。
+- 先按[实窗回环](mygo-migration.md#实窗回环)构建主客户端并设置 `OGV_MYGO_TEST_CLIENT`，再用 `$env:OGV_TEST_SOURCE_HZ='1'` 配合 `go test -count=1 -v ./cmd/opengv -run '^TestMyGoDisplaySwitchLoopback$'`。需本机屏幕至少 60 Hz。2026-12-16 的 Windows 实窗回环以本机 165 Hz、合成对端 60 → 30 → 60 Hz 核对拒绝、还原、新屏、丢首帧及补帧，首个降档回执为 2.5 Mbps / 30 fps。切回时静止画面未触发升档。实际跨两台物理屏幕的拖动、拔插及可变刷新率仍需真机测试。
 
 ## 路径切换与低延迟编码
 
@@ -76,34 +87,24 @@ Windows 0.4.5 控制会话在无偏好文件时默认启用静态画面省流。
 
 NVENC 初始化与动态调码率统一使用一帧的 VBV 预算（最低 16000 bit）。这是码控参数，不是实际延迟。2026-12-15 在 RTX 5080 上用上方第二项合成测试复核，4K 144、165、240 档分别输出 288、330、480 帧，未限速吞吐量 238.0、238.0、239.3 fps。最后一档未达到持续 240 fps；未测试双机网络、复杂运动画质或最终显示。
 
-## MyGo 视频与界面分层
+## 视频与界面分层
 
-- 一个窗口仍由 MyGo 合成，视频和控件共用一条交换链。桌面会话只保留标题栏，不再叠加底部工具栏。图像源常驻，视频不放入控件 Cache。使用构建脚本时，稳定版的 [PostVideo](../tools/mygo/video_repaint.go.txt) 在 UI 线程取出最新帧。纯画面更新只请求重绘，输入、状态或布局更新仍可重建 View。普通 `go build` 使用 `Window.Update`，保留兼容路径。
-- [增强构建](../tools/build-video.ps1)仅为稳定版主客户端调整视频呈现。共享纹理和 NV12 都保留 MyGo 的帧延迟令牌。令牌就绪时，带视频回调的帧跳过绘制成本判断，执行 `Present(0)` 后调用 `awaitDisplay(period/2, period)`。已等待令牌的挂起视频帧同样用 `Present(0)`，无需再等一次垂直同步。纯控件帧、窗口缩放、显式不限帧和 `-RetainedViewer` 沿用原调度。
-- 首帧、分辨率变化、同尺寸切屏及状态变化统一投递；普通视频帧仅替换图像。UI 忙碌时只保留最新帧，不能丢失已经排队的控件更新。NV12 在状态锁外复制，已显示、待提交和复制中的平面不共享可写存储。共享纹理按 NativeID 复用，NV12 上传复用纹理标识但每帧版本独立。DXGI 回调属于每个图像而不是纹理。
-- Windows 联网预览、CI 产物和发布构建都使用 build-video.ps1。预览构建需要 PowerShell 7。右下角统计卡最多 96 × 136 DIP、八行（时长、链路、帧率、码率、RTT、解码帧间隔、组帧丢失、分辨率），缺失项隐藏。黑边充足时可横排，小窗口可精简，读数不会接收点击。帧率优先使用 DXGI 呈现值，没有呈现数据时显示解码帧率，详细分项在「连接信息」。可在「控制中心 → 工具 → 显示网络状态」关闭统计卡；同一帧因菜单等重绘而重复提交只计一次，不表示物理屏幕扫描次数。
+- [会话窗口](../cmd/opengv/session_window.go)将首帧尺寸、切屏结果和连接状态送到独立的 UI 更新队列。普通视频帧仅唤醒原生渲染线程。最新画面可以替换尚未提交的旧画面，控制界面的更新仍可送达。
+- [独立应用窗口](../cmd/opengv/session_app_windows.go)将 RGBA 交给各自的渲染器。[只读查看器](../cmd/ogv-watch/)将共享纹理、NV12 回退及本机演示画面直接送入原生渲染器。MyGo 只处理界面与交互。
+- 右下角统计卡最多 96 × 136 DIP、八行（时长、链路、帧率、码率、RTT、解码帧间隔、组帧丢失、分辨率），缺失项隐藏。黑边充足时可横排，小窗口可精简，读数不会接收点击。帧率优先使用 DXGI 呈现值，没有呈现数据时显示解码帧率，详细分项在「连接信息」。可在「控制中心 → 工具 → 显示网络状态」关闭统计卡。
 
-离线回归（仓库根目录）：
+在仓库根目录运行无窗口回归，先确认未启用真实 GPU 夹具。
 
 ```powershell
-go test -race ./cmd/opengv ./internal/desktopui github.com/egoist/mygo/opengvbridge -run 'TestPresenter|TestSessionLayer|TestAppWindowSurface|TestPoolShared'
+go test -race -count=1 ./internal/nativevideo
+go test -race -count=1 ./cmd/opengv ./internal/desktopui -run '^Test(Presenter|SessionLayer|AppWindowSurface|NativeSessionVideo|NativeAppWindowSurface)'
+go test -race -count=1 -tags mygo_retained ./cmd/ogv-watch -run '^Test(Viewer|WatchNativeOwnership|Demo)'
 go test ./internal/desktopui -run '^$' -bench BenchmarkSessionStatFields -benchmem
 ```
 
-统计格式化基准只比较字段变化和字段未变时的开销，不代表端到端帧率。实际渲染需用按上文构建的 EXE 和合成回环，分别检查 GPU 共享与 OGV_DISABLE_SHARED_VIDEO=1 下的 NV12 路径。
+统计格式化基准只比较字段变化和字段未变时的开销。2026-12-15 的无窗口迁移试验曾从黑帧开始更新 144 次，检查最终白帧、视图只挂载一次、文字绑定和布局测量次数不增加，再单独更新延迟文字。当前[查看器回归](../cmd/ogv-watch/view_windows_test.go)分别检查提交到渲染替身的画面和透明浮层。两种测试均未测显示吞吐量。
 
-### MyGo 1.0 兼容性试验
-
-Windows 客户端使用 MyGo v0 兼容分支的 `f94f6f9d7fe4`。上游 [v1.0.0-beta.13 迁移说明](https://github.com/egoist/mygo/blob/v1.0.0-beta.13/docs/ui/migration.md) 将每帧执行的 View 改成一次挂载、信号驱动的视图。旧版 ui.Handle、ui.Cursor 和 ui.RGB 等接口不兼容。不能只改根模块版本，否则会影响输入焦点、菜单和会话生命周期。
-
-```powershell
-cd internal/mygobridge
-go test -mod=readonly "-modfile=beta13.mod" -tags mygo_retained -race -count=5
-```
-
-隔离测试使用 OpenGV 的 NV12 图像桥和 MyGo 无窗口测试器。初始黑帧后更新 144 次，检查最终白帧、视图只挂载一次、文字绑定和布局测量次数不增加；再单独更新延迟文字。它不测真实显示吞吐量，也未将 beta 引入正式客户端。现有[独立只读预览](mygo-migration.md)使用 beta.13，主客户端仍需逐项迁移输入、焦点、菜单和窗口生命周期。
-
-窗口回环测试使用 PowerShell 7，限定测试进程的 UI Automation。设置 OGV_MYGO_TEST_CLIENT 为本机构建的 EXE 后，运行：
+实窗回环使用 PowerShell 7，UI Automation 限定在测试进程。按[构建与测试](mygo-migration.md#构建与测试)将 `OGV_MYGO_TEST_CLIENT` 设为主客户端 EXE 的绝对路径后，在空闲测试桌面运行。
 
 ```powershell
 go test -count=1 ./cmd/opengv -run '^TestMyGo(Video|DisplaySwitch|Watch)Loopback$'
@@ -111,7 +112,7 @@ go test -count=1 ./cmd/opengv -run '^TestMyGo(Video|DisplaySwitch|Watch)Loopback
 
 ## 4K 会话回环
 
-0.4.3，2026-12-16，Windows x64 / RTX 5080。本机 MF 编码合成的移动条纹，重复播放含依赖帧的 3840×2160 H.264 码流，回环传输到增强构建的真实客户端。目标按每帧 420 kbit 生成，**不是**实测网络容量。下表列单轮第 2–7 秒的每秒值范围，包含桌面合成与调度波动。
+**历史样本，2026-12-16，Windows 0.4.3 / x64 / RTX 5080。** 这批数字采自迁移到独立渲染器之前。本机 MF 编码合成的移动条纹，重复播放含依赖帧的 3840×2160 H.264 码流，回环传输到真实客户端。目标按每帧 420 kbit 生成，未测网络容量。下表列单轮第 2–7 秒的每秒值范围，包含桌面合成与调度波动。
 
 | 源帧率 / 路径 | 接收 fps | 解码 fps | DXGI 呈现 fps | 呈现间隔 P95 (ms) |
 | --- | ---: | ---: | ---: | ---: |
@@ -125,8 +126,8 @@ go test -count=1 ./cmd/opengv -run '^TestMyGo(Video|DisplaySwitch|Watch)Loopback
 - 下列测试只用本地合成画面。统计模式由测试父进程显式打开，客户端还校验对端是 TCP 回环、非账号且非只看；仅向本地标准错误写数字，正常会话不启用。
 
 ```powershell
-./tools/build-video.ps1 -Output dist/OpenGV-test.exe
-$env:OGV_MYGO_TEST_CLIENT = (Resolve-Path dist/OpenGV-test.exe).Path
+$env:OGV_MYGO_TEST_CLIENT = Join-Path $env:TEMP "OpenGV-$([guid]::NewGuid()).exe"
+./tools/build-video.ps1 -Output $env:OGV_MYGO_TEST_CLIENT
 $env:OGV_TEST_UHD_PLAYBACK = '1'
 $env:OGV_TEST_UHD_FPS = '144' # 也可用 165 或 240
 $env:OGV_DISABLE_SHARED_VIDEO = '0' # 允许共享，改为 1 强制 NV12 读回
@@ -138,10 +139,10 @@ go test -count=1 -timeout=2m -v ./cmd/opengv -run '^TestMyGoUHD(Playback|Recover
 - 双方都支持 `VideoRepairV1` 且已授权、媒体已绑定的局域网控制会话，可以在原有 3 ms 乱序窗口内尝试补回缺失的 1 或 2 片（含不相邻的两片）。只在后续依赖帧已齐、前一帧部分到达、最近的实测 RTT 加 1 ms 余量仍来得及时尝试。单槽，忙时跳过。不扩大等待时间；失效时仍按原预算请求关键帧。
 - 控制消息 `CtrlVideoRepair` 只携带 4 个小端 uint16（帧号、片数、首缺片、末缺片），首末相同表示一片，不表示范围。只返回到原视频地址。主机仅缓存近两帧、最多 40 ms、每帧不超过 256 片，响应间隔至少 10 ms，每秒最多 8 次。切屏、关键帧和关闭清除旧链。观看、Web、账号和旧端不启用。
 - 0.4.5 的强制 NV12 读回只在高刷 LAN 控制会话的 H.264 SDR 起播积压时尝试配对。两张相邻 P 帧仍按序解码，只有时间戳和输出都匹配才可省去前图的 CPU 读回。普通启动队列在 80 ms 后开始收缩，最近 20 ms 内确有合并且仍有积压时最多延至 112 ms。后续版本的适用范围见下节。
-- 本机合成 4K144 回环中，单片、非相邻双片均有无需额外 IDR 的恢复记录；强制缓存未命中则仍发出 IDR 请求。强制读回有过排队、起播刷新乃至高负载下呈现间隔不足以统计的样本，不能保证持续 144 fps；优先使用共享纹理。实际显示还受显示器刷新率和系统负载限制。
+- 2026-12-16 记录的本机合成 4K144 回环中，单片、非相邻双片均有无需额外 IDR 的恢复记录。强制缓存未命中则仍发出 IDR 请求。强制读回有过排队、起播刷新乃至高负载下呈现间隔不足以统计的样本，不能保证持续 144 fps。优先使用共享纹理。实际显示还受显示器刷新率和系统负载限制。
 
 ```powershell
-# 延用上文生成的测试客户端和 OGV_TEST_UHD_PLAYBACK=1
+# 沿用上文生成的测试客户端和 OGV_TEST_UHD_PLAYBACK=1
 $env:OGV_TEST_UHD_REPAIR = '1'
 $env:OGV_TEST_UHD_REPAIR_MISS = '0' # 改成 1，模拟请求未命中
 go test -count=1 -timeout=2m -v ./cmd/opengv -run '^TestMyGoUHDRepair$'
@@ -152,7 +153,7 @@ go test -race ./cmd/opengv ./internal/host -run '^Test(SessionReadback|SessionRe
 
 ### 0.4.6：读回压力与末帧恢复
 
-**NV12 读回仍需从 GPU 传输像素。** 普通 D3D11 输出可同步写进界面已用完的缓冲区，省去原生内存到 Go 的整帧复制。只有已验证尺寸、没有旧输出、能独占这块存储时才直写。对于下述硬解候选的首张关键帧，协商尺寸不超过 4096 × 2160 时可先借一块等大小的缓冲，必须验证实际可见尺寸完全匹配且 D3D11 读取成功才可发布，否则仍走普通解码队列。驱动返回额外画面时保留原顺序。
+**NV12 读回仍需从 GPU 传输像素。** 普通 D3D11 输出可同步写进原生渲染器已释放的缓冲区，省去原生内存到 Go 的整帧复制。只有已验证尺寸、没有旧输出、能独占这块存储时才直写。对于下述硬解候选的首张关键帧，协商尺寸不超过 4096 × 2160 时可先借一块等大小的缓冲，必须验证实际可见尺寸完全匹配且 D3D11 读取成功才可发布，否则仍走普通解码队列。驱动返回额外画面时保留原顺序。
 
 若首次非阻塞读取报告 GPU 仍在复制，优先用 DXGI 事件等待一次，最长申请 8 ms，计入原来的 80 ms 轮询预算。收到信号仍要重新核对 Map；不支持、超时或重试后仍忙则退回原轮询。上一次的信号没有到达就不复用事件。驱动调用和系统调度本身不受这两个时间值保证。
 
@@ -174,7 +175,7 @@ go test -race ./cmd/opengv ./internal/host -run '^Test(SessionReadback|SessionRe
 
 - 每次按序提交恰好交付一张原尺寸 D3D11 共享纹理，从入队到交付不足 50 ms，交付后至多剩 1 帧排队。乱序、暂存或仍待出图都会中断统计。
 - 按入队时间计，连续交付 `N ≥ 24` 张，相邻间隔不超过 5 个目标帧周期。首尾跨度至少 200 ms，且不超过 `1.5 × N × 目标帧周期`。
-- 同期 MyGo 的 `drawn` 最多增加 1。取用第 2 张新图就重新计数。静止、单次慢解码、GPU 占用率或 DXGI 帧率偏低本身都不触发切换。
+- 同期原生渲染器的 `drawn` 最多增加 1。绘制第 2 张新图就重新计数。仅有 UI 暂停、静止、单次慢解码、GPU 占用率高或 DXGI 帧率偏低都不满足切换条件。
 
 [切换时](../cmd/opengv/session_media.go)保留当前有效纹理、解码器和参考链，清除共享队列额度。从下一次提交起，本会话改走 D3D11 NV12 读回，不自动切回。切换本身不请求 IDR，也不修改画质。纹理导入失败走独立的兼容回退，不计为压力切换，也不启用下述配对。
 
@@ -187,7 +188,7 @@ go test -race ./cmd/opengv ./internal/host -run '^Test(SessionReadback|SessionRe
 - **HEVC** 强制读回逐帧处理。确认渲染停顿并自动切换后，稳态可尝试将相邻帧配对，原生端核对切片和输出时间戳。和 AV1 一样，无法确认下一帧能替代时保留普通读回，继续按序解码压缩帧。
 - **切换交接** 期间若仍在会话首秒内，且最近 40 ms 有符合条件的读回出图，三种编码均可临时借用起播队列至多 7 槽。到达首秒边界即恢复常规上限。迟来的切换不重开计时，解码器也不等队列填满。
 - **队列扩容** 需要持续出图。常规额度从 3 槽增至 5 槽，有效期 40 ms。首秒后，若已验证配对替代成功且出图持续健康，可短暂借至 9 槽。突发余量以 60 ms 为界，另有 32 ms 的排空期限。压力切换后，连续慢读回若仍有实际交付、配对和排空证据，可保留已有额度。取出一对后剩余 3 帧且仍在 40 ms 内时，不会立即缩回 5 槽。出图中断后最多额外容纳一个 8 ms 的在途读回。物理队列上限仍为 9 帧。
-- **自动降档** 单独统计。一个窗口解码工作量达到 30 帧且稳态合并占至少 1/8，计为本地解码压力，连续三次才触发普通自动降档。合并不计作网络丢帧或实际呈现，也不覆盖手动选择。增强构建还会核对[呈现是否持续落后](windows-stream-quality.md#换屏后会怎样)。
+- **自动降档** 单独统计。一个窗口解码工作量达到 30 帧且稳态合并占至少 1/8，计为本地解码压力，连续三次才触发普通自动降档。合并不计作网络丢帧或实际呈现，也不覆盖手动选择。主客户端还会核对[呈现是否持续落后](windows-stream-quality.md#换屏后会怎样)。
 
 #### 末帧恢复
 
@@ -196,7 +197,7 @@ go test -race ./cmd/opengv ./internal/host -run '^Test(SessionReadback|SessionRe
 
 #### 播放与末帧复测
 
-以下命令使用 Windows x64、上文构建的增强版 EXE、交互式桌面和本机合成回环。
+以下命令使用 Windows x64、上文构建的主客户端 EXE、交互式桌面和本机合成回环。
 
 ```powershell
 $env:OGV_TEST_UHD_PLAYBACK = '1'
@@ -219,7 +220,7 @@ foreach ($readback in '0','1') {
 
 可单独检查跨设备共享纹理竞争。在已安装 NVENC、FFmpeg 与 FFprobe 的机器上，设置 `OGV_TEST_NV_CODECS=1`、`OGV_TEST_SHARED=1`、`OGV_TEST_SHARED_CONTENTION=1` 后运行 `go test -count=1 ./internal/media -run '^TestNVCodecStreams$'`。只用合成图像，另一个 D3D11 设备持有一到两个旧槽，测试 HEVC 和 AV1 是否继续交付正确纹理。结束后清除这三个测试变量。PQ 分支仅检查编码输出，不代表 HDR 端到端可用。
 
-额外的 NVENC 播放测试需要本机支持所选格式的编码和解码，使用已有的增强版 EXE 路径 `OGV_MYGO_TEST_CLIENT`。测试先在私有 NV12 纹理上编码运动图案，关闭编码器后循环发送完整 GOP；只提供指定格式，不用 AVC 顶替 HEVC 或 AV1。144 fps 时请求 60,480 kbps。日志 `NV_MOVIE` 是一段原始 GOP 按源时长换算的分片量，不是进程总流量；`NV_STREAM` 统计包括首秒在内的全部关键帧请求。测试持续时间、实际收帧、解码、呈现以及起播异常要分开看，不能用这个测试证明采集与编码同时运行时的吞吐量。
+额外的 NVENC 播放测试需要本机支持所选格式的编码和解码，使用主客户端 EXE 的绝对路径 `OGV_MYGO_TEST_CLIENT`。测试先在私有 NV12 纹理上编码运动图案，关闭编码器后循环发送完整 GOP。只提供指定格式，不用 AVC 顶替 HEVC 或 AV1。144 fps 时请求 60,480 kbps。日志 `NV_MOVIE` 中的 `video_Mbps` 只按一段原始 GOP 的分片量和源时长计算。`NV_STREAM` 统计包括首秒在内的全部关键帧请求。测试持续时间、实际收帧、解码、呈现以及起播异常要分开看，不能用这个测试证明采集与编码同时运行时的吞吐量。
 
 ```powershell
 $env:OGV_TEST_NV_MOVIE = '1'
@@ -245,7 +246,7 @@ go test -tags ogv_traffic_test -count=1 -v ./internal/media -run '^TestAV1IdleDe
 
 ### 静止后单帧唤醒实播
 
-**准备录制。** 按上文设置增强版客户端绝对路径 `OGV_MYGO_TEST_CLIENT`。用 NVENC 在私有纹理上生成 H.264、HEVC 和 AV1 三份 4K144 录制，每份 110 帧，由 FFmpeg 校验。每次录制用新目录，已有的同名 `.wake` 文件不会被覆盖。
+**准备录制。** 按上文设置主客户端 EXE 的绝对路径 `OGV_MYGO_TEST_CLIENT`。用 NVENC 在私有纹理上生成 H.264、HEVC 和 AV1 三份 4K144 录制，每份 110 帧，由 FFmpeg 校验。每次录制用新目录，已有的同名 `.wake` 文件不会被覆盖。
 
 ```powershell
 $env:OGV_TEST_NV_WAKE_DIR = (New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString('N')))).FullName
@@ -264,7 +265,7 @@ foreach ($rb in '0','1') {
 }
 ```
 
-**[压力切换专项](../cmd/opengv/session_uhd_wake_windows_test.go)。** 复用同一录制和增强版 EXE，在能复现绘制停滞的 GPU 负载下运行。`OGV_TEST_PRESSURE_WAKE` 只选择验收模式，不制造负载。强制读回会报错，模式不匹配或未设录制目录会跳过，跳过不算通过。
+**[压力切换专项](../cmd/opengv/session_uhd_wake_windows_test.go)。** 复用同一录制和主客户端 EXE，在能复现绘制停滞的 GPU 负载下运行。`OGV_TEST_PRESSURE_WAKE` 只选择验收模式，不制造负载。强制读回会报错，模式不匹配或未设录制目录会跳过，跳过不算通过。
 
 ```powershell
 $env:OGV_DISABLE_SHARED_VIDEO = '0'
@@ -279,9 +280,50 @@ foreach ($mode in 'cold','wake') {
 - 每种编码都须在前 109 帧内触发 `PressureReadback`。`NV_PRESSURE` 中须有 `NV12 > boot`（`NV12Presents > BootNV12Presents`），共享与 NV12 呈现之和须等于总呈现数。允许共享呈现数为零，仅首图读回无法通过。
 - `wake` 还要求静止期间心跳继续、画面计数不变。第 12 秒只发最后一张依赖帧，`NV_WAKE_VIEW` 的接收、解码、呈现各增加 1，新增呈现必须是 NV12，无新增关键帧请求。冷启动通过不能代替唤醒验收。逐帧 NV12 摘要另由 `TestAV1IdleDelivery` 检查。
 
-**持续播放压力专项** 使用同一增强版 EXE。它要求实际发生自动切换，切换状态不能回退，且后续采样必须继续呈现 NV12 新图。查看 `UHD fallback` 各窗口的路径和累计呈现计数。测试还会执行正常的严格播放检查。若全程保持共享纹理，这项专项不会通过，应同时查看普通路径的结果。
+## UI 与渲染停顿测试
+
+两项测试都用本机合成码流和真实主客户端窗口。仅在空闲的 Windows x64 交互式测试桌面运行。下列三编码命令需要 NVENC 和相应的解码能力。[构建脚本](../tools/build-video.ps1)只在临时测试构建中注入一次 420 ms 等待。两个开关互斥，均要求输出名以 `.test.exe` 结尾，不能与 `-RetainedViewer` 同用。环境变量选择验收条件，单独设置不会制造停顿。测试 EXE 不用于分发。
+
+| 测试构建 | 运行时开关 | 要验证的行为 |
+| --- | --- | --- |
+| `-TestUIStall` | `OGV_TEST_UI_STALL=1` | 暂停 MyGo 的 UI 回调。[测试](../cmd/opengv/session_video_windows_test.go)要求每个会话恰好一条停顿记录，期间至少有 2 张新图成功呈现。除允许的起播首图外，全程必须保持共享纹理。 |
+| `-TestRenderStall` | `OGV_TEST_UHD_PRESSURE=1` | 在提交带回环标记的共享帧时暂停渲染线程。解码器仍能继续交付。[压力测试](../cmd/opengv/session_uhd_gate_windows_test.go)要求触发自动读回、后续持续呈现 NV12 新图，并通过起播后的严格播放检查。 |
+
+### 暂停 UI 线程
+
+在仓库根目录打开新的 PowerShell 7 会话运行。测试源为 3840×2160、144 fps，先编码 4 秒的运动图案，关闭编码器后循环播放，采集 12 份报告。
 
 ```powershell
+$env:CGO_ENABLED = '1'
+$env:OGV_MYGO_TEST_CLIENT = Join-Path $env:TEMP "OpenGV-ui-$([guid]::NewGuid()).test.exe"
+./tools/build-video.ps1 -TestUIStall -Output $env:OGV_MYGO_TEST_CLIENT
+$env:OGV_DISABLE_SHARED_VIDEO = '0'
+$env:OGV_TEST_UI_STALL = '1'
+$env:OGV_TEST_NV_MOVIE = '1'
+$env:OGV_TEST_NV_SECONDS = '4'
+$env:OGV_TEST_UHD_FPS = '144'
+$env:OGV_TEST_UHD_SAMPLES = '12'
+go test -tags ogv_traffic_test -count=1 -timeout=6m -v ./cmd/opengv -run '^TestMyGoUHDNVENC$'
+```
+
+**2026-12-17 单机 4K144 合成回环实测**（`stall-1.log`）。[三编码测试](../cmd/opengv/session_uhd_nvenc_windows_test.go)均通过，各有 11 个起播后采样窗口。暂停期间的新增数取自 UI 回调等待前后的 `presented` 差值，后两列为整轮累计。
+
+| 编码 | UI 暂停 420 ms 期间新增 DXGI 呈现（张） | 共享纹理呈现（张） | 起播 NV12 呈现（张） |
+| --- | ---: | ---: | ---: |
+| H.264 | 60 | 1692 | 1 |
+| HEVC | 62 | 1707 | 1 |
+| AV1 | 60 | 1679 | 1 |
+
+三轮窗口所在屏幕均报告 **59 Hz**。这里的 144 fps 是合成源的发送目标。60、62、60 是暂停期间 DXGI 接受的新画面数，说明 UI 线程暂停时视频仍在推进。桌面合成器可以在一次刷新前收到多张画面。本次没有测量物理显示器的扫描输出、双机传输、游戏流畅度或输入到显示的延迟。
+
+### 暂停渲染线程
+
+另开 PowerShell 7 会话，确保未启用 `OGV_TEST_UI_STALL`。起播时允许共享，强制读回无法验证自动切换。
+
+```powershell
+$env:CGO_ENABLED = '1'
+$env:OGV_MYGO_TEST_CLIENT = Join-Path $env:TEMP "OpenGV-render-$([guid]::NewGuid()).test.exe"
+./tools/build-video.ps1 -TestRenderStall -Output $env:OGV_MYGO_TEST_CLIENT
 $env:OGV_DISABLE_SHARED_VIDEO = '0'
 $env:OGV_TEST_UHD_PRESSURE = '1'
 $env:OGV_TEST_UHD_PLAYBACK = '1'
@@ -291,8 +333,10 @@ $env:OGV_TEST_NV_MOVIE = '1'
 go test -tags ogv_traffic_test -count=1 -timeout=6m -v ./cmd/opengv -run '^TestMyGoUHD(PressurePlayback|NVENCPressure)$'
 ```
 
-仅核对压力判定、设置限制与测试计数逻辑可运行以下无窗口测试，无法据此确认 GPU 路径。
+`PressurePlayback` 使用 MF 合成的 H.264 流，`NVENCPressure` 测三种编码。测试会核对自动切换日志。查看各次 `UHD fallback` 采样，首次出现 `active=true`（`PressureReadback`）后，标记须保持为真。NV12 累计呈现数不能回退，末次采样值须大于 1 且超过首次切换时的值。允许在首张共享图成功呈现前就触发切换。仅有起播首图、纹理导入失败或全程保持共享，均无法通过压力专项。上表记录的是 UI 停顿实测，渲染停顿需单独验收。
+
+以下无窗口测试检查压力判定、设置限制和计数逻辑。实际 GPU 路径仍需用实窗回环验证。检查 `-v` 输出，`SKIP` 代表未执行。
 
 ```powershell
-go test -count=1 -v ./cmd/opengv -run '^Test(SessionReadbackPressure.*|UHDPlaybackPressureEvidence)$'
+go test -count=1 -v ./cmd/opengv -run '^Test(SessionReadbackPressure.*|UHDPlaybackPressureEvidence|UHDPlaybackPathLog)$'
 ```

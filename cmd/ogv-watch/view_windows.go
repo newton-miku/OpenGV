@@ -5,16 +5,28 @@ package main
 import (
 	"slices"
 
-	bridge "github.com/egoist/mygo/opengvbridge"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+
+	"opengv/internal/nativevideo"
 	"opengv/internal/streamhud"
 )
 
-// Signals are owned by the main thread. The video source is the only
-// component the producer touches directly, even when the HUD is hidden.
+// MyGo owns the controls and HUD. The producer submits directly to the
+// native renderer, independently of MyGo's repaint clock.
+type videoSurface interface {
+	Submit(nativevideo.Frame) bool
+	SetLayout(int, nativevideo.Scale, float32)
+	SetMinimized(bool)
+	Redraw()
+	Clear()
+	Close()
+}
+
 type viewer struct {
-	video                       bridge.RetainedVideo
+	video                       videoSurface
+	minimized                   bool    // UI thread, including before the renderer is attached
+	source                      ui.Size // fixed for this session, UI thread only
 	status                      *ui.Signal[string]
 	visible                     *ui.Signal[bool]
 	stats                       *ui.Signal[streamhud.Sample]
@@ -28,10 +40,22 @@ func newViewer() *viewer {
 		stats: ui.NewSignal(streamhud.Sample{}), hidden: make(chan bool, 1)}
 }
 
+func (v *viewer) attach(video videoSurface) {
+	v.video = video
+	video.SetLayout(0, nativevideo.Contain, 1)
+	// NativeHandle may run the first view before New returns a renderer.
+	video.SetMinimized(v.minimized)
+}
+
+func (v *viewer) start(width, height int) {
+	v.source = ui.Size{Width: float32(width), Height: float32(height)}
+	v.status.Set("")
+}
+
 func (v *viewer) toggle() { v.visible.Set(!v.visible.Peek()) }
 
 func (v *viewer) end(message string) {
-	v.video.Close()
+	v.video.Clear()
 	v.stats.Set(streamhud.Sample{})
 	v.status.Set(message)
 }
@@ -48,15 +72,34 @@ func sendLatest[T any](ch chan T, next T) {
 
 func (v *viewer) view() {
 	ui.Shortcut(0, ui.KeyH, v.toggle)
-	hidden := ui.Current().WindowHidden()
+	window := ui.Current()
+	// Transparent window chrome alone still leaves MyGo's theme behind the HUD.
+	window.Root().Style(s.Background(s.Transparent))
+	hidden, size, scale := window.WindowHidden(), window.Size(), window.Scale()
+	ui.Effect(func() {
+		v.minimized = hidden.Get()
+		if v.video != nil {
+			v.video.SetMinimized(v.minimized)
+		}
+		if v.preview == nil {
+			sendLatest(v.hidden, v.minimized)
+		}
+	})
+	// Resize the native picture even when the HUD is hidden or the stream
+	// is paused. The renderer reads physical client bounds from the HWND.
+	ui.Effect(func() {
+		if !hidden.Get() && v.status.Get() == "" && v.video != nil {
+			_ = size.Get()
+			_ = scale.Get()
+			v.video.Redraw()
+		}
+	})
 	if v.preview != nil {
 		paused := ui.NewSignal(false)
 		ui.Shortcut(0, ui.KeySpace, func() { paused.Set(!paused.Peek()) })
 		ui.Effect(func() {
 			sendLatest(v.preview, previewState{paused: paused.Get(), hidden: hidden.Get()})
 		})
-	} else {
-		ui.Effect(func() { sendLatest(v.hidden, hidden.Get()) })
 	}
 	ui.Shortcut(0, ui.KeyF11, func() {
 		if v.fullscreen != nil {
@@ -69,12 +112,11 @@ func (v *viewer) view() {
 		}
 	})
 	fill := s.Of(s.Width(s.Fill), s.Height(s.Fill))
-	ui.Box().Style(fill, s.Background(s.RGB(8, 9, 11))).Label("观看画面").OnClick(v.toggle).Children(func() {
+	ui.Box().Style(fill).Label("观看画面").OnClick(v.toggle).Children(func() {
 		ui.Show(func() bool { return v.status.Get() == "" }, func() {
-			ui.Image(func() ui.ImageSource { return &v.video }).Fit(ui.Contain).Style(fill).PassThrough(true)
 			ui.Show(v.visible, v.hud)
 		}, func() {
-			ui.Column().Style(fill, s.Align(s.Center), s.Justify(s.Center), s.Gap(10)).IgnoreInput(true).Children(func() {
+			ui.Column().Style(fill, s.Background(s.RGB(8, 9, 11)), s.Align(s.Center), s.Justify(s.Center), s.Gap(10)).IgnoreInput(true).Children(func() {
 				ui.Text("OpenGV   /   仅观看").Style(s.FontSize(13), s.TextColor(s.RGB(145, 187, 246)))
 				ui.Text(v.status).Style(s.FontSize(15), s.TextColor(s.RGB(234, 238, 246)))
 			})
@@ -99,10 +141,8 @@ func hudPanel(n int, band bool) (ui.Element, s.Attr) {
 func (v *viewer) hud() {
 	size := ui.Current().Size()
 	mode := ui.NewMemo(func() streamhud.Layout {
-		// The decoder enforces one frame size for the lifetime of this view.
-		w, h := v.video.Size()
 		extent := size.Get()
-		return streamhud.Fit(extent.Width, extent.Height, w, h)
+		return streamhud.Fit(extent.Width, extent.Height, v.source.Width, v.source.Height)
 	})
 	rows := ui.NewMemoFunc(func() []string {
 		sample := v.stats.Get()
@@ -116,7 +156,7 @@ func (v *viewer) hud() {
 		}
 		return sample.Rows()
 	}, slices.Equal[[]string])
-	// A clock or RTT update only rebinds the labels, not the texture.
+	// A clock or RTT update only rebinds the labels.
 	type shape struct {
 		n    int
 		band bool

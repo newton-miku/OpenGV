@@ -5,14 +5,13 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/egoist/mygo/ui"
 	"opengv/internal/desktopui"
 	"opengv/internal/mediapref"
 )
 
 // Exercise the real first-use binding with a private profile and the actual MyGo
 // widget tree. No account, peer, display capture or network is opened.
-func openJourneyFixture(t *testing.T) (*desktopui.App, *ui.Tester) {
+func openJourneyFixture(t *testing.T) (*desktopui.App, *controllerWindow) {
 	t.Helper()
 	a := new(desktopui.App)
 	a.Settings = desktopui.Settings{Quality: 1, Fps: 60}
@@ -25,12 +24,12 @@ func openJourneyFixture(t *testing.T) (*desktopui.App, *ui.Tester) {
 		t.Fatal(e)
 	}
 	bindStreamQualityChoices(a, s)
-	w := ui.NewTester(a.View, 920, 680)
+	w := newControllerWindow(t, a.View, 920, 680)
 	w.Frame()
 	return a, w
 }
 
-func journeyClick(t *testing.T, w *ui.Tester, label string) {
+func journeyClick(t *testing.T, w *controllerWindow, label string) {
 	t.Helper()
 	if e := w.Click(label); e != nil {
 		t.Fatal(label, e)
@@ -60,7 +59,7 @@ func TestNewcomerJourneyPersistsSkipAndLeavesRemoteUntouched(t *testing.T) {
 		t.Fatal("tutorial silently wrote quality choices")
 	}
 	a.ReplayFirstUseGuide()
-	w.Frame()
+	w.publish()
 	if !w.HasText("使用引导  1 / 3") {
 		t.Fatal("opt-in replay missing")
 	}
@@ -94,7 +93,7 @@ func TestUpgradedJourneyPreservesManualProfileAndOffersExplicitReplay(t *testing
 		t.Fatal("upgrade reset manual profile or reopened welcome")
 	}
 	a.ReplayFirstUseGuide()
-	w.Frame()
+	w.publish()
 	journeyClick(t, w, "下一步")
 	journeyClick(t, w, "下一步")
 	journeyClick(t, w, "完成教学")
@@ -124,7 +123,7 @@ func TestJourneyAdvancedDraftThenExplicitRestore(t *testing.T) {
 	}
 	a, w := openJourneyFixture(t)
 	a.ShowSettings()
-	w.Frame()
+	w.publish()
 	if !w.HasText("手动设置") || w.HasText("应用画质偏好") {
 		t.Fatal("basic page shows editor or fails to reflect saved manual choice")
 	}
@@ -152,7 +151,7 @@ func TestJourneyAdvancedDraftThenExplicitRestore(t *testing.T) {
 		t.Fatal("quality reset restarted the tutorial")
 	}
 	a.ShowSettings()
-	w.Frame()
+	w.publish()
 	journeyClick(t, w, "重新查看使用引导")
 	if !w.HasText("跳过教学") {
 		t.Fatal("returning users have no replay from real settings")

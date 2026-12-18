@@ -10,9 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo/ui"
-
 	"opengv/internal/desktopui"
+	"opengv/internal/nativevideo"
 	"opengv/internal/proto"
 )
 
@@ -101,6 +100,8 @@ func TestAppWindowControllerWire(t *testing.T) {
 		t.Fatal(a.view.Windows)
 	}
 	key := proto.WindowStream{ID: 3, Stream: 5}
+	// The old decoder route still exists when its last reply is dispatched.
+	a.videos.Store(key, &appVideo{})
 	a.send(proto.AppWindowRequest{WindowStream: key, Op: proto.WindowPull})
 	// Closing a proxy and reopening it can race its first response. No native
 	// window is allocated in this test: stale frames must not reach one.
@@ -164,12 +165,16 @@ func TestAppWindowTextNegotiation(t *testing.T) {
 
 func TestAppWindowWakeCoalescesPolls(t *testing.T) {
 	a := newAppWorkspace(nil, &desktopui.Session{}, nil)
-	p := &appProxy{WindowStream: proto.WindowStream{ID: 7, Stream: 1}, native: true}
+	p := &appProxy{WindowStream: proto.WindowStream{ID: 7, Stream: 1}, native: true, video: &appVideo{}}
 	a.windows[p.ID] = p
-	a.pollAppNow(p) // opening: no reply yet
+	a.wakeAppNow(p) // opening: no reply yet
+	if len(a.requests) != 0 {
+		t.Fatal("focus duplicated the initial pull")
+	}
 	p.timer = time.NewTimer(time.Hour)
-	a.pollAppNow(p) // restore
-	a.pollAppNow(p) // focus
+	a.wakeAppNow(p)     // restore
+	a.wakeAppNow(p)     // focus
+	a.refreshAppPolls() // picker restore while the request is in flight
 	if p.timer != nil || len(a.requests) != 1 {
 		t.Fatal("focus and restore did not coalesce")
 	}
@@ -179,29 +184,29 @@ func TestAppWindowWakeCoalescesPolls(t *testing.T) {
 	p.timer = time.NewTimer(time.Hour)
 	defer p.cancelPoll()
 	p.view.Surface.Ended = true
-	a.pollAppNow(p)
+	a.wakeAppNow(p)
 	p.view.Surface.Ended = false
 	delete(a.windows, p.ID)
-	a.pollAppNow(p)
+	a.wakeAppNow(p)
 	a.windows[p.ID] = p
 	a.closed = true
-	a.pollAppNow(p)
+	a.wakeAppNow(p)
 	if len(a.requests) != 0 {
 		t.Fatal("stale wake restarted polling")
 	}
 }
 
 func TestAppWindowPixelsOnly(t *testing.T) {
-	pic := image.NewRGBA(image.Rect(0, 0, 120, 90))
-	proxy := appProxy{bitmap: ui.NewBitmap(pic), presented: true, repaint: func(bool) {}}
+	pic := image.Pt(120, 90)
+	proxy := appProxy{presented: true, renderer: &nativevideo.Renderer{}}
 	s := &proxy.view.Surface
-	s.Frame, s.FrameWidth, s.FrameHeight = proxy.bitmap, 120, 90
+	s.NativeVideo, s.FrameWidth, s.FrameHeight = true, 120, 90
 	frame := proto.AppWindowFrame{Status: proto.WindowImage}
-	if !proxy.pixelsOnly(frame, pic) || !proxy.pixelsOnly(proto.AppWindowFrame{Status: proto.WindowIdle}, nil) {
+	if !proxy.pixelsOnly(frame, pic) || !proxy.pixelsOnly(proto.AppWindowFrame{Status: proto.WindowIdle}, image.Point{}) {
 		t.Fatal("unnecessary layout for idle or same-sized bitmap")
 	}
 	for _, status := range []byte{proto.WindowResizing, proto.WindowUnavailable, proto.WindowGone, proto.WindowMinimized, proto.WindowBusy} {
-		if proxy.pixelsOnly(proto.AppWindowFrame{Status: status}, nil) {
+		if proxy.pixelsOnly(proto.AppWindowFrame{Status: status}, image.Point{}) {
 			t.Fatal("hidden status", status)
 		}
 	}
@@ -211,16 +216,16 @@ func TestAppWindowPixelsOnly(t *testing.T) {
 			t.Fatal("input or caret change missed", status)
 		}
 	}
-	if proxy.pixelsOnly(frame, image.NewRGBA(image.Rect(0, 0, 120, 88))) || proxy.pixelsOnly(frame, nil) {
+	if proxy.pixelsOnly(frame, image.Pt(120, 88)) || proxy.pixelsOnly(frame, image.Point{}) {
 		t.Fatal("invalid image dimensions")
 	}
 	for _, change := range []func(*appProxy){
 		func(p *appProxy) { p.view.Surface.DisplayBusy = true },
 		func(p *appProxy) { p.view.Surface.Ended = true },
-		func(p *appProxy) { p.view.Surface.Frame = nil },
-		func(p *appProxy) { p.bitmap = nil },
+		func(p *appProxy) { p.view.Surface.NativeVideo = false },
+		func(p *appProxy) { p.view.Surface.FrameWidth = 0 },
 		func(p *appProxy) { p.presented = false },
-		func(p *appProxy) { p.repaint = nil },
+		func(p *appProxy) { p.renderer = nil },
 	} {
 		current := proxy
 		change(&current)

@@ -4,6 +4,7 @@ import (
 	"flag"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"opengv/internal/shortcut"
 )
@@ -19,9 +20,9 @@ func TestKeyboardPencilShowsCandidateOnlyUntilSaved(t *testing.T) {
 		stored = b
 		return nil
 	}}
-	w := basicSettingsWindow(a, 920, 680, 1.5)
+	w := basicSettingsWindow(t, a, 920, 680, 1.5)
 	w.SetFocused(true)
-	w.SetPreferences(ui.Preferences{Accent: ui.RGB(0, 0, 0)})
+	w.SetPreferences(ui.Preferences{Accent: s.RGB(0, 0, 0)})
 	clickQuality(t, w, "键盘")
 	openKeyboardEditor(t, w, shortcut.Fullscreen)
 	w.Key(ui.Ctrl|ui.Alt, ui.KeyF8)

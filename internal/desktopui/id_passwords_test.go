@@ -1,9 +1,6 @@
 package desktopui
 
-import (
-	"github.com/egoist/mygo/ui"
-	"testing"
-)
+import "testing"
 
 func TestDevicePasswordSettings(t *testing.T) {
 	a := &App{Nav: navAccount}
@@ -16,7 +13,7 @@ func TestDevicePasswordSettings(t *testing.T) {
 	var saved []string
 	d.OnRotateIDPassword = func() { rotated++ }
 	d.OnSetIDPassword = func(s string) { saved = append(saved, s) }
-	w := ui.NewTester(a.View, 1040, 980)
+	w := newTestWindow(t, a.View, 1040, 980)
 	if w.HasText(d.IDTemporary) {
 		t.Fatal("temporary password visible by default")
 	}
@@ -36,13 +33,13 @@ func TestDevicePasswordSettings(t *testing.T) {
 		t.Fatal("permanent password submission did not clear the input")
 	}
 	d.IDPermanent = true
-	w.Frame()
+	w.refresh()
 	accountClick(t, w, "清除永久密码")
 	if len(saved) != 2 || saved[1] != "" {
 		t.Fatal("permanent password clear did not reach its handler")
 	}
 	d.IDPasswordBusy = true
-	w.Frame()
+	w.refresh()
 	accountClick(t, w, "刷新设备密码")
 	accountClick(t, w, "清除永久密码")
 	if len(saved) != 2 || rotated != 1 {
@@ -66,7 +63,7 @@ func TestIDConsentPromptAndInboundOverview(t *testing.T) {
 		return true
 	}}
 	a.SetAccountAssistanceStatus(r, nil, 0)
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	if !w.HasText("设备 ID 远控请求") {
 		t.Fatal("ID request did not show independent consent prompt")
 	}
@@ -75,7 +72,7 @@ func TestIDConsentPromptAndInboundOverview(t *testing.T) {
 		t.Fatal("ID prompt did not accept exactly once")
 	}
 	a.SetAccountAssistanceStatus(nil, &AssistanceSession{Peer: r.Peer, Public: true, ByID: true, Disconnect: func() {}}, 0)
-	w.Frame()
+	w.refresh()
 	if !w.HasText("设备 ID 公网连接") || !a.outboundBlocked() {
 		t.Fatal("ID session did not publish its source and inbound ownership")
 	}

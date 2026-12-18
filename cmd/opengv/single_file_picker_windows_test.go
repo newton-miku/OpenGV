@@ -47,7 +47,7 @@ func runSingleFilePickerFixture() error {
 	defer cancel()
 	done := make(chan error, 1)
 	mygo.App.WhenReady(func() {
-		w := mygo.NewWindow(mygo.WindowOptions{Title: title, Width: 480, Height: 220, Content: ui.View(func(c *ui.Context) { ui.Text(c, "仅测试一次本机文件选择与保存") })})
+		w := mygo.NewWindow(mygo.WindowOptions{Title: title, Width: 480, Height: 220, Content: ui.View(func() { ui.Text("仅测试一次本机文件选择与保存") })})
 		w.OnClosed(cancel)
 		go func() {
 			defer mygo.App.Quit()

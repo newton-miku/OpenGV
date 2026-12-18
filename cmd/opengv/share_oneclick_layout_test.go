@@ -87,7 +87,7 @@ func TestOneClickShareNativeLayout(t *testing.T) {
 	}{{"desktop", "start-assist.png", 920, 680}, {"narrow", "start-assist-narrow.png", 680, 560}} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := shareFixture(t)
-			w := ui.NewTester(a.View, tc.width, tc.height)
+			w := ui.NewTester(a.View, float32(tc.width), float32(tc.height))
 			w.SetScale(1.25)
 			w.Frame()
 			card := shareLocalRow(t, w, tc.width, tc.height)
@@ -96,7 +96,7 @@ func TestOneClickShareNativeLayout(t *testing.T) {
 				t.Fatal("the independent partner card is missing, overlapping or offscreen")
 			}
 			for _, old := range []string{"网页协助", "创建网页邀请", "复制邀请链接", "撤销网页邀请", "允许设备 ID 连接", "设备 ID 接收", "本机局域网地址", "验证方式：", "刷新临时密码", "显示临时密码", "保存长期密码", "验证码设置", "987 654 321"} {
-				if _, found := w.Access(old); found || w.HasText(old) {
+				if _, found := w.AccessNamed(old); found || w.HasText(old) {
 					t.Fatal("a removed local section, action or non-routing ID is visible at rest")
 				}
 			}

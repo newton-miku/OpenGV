@@ -9,8 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo/ui"
-
 	"opengv/internal/account"
 	"opengv/internal/desktopui"
 	"opengv/internal/nat"
@@ -96,7 +94,7 @@ func TestGuestDesktopControllerLoopback(t *testing.T) {
 			}
 			defer func() { stop(); d.workers.Wait() }()
 			d.bind()
-			w := ui.NewTester(app.View, 920, 780)
+			w := newControllerWindow(t, app.View, 920, 780)
 			click := func(label string) {
 				t.Helper()
 				if err := w.Click(label); err != nil {
@@ -107,7 +105,7 @@ func TestGuestDesktopControllerLoopback(t *testing.T) {
 				t.Helper()
 				for !predicate() {
 					(awaitDesktopFixture(t, ctx, updates, stage))()
-					w.Frame()
+					w.publish()
 				}
 			}
 			g := &app.Account.Desktop.Guest

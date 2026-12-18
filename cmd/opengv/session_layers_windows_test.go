@@ -532,3 +532,31 @@ func TestPresenterMinimizedBreaksPresentIntervals(t *testing.T) {
 		}
 	}
 }
+
+// Even an asynchronous window post can stall in the native wake call.
+// Keep it off the decoder's OS thread. Only the notification crosses this
+// channel: frames stay in pending, and flush still runs on the consumer thread.
+func videoNotifications(ctx context.Context, workers *sync.WaitGroup, post func(func() bool)) func(func() bool) {
+	wake := make(chan func() bool, 1)
+	workers.Go(func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case drain := <-wake:
+				if ctx.Err() != nil {
+					return
+				}
+				post(drain)
+			}
+		}
+	})
+	return func(drain func() bool) {
+		// queued stays true until flush runs. Even if the UI drains
+		// before post returns, there can be only one more wake.
+		select {
+		case wake <- drain:
+		case <-ctx.Done():
+		}
+	}
+}

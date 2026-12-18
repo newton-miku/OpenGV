@@ -32,7 +32,7 @@ func attachAccount(ctx context.Context, w *mygo.Window, a *desktopui.App, devHTT
 		return func() {}
 	}
 	c := &accountController{
-		ctx: ctx, api: client, page: &a.Account, update: w.Update,
+		ctx: ctx, api: client, page: &a.Account, update: desktopui.Updater(w),
 		installation: loadAccountInstallation, deviceName: a.Self.Name, identityChanged: identityChanged,
 	}
 	// 用户要求默认共享设备信息：登录（含恢复）或访客注册成功后自动上报一次，
@@ -53,7 +53,7 @@ func attachAccount(ctx context.Context, w *mygo.Window, a *desktopui.App, devHTT
 		a.Account.Desktop.Status = "公网远控配置有误：" + err.Error()
 		return func() { c.authWorkers.Wait(); c.guestDisplay.workers.Wait(); c.profile.workers.Wait() }
 	}
-	d := &accountDesktopController{ctx: ctx, app: a, api: client, update: w.Update, ice: ice, options: options, devHTTP: devHTTP,
+	d := &accountDesktopController{ctx: ctx, app: a, api: client, update: desktopui.Updater(w), ice: ice, options: options, devHTTP: devHTTP,
 		identityChanged: identityChanged,
 		authorize: func(ctx context.Context) (func(), error) {
 			if err := ctx.Err(); err != nil {

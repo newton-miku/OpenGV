@@ -32,7 +32,7 @@ func TestCompactAssistanceShowsPeerAndScopedStop(t *testing.T) {
 				}
 			}
 			set(s)
-			w := ui.NewTester(a.View, 920, 680)
+			w := newTestWindow(t, a.View, 920, 680)
 			accountClick(t, w, "收起本机协助状态")
 			if a.Nav != navSettings || !w.HasText(tc.title) || !w.HasText("对端："+s.Peer) {
 				t.Fatal("compact card lost its peer, role or underlying page")
@@ -54,7 +54,7 @@ func TestCompactAssistanceShowsPeerAndScopedStop(t *testing.T) {
 				t.Fatal("second stop still enabled while closing")
 			}
 			set(nil)
-			w.Frame()
+			w.refresh()
 			if a.Nav != navSettings || w.HasText("对端："+s.Peer) || a.outboundBlocked() || (!tc.public && !a.RemoteAssistEnabled) {
 				t.Fatal("stop left a peer in the sidebar, lost navigation or switched off the listener")
 			}

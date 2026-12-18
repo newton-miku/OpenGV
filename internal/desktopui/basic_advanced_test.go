@@ -11,7 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-func absentControl(t *testing.T, w *ui.Tester, role ui.Role, label string) {
+func absentControl(t *testing.T, w *testWindow, role ui.AccessRole, label string) {
 	t.Helper()
 	if _, exists := w.AccessByRole(role, label); exists {
 		t.Fatalf("unexpected control %q (%v)", label, role)
@@ -30,7 +30,7 @@ func TestBasicSettingsAutomaticManualAndRestore(t *testing.T) {
 		}
 		return nil
 	}
-	w := basicSettingsWindow(a, 920, 680, 1)
+	w := basicSettingsWindow(t, a, 920, 680, 1)
 	if !w.HasText("自动推荐") || !w.HasText(autoQualityHint) || !w.HasText(replayGuideLabel) {
 		t.Fatal("new install did not explain the default and offer a voluntary guide")
 	}
@@ -42,7 +42,7 @@ func TestBasicSettingsAutomaticManualAndRestore(t *testing.T) {
 		}
 	}
 	a.SetStreamQuality(12500, 90) // A previously saved pair, including a fractional Mbps value.
-	w.Frame()
+	w.refresh()
 	if !w.HasText("手动设置") || !w.HasText("已保存 12.5 Mbps · 90 FPS") {
 		t.Fatal("existing manual preference was disguised as a recommendation")
 	}
@@ -81,7 +81,7 @@ func TestBasicSettingsUnavailableNeverClaimsAutoOrWrites(t *testing.T) {
 	a.SetStreamQuality(18875, 144) // Even stale in-memory fields must not override a read failure.
 	a.OnStreamQuality = func(int32, int32) error { t.Fatal("wrote unavailable preference"); return nil }
 	a.OnFollowHostQuality = func() error { t.Fatal("cleared unavailable preference"); return nil }
-	w := basicSettingsWindow(a, 600, 680, 1.5)
+	w := basicSettingsWindow(t, a, 600, 680, 1.5)
 	check := func() {
 		t.Helper()
 		if !w.HasText("沿用被控端画质") || !w.HasText(hostQualityHint) || w.HasText("自动推荐") || w.HasText("18.875") {
@@ -107,7 +107,7 @@ func TestBasicSessionSummaryUsesEvidenceAndDisclosureOnly(t *testing.T) {
 		QualityDesiredKbps: 18000, QualityDesiredFPS: 90,
 		OnQualitySettings: func(int32, int32, uint32) { t.Fatal("browsing or staging sent a picture request") },
 	}
-	w := ui.NewTester(s.View, 600, 680)
+	w := newTestWindow(t, s.View, 600, 680)
 	clickSessionOptions(t, w)
 	if !w.HasText("画质模式：自动推荐") || !w.HasText(s.QualityAutoReason) || !w.HasText("当前画质") || !w.HasText("等待对方确认或收到画面") || w.HasText("18 Mbps") || w.HasText("编码目标") {
 		t.Fatal("basis, current measurement and request were conflated on the simple panel")
@@ -115,12 +115,12 @@ func TestBasicSessionSummaryUsesEvidenceAndDisclosureOnly(t *testing.T) {
 	absentControl(t, w, ui.RoleTextField, qualityInputLabel)
 	absentControl(t, w, ui.RoleButton, "应用")
 	s.QualityAppliedKbps, s.QualityAppliedFPS = 7500, 60
-	w.Frame()
+	w.refresh()
 	if !w.HasText("已确认目标：7.5 Mbps · 60 FPS（尚无接收读数）") || w.HasText("解码 60") {
 		t.Fatal("lack of measurements mislabeled encoder target as received FPS")
 	}
 	s.Stats = SessionStats{FPS: "31.5 fps", Bitrate: "4.3 Mbps"}
-	w.Frame()
+	w.refresh()
 	if !w.HasText("解码 31.5 fps · 接收 4.3 Mbps") || w.HasText("7.5 Mbps") {
 		t.Fatal("received numbers did not replace the qualified ACK fallback")
 	}
@@ -144,17 +144,17 @@ func TestBasicSessionSummaryUsesEvidenceAndDisclosureOnly(t *testing.T) {
 	}
 	s.Stats = SessionStats{FPS: "34.0 fps"}
 	s.QualityAutomatic = false
-	w.Frame()
+	w.refresh()
 	if !w.HasText("画质模式：手动设置") || !w.HasText("解码 34.0 fps") || w.HasText("接收 0") || w.HasText(s.QualityAutoReason) {
 		t.Fatal("partial measurements or manual mode yielded stale or invented readings")
 	}
 	s.ViewOnly = true
-	w.Frame()
+	w.refresh()
 	if !w.HasText("画质模式：仅观看") {
 		t.Fatal("watch-only mode was described as an active controller")
 	}
 	s.Ended = true
-	w.Frame()
+	w.refresh()
 	if !w.HasText("会话已结束") || w.HasText("34.0 fps") || w.HasText("7.5 Mbps") {
 		t.Fatal("ended window kept stale numerical evidence")
 	}
@@ -174,7 +174,7 @@ func TestBasicSettingsLayoutAndPreviews(t *testing.T) {
 				OnCheckDisplays:       func() { t.Fatal("preview invoked a display check") },
 				OnOpenDisplaySettings: func() { t.Fatal("preview opened Windows settings") },
 			}
-			w := basicSettingsWindow(a, tc.w, tc.h, tc.scale)
+			w := basicSettingsWindow(t, a, tc.w, tc.h, tc.scale)
 			for _, name := range []string{"常规", "安全", "高级设置", openAdvancedLabel, replayGuideLabel} {
 				n := qualityNode(t, w, ui.RoleButton, name)
 				r := n.Bounds

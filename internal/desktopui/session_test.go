@@ -47,7 +47,7 @@ func TestSessionShowsHeaderAndStats(t *testing.T) {
 	s := sampleSession()
 	s.ShowStats = true
 
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 
 	for _, want := range []string{"Studio-PC", "主屏 1"} {
 		if !w.HasText(want) {
@@ -91,7 +91,7 @@ func TestSessionStatsReferenceFormatting(t *testing.T) {
 
 func TestSessionStatsHiddenByDefault(t *testing.T) {
 	s := sampleSession()
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	if w.HasText("0.2% loss") {
 		t.Fatalf("stats layer rendered while ShowStats is false")
 	}
@@ -103,7 +103,7 @@ func TestSessionStatsHiddenByDefault(t *testing.T) {
 
 func TestSessionSignalPanelShowsConnectionInfo(t *testing.T) {
 	s := sampleSession()
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 
 	if w.HasText("设备 ID") {
 		t.Fatalf("connection panel rendered before the signal button was pressed")
@@ -146,7 +146,7 @@ func TestSessionSignalPanelShowsConnectionInfo(t *testing.T) {
 	if !w.HasText("设备 ID") {
 		t.Fatalf("panel did not reopen")
 	}
-	w.ClickAt(10, 600)
+	w.ClickAt(ui.Point{X: 10, Y: 600})
 	w.Frame()
 	if w.HasText("设备 ID") {
 		t.Fatalf("panel survived a press outside")
@@ -158,7 +158,7 @@ func TestSessionConnectionUsesCurrentRoute(t *testing.T) {
 	s.Conn.Transport = "UDP P2P"
 	s.Conn.PathEvidence = "IPv4 反射候选直连"
 	s.ShowStats = true
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	click := func(label string) {
 		t.Helper()
 		if err := w.Click(label); err != nil {
@@ -169,7 +169,7 @@ func TestSessionConnectionUsesCurrentRoute(t *testing.T) {
 	copyRoute := func() string {
 		t.Helper()
 		click("控制中心")
-		if err := w.ChooseMenuItem("安全", "复制连接信息"); err != nil {
+		if err := w.chooseMenuItem("安全", "复制连接信息"); err != nil {
 			t.Fatal(err)
 		}
 		w.Frame()
@@ -180,7 +180,7 @@ func TestSessionConnectionUsesCurrentRoute(t *testing.T) {
 		t.Fatalf("initial nominated pair missing: %q", w.Texts())
 	}
 	s.Conn.Transport, s.Conn.ICEPair, s.Conn.IPVersion, s.Conn.PathEvidence = SessionTransportUnavailable, "", "", ""
-	w.Frame()
+	w.refresh()
 	if !w.HasText("设备 ID") || !w.HasText("链路暂不可用") || w.HasText("ICE 候选") || w.HasText("IP 版本") || w.HasText("UDP P2P") || w.HasText("路径证据") {
 		t.Fatalf("open connection panel retained the previous path: %q", w.Texts())
 	}
@@ -191,7 +191,7 @@ func TestSessionConnectionUsesCurrentRoute(t *testing.T) {
 		t.Fatalf("copy retained or invented the previous path: %q", got)
 	}
 	s.Conn.Transport, s.Conn.ICEPair, s.Conn.IPVersion, s.Conn.PathEvidence = "UDP relay", "relay / host", "IPv4", "TURN 中继"
-	w.Frame()
+	w.refresh()
 	click("连接信息")
 	if !w.HasText("relay / host") || !w.HasText("UDP relay") || !w.HasText("TURN 中继") || w.HasText("host / srflx") {
 		t.Fatalf("connection panel missed the new path: %q", w.Texts())
@@ -207,7 +207,7 @@ func TestSessionConnectionAfterDisconnect(t *testing.T) {
 	s.Conn.ICEPolicy = "仅直连（禁用 TURN）"
 	s.Conn.PathEvidence = "IPv4 反射候选直连"
 	s.ShowStats = true
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	click := func(label string) {
 		t.Helper()
 		if err := w.Click(label); err != nil {
@@ -223,7 +223,7 @@ func TestSessionConnectionAfterDisconnect(t *testing.T) {
 	// in the model. The UI must never present that route as current.
 	before := s.Conn
 	s.Ended = true
-	w.Frame()
+	w.refresh()
 	if !w.HasText("链路已断开") || !w.HasText("仅直连（禁用 TURN）") || !w.HasText("DEV-42") {
 		t.Fatalf("missing disconnected state or session facts: %q", w.Texts())
 	}
@@ -236,7 +236,7 @@ func TestSessionConnectionAfterDisconnect(t *testing.T) {
 		t.Fatalf("bad disconnect projection: stats=%v underlying=%+v", s.statFields(), s.Conn)
 	}
 	click("控制中心")
-	if err := w.ChooseMenuItem("安全", "复制连接信息"); err != nil {
+	if err := w.chooseMenuItem("安全", "复制连接信息"); err != nil {
 		t.Fatal(err)
 	}
 	w.Frame()
@@ -273,7 +273,7 @@ func TestSessionProtectionBadgeRequiresLocalEvidence(t *testing.T) {
 
 func TestSessionSignalPanelPlaceholdersForMissingValues(t *testing.T) {
 	s := &Session{PeerName: "Peer"}
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 
 	if err := w.Click("连接信息"); err != nil {
 		t.Fatalf("click signal button: %v", err)
@@ -297,18 +297,18 @@ func TestSessionStatsLayerPassesClicksToCanvas(t *testing.T) {
 	s.ShowStats = true
 	s.OnSurfaceClick = func() { clicks++ }
 
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 
 	rect, ok := w.Find("0.2% loss")
 	if !ok {
 		t.Fatalf("stats layer did not render, texts: %q", w.Texts())
 	}
-	w.ClickAt(rect.X+rect.W/2, rect.Y+rect.H/2)
+	w.ClickAt(rect.Center())
 	if clicks != 1 {
 		t.Fatalf("click on stats layer reached the canvas %d times, want 1", clicks)
 	}
 
-	w.ClickAt(480, 320)
+	w.ClickAt(ui.Point{X: 480, Y: 320})
 	if clicks != 2 {
 		t.Fatalf("click on the canvas surface counted %d times, want 2", clicks)
 	}
@@ -328,8 +328,8 @@ func TestSessionControlCenterInvokesCallbacks(t *testing.T) {
 	s.AudioReady = true
 	s.OnAudioMute = func(v bool) { muted = v }
 	s.OnDisconnect = func() { disconnected++ }
-	w := ui.NewTester(s.View, 960, 640)
-	if len(w.Menu()) != 0 {
+	w := newTestWindow(t, s.View, 960, 640)
+	if len(w.menuLabels()) != 0 {
 		t.Fatal("control center started open")
 	}
 	open := func() {
@@ -343,18 +343,18 @@ func TestSessionControlCenterInvokesCallbacks(t *testing.T) {
 			full = "退出全屏"
 		}
 		want := []string{s.DisplayName, "切换下一个屏幕", "-", "分辨率", "画质", "窗口", "声音", "安全", "外设", "电源", "工具", "远控选项", "-", full, "退出远控"}
-		if got := w.Menu(); strings.Join(got, "|") != strings.Join(want, "|") {
+		if got := w.menuLabels(); strings.Join(got, "|") != strings.Join(want, "|") {
 			t.Fatalf("menu order = %q, want %q", got, want)
 		}
 	}
 	choose := func(path ...string) {
 		t.Helper()
 		open()
-		if err := w.ChooseMenuItem(path...); err != nil {
+		if err := w.chooseMenuItem(path...); err != nil {
 			t.Fatalf("choose %q: %v", path, err)
 		}
 		w.Frame()
-		if got := w.Menu(); len(got) != 0 {
+		if got := w.menuLabels(); len(got) != 0 {
 			t.Fatalf("menu did not close after %q: %q", path, got)
 		}
 	}
@@ -397,12 +397,13 @@ func TestSessionControlCenterInvokesCallbacks(t *testing.T) {
 		t.Fatal("connection information still overlays the menu")
 	}
 	w.Key(0, ui.KeyEscape)
-	if len(w.Menu()) != 0 {
+	if len(w.menuLabels()) != 0 {
 		t.Fatal("escape did not close control center")
 	}
 	s.DisplayBusy = true
+	w.refresh()
 	open()
-	if err := w.ChooseMenuItem("切换下一个屏幕"); err == nil || !strings.Contains(err.Error(), "disabled") {
+	if err := w.chooseMenuItem("切换下一个屏幕"); err == nil || !strings.Contains(err.Error(), "disabled") {
 		t.Fatalf("pending display action: got %v, want disabled", err)
 	}
 	w.Key(0, ui.KeyEscape)
@@ -411,7 +412,7 @@ func TestSessionControlCenterInvokesCallbacks(t *testing.T) {
 		t.Fatal("shortcut switched displays while a request was pending")
 	}
 	s.DisplayBusy = false
-	w.Frame()
+	w.refresh()
 	choose("切换下一个屏幕")
 	if s.DisplayIndex != 1 {
 		t.Fatalf("next display index = %d", s.DisplayIndex)
@@ -448,7 +449,7 @@ func TestSessionControlCenterInvokesCallbacks(t *testing.T) {
 func TestSessionControlCenterDisablesMissingCapabilities(t *testing.T) {
 	s := sampleSession()
 	s.ViewOnly = true
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	if err := w.Click("控制中心"); err != nil {
 		t.Fatal(err)
 	}
@@ -459,12 +460,12 @@ func TestSessionControlCenterDisablesMissingCapabilities(t *testing.T) {
 		{"画质", "原画"}, {"声音", "静音远端声音"},
 		{"外设", "键盘"}, {"外设", "鼠标"}, {"全屏"}, {"退出观看"},
 	} {
-		if err := w.ChooseMenuItem(p...); err == nil || !strings.Contains(err.Error(), "disabled") {
+		if err := w.chooseMenuItem(p...); err == nil || !strings.Contains(err.Error(), "disabled") {
 			t.Fatalf("choosing %q: got %v, want disabled", p, err)
 		}
 	}
-	w.ClickAt(10, 600)
-	if len(w.Menu()) != 0 {
+	w.ClickAt(ui.Point{X: 10, Y: 600})
+	if len(w.menuLabels()) != 0 {
 		t.Fatal("outside click did not dismiss menu")
 	}
 }
@@ -480,7 +481,7 @@ func TestSessionWindowControls(t *testing.T) {
 		Close:          func() { closed++ },
 	}
 
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 
 	if err := w.Click("最小化"); err != nil {
 		t.Fatalf("click minimize: %v", err)
@@ -519,7 +520,7 @@ func TestSessionToggleControlBar(t *testing.T) {
 	s := sampleSession()
 	var disconnected int
 	s.OnDisconnect = func() { disconnected++ }
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 
 	if !w.HasText("控制中心") {
 		t.Fatal("control bar is not visible by default")
@@ -541,7 +542,7 @@ func TestSessionToggleControlBar(t *testing.T) {
 
 	// The public method toggles the same state.
 	s.ToggleControlBar()
-	w.Frame()
+	w.refresh()
 	if w.HasText("控制中心") {
 		t.Fatal("ToggleControlBar did not hide the control bar")
 	}

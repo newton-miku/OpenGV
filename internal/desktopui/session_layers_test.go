@@ -22,13 +22,13 @@ func TestSessionLayerRefresh(t *testing.T) {
 		s.Frame = ui.NewBitmap(img)
 	}
 	frame(color.RGBA{R: 255, A: 255})
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	if w.Image().RGBAAt(400, 300).R < 240 {
 		t.Fatal("first frame")
 	}
 	before := s.statFields()
 	frame(color.RGBA{B: 255, A: 255})
-	w.Frame()
+	w.refresh()
 	if w.Image().RGBAAt(400, 300).B < 240 || &before[0] != &s.statFields()[0] {
 		t.Fatal("video should not invalidate stats")
 	}
@@ -36,12 +36,12 @@ func TestSessionLayerRefresh(t *testing.T) {
 	s.Stats.PresentFPS = "57.0 fps"
 	s.Conn.Codec = "AV1 · NVENC"
 	s.DisplayNotice = "测试切换"
-	w.Frame()
+	w.refresh()
 	if !w.HasText("57 fps") || !w.HasText("00:12:37") || w.HasText("AV1 · NVENC") || !w.HasText(s.DisplayNotice) {
 		t.Fatal(w.Texts())
 	}
 	s.ShowStats = false
-	w.Frame()
+	w.refresh()
 	if w.HasText("57 fps") || w.Image().RGBAAt(885, 520).B < 240 {
 		t.Fatal("stale overlay")
 	}
@@ -83,7 +83,7 @@ func TestCompactSessionStats(t *testing.T) {
 	draw.Draw(img, img.Bounds(), image.White, image.Point{}, draw.Src)
 	s.Frame = ui.NewBitmap(img)
 	s.FrameWidth, s.FrameHeight = 960, 600
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	r, ok := w.Find("会话统计")
 	if !ok || r.W > 100 || r.H > 136 {
 		t.Fatal(r)
@@ -105,5 +105,74 @@ func TestCompactSessionStats(t *testing.T) {
 	s.Ended = true
 	if got := strings.Join(s.statFields(), "|"); got != "链路已断开" {
 		t.Fatal(got)
+	}
+}
+
+// The native presenter owns all live pixels. The headless UI must expose
+// the picture through alpha while keeping local controls and input active.
+func TestNativeSessionVideo(t *testing.T) {
+	s := sampleSession()
+	s.NativeVideo = true
+	type layout struct {
+		top   float32
+		fit   ui.Fit
+		scale float32
+	}
+	var last layout
+	var layouts int
+	s.OnVideoLayout = func(top float32, fit ui.Fit, scale float32) {
+		last = layout{top, fit, scale}
+		layouts++
+	}
+	var events []SessionInput
+	s.OnInput = func(in SessionInput) bool { events = append(events, in); return true }
+	w := newTestWindow(t, s.View, 960, 640)
+	w.SetFocused(true)
+	if !w.HasText("等待远端画面") || w.Image().RGBAAt(480, 340).A == 0 {
+		t.Fatal("missing opaque placeholder before first native picture")
+	}
+	s.FrameWidth, s.FrameHeight = 800, 600
+	w.refresh()
+	img := w.Image()
+	if w.HasText("等待远端画面") || img.RGBAAt(480, 340).A != 0 || img.RGBAAt(480, 20).A == 0 || !w.HasText("控制中心") {
+		t.Fatal("native picture covered or local title missing")
+	}
+	if want := (layout{SessionTitleBarHeight, ui.Contain, 1}); last != want {
+		t.Fatalf("initial native layout %+v, want %+v", last, want)
+	}
+	w.ClickAt(ui.Point{X: 20, Y: 340})
+	if len(events) != 0 || s.inputArmed {
+		t.Fatal("letterbox click enabled native input")
+	}
+	w.ClickAt(ui.Point{X: 480, Y: 340})
+	if len(events) != 2 || events[0].Event.Kind != ui.InputPointerDown || events[1].Event.Kind != ui.InputPointerUp ||
+		!events[0].Inside || events[0].X != 32768 || events[0].Y != 32768 {
+		t.Fatalf("native picture center: %+v", events)
+	}
+	before := layouts
+	s.Stats.Duration = "00:12:37"
+	w.refresh()
+	if layouts != before {
+		t.Fatal("unrelated update reapplied native layout")
+	}
+	w.Resize(800, 540)
+	if layouts == before {
+		t.Fatal("resize did not reach native presenter")
+	}
+	w.SetScale(1.5)
+	w.SetZoom(1.25)
+	if want := (layout{SessionTitleBarHeight, ui.Contain, 1.875}); last != want {
+		t.Fatalf("zoomed native layout %+v, want %+v", last, want)
+	}
+	s.setVideoScale(sessionScaleStretch)
+	s.controlBarHidden = true
+	w.refresh()
+	if want := (layout{0, ui.FillBox, 1.875}); last != want || w.Image().RGBAAt(600, 20).A != 0 {
+		t.Fatalf("hidden title left native inset or stale pixels: %+v, want %+v", last, want)
+	}
+	s.Ended = true
+	w.refresh()
+	if w.Image().RGBAAt(600, 405).A == 0 || s.inputArmed {
+		t.Fatal("ended session still exposes the presenter or permits input")
 	}
 }

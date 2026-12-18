@@ -48,7 +48,7 @@ func startLatencyQueue(t *testing.T, q *liveInputQueue, w *inputLatencyWire) fun
 
 func latencyMove(rel bool, dx int32) desktopui.SessionInput {
 	return desktopui.SessionInput{
-		Event:  ui.InputEvent{Kind: ui.InputPointerMove, Pointer: ui.PointerMouse, Button: -1},
+		Event:  ui.InputEvent{Kind: desktopui.InputPointerMove, Pointer: ui.PointerMouse, Button: -1},
 		Inside: true, Rel: rel, X: dx, DX: dx,
 	}
 }

@@ -40,9 +40,9 @@ func TestSessionInputRequiresPictureClickAndFocus(t *testing.T) {
 	resets := 0
 	s.OnInput = func(e SessionInput) bool { events = append(events, e); return true }
 	s.OnInputReset = func() { resets++ }
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	w.SetFocused(true)
-	w.ClickAt(24, 340)
+	w.ClickAt(ui.Point{X: 24, Y: 340})
 	w.CodeDown(0, ui.CodeKeyA)
 	w.CodeUp(0, ui.CodeKeyA)
 	if len(events) != 0 {
@@ -50,7 +50,7 @@ func TestSessionInputRequiresPictureClickAndFocus(t *testing.T) {
 	}
 
 	// The statistics overlay sits here, above the video. It must not capture input.
-	w.ClickAt(864, 580)
+	w.ClickAt(ui.Point{X: 864, Y: 580})
 	if len(events) < 2 || events[0].Event.Kind != ui.InputPointerDown || !events[0].Inside || !s.inputArmed {
 		t.Fatalf("video click through statistics did not enable input: %+v, armed=%v", events, s.inputArmed)
 	}
@@ -70,7 +70,7 @@ func TestSessionInputRequiresPictureClickAndFocus(t *testing.T) {
 	if len(events) != count {
 		t.Fatal("focus alone rearmed the canvas")
 	}
-	w.ClickAt(480, 340)
+	w.ClickAt(ui.Point{X: 480, Y: 340})
 	if !s.inputArmed {
 		t.Fatal("picture click did not rearm")
 	}
@@ -83,9 +83,9 @@ func TestSessionInputDisarmsOnEnd(t *testing.T) {
 	calls, resets := 0, 0
 	s.OnInput = func(SessionInput) bool { calls++; return true }
 	s.OnInputReset = func() { resets++ }
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	w.SetFocused(true)
-	w.ClickAt(480, 340)
+	w.ClickAt(ui.Point{X: 480, Y: 340})
 	w.CodeDown(0, ui.CodeKeyA)
 	if calls == 0 || !s.inputArmed {
 		t.Fatal("active session never armed")
@@ -94,7 +94,7 @@ func TestSessionInputDisarmsOnEnd(t *testing.T) {
 	// Deliberately retain the old picture while checking the Ended gate.
 	s.Ended = true
 	before := calls
-	w.ClickAt(480, 340)
+	w.ClickAt(ui.Point{X: 480, Y: 340})
 	w.CodeUp(0, ui.CodeKeyA)
 	w.CodeDown(0, ui.CodeKeyB)
 	w.CodeUp(0, ui.CodeKeyB)
@@ -111,9 +111,9 @@ func TestSessionInputDisabledForViewingAndDuringSwitch(t *testing.T) {
 		s.ViewOnly, s.DisplayBusy = watch, !watch
 		calls := 0
 		s.OnInput = func(SessionInput) bool { calls++; return true }
-		w := ui.NewTester(s.View, 960, 640)
+		w := newTestWindow(t, s.View, 960, 640)
 		w.SetFocused(true)
-		w.ClickAt(480, 340)
+		w.ClickAt(ui.Point{X: 480, Y: 340})
 		w.CodeDown(0, ui.CodeKeyA)
 		w.CodeUp(0, ui.CodeKeyA)
 		if calls != 0 || s.inputArmed {

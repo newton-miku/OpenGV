@@ -4,6 +4,7 @@ import (
 	"runtime"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"opengv/internal/shortcut"
 )
@@ -70,95 +71,98 @@ func displayedBinding(raw string) string {
 }
 
 var (
-	keycapFill = ui.RGB(0xE6, 0xF1, 0xFE)
-	keycapInk  = ui.RGB(0x20, 0x60, 0xB6)
+	keycapFill = s.RGB(0xE6, 0xF1, 0xFE)
+	keycapInk  = s.RGB(0x20, 0x60, 0xB6)
 )
 
 // The same glyphs appear in the list and the draft; only the surrounding control differs.
-func keyboardCaps(c *ui.Context, chord string, large bool) {
+func keyboardCaps(chord string, large bool) {
 	if chord == shortcut.Unbound || chord == "" {
 		text := "未设置"
 		if large {
 			text = "请设置快捷键"
 		}
-		ui.Text(c, text).FontSize(13).TextColor(colTxt2).NoWrap().PassThrough()
+		ui.Text(text).Style(s.FontSize(13), s.TextColor(colTxt2), s.NoWrap(true)).PassThrough(true)
 		return
 	}
 	var font, height, pad float32 = 12, 24, 7
 	if large {
 		font, height, pad = 16, 32, 10
 	}
-	ui.Row(c).Gap(4).AlignItems(ui.Center).PassThrough().Children(func() {
+	ui.Row().Style(s.Gap(4), s.Align(s.Center)).PassThrough(true).Children(func() {
 		for _, token := range strings.Split(chord, "+") {
 			if glyph, found := keyboardLegends[token]; found {
 				token = glyph
 			}
-			ui.Box(c).Height(height).MinWidth(height).Shrink(0).PaddingX(pad).Radius(4).
-				Background(keycapFill).Center().PassThrough().Children(func() {
-				ui.Text(c, token).FontSize(font).TextColor(keycapInk).NoWrap().PassThrough()
+			ui.Box().Style(s.Height(height), s.MinWidth(height), s.NoShrink(true), s.Padding(0, pad, 0, pad), s.Radius(4), s.Background(keycapFill), s.Align(s.Center), s.Justify(s.Center)).PassThrough(true).Children(func() {
+				ui.Text(token).Style(s.FontSize(font), s.TextColor(keycapInk), s.NoWrap(true)).PassThrough(true)
 			})
 		}
 	})
 }
 
-func (a *App) keyboardRow(c *ui.Context, action shortcut.Action, chord string, narrow, readOnly bool) {
+func (a *App) keyboardRow(binding shortcut.Action, chord string, narrow, readOnly bool) {
 	desc := chord
 	if chord == shortcut.Unbound {
 		desc = "未设置"
 	}
 	var row ui.Element
 	if narrow {
-		row = ui.Column(c).Padding(7, 12).Gap(2).AlignItems(ui.Stretch)
+		row = ui.Column().Style(s.Padding(7, 12), s.Gap(2), s.Align(s.Stretch))
 	} else {
-		row = ui.Row(c).Padding(5, 20).Gap(12).AlignItems(ui.Center)
+		row = ui.Row().Style(s.Padding(5, 20), s.Gap(12), s.Align(s.Center))
 	}
-	row.FillWidth().MinHeight(53).MinWidth(0).Children(func() {
-		name := ui.Text(c, action.Label()).FontSize(14).TextColor(colTxt).SingleLine()
+	row.Key(binding).Style(s.Width(s.Fill), s.MinHeight(53), s.MinWidth(0)).Children(func() {
+		name := ui.Text(binding.Label()).Style(s.FontSize(14), s.TextColor(colTxt), s.SingleLine(true))
 		if !narrow {
-			name.Grow(1).Basis(0).MinWidth(0)
+			name.Style(s.Grow(1), s.Basis(0), s.MinWidth(0))
 		}
-		keys := ui.Row(c).Gap(5).AlignItems(ui.Center).Justify(ui.End)
+		keys := ui.Row().Style(s.Gap(5), s.Align(s.Center), s.Justify(s.End))
 		if narrow {
-			keys.FillWidth()
+			keys.Style(s.Width(s.Fill))
 		}
 		keys.Children(func() {
-			keyboardCaps(c.Key("committed"), chord, false)
-			pen := ui.ButtonBase(c.Key("edit")).Size(32, 32).Shrink(0).Center().Radius(5).
-				Label("设置快捷键：" + action.Label()).Description("当前快捷键：" + desc).
-				Tooltip("编辑快捷键").FocusRingColor(colBlue).Disabled(readOnly)
+			keyboardCaps(chord, false)
+			pen := ui.ButtonBase().Key("edit").Style(s.Width(32), s.Height(32), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center), s.Radius(5)).
+				Label("设置快捷键：" + binding.Label()).
+				Tooltip("当前快捷键：" + desc).FocusRingColor(colBlue).Disabled(readOnly)
 			ink := colTxt
 			if readOnly {
 				ink = colTxt3
-			} else if pen.Hovered() || pen.FocusVisible() {
-				ink = keycapInk
-				pen.Background(colBluePale)
+			} else {
+				pen.Group().Style(s.Hover(s.Background(colBluePale)), s.FocusVisible(s.Background(colBluePale)))
 			}
-			pen.OnClick(func() { a.beginKeyboardEdit(action) }).Children(func() { chromeIcon(c, iconEdit, 18, ink) })
+			pen.OnClick(action(func() { a.beginKeyboardEdit(binding) })).Children(func() {
+				glyph := chromeIcon(iconEdit, 18, ink)
+				if !readOnly {
+					glyph.Style(s.GroupHover(s.TextColor(keycapInk)), s.GroupFocusWithin(s.TextColor(keycapInk)))
+				}
+			})
 		})
 	})
 }
 
-func (a *App) settingsKeyboard(c *ui.Context) {
+func (a *App) settingsKeyboard() {
+	c := ui.Current()
 	bindings := a.Settings.Shortcuts.OrDefaults()
 	readOnly := a.keyboardReadOnly()
-	w, _ := c.Size()
-	ui.Column(c).FillWidth().MinWidth(0).Padding(0, 1).Gap(9).AlignItems(ui.Stretch).Children(func() {
-		ui.Text(c, "会话快捷键").FontSize(16).Bold().TextColor(colTxt)
+	w := c.Size().Get().Width
+	ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Padding(0, 1), s.Gap(9), s.Align(s.Stretch)).Children(func() {
+		ui.Text("会话快捷键").Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(colTxt))
 		intro := "点右侧铅笔编辑快捷键。保存后仅对新打开的会话生效。"
 		if readOnly {
 			intro = "当前设置为只读。以下键位用于远程会话窗口。"
 		}
-		ui.Text(c, intro).FillWidth().FontSize(12).TextColor(colTxt2)
-		ui.Column(c.Key("key-bindings")).FillWidth().MinWidth(0).AlignItems(ui.Stretch).
-			Radius(7).Border(1, colLine).Clip().Background(colWhite).Children(func() {
+		ui.Text(intro).Style(s.Width(s.Fill), s.FontSize(12), s.TextColor(colTxt2))
+		ui.Column().Key("key-bindings").Style(s.Width(s.Fill), s.MinWidth(0), s.Align(s.Stretch), s.Radius(7), s.BorderWidth(1), s.BorderColor(colLine), s.Overflow(s.Clip), s.Background(colWhite)).Children(func() {
 			for action := shortcut.Action(0); action < shortcut.ActionCount; action++ {
 				if action != 0 {
-					ui.Box(c).FillWidth().Height(1).Background(colLine)
+					ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(colLine))
 				}
 				chord := displayedBinding(bindings.Get(action))
-				a.keyboardRow(c.Key(action.Label()), action, chord, w < 720, readOnly)
+				a.keyboardRow(action, chord, w < 720, readOnly)
 				if note := windowsSystemChordNote(chord); note != "" && a.KeyboardPreferenceError == "" {
-					ui.Text(c, action.Label()+"："+note+"已保留原设置。").FillWidth().Padding(0, 16, 8, 16).FontSize(12).TextColor(colTxt2)
+					ui.Text(action.Label()+"："+note+"已保留原设置。").Style(s.Width(s.Fill), s.Padding(0, 16, 8, 16), s.FontSize(12), s.TextColor(colTxt2))
 				}
 			}
 		})
@@ -167,19 +171,19 @@ func (a *App) settingsKeyboard(c *ui.Context) {
 			note = a.keyboardSaveError
 		}
 		if note != "" {
-			ui.Text(c, note).FillWidth().FontSize(12).TextColor(colQualityError)
+			ui.Text(note).Style(s.Width(s.Fill), s.FontSize(12), s.TextColor(colQualityError))
 		}
 		if !readOnly {
-			ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
-				mediaDisplayButton(c.Key("restore-all"), "恢复默认快捷键", func() { a.changeKeyboardShortcuts(shortcut.Defaults(), a.Settings.KeyEcho) })
+			ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
+				mediaDisplayButton("恢复默认快捷键", func() { a.changeKeyboardShortcuts(shortcut.Defaults(), a.Settings.KeyEcho) })
 			})
 		}
-		settingsCard(c, func() {
+		settingsCard(func() {
 			var request func(bool)
 			if !readOnly {
 				request = func(on bool) { a.changeKeyboardShortcuts(a.Settings.Shortcuts.OrDefaults(), on) }
 			}
-			mediaPreferenceRow(c.Key("key-echo"), iconKeyboard, "显示按键提示", "在新会话的本地画面上短暂显示发往远端的按键。输入密码时也可能显示，请注意隐私。", &a.Settings.KeyEcho, request)
+			mediaPreferenceRow(iconKeyboard, "显示按键提示", "在新会话的本地画面上短暂显示发往远端的按键。输入密码时也可能显示，请注意隐私。", &a.Settings.KeyEcho, request)
 		})
 	})
 }

@@ -4,8 +4,6 @@ import (
 	"errors"
 	"slices"
 	"testing"
-
-	"github.com/egoist/mygo/ui"
 )
 
 func TestFirstUseDeviceTipLeavesOriginalActionsClickable(t *testing.T) {
@@ -22,7 +20,7 @@ func TestFirstUseDeviceTipLeavesOriginalActionsClickable(t *testing.T) {
 		}
 	}
 	a.OnWatch, a.OnConnect = record("watch"), record("control")
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	w.SetScale(1.5)
 	w.Frame()
 	clickQuality(t, w, a.Devs[0].Name)
@@ -37,7 +35,7 @@ func TestFirstUseDeviceTipLeavesOriginalActionsClickable(t *testing.T) {
 	}
 	clickQuality(t, w, "知道了")
 	a.acknowledgeDeviceTip(target) // already closed, stale gesture
-	w.Frame()
+	w.refresh()
 	if w.HasText("知道了") || !slices.Equal(*writes, []firstUseProgress{{1, false, false}}) || len(actions) != 2 {
 		t.Fatalf("acknowledgement came back, started another operation, or wrote twice: %+v", *writes)
 	}
@@ -72,7 +70,7 @@ func TestFirstUseDeviceTipUsesCurrentDeviceCapabilities(t *testing.T) {
 			if tc.control {
 				a.Account.Desktop.OnConnect = func(string) { t.Fatal("tutorial requested control") }
 			}
-			w := ui.NewTester(a.View, 920, 680)
+			w := newTestWindow(t, a.View, 920, 680)
 			clickQuality(t, w, "账号示例电脑")
 			if w.HasText("知道了") != (tc.text != "") || (tc.text != "" && !w.HasText(tc.text)) || len(*writes) != 0 {
 				t.Fatalf("wrong modes for %s: %q", tc.name, w.Texts())
@@ -109,7 +107,7 @@ func TestFirstUseDeviceTipQuietOrExpired(t *testing.T) {
 			case "live control":
 				a.HasControlSession = func(string) bool { return true }
 			}
-			w := ui.NewTester(a.View, 920, 680)
+			w := newTestWindow(t, a.View, 920, 680)
 			clickQuality(t, w, a.Devs[0].Name)
 			a.acknowledgeDeviceTip(firstUseDevice{addr: a.Devs[0].Addr})
 			if w.HasText("知道了") || len(*writes) != 0 {
@@ -118,18 +116,18 @@ func TestFirstUseDeviceTipQuietOrExpired(t *testing.T) {
 		})
 	}
 	a, writes := guideFixture(t)
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	clickQuality(t, w, a.Devs[0].Name)
 	target := a.deviceTip
 	r := &AssistanceRequest{Peer: "测试伙伴", Decide: func(bool) bool { t.Fatal("guide answered consent"); return false }}
 	a.SetAssistanceStatus(AssistanceStatus{Enabled: true, Request: r})
-	w.Frame()
+	w.refresh()
 	a.acknowledgeDeviceTip(target)
 	if w.HasText("知道了") || !w.HasText("远程协助请求") || !a.assistConsentOpen || len(*writes) != 0 {
 		t.Fatal("pending consent did not take priority over cached device click")
 	}
 	a.SetAssistanceStatus(AssistanceStatus{})
-	w.Frame()
+	w.refresh()
 	clickQuality(t, w, "开始协助")
 	a.acknowledgeDeviceTip(target)
 	clickQuality(t, w, a.Devs[0].Name)
@@ -148,7 +146,7 @@ func TestFirstUseDeviceTipLocalProgressOnSaveFailure(t *testing.T) {
 		writes++
 		return errors.New("synthetic storage failure")
 	})
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	clickQuality(t, w, a.Devs[0].Name)
 	clickQuality(t, w, "知道了")
 	w.Frame()

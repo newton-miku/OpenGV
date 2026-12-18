@@ -3,8 +3,26 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestPreviewFlags(t *testing.T) {
+	values := []string{"main.accountServerURL=https://example.org"}
+	for _, version := range []string{"", "v0.4.6-beta3 -X main.other=1", "v0.4.6 beta3"} {
+		if _, err := previewFlags(values, version, true); err == nil {
+			t.Fatal("accepted invalid version for official updates")
+		}
+	}
+	plain, err := previewFlags(values, "", false)
+	if err != nil || strings.Contains(plain, "updateSource") || strings.Contains(plain, "main.version") {
+		t.Fatal("custom deployment opted into official updates by default")
+	}
+	ld, err := previewFlags(values, "v0.4.6-beta3", true)
+	if err != nil || !strings.HasSuffix(ld, " -X main.version=v0.4.6-beta3 -X main.updateSource=github") {
+		t.Fatal("missing version or updater")
+	}
+}
 
 func TestPreviewEndpoints(t *testing.T) {
 	const a, v, s = "https://accounts.example.org", "https://viewer.example.org/", "wss://signal.example.org/v1/host"

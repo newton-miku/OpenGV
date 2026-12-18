@@ -41,7 +41,7 @@ func TestFirstUseGuidePagesAtWindowSizesAndDPI(t *testing.T) {
 	}{{920, 680, 1}, {920, 680, 1.25}, {920, 680, 1.5}, {920, 680, 2}, {740, 540, 1.25}, {640, 480, 1.5}} {
 		t.Run(fmt.Sprintf("%dx%d@%.2f", tc.width, tc.height, tc.scale), func(t *testing.T) {
 			a, writes := guideFixture(t)
-			w := ui.NewTester(a.View, tc.width, tc.height)
+			w := newTestWindow(t, a.View, tc.width, tc.height)
 			w.SetScale(tc.scale)
 			w.Frame()
 			checkPage := func(i int, action string) {
@@ -65,9 +65,15 @@ func TestFirstUseGuidePagesAtWindowSizesAndDPI(t *testing.T) {
 					}
 				}
 			}
-			checkPage(0, "下一步")
-			if len(*writes) != 0 || w.Focused("下一步") || w.Focused("跳过教学") || w.FramePending() {
+			// Check idle before querying accessibility. On short windows MyGo
+			// lays out offscreen controls for AccessByRole and queues one paint.
+			if len(*writes) != 0 || w.Focused("下一步") || w.Focused("跳过教学") || w.FrameRequested() {
 				t.Fatal("initial paint wrote state, grabbed focus or started background frames")
+			}
+			checkPage(0, "下一步")
+			w.Frame()
+			if w.FrameRequested() {
+				t.Fatal("guide kept requesting frames after accessibility layout")
 			}
 			clickQuality(t, w, "下一步")
 			checkPage(1, "下一步")
@@ -89,7 +95,7 @@ func TestFirstUseGuideResumeSkipReplayAndConnect(t *testing.T) {
 	a, writes := guideFixture(t)
 	save := a.FirstUseGuide.save
 	a.ConfigureFirstUseGuide(1, false, false, save)
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	if !w.HasText(firstUseSteps[1].title) || len(*writes) != 0 {
 		t.Fatal("did not quietly resume recorded progress")
 	}
@@ -110,7 +116,7 @@ func TestFirstUseGuideResumeSkipReplayAndConnect(t *testing.T) {
 		}
 		connects++ // No server, child process or real connection.
 	}
-	w.Frame()
+	w.refresh()
 	clickQuality(t, w, "连接")
 	if connects != 1 || len(*writes) != 0 {
 		t.Fatal("explicit connect did not work before touching the guide")
@@ -151,13 +157,13 @@ func TestFirstUseGuideQuietDefaultsAndClampedProgress(t *testing.T) {
 		if fixture == a {
 			a.ConfigureFirstUseGuide(0, true, true, save) // old installs or skipped tutorials
 		}
-		w := ui.NewTester(fixture.View, 920, 680)
+		w := newTestWindow(t, fixture.View, 920, 680)
 		fixture.FirstUseAdvancedChanged(true)
 		if w.HasText("跳过教学") || fixture.qualityTipOpen || len(*writes) != 0 {
 			t.Fatal("zero or returning user was interrupted")
 		}
 		fixture.ReplayFirstUseGuide()
-		w.Frame()
+		w.refresh()
 		if !w.HasText(firstUseSteps[0].title) {
 			t.Fatal("explicit replay should also work with no writable store")
 		}
@@ -171,11 +177,11 @@ func TestFirstUseGuideQuietDefaultsAndClampedProgress(t *testing.T) {
 
 func TestFirstUseGuideGivesWayToConsentAndSessions(t *testing.T) {
 	a, writes := guideFixture(t)
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	denyCalls := 0
 	r := &AssistanceRequest{Peer: "测试伙伴", Decide: func(bool) bool { denyCalls++; return true }}
 	a.SetAssistanceStatus(AssistanceStatus{Enabled: true, Request: r})
-	w.Frame()
+	w.refresh()
 	if w.HasText("跳过教学") || !w.HasText("远程协助请求") || denyCalls != 0 {
 		t.Fatal("guide covered or answered live consent")
 	}
@@ -187,14 +193,14 @@ func TestFirstUseGuideGivesWayToConsentAndSessions(t *testing.T) {
 	}
 	s := &AssistanceSession{Peer: "测试伙伴", Disconnect: func() { t.Fatal("guide disconnected a session") }}
 	a.SetAssistanceStatus(AssistanceStatus{Enabled: true, Session: s})
-	w.Frame()
+	w.refresh()
 	clickQuality(t, w, "收起本机协助状态")
 	if w.HasText("跳过教学") || !w.HasText("断开远控") {
 		t.Fatal("guide interrupted an active receiver after its panel folded")
 	}
 	a.SetAssistanceStatus(AssistanceStatus{})
 	a.Account.Desktop.OutgoingID = "fixture-id"
-	w.Frame()
+	w.refresh()
 	if w.HasText("跳过教学") {
 		t.Fatal("guide appeared during an outbound desktop session")
 	}
@@ -202,12 +208,12 @@ func TestFirstUseGuideGivesWayToConsentAndSessions(t *testing.T) {
 	a.LANSessionWindows = func() []LANSessionWindow {
 		return []LANSessionWindow{{Address: "fixture", Show: func() error { t.Fatal("guide raised session window"); return nil }}}
 	}
-	w.Frame()
+	w.refresh()
 	if w.HasText("跳过教学") || len(*writes) != 0 {
 		t.Fatal("guide appeared or recorded progress over a LAN session")
 	}
 	a.LANSessionWindows = nil
-	w.Frame()
+	w.refresh()
 	if !w.HasText(firstUseSteps[0].title) {
 		t.Fatal("idle home lost the unfinished guide")
 	}
@@ -224,7 +230,7 @@ func TestFirstUseGuideSaveFailureIsNonblocking(t *testing.T) {
 		}
 		return nil
 	})
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	clickQuality(t, w, "下一步")
 	if !w.HasText(firstUseSteps[1].title) || !w.HasText("教学进度未保存") || w.HasText("private path") {
 		t.Fatal("write failure rolled back action, disappeared or leaked error details")
@@ -251,14 +257,14 @@ func TestFirstUseQualityTipOnceOnExplicitEntry(t *testing.T) {
 	a, writes := guideFixture(t)
 	save := a.FirstUseGuide.save
 	a.ConfigureFirstUseGuide(2, true, false, save) // completed home guide only
-	w := ui.NewTester(a.FirstUseQualityTip, 420, 180)
+	w := newTestFragment(t, a.FirstUseQualityTip, 420, 180)
 	w.SetScale(1.5)
 	w.Frame()
 	if w.HasText("知道了") || len(*writes) != 0 {
 		t.Fatal("painting advanced settings consumed the hint before user opened it")
 	}
 	a.FirstUseAdvancedChanged(true)
-	w.Frame()
+	w.refresh()
 	w.Frame()
 	if !w.HasText("保留自动推荐") || !slices.Equal(*writes, []firstUseProgress{{2, true, true}}) {
 		t.Fatalf("first advanced entry writes=%+v", *writes)
@@ -266,7 +272,7 @@ func TestFirstUseQualityTipOnceOnExplicitEntry(t *testing.T) {
 	clickQuality(t, w, "知道了")
 	a.FirstUseAdvancedChanged(false)
 	a.FirstUseAdvancedChanged(true)
-	w.Frame()
+	w.refresh()
 	if w.HasText("知道了") || len(*writes) != 1 {
 		t.Fatal("acknowledged advanced hint replayed")
 	}
@@ -291,7 +297,7 @@ func TestFirstUseAdvancedHintViaSettingsControls(t *testing.T) {
 				save = nil
 			}
 			a.ConfigureFirstUseGuide(2, true, tc.seen, save)
-			w := ui.NewTester(a.View, 920, 680)
+			w := newTestWindow(t, a.View, 920, 680)
 			clickQuality(t, w, "设置")
 			if len(writes) != 0 || w.HasText("知道了") {
 				t.Fatal("opening General consumed the advanced hint")
@@ -328,7 +334,7 @@ func TestFirstUseGuideOfflinePreview(t *testing.T) {
 		t.Skip("no output path requested")
 	}
 	a, writes := guideFixture(t)
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	w.SetScale(1.25)
 	w.Frame()
 	if len(*writes) != 0 || !w.HasText("跳过教学") || !w.HasText("复制并分享") || a.RemoteAssistEnabled {

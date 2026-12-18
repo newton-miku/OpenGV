@@ -20,6 +20,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"opengv/internal/lanlink"
+	"opengv/internal/nativevideo"
 	"opengv/internal/proto"
 	"opengv/internal/streamhud"
 )
@@ -107,7 +108,12 @@ func main() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	v := newViewer()
-	stop := func() { cancel(); v.video.Close() }
+	stop := sync.OnceFunc(func() {
+		cancel()
+		if v.video != nil {
+			v.video.Close()
+		}
+	})
 	var worker sync.WaitGroup
 	mygo.App.WhenReady(func() {
 		title := "OpenGV  ·  仅观看（局域网未加密）   |   单击切换统计   ·   F11 全屏"
@@ -117,8 +123,9 @@ func main() {
 		}
 		w := mygo.NewWindow(mygo.WindowOptions{
 			Title: title, Width: 960, Height: 540, UseContentSize: true, MinWidth: 360, MinHeight: 240,
-			Content: ui.View(v.view),
+			Transparent: true, Content: ui.View(v.view),
 		})
+		v.attach(nativevideo.New(w.NativeHandle()))
 		v.fullscreen = w.ToggleFullScreen
 		v.leaveFullscreen = func() {
 			if w.IsFullScreen() {
@@ -137,25 +144,32 @@ func main() {
 					}
 				})
 			}
-			f := &feed{video: &v.video, hidden: v.hidden,
-				report: func(sample streamhud.Sample) { post(func() { v.stats.Set(sample) }) }}
+			stream, stopStream := context.WithCancelCause(ctx)
+			defer stopStream(nil)
+			errRender := errors.New("watch: native video failed")
+			f := &feed{submit: v.video.Submit, buffers: make(watchBuffers, 2), hidden: v.hidden,
+				renderFailed: func() { stopStream(errRender) },
+				report:       func(sample streamhud.Sample) { post(func() { v.stats.Set(sample) }) }}
 			f.ready = func() {
 				post(func() {
-					v.status.Set("")
+					v.start(f.width, f.height)
 					if f.trace != nil {
 						f.trace.hwnd.Store(w.NativeHandle())
 					}
 				})
 			}
+			var err error
 			if opts.Addr == "" {
-				f.preview(ctx, v.preview)
-				return
+				f.preview(stream, v.preview)
+			} else {
+				opts.OnWait = func() { post(func() { v.status.Set("等待被控端确认观看…") }) }
+				err = f.watch(stream, &opts)
 			}
-			opts.OnWait = func() { post(func() { v.status.Set("等待被控端确认观看…") }) }
-			err := f.watch(ctx, &opts)
 			if ctx.Err() == nil {
 				reason := "观看已结束"
 				switch {
+				case errors.Is(context.Cause(stream), errRender):
+					reason = "视频渲染失败"
 				case errors.Is(err, lanlink.ErrAuth):
 					reason = "观看申请未通过，请检查访问密码"
 				case errors.Is(err, lanlink.ErrRefused):

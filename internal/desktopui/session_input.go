@@ -7,6 +7,13 @@ import (
 	"opengv/internal/shortcut"
 )
 
+// MyGo reports movement and wheel input separately from the observed edges.
+// Reserve two application kinds so the queue can keep one ordered stream.
+const (
+	InputPointerMove ui.InputKind = 0x80 + iota
+	InputScroll
+)
+
 // SessionInput is an event from the focused video surface, not from the
 // title bar or the desktop. X and Y are normalized to the complete source
 // image (including the parts cropped in the fill view). They are clamped
@@ -15,6 +22,8 @@ type SessionInput struct {
 	Event  ui.InputEvent
 	X, Y   int32
 	Inside bool
+	// ScrollDX and ScrollDY are wheel/trackpad distances in DIPs.
+	ScrollDX, ScrollDY float32
 	// Rel marks a relative-mode event: DX and DY carry the pointer movement in
 	// raw mouse counts, and X/Y are not used for positioning the peer cursor.
 	Rel    bool
@@ -24,11 +33,9 @@ type SessionInput struct {
 // ResetInput lets go of all forwarded inputs and disarms the canvas until
 // the user clicks the video again. It is called only on the UI thread.
 func (s *Session) ResetInput() {
-	if target, ok := any(s.inputServices).(interface{ CancelVideoGesture() }); ok {
-		target.CancelVideoGesture()
-	}
-	s.releaseMouse()
+	s.mouse.buttons = 0
 	s.mouse.swallowClick, s.mouse.gameButtons = false, 0
+	s.releaseMouse()
 	if !s.inputArmed {
 		return
 	}
@@ -41,7 +48,7 @@ func (s *Session) ResetInput() {
 }
 
 func (s *Session) inputAvailable() bool {
-	return s.OnInput != nil && s.Frame != nil && s.FrameWidth > 0 && s.FrameHeight > 0 &&
+	return s.OnInput != nil && s.hasFrame() && s.FrameWidth > 0 && s.FrameHeight > 0 &&
 		!s.ViewOnly && !s.Ended && !s.DisplayBusy
 }
 
@@ -57,14 +64,14 @@ func keyID(ev ui.InputEvent) shortcutKeyID {
 	if ev.Code != ui.CodeUnknown {
 		return shortcutKeyID{code: ev.Code}
 	}
-	if ev.PhysicalKey != ui.KeyUnknown {
-		return shortcutKeyID{key: ev.PhysicalKey}
+	if ev.Physical != ui.KeyUnknown {
+		return shortcutKeyID{key: ev.Physical}
 	}
 	return shortcutKeyID{key: ev.Key}
 }
 
-// MyGo shortcuts take the press before HandleInput, but deliver its release
-// to whoever has focus now. Observe the actual key-down before that routing.
+// Observe the press before OnKey, which must yield it to the window
+// shortcut. Its repeat or release may arrive after the canvas is rearmed.
 func (s *Session) observeShortcutPress(active [shortcut.ActionCount]sessionChord, ev ui.InputEvent) {
 	if ev.Kind != ui.InputKeyDown || ev.Repeat {
 		return
@@ -111,150 +118,104 @@ func (s *Session) acceptsInput() bool {
 	return s.inputAvailable() && !s.open && !s.menuOpen && !s.displayMenu && !s.modalOpen()
 }
 
-func (s *Session) inputCanvas(c *ui.Context, canvas ui.Element, app *AppWindowView) ui.Element {
-	// PressedButton can make a focusable canvas a leaf button. Keep
-	// notices in the accessibility tree even when input is disabled.
-	canvas = canvas.Role(ui.RoleGroup).Label("远程画面")
-	if !s.acceptsInput() {
-		s.ResetInput()
-		return canvas
-	}
-	s.inputServices = c.Services()
-	// The pinned Windows video build can retain this particular canvas
-	// through overlapping mouse presses. Never opt regular buttons in.
-	if target, ok := any(canvas).(interface{ TrackVideoButtons() }); ok {
-		target.TrackVideoButtons()
-	}
-	if canvas.FocusLeft() || (s.inputArmed && !s.inputSurface.Focused(c)) {
-		s.ResetInput()
-	}
-	if app == nil {
-		s.updateDesktopMouse(c, canvas)
-	}
-	return canvas.Focusable().FocusRing(false).Bind(&s.inputSurface).
-		InputMethod(false).HandleInput(func(ev ui.InputEvent) bool {
-		if app == nil && s.expireMouse() {
-			return true // the event that broke capture must not click through
-		}
-		if s.takeShortcutTail(ev) {
-			return true
-		}
-		if ev.Canceled {
-			s.ResetInput()
-			return true
-		}
-		// Focus can change between two input events without a view rebuild.
-		if !s.acceptsInput() || !s.inputSurface.Focused(c) {
-			s.ResetInput()
-			return false
-		}
-		bounds := s.inputSurface.Bounds(c)
-		x, y, inside := s.inputPosition(bounds.W, bounds.H, ev.X, ev.Y)
-		if ev.Kind == ui.InputPointerDown {
-			if !inside {
+// Keep one focus target for the lifetime of the surface. The image, menus,
+// overlays and controller callbacks can all change while a key is down.
+func (s *Session) inputCanvas(canvas ui.Element, app *AppWindowView) ui.Element {
+	c := ui.Current()
+	canvas.Role(ui.RoleGroup).Label("远程画面").Focusable().FocusRing(false).Ref(&s.inputSurface).
+		DimDisabled(false).Disabled(func() bool {
+		revision()
+		return !s.inputAvailable() && (s.OnSurfaceClick == nil || s.ViewOnly)
+	}).
+		OnFocusLeave(func() {
+			if s.inputArmed || s.mouse.held() {
 				s.ResetInput()
-				return false
+				Refresh()
 			}
-			if ev.Pointer == ui.PointerMouse && ev.Button == 0 {
-				s.inputArmed = true
-				if app != nil {
-					s.appKeys.x, s.appKeys.y = ev.X, ev.Y
-					s.appKeys.rejected = false
-				}
-			}
+		}).
+		OnKey(func(k ui.KeyEvent) bool { return s.canvasKey(app, ui.InputKeyDown, k) }).
+		OnKeyUp(func(k ui.KeyEvent) bool { return s.canvasKey(app, ui.InputKeyUp, k) })
+	if app != nil {
+		canvas.TextInputClient(appTextClient{v: app, size: c.Size()})
+	} else {
+		// Raw mouse failures also arrive directly from the native window
+		// procedure, outside a MyGo handler.
+		s.mouse.invalidate = func() { c.Post(Refresh) }
+	}
+	s.bindCanvasMouse(canvas, app)
+	ui.Watch(revision, func(_, _ uint64) {
+		if !s.acceptsInput() || s.inputArmed && !canvas.Focused() {
+			s.ResetInput()
+			return
 		}
-		if !s.inputArmed {
-			return false
+		if app == nil {
+			s.updateDesktopMouse()
 		}
-		relative := s.mouse.captured
-		requestCapture := false
-		if app != nil {
-			switch ev.Kind {
-			case ui.InputKeyDown, ui.InputKeyUp, ui.InputText, ui.InputCompose, ui.InputCommand:
-				return app.keyboardInput(ev)
-			}
-		} else {
-			switch ev.Kind {
-			case ui.InputText, ui.InputCompose, ui.InputCommand:
-				// The complete desktop always uses the remote layout and IME.
-				return true
-			case ui.InputKeyDown:
-				if s.mouse.captured && ev.Mods == ui.Shift && (ev.Key == ui.KeyEscape || ev.Code == ui.CodeEscape) {
-					// The canvas can be rearmed before Esc comes up.
-					s.markLocalShortcut(keyID(ev))
-					s.ResetInput()
-					return true
-				}
-				// ResetInput clears the canvas's physical presses. Match tails
-				// before remapping: a late Ctrl up must not release a new
-				// CapsLock mapped to Ctrl after the next picture click.
-				if ev.Repeat && !s.appKeys.pressed[keyID(ev)] {
-					return true
-				}
-			case ui.InputKeyUp:
-				id := keyID(ev)
-				if !s.appKeys.pressed[id] {
-					return true
-				}
-				delete(s.appKeys.pressed, id)
-			case ui.InputPointerMove, ui.InputPointerDown, ui.InputPointerUp, ui.InputScroll:
-				if ev.Kind != ui.InputScroll && ev.Pointer != ui.PointerMouse {
-					break
-				}
-				// MyGo can deliver a move and a button/wheel before the next
-				// frame. Neither may reposition the peer on entry, or while
-				// a press from game mode is still down after leaving it.
-				m := &s.mouse
-				requestCapture = inside && !m.captured && s.OnCaptureMouse != nil && m.game()
-				relative = relative || requestCapture || m.gameButtons != 0 || m.swallowClick
-				if ev.Kind == ui.InputPointerMove && relative {
-					// Only raw input moves the game. On reentry request a
-					// frame so updateDesktopMouse can confirm canvas hover.
-					return requestCapture
-				}
-				if requestCapture && (ev.Kind == ui.InputPointerDown || ev.Kind == ui.InputScroll) {
-					// The canvas already won this hit test. Acquire before
-					// sending anything: a failed attempt must not click through.
-					s.startMouse()
-					if !m.captured {
-						return true
-					}
-					if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
-						m.swallowClick = true
-						return true
-					}
-				}
-				if ev.Kind == ui.InputPointerDown && relative && ev.Button >= 0 {
-					m.gameButtons |= 1 << ev.Button
-				}
-				if ev.Kind == ui.InputPointerUp && ev.Button >= 0 {
-					m.gameButtons &^= 1 << ev.Button
-					if m.swallowClick && ev.Button == 0 {
-						m.swallowClick = false
-						return true
-					}
-				}
-			}
-		}
-		accepted := s.OnInput(SessionInput{Event: ev, X: x, Y: y, Inside: inside, Rel: relative})
-		if accepted {
-			if ev.Kind == ui.InputKeyDown && !ev.Repeat {
-				if s.appKeys.pressed == nil {
-					s.appKeys.pressed = make(map[shortcutKeyID]bool)
-				}
-				s.appKeys.pressed[keyID(ev)] = true
-			}
-			s.echoKey(ev)
-		}
-		// MyGo builds the entire view after each consumed input. Ordinary
-		// mouse moves were already sent; only hover transitions in the
-		// title/HUD, not every raw position, need to update local controls.
-		// Keep consuming drags so the canvas retains the press and release.
-		if ev.Kind == ui.InputPointerMove && ev.Pointer == ui.PointerMouse && ev.Button < 0 {
-			return false
-		}
-		return accepted || requestCapture
 	})
+	ui.OnCleanup(func() {
+		s.mouse.invalidate = nil
+		s.ResetInput()
+		s.inputSurface = ui.Element{}
+	})
+	return canvas
+}
+
+func (s *Session) canvasKey(app *AppWindowView, kind ui.InputKind, k ui.KeyEvent) bool {
+	ev := ui.InputEvent{Kind: kind, Key: k.Key, Physical: k.Physical, Code: k.Code, Mods: k.Mods, Repeat: k.Repeat}
+	if s.takeShortcutTail(ev) {
+		return true
+	}
+	id := keyID(ev)
+	// ObserveInput marked this particular down. Return it to MyGo's
+	// window shortcut handler, which runs after the focused element.
+	if kind == ui.InputKeyDown && !ev.Repeat && s.localShortcutKeys[id] {
+		return false
+	}
+	if app == nil && s.expireMouse() {
+		Refresh()
+		return true
+	}
+	if !s.acceptsInput() || !s.inputSurface.Focused() {
+		if s.inputArmed {
+			s.ResetInput()
+			Refresh()
+		}
+		return false
+	}
+	if !s.inputArmed {
+		return false
+	}
+	if app != nil {
+		return app.keyboardInput(ev)
+	}
+	if kind == ui.InputKeyDown && s.mouse.captured && ev.Mods == ui.Shift && (ev.Key == ui.KeyEscape || ev.Code == ui.CodeEscape) {
+		s.markLocalShortcut(id)
+		s.ResetInput()
+		Refresh()
+		return true
+	}
+	// Pair the physical edges before remapping. A late Ctrl up must not
+	// release a new CapsLock mapped to Ctrl after the next picture click.
+	if (kind == ui.InputKeyUp || ev.Repeat) && !s.appKeys.pressed[id] {
+		return true
+	}
+	if kind == ui.InputKeyUp {
+		delete(s.appKeys.pressed, id)
+	}
+	accepted := s.OnInput(SessionInput{Event: ev, Rel: s.mouse.captured})
+	if accepted && kind == ui.InputKeyDown && s.inputArmed {
+		if !ev.Repeat {
+			if s.appKeys.pressed == nil {
+				s.appKeys.pressed = make(map[shortcutKeyID]bool)
+			}
+			s.appKeys.pressed[id] = true
+		}
+		if s.KeyEcho {
+			s.echoKey(ev)
+			Refresh()
+		}
+	}
+	return accepted
 }
 
 // sessionInputPosition mirrors MyGo's centered Contain and Cover transforms.

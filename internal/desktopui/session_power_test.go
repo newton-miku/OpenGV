@@ -3,8 +3,6 @@ package desktopui
 import (
 	"testing"
 
-	"github.com/egoist/mygo/ui"
-
 	"opengv/internal/power"
 )
 
@@ -20,12 +18,12 @@ func powerFixture() (*Session, *int, *int) {
 // single misclick may never restart or shut a machine down.
 func TestPowerMenuOnlyOpensConfirmation(t *testing.T) {
 	s, restarts, shutdowns := powerFixture()
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	if err := w.Click("控制中心"); err != nil {
 		t.Fatalf("open control center: %v", err)
 	}
 	w.Frame()
-	if err := w.ChooseMenuItem("电源", "关闭被控端"); err != nil {
+	if err := w.chooseMenuItem("电源", "关闭被控端"); err != nil {
 		t.Fatalf("click power entry: %v", err)
 	}
 	if *restarts != 0 || *shutdowns != 0 {
@@ -44,7 +42,7 @@ func TestPowerMenuOnlyOpensConfirmation(t *testing.T) {
 func TestPowerConfirmDeliversExactlyOnce(t *testing.T) {
 	s, _, shutdowns := powerFixture()
 	s.askPower(power.Shutdown)
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	if err := w.Click("确认关机"); err != nil {
 		t.Fatalf("confirm: %v", err)
 	}
@@ -59,7 +57,7 @@ func TestPowerConfirmDeliversExactlyOnce(t *testing.T) {
 func TestPowerDialogCancelSendsNothing(t *testing.T) {
 	s, restarts, shutdowns := powerFixture()
 	s.askPower(power.Restart)
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	if err := w.Click("取消"); err != nil {
 		t.Fatalf("cancel: %v", err)
 	}

@@ -6,8 +6,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/egoist/mygo/ui"
-
 	"opengv/internal/desktopui"
 	"opengv/internal/nat"
 )
@@ -23,7 +21,7 @@ func TestLiveTrafficPanelAfterRouteRecovery(t *testing.T) {
 		// The tester owns the UI. Apply snapshots on this goroutine, not
 		// from the sampler's synchronous, in-memory scheduling callback.
 		s := &desktopui.Session{Conn: decoderModel(l.presenter).conn}
-		panel := ui.NewTester(s.View, 640, 360)
+		panel := newControllerWindow(t, s.View, 640, 360)
 		if err := panel.Click("连接信息"); err != nil {
 			t.Fatal(err)
 		}
@@ -32,7 +30,7 @@ func TestLiveTrafficPanelAfterRouteRecovery(t *testing.T) {
 			advance(time.Second)
 			m := decoderModel(l.presenter)
 			s.Conn, s.Stats = m.conn, m.stats
-			panel.Frame()
+			panel.publish()
 			if s.Stats.VideoBytes != total || s.Stats.VideoKbps != kbps || s.Stats.Bitrate != bitrate {
 				t.Fatalf("got %d bytes, %g Kbps, %q; want %d, %g, %q", s.Stats.VideoBytes, s.Stats.VideoKbps, s.Stats.Bitrate, total, kbps, bitrate)
 			}

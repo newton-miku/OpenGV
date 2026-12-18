@@ -1,27 +1,40 @@
-# OpenGV 桌面端迁移至 MyGo 1.0
+# Windows 的 MyGo 界面与独立视频渲染
 
-**Windows 主客户端已升级到兼容分支 v0 的 `f94f6f9d7fe4`。** 只读查看器使用 v1.0.0-beta.13。该版的 `ui.View` 在挂载时构建视图，不再逐帧执行。只改 API 可能让画面、权限和输入状态停在初值。只读查看器与 `mygo_retained` 桥接测试均不替代完整客户端验收。
+[主客户端](../cmd/opengv/)和[只读查看器](../cmd/ogv-watch/)都使用[根模块](../go.mod)锁定的 MyGo `v1.0.0-beta.14`。MyGo 负责窗口、控件、输入和统计浮层。实时视频和只读查看器的动态演示帧均由 OpenGV 渲染。主客户端的静态示例图、设备预览和窗口缩略图属于界面内容。每个视频窗口有独立的 D3D11 渲染线程和 DXGI 交换链，DirectComposition 将视频合成到同一 HWND 的透明界面下方。连接中和结束时显示不透明的状态页。
 
-### 自动检查依赖
+## 一帧画面如何到达窗口
 
-在仓库根目录运行 `python tools/update_mygo.py`，可查询 v0 分支和 v1 标签、下载并校验两个版本。添加 `--apply` 才会同步主模块、桥接和移动绑定的依赖文件。运行 `python -B tools/test_update_mygo.py` 可离线验证版本比较和写入失败时的恢复流程。
+1. [桌面会话](../cmd/opengv/session_media.go)先用 NV12 验证首图。后续符合条件的硬解输出由 D3D11 视频处理器转成[共享 BGRA 纹理](../internal/media/shared_video.h)。[只读查看器](../cmd/ogv-watch/watch_windows.go)也在首图后尝试共享。
+2. [原生渲染线程](../internal/nativevideo/renderer_windows.go)持有自己的设备和交换链。[D3D11 后端](../internal/nativevideo/backend_windows.cpp)导入共享句柄，在键控互斥锁保护下采样纹理，并用 GPU 端 `CopyResource` 留存一份副本，供重试、缩放和静帧重绘使用。**共享帧无需 CPU 回读，仍有 GPU 内部复制。**
+3. 共享不可用时可改用 NV12。硬解走这条路径时要把像素读回系统内存，再由原生渲染器上传。设置 `OGV_DISABLE_SHARED_VIDEO=1` 可以强制对照。只读查看器的本机演示直接生成 NV12。[独立应用窗口](../cmd/opengv/session_app_windows.go)各自将解码后的 RGBA 交给自己的渲染器，选择器只用缩略图。
+4. [主客户端的 presenter](../cmd/opengv/session_presenter.go)合并尚未提交的画面，渲染线程只取最新一帧。[窗口状态](../cmd/opengv/session_model_windows.go)单独发给 UI 线程，包含尺寸和控件数据，不携带纹理或像素。只读查看器[直接提交画面](../cmd/ogv-watch/feed_windows.go)，统计文字用信号更新。两端分别统计提交、绘制和成功呈现的新图，重绘同一帧不重复计数。
+
+[UI 与渲染停顿测试](uhd-quality.md#ui-与渲染停顿测试)使用两个独立的主客户端测试构建。`-TestUIStall` 配合 `OGV_TEST_UI_STALL=1` 检查界面阻塞时视频能否继续呈现。`-TestRenderStall` 配合 `OGV_TEST_UHD_PRESSURE=1` 检查渲染受阻时能否自动切换到 NV12。DXGI 接受新画面的次数不能用来推算显示器实际扫描次数。
+
+### 独立应用窗口
+
+[独立窗口视频通道](../cmd/opengv/session_app_video_windows.go)根据窗口 ID 和本次打开的序号选择渲染器。JPEG 在接收线程解码为 RGBA，直接提交给该窗口的渲染线程。尺寸与输入状态稳定时，后台继续拉帧。远端尺寸、光标、输入状态或本地焦点有变化时，界面再更新布局和输入映射。选择器仅接收不超过 192×108 的缩略图。首次成功呈现后，若独立窗口仍在前台，才收起桌面。
+
+## 自动检查依赖
+
+在仓库根目录运行 `python -B tools/update_mygo.py`，查询并校验 MyGo v1 标签。添加 `--apply` 才会同步根模块和移动绑定的依赖文件。运行 `python -B tools/test_update_mygo.py` 可离线验证版本比较和写入失败时的恢复流程。
 
 [依赖检查工作流](../.github/workflows/mygo.yml)每日运行，也可手动触发。发现变化时，在临时检出中构建主客户端和查看器，成功后输出 `mygo.patch` 供审查。该工作流只有代码读取权限。普通用户使用[客户端更新](software-updates.md)时无需安装 Go 或单独下载 MyGo。
 
-## 目前能用什么
+## 窗口行为
 
-### Windows 完整桌面（v0 兼容分支）
+### Windows 完整桌面
 
 - **标题栏。** [完整桌面](../internal/desktopui/session.go)只保留 40 DIP 高的标题栏，没有底部工具栏。全屏或手动隐藏后，在顶部中央悬停 420 ms 可临时唤回同一标题栏，不改变视频布局。拖动或捕获鼠标时不触发。独立应用窗口保留自己的悬浮条。
 - **窗口尺寸。** [会话外窗](../cmd/opengv/session_fit_windows.go)下限从 800×480 降至 **480×300 DIP**。默认请求 1280×720 DIP 客户区；首次显示前仅在默认居中窗口超出工作区时缩小，不等首帧。拖边与「控制中心 → 窗口 → 适应画面比例」共用下限；后者只按当前画面调整一次本机窗口，不锁比例、不改远端分辨率。
 - **窄窗布局。** 内容宽度不足 640 DIP 时隐藏时长，「独立窗口」只显示图标；不足 560 DIP 时多屏标签合为「全部显示屏」。[控制中心](../internal/desktopui/session_controls.go)在窄窗中可缩为图标，高度不足时将全屏、退出等操作移到菜单顶部。长菜单、连接详情和按键映射正文可滚动。
-- **同窗分层。** D3D11 共享纹理和 NV12 都由 MyGo 与标题栏、统计浮层在同一窗口合成。视频不进控件缓存，不另开交换链。[presenter](../cmd/opengv/session_presenter.go)用单槽合并待提交帧。通过 [build-video.ps1](../tools/build-video.ps1) 构建时，`PostVideo` 在 UI 线程取最新帧，纯画面只请求重绘；首帧、切屏、视频尺寸或状态变化仍优先更新完整视图。独立应用窗口同尺寸换帧也只请求重绘。普通构建走 `Window.Update`，没有 DXGI 呈现回调。
-- **输入。** 统计浮层允许点击穿透，菜单阻断远端输入。视频构建中，[画布上的指针移动](../internal/desktopui/session_motion_test.go)在无按钮按下、悬停状态不变时无需重建控件。多按钮拖动保持捕获到最后一个按钮松开。失焦或最小化会收起菜单、释放输入，恢复后须重新单击画面。
+- **画面布局。** [会话窗口](../cmd/opengv/session_window.go)将标题栏占用的高度按当前缩放换算为物理像素，再把上边距和画面缩放方式交给渲染器。全屏或隐藏标题栏时上边距为零。改变窗口大小会重绘保留的画面，即使远端已停止发包。
+- **输入。** 统计浮层允许点击穿透，菜单阻断远端输入。[指针移动](../internal/desktopui/session_motion_test.go)在无按钮按下、悬停状态不变时无需重建控件。多按钮拖动保持捕获到最后一个按钮松开。失焦或最小化会收起菜单、释放输入，恢复后须重新单击画面。
 - **最小化。** [会话窗口](../cmd/opengv/session_window.go)最小化后继续接收和解码，只暂缓普通画面提交；单纯失焦不会暂缓提交。首帧、切屏和视频尺寸变化仍随状态提交。统计更新不取走暂存帧，替换暂存帧也不计入「待提交帧替换」。还原时提交最新帧，不等新包；断开时释放暂存帧。
 
-### 独立只读窗口（v1.0.0-beta.13）
+### 独立只读窗口
 
-[ogv-watch](../cmd/ogv-watch/) 是单独构建的查看器（最小 360×240 DIP），不替代主客户端的观看模式。[`RetainedVideo`](../internal/mygobridge/retained_windows.go) 换帧无需重新挂载视图，统计用信号独立更新；两端共用分片重组、帧序检查和[读数布局](../internal/streamhud/layout.go)。单击画面或按 H 切换统计，F11 切换全屏，Esc 退出全屏。
+[ogv-watch](../cmd/ogv-watch/) 是单独构建的查看器（最小 360×240 DIP），与主客户端的观看模式分开。两端共用分片重组、帧序检查和[统计布局](../internal/streamhud/layout.go)。查看器在整个客户区等比显示视频。单击画面或按 H 切换统计，F11 切换全屏，Esc 退出全屏。
 
 - **本机演示。** 无参数启动只生成合成画面，不采集桌面。空格暂停或恢复；隐藏时停止生成。
 - **局域网只看。** 窗口最小化或隐藏时（`WindowHidden`）仍解码 H.264。首帧照常发布，之后[只暂存最新帧](../cmd/ogv-watch/output_windows.go)，替换或退出时释放废弃的纹理句柄。还原时发布暂存帧一次，无需新包。
@@ -36,20 +49,44 @@
 - [双会话回环](../cmd/opengv/session_isolation_windows_test.go)共用临时配置。强退一个测试子进程并确认其登记已清除后，另一个须在原连接上再上报至少两次有效统计（`FPSx10`、`RecvKbps` 均大于 0）。剩余会话正常退出后才可取得被控角色。
 - [带主窗的回环](../cmd/opengv/session_isolation_main_windows_test.go)还检查原主窗可见、响应 `WM_NULL`，会话列表按 0 → 2 → 1 → 0 更新。测试使用受限 Job 和[专用入口](../cmd/opengv/session_isolation_entry_windows_test.go)，不启动账号服务、局域网发现或托盘。
 
-### 构建与回环（Windows x64、Go、MinGW、PowerShell 7）
+## 构建与测试
 
-在仓库根目录执行，需已缓存依赖。**无窗口单测**不需要预构建客户端：
+在 Windows 10/11 x64 的仓库根目录运行，使用 Go 1.27.3+、MinGW-w64 GCC/G++ 和 PowerShell 7。普通 `go build` 和[构建脚本](../tools/build-video.ps1)使用相同的原生视频路径，都包含 DXGI 呈现计数。脚本先测试原生渲染器，主客户端另有托盘注册状态适配和输入测试。`-RetainedViewer` 选择只读查看器，使用 `mygo_retained` 构建标签和同一份依赖。
+
+### 分层验证
+
+用 `go list -mod=readonly -deps ./internal/nativevideo ./internal/media` 查看解码和渲染依赖。Windows CI 会拦截两者对 MyGo 或桌面 UI 包的直接或间接依赖。
+
+在交互式桌面上，以下命令分别验证渲染器像素、真实 MyGo 窗口的界面透明度。后者使用测试进程自己的界面缓冲区，检查连接中和结束后遮罩不透明、播放时画面区域透明、桌面标题栏仍不透明。这两项检查各自验证一层。系统允许 Windows Graphics Capture 时，可用 `OGV_TEST_VIDEO_PIXELS=1` 配合 `TestMyGoVideoLoopback` 检查测试子窗口最终合成的双色图。
 
 ```powershell
-$env:GOPROXY = 'off'; $env:CGO_ENABLED = '1'
+$env:OGV_TEST_NATIVE_VIDEO = '1'
+go test -count=1 -v ./internal/nativevideo
+$env:OGV_TEST_OVERLAY = '1'
+go test -count=1 -v ./cmd/opengv -run '^TestSessionOverlay$'
+Remove-Item Env:OGV_TEST_NATIVE_VIDEO, Env:OGV_TEST_OVERLAY
+```
+
+### 无窗口回归
+
+依赖已缓存时可设置 `$env:GOPROXY = 'off'`。以下测试无需预先生成客户端。在未启用 GPU 夹具的环境中运行。
+
+```powershell
+$env:CGO_ENABLED = '1'
+go test -mod=readonly -race -count=1 ./internal/nativevideo
+go test -mod=readonly -tags mygo_retained -race -count=1 ./cmd/ogv-watch
+go test -mod=readonly -race -count=1 -run '^Test(NativeSessionVideo|NativeAppWindowSurface|AppWindowSurfaceLayers|Retained.*)$' ./internal/desktopui
 go test -mod=readonly -race -count=1 -run '^TestSession(RecallTitleBar|CompactTitleHitTargets|ControlCenter.*|DialogLayout|LayerRefresh)$' ./internal/desktopui
 go test -mod=readonly -race -count=1 -run '^Test(IdleRefresh.*|SessionDecoder(StillPictureRefresh|LostWholeTail))$' ./internal/desktopcore ./cmd/opengv
 go test -mod=readonly -race -count=1 -run '^Test(Presenter.*|Session(Initial|Fit)Bounds.*|PresentIntervals.*|Isolation(Profile|SessionArgs|MainViewTracksChildExit))$' ./cmd/opengv
-go -C internal/mygobridge test -mod=readonly '-modfile=beta13.mod' -tags mygo_retained -race -count=1
-go test -mod=readonly -race -count=1 ./cmd/ogv-watch/output_windows.go ./cmd/ogv-watch/output_windows_test.go
+go test -mod=readonly -tags opengv_input_test -count=1 -run '^TestSessionPassivePointer' ./internal/desktopui
 ```
 
-**以下回环会打开真实窗口**，只在空闲的交互式测试桌面按组运行。测试用临时配置，向 `127.0.0.1` 发送合成视频，不采集桌面。构建脚本先跑临时 overlay 测试；`-RetainedViewer` 另测[窗口可见性](../cmd/ogv-watch/view_windows_test.go)和[静帧恢复](../cmd/ogv-watch/watch_windows_test.go)，不改主模块版本。可将 `OGV_RETAINED_SNAPSHOT` 指向尚不存在的 PNG 文件，随查看器构建导出合成测试图。
+[查看器的界面测试](../cmd/ogv-watch/view_windows_test.go)用渲染替身连续更新 144 次，检查文字绑定、测量和布局次数不变，再单独更新 RTT。可将 `OGV_RETAINED_SNAPSHOT` 指向尚不存在的 PNG 路径，导出测试中合成的演示画面和统计浮层。该图无法验证真实 GPU 呈现。
+
+### 实窗回环
+
+以下回环会打开真实窗口，只在空闲的交互式测试桌面按组运行。测试使用临时配置，向 `127.0.0.1` 发送合成视频，不采集桌面。若只验证后端，可单独设置 `OGV_TEST_NATIVE_VIDEO=1` 并运行 `go test -count=1 -v ./internal/nativevideo`，结束后清除该变量。
 
 ```powershell
 $env:OGV_MYGO_TEST_CLIENT = Join-Path $env:TEMP "OpenGV-$([guid]::NewGuid()).exe"
@@ -60,10 +97,10 @@ $env:OGV_RETAINED_TEST_CLIENT = Join-Path $env:TEMP "ogv-watch-$([guid]::NewGuid
 # 主客户端：检查标题栏和连接信息，另测控制 / 观看切屏
 $env:OGV_TEST_COMPACT = '1'  # 仅 Video 按窗口 DPI 缩到外窗下限
 go test -count=1 -v -run '^TestMyGo(Video|DisplaySwitch|Watch)Loopback$' ./cmd/opengv
-# beta.13：检查连续出图，不操作最小化
+# 只读查看器连续播放
 go test -count=1 -v -run '^TestMyGoRetainedWatchLoopback$' ./cmd/opengv
 
-# beta.13：最小化、还原与最后一帧（需增强查看器）
+# 只读查看器最小化、还原与最后一帧
 $env:OGV_TEST_RETAINED_MINIMIZE = '1'
 go test -count=1 -v -run '^TestMyGoRetainedMinimizeLoopback$' ./cmd/opengv
 
@@ -84,15 +121,18 @@ $env:OGV_ISOLATION_TEST_MAIN = '1'
 go test -count=1 -v -run '^TestMyGoSessionIsolationMainLoopback$' ./cmd/opengv
 ```
 
-- [视频回环](../cmd/opengv/session_video_windows_test.go)中，`OGV_TEST_SHARED=1` 对 `Video` 额外检查呈现指标标签，对 `RetainedWatch` 要求共享纹理与 DXGI 呈现日志。另开终端用 `OGV_DISABLE_SHARED_VIDEO=1` 测 NV12，不要同时设置两者。
+- [视频回环](../cmd/opengv/session_video_windows_test.go)中，设置 `OGV_TEST_SHARED=1` 后，`Video` 和 `RetainedWatch` 都要求共享纹理与 DXGI 成功呈现日志。另开终端用 `OGV_DISABLE_SHARED_VIDEO=1` 测 NV12，避免同时设置两者。
+- 要检查界面是否遮住画面，可在支持 Windows Graphics Capture 的系统上设置 `$env:OGV_TEST_VIDEO_PIXELS = '1'`，单独运行 `go test -count=1 -v -run '^TestMyGoVideoLoopback$' ./cmd/opengv`。[合成检查](../cmd/opengv/session_composition_windows_test.go)只捕获已核对进程归属的回环测试窗口，检查标题栏、黑边和双色画面。它不测显示器扫描输出。
 - [最小化回环](../cmd/opengv/session_minimize_windows_test.go)检查最小化时继续解码、不再提交普通帧；还原后动态画面继续播放，停发时也能呈现一次暂存帧。
-- [beta.13 最小化回环](../cmd/opengv/session_retained_minimize_windows_test.go)使用只读握手和合成视频。验证动态播放、最小化期间不提交或呈现新帧、还原时恢复播放，并检查停发后还原所呈现的序列号等于最后解码帧。测试专用指标仅在显式设置 `OGV_LOOPBACK_METRICS=1` 且连接回环地址时输出；不会随控制消息发送到网络。另测强制读回时取消 `OGV_TEST_SHARED` 并设 `OGV_DISABLE_SHARED_VIDEO=1`。
+- [只读查看器最小化回环](../cmd/opengv/session_retained_minimize_windows_test.go)使用只读握手和合成视频。验证动态播放、最小化期间不提交或呈现新帧、还原时恢复播放，并检查停发后还原所呈现的序列号等于最后解码帧。仅在显式设置 `OGV_LOOPBACK_METRICS=1` 且连接回环地址时，查看器才将测试指标写入本地标准输出管道。这些指标不会随控制消息发送到网络。另测强制读回时取消 `OGV_TEST_SHARED` 并设 `OGV_DISABLE_SHARED_VIDEO=1`。
 - [4K 回环](../cmd/opengv/session_uhd_windows_test.go)分别统计接收、解码、提交、绘制和 DXGI 呈现。[呈现间隔](../cmd/opengv/session_present_gaps_windows.go)的 P95 和最大值只统计新帧之间的间隔，最小化、还原、切屏或视频尺寸变化时重置。这些读数不代表屏幕刷新率或端到端延迟。
 - 隔离用例发现已有 OpenGV 时会跳过。查看 `-v` 输出，`SKIP` 不算通过。回环不覆盖真实网络、游戏、完整生产启动或其他平台。
 
-## 机械迁移实测
+## 历史记录
 
-OpenGV `4f591bc9`，Windows/amd64，Go 1.27.4，MyGo `a6b14439` → `fbcf77d0`。以下是该提交的历史审计，不是当前工作区的统计。脚本按该提交原始字节导出客户端及 UI 编译依赖：根模块扫描 297 个 Go 文件（109 个直接导入 `mygo/ui`），嵌套模块 `internal/mygobridge` 的 3 个文件另扫，无改写或 TODO。
+### 2026-12-16 机械迁移审计
+
+审计使用 OpenGV `4f591bc9`（2026-12-15）、Windows/amd64、Go 1.27.4，比较 MyGo `a6b14439` → `fbcf77d0`。按该提交原始字节导出客户端及 UI 编译依赖，根模块扫描 297 个 Go 文件，其中 109 个直接导入 `mygo/ui`。另扫当时嵌套模块的 3 个文件，无改写或 TODO。以下只记录机械改写时的工作量。
 
 | 目录 | 改写文件（非测试 + 测试） | 含 TODO 文件 | TODO（非测试 + 测试） |
 | --- | ---: | ---: | ---: |
@@ -101,45 +141,13 @@ OpenGV `4f591bc9`，Windows/amd64，Go 1.27.4，MyGo `a6b14439` → `fbcf77d0`�
 | `internal/shortcut` | 1 + 0 | 0 | 0 |
 | **合计** | **55** | **42** | **528** |
 
-复扫新增改写 **0**，528 条提示仍在。优先查元素键（161）、样式（146）和只执行一次的分支或循环（95）；`internal/desktopui/app.go` 单文件 98 条。本机 CRLF 副本报 109 个改写文件，多出的 54 个只是换行变化，TODO 相同。
+当时复扫新增改写 **0**，仍有 528 条提示，主要涉及元素键（161）、样式（146）和只执行一次的分支或循环（95）。`internal/desktopui/app.go` 单文件 98 条。本机 CRLF 副本报 109 个改写文件，多出的 54 个只是换行变化，TODO 相同。
 
-`internal/desktopui` 在稳定版可编译；改写后换 beta，`go test -c` 在 52 个文件中报出 **383 条诊断**（非测试 249，测试 134），其中 16 个测试文件未被工具改写。诊断可能连锁，不能与 TODO 相加；不含 `cmd/opengv`。
+当时的 `internal/desktopui` 在迁移前可编译。仅做机械改写并换到 beta 后，`go test -c` 在 52 个文件中报出 **383 条诊断**（非测试 249，测试 134），其中 16 个测试文件未被工具改写。诊断可能连锁，不能与 TODO 相加。此项未包含 `cmd/opengv`。
 
-## 人工迁移顺序
+## 回归范围
 
-1. **迁移窗口状态。** `cmd/opengv` 有 7 个 `ui.View` 入口：主窗、会话、窗口选择器、独立窗口、文件传输、终端、端口映射。保持 [UI 与控制器分工](project-structure.md)，通过 `Window.Update` / `Context.Post` 在 UI 线程写信号。空 `Update` 和 `Invalidate` 不会重跑 `session_tools.go` 的 `snapshot/fill`。表单指针换 `ui.NewSignal`，列表用稳定 ID + `ui.For`，条件用 `ui.Show`，尺寸在绑定内读 `c.Size().Get()`。
-2. **拆开视频和首帧通知。** 保留 [presenter](../cmd/opengv/session_presenter.go) 的单槽合帧；纯视频只走 `applyVideo`，切屏、改尺寸、结束时同步更新状态。[会话窗口](../cmd/opengv/session_window.go) 的 `ready/readyFrame` 要移出视图构建，在首个视频帧绘制后只通知一次，不能用解码或赋值代替。
-3. **接通图源。** 桥内调用 `imagesrc.Enable()`，用 `ui.Image(func() ui.ImageSource { … })` 绑定。同一图源换帧时调用 `Frame` 收到的刷新回调。无窗口对照：省略 `Enable` 会挂载失败，省略刷新只画首帧。
-4. **重做浮层与事件路由。** 统计和提示允许点击穿透，菜单、设置、授权弹窗阻断远端输入。`PopoverBase/DialogBase` 用开关信号，菜单用 `Placement`、`OnClick`。把 [画布](../internal/desktopui/session_input.go) 的 `HandleInput` 拆为 `OnPointer`、`OnPointerMove`、`OnScroll`、`OnKey` 和 `OnKeyUp`，再适配到 [会话队列](../cmd/opengv/session_input.go)。`ObserveInput` 不消费事件；焦点元素可先于窗口快捷键处理按键，勿将本地快捷键的重复和抬键转发给远端。
-
-## 切换生产前的验收门槛
-
-- **构建**：对目标版本重跑审计，同步根模块和桥模块的 MyGo 版本及校验和，保留 `opengvbridge` 的本地替换。Windows 10/11 x64（CGO + MinGW）普通构建与补丁构建都须通过；逐项处理 TODO，跑 `mygo vet` 和 [CI](../.github/workflows/ci.yml)。
-- **渲染**：在两版的临时 overlay 下复验 D3D11 呈现补丁、UI 包编译及桥测试。`TestPoolSharedSurfaceLifetime` 在 overlay 下模拟回调，`TestRetainedVideoLayer` 用内存图像。仍须真机核验常规与 uncapped Present、遮挡恢复、共享句柄寿命及失败回落 NV12。提交、绘制、呈现分别计数，不等于屏幕刷新率。
-- **窗口**：迁移 `Tester`（`ClickAt(ui.Point)`、`MoveTo`、`Resize`），检查 `Untracked()`、`StaticEffects()` 为空。验证静帧能更新浮层、动帧不重建控件、浮层收起无残影。另验冷启动、托盘唤回、多窗口关闭、定时器取消及迟到回调。
-- **输入与权限**：[完整桌面](smart-desktop-input.md) 用物理键、远端 IME；核对 DPI 与黑边映射，相对移动只取 Raw Input，首次捕获不透传点击。Shift+Esc、失焦、最小化、开菜单、切屏或断线须释放捕获和按键。[独立窗口](independent-window-remote.md) 另行授权，本地 IME 接 `TextInputClient`，只发确认文字；仅观看不发输入，受限协助不开放工具。
-- **平台与回退**：Windows 原生桥不进入共享核心。回归 Linux 服务端构建、Android 与 Web 查看端；任一门槛未过，沿用稳定版及配套补丁。
-
-## 离线复现（仓库根目录，pwsh 7）
-
-确认 `mygo version` 为 `1.0.0-beta.13`，Go 依赖已缓存。历史审计时因缺少完整 CLI 所需的 `rpm`、`circl` 指定版本，曾单独编译上游原版 `cmd/mygo/migrate_ui.go` 与 `internal/uimigrate`，仅另接命令入口。只改临时副本 `$d`；末步预期编译失败，查看 `$e` 后可丢弃副本。
-
-```powershell
-$ErrorActionPreference='Stop'
-$env:GOWORK='off'; $env:GOPROXY='off'; $env:CGO_ENABLED='1'
-$b = (Resolve-Path ../mygo-beta13-check).Path
-$d = (New-Item -Type Directory -Path "../ogv-audit-$([guid]::NewGuid())").FullName
-$dirs = 'cmd/opengv','internal/desktopui','internal/shortcut','internal/power','internal/proto','internal/wake'
-$files = $dirs | ForEach-Object { "$_/*.go" }
-git -c core.autocrlf=false archive -o "$d/src.tar" 4f591bc9 -- go.mod go.sum internal/mygobridge $files
-tar -xf "$d/src.tar" -C $d
-if ($LASTEXITCODE -or !$d -or !(Test-Path "$d/go.mod")) { throw '未生成副本' }
-mygo migrate-ui $d | Select-Object -Last 1
-mygo migrate-ui -write $d | Select-Object -Last 1
-$r = mygo migrate-ui $d
-$r[-1]; ($r -match '\.go:\d+: ' -replace ':\d+: .*','' | Sort-Object -Unique).Count
-mygo migrate-ui "$d/internal/mygobridge"
-go -C $d mod edit '-require=github.com/egoist/mygo@v1.0.0-beta.13' "-replace=github.com/egoist/mygo=$b"
-$e = go -C $d test -c -mod=mod '-gcflags=opengv/internal/desktopui=-e' ./internal/desktopui 2>&1
-($e -match '\.go:\d+:\d+: ').Count
-```
+- **窗口和控件。** MyGo 的 `ui.View` 在挂载时构建视图，[控制器通过信号发布状态](../internal/desktopui/retained.go)。核对输入焦点、菜单、滚动位置和弹窗，确认静帧能更新浮层、动帧不重建控件。另验冷启动、托盘唤回、多窗口关闭、定时器取消及迟到回调。
+- **画面。** 分开验证共享纹理和强制 NV12。检查首帧、遮挡恢复、切屏、缩放及结束清屏。主客户端在首张新图成功呈现且窗口可见后，才向启用状态报告的父进程通知就绪。
+- **输入与权限。** [完整桌面](smart-desktop-input.md)使用物理键和远端 IME。核对 DPI、黑边坐标和相对鼠标。失焦、最小化、切屏或断线时释放捕获和按键。[独立窗口](independent-window-remote.md)另行授权，本地 IME 只发确认文字。仅观看不发输入，受限协助不开放工具。
+- **平台。** Windows 原生渲染器留在桌面端。Linux 服务、Android 和网页查看器需各自回归。

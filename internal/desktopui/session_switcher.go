@@ -2,10 +2,10 @@ package desktopui
 
 import (
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -105,9 +105,8 @@ func (a *App) switcherDeviceKey() string {
 }
 
 type switcherFocus struct {
-	key    string
-	index  int
-	height float32
+	key   string
+	index int
 }
 
 const (
@@ -116,88 +115,79 @@ const (
 	switcherStride    = switcherRowHeight + switcherRowGap
 )
 
-func (prev switcherFocus) focusIndex(panel, list ui.Element, rows []switcherRow, height float32) int {
-	at := slices.IndexFunc(rows, func(r switcherRow) bool { return r.key == prev.key })
-	page := max(1, int(height+switcherRowGap)/switcherStride)
-	down, up := list.Shortcut(0, ui.KeyPageDown), list.Shortcut(0, ui.KeyPageUp)
-	switch {
-	case prev.index < 0 || panel.Focused():
-		// Also restore the choice after a click in the dialog's padding.
-		return max(0, at)
-	case prev.key != "" && at < 0:
-		// The focused window ended. Prefer its neighbour, not a stale callback.
-		return min(prev.index, len(rows)-1)
-	case down:
-		return min(at+page, len(rows)-1)
-	case up:
-		return max(0, at-page)
-	}
-	return -1 // Leave native focus alone, including Tab to the footer.
-}
-
-func (a *App) switcherList(c *ui.Context, panel ui.Element, rows []switcherRow, width, height float32) {
-	// One Tab stop for the list. MyGo moves focus (not activation) with
-	// Up/Down and Home/End, and returns to the same button from the footer.
-	list := ui.Scroll(c.Key("list")).Grow(1).MinHeight(0).FillWidth().FocusGroup(ui.Vertical)
-	prev := ui.Local(list, "focus", func() switcherFocus {
-		return switcherFocus{key: a.switcherDeviceKey(), index: -1}
+func (a *App) switcherList(panel ui.Element, prev *switcherFocus, rows []switcherRow, width, height float32) {
+	at := prev.index
+	buttons := make([]ui.Element, len(rows))
+	// A press on the panel's padding shouldn't strand keyboard navigation.
+	panel.OnClick(func() { buttons[prev.index].Focus() })
+	list := ui.ScrollView().Key("list").Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).FocusGroup(ui.Vertical)
+	list.OnKey(func(key ui.KeyEvent) bool {
+		if key.Mods != 0 || key.Key != ui.KeyPageUp && key.Key != ui.KeyPageDown {
+			return false
+		}
+		step := max(1, int(height+switcherRowGap)/switcherStride)
+		if key.Key == ui.KeyPageUp {
+			step = -step
+		}
+		buttons[min(max(0, prev.index+step), len(rows)-1)].Focus()
+		return true
 	})
-	focusAt := prev.focusIndex(panel, list, rows, height)
-	var current switcherFocus
 	list.Children(func() {
-		ui.Column(c).FillWidth().PaddingRight(6).Gap(switcherRowGap).AlignItems(ui.Stretch).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Padding(0, 6, 0, 0), s.Gap(switcherRowGap), s.Align(s.Stretch)).Children(func() {
 			for i, r := range rows {
-				b := ui.ButtonBase(c.Key(r.key)).FillWidth().Height(switcherRowHeight).PaddingX(10).Gap(8).Radius(5).
-					Background(colSide).Border(1, colSide).
-					FocusRingColor(colBlue).FocusRingOffset(-2).OnClick(func() { a.recallSwitcherRow(r) })
-				if i == focusAt {
-					b.Focus().ScrollIntoView()
-				}
-				if b.Focused() {
-					current = switcherFocus{r.key, i, height}
-					// A reorder or resize can hide a button without changing focus.
-					// Do not pin it on every frame: the wheel must still work.
-					if prev.key == r.key && current != *prev {
-						b.ScrollIntoView()
+				b := ui.ButtonBase().Key(r.key).Style(s.Width(s.Fill), s.Height(switcherRowHeight), s.Padding(0, 10),
+					s.Gap(8), s.Radius(5), s.Background(colSide), s.BorderWidth(1), s.BorderColor(colSide),
+					s.Hover(s.Background(colSel), s.BorderColor(colSel)),
+					s.Focused(s.Background(colBluePale), s.BorderColor(colBlue))).
+					FocusRingColor(colBlue).FocusRingOffset(-2).OnClick(action(func() { a.recallSwitcherRow(r) }))
+				buttons[i] = b
+				visible := b.InView(ui.InViewOptions{Amount: .95})
+				b.OnFocus(func(focused bool) {
+					if focused {
+						if prev.key != r.key && a.sessionsError != "" {
+							a.sessionsError = ""
+							Refresh()
+						}
+						*prev = switcherFocus{key: r.key, index: i}
 					}
-					// A manual scroll may have hidden the target. First bring it
-					// back for confirmation instead of activating an unseen window.
-					if !b.InViewAmount(.95) && (b.Shortcut(0, ui.KeyEnter) || b.Shortcut(0, ui.KeySpace)) {
-						b.ScrollIntoView()
+				}).OnKey(func(key ui.KeyEvent) bool {
+					if key.Key != ui.KeyEnter && key.Key != ui.KeySpace {
+						return false
 					}
-					// Holding Enter on the title button must not immediately
-					// recall a window or keep retrying a failed recall.
-					b.HandleInput(func(ev ui.InputEvent) bool {
-						return ev.Kind == ui.InputKeyDown && ev.Key == ui.KeyEnter && ev.Repeat
-					})
-					b.Background(colBluePale).BorderColor(colBlue)
-				} else if b.Hovered() {
-					b.Background(colSel).BorderColor(colSel)
-				}
-				r.buttonContent(c, b, width)
+					if key.Repeat {
+						return true
+					}
+					// Reveal an offscreen target before allowing activation.
+					if key.Mods == 0 && !visible.Peek() {
+						b.ScrollIntoView(ui.ScrollIntoViewOptions{})
+						return true
+					}
+					return false
+				})
+				r.buttonContent(b, width)
 			}
 		})
 	})
-	if prev.index >= 0 && prev.key != current.key {
-		a.sessionsError = ""
-	}
-	*prev = current
+	buttons[at].AutoFocus()
 }
 
 // The theme tooltip can be wider than a narrow window. Constrain the
 // native tooltip to the panel and only show it for elided text.
-func switcherTooltip(c *ui.Context, anchor ui.Element, text string, width float32) {
-	if !anchor.Truncated() {
-		return
-	}
-	ui.TooltipBase(c, anchor, func(tip ui.Element) {
-		tip.MaxWidth(min(320, width)).Padding(5, 8).Radius(5).Background(colTxt).Children(func() {
-			ui.Text(c, text).FontSize(12).TextColor(colWhite)
+func switcherTooltip(anchor ui.Element, text string, width float32) {
+	truncated := anchor.Truncated()
+	ui.TooltipBase(anchor, func() string {
+		if truncated.Get() {
+			return text
+		}
+		return ""
+	}, func(tip ui.Element) {
+		tip.Style(s.MaxWidth(min(320, width)), s.Padding(5, 8), s.Radius(5), s.Background(colTxt)).Children(func() {
+			ui.Text(text).Style(s.FontSize(12), s.TextColor(colWhite))
 		})
 	})
 }
 
-func (r switcherRow) buttonContent(c *ui.Context, b ui.Element, width float32) {
+func (r switcherRow) buttonContent(b ui.Element, width float32) {
 	name := strings.TrimSpace(r.name)
 	identity := r.target
 	if name == "" || name == r.target {
@@ -207,105 +197,132 @@ func (r switcherRow) buttonContent(c *ui.Context, b ui.Element, width float32) {
 	}
 	b.Label(r.action + "：" + identity).Description(r.kind).Children(func() {
 		if width >= 280 {
-			chromeIcon(c, r.icon, 20, colBlueD)
+			chromeIcon(r.icon, 20, colBlueD)
 		}
 		// Keep both ends of a machine name and give the unique ID/address
 		// its own space. The full identity is available even when both elide.
-		info := ui.Column(c).Grow(1).Basis(0).MinWidth(0).AlignItems(ui.Stretch).Gap(2)
-		switcherTooltip(c, info, identity, width)
+		info := ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Align(s.Stretch), s.Gap(2))
+		switcherTooltip(info, identity, width)
 		info.Children(func() {
-			ui.Text(c, name).FontSize(13).TextColor(colTxt).SingleLine().TruncateMiddle()
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-				ui.Text(c, r.kind).FontSize(11).TextColor(colTxt2).SingleLine().Shrink(0)
+			ui.Text(name).Style(s.FontSize(13), s.TextColor(colTxt), s.SingleLine(true)).TruncateMiddle()
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Text(r.kind).Style(s.FontSize(11), s.TextColor(colTxt2), s.SingleLine(true), s.NoShrink(true))
 				if name != r.target {
-					ui.Text(c, r.target).FontSize(11).TextColor(colTxt2).MinWidth(0).Shrink(1).SingleLine().TruncateMiddle()
+					ui.Text(r.target).Style(s.FontSize(11), s.TextColor(colTxt2), s.MinWidth(0), s.Shrink(1), s.SingleLine(true)).TruncateMiddle()
 				}
 			})
 		})
 		if width >= 356 {
-			ui.Text(c, r.action).FontSize(13).TextColor(colBlueD).NoWrap().Shrink(0).PassThrough()
+			ui.Text(r.action).Style(s.FontSize(13), s.TextColor(colBlueD), s.NoWrap(true), s.NoShrink(true)).PassThrough(true)
 		} else {
-			chromeIcon(c, iconArrow, 16, colBlueD)
+			chromeIcon(iconArrow, 16, colBlueD)
 		}
 	})
 }
 
-func (a *App) sessionSwitcher(c *ui.Context) {
-	if !a.sessionsOpen {
-		return
-	}
-	if a.pendingAssistance() != nil || a.outboundBlocked() {
-		a.closeSessionSwitcher()
-		return
-	}
-	rows := a.switcherRows()
-	if len(rows) == 0 {
-		a.sessionsError = ""
-	}
-	width, height := c.Size()
-	pw := min(490, max(1, width-28))
-	pad, gap := float32(16), float32(8)
-	if pw < 380 {
-		pad = 10
-	}
-	if height < 220 {
-		pad, gap = 8, 4
-	}
-	// Reserve the same line for the note and any error, so a failed recall
-	// does not push the focused row below the viewport.
-	const titleH, noteH, footerH = 26, 18, 30
-	fixed := 2*pad + 3*gap + titleH + noteH + footerH
-	visibleRows := min(4, max(1, len(rows)))
-	listH := min(float32(visibleRows*switcherStride-switcherRowGap), max(0, height-24-fixed))
-	inner := max(1, pw-2*pad)
-	panel := ui.DialogBase(c, &a.sessionsOpen, func(back, panel ui.Element) {
-		back.Background(ui.RGBA(0, 0, 0, .30))
-		panel.TabStop(false).Label("当前会话").Size(pw, min(fixed+listH, max(1, height-24))).
-			Radius(8).Clip().Background(colWhite).Shadow(0, 10, 28, 0, ui.RGBA(0, 0, 0, .20))
-		ui.Column(c).Fill().Padding(pad).AlignItems(ui.Stretch).Gap(gap).Children(func() {
-			ui.Row(c).FillWidth().Height(titleH).Shrink(0).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "当前会话").FontSize(18).Bold().TextColor(colTxt).SingleLine()
-				if len(rows) > 1 {
-					ui.Spacer(c)
-					ui.Text(c, fmt.Sprintf("%d 个窗口", len(rows))).FontSize(12).TextColor(colTxt2).SingleLine()
-				}
+func (a *App) sessionSwitcher() {
+	c := ui.Current()
+	open := boolSignal(&a.sessionsOpen)
+	ui.Watch(open.Get, func(on, _ bool) {
+		if !on {
+			a.closeSessionSwitcher()
+		}
+	})
+	ui.Watch(revision, func(_, _ uint64) {
+		if a.sessionsOpen && (a.pendingAssistance() != nil || a.outboundBlocked()) {
+			a.closeSessionSwitcher()
+			open.Set(false)
+			Refresh()
+		}
+	})
+	ui.DialogBase(open, func(back, panel ui.Element) {
+		back.Style(s.Background(s.RGBA(0, 0, 0, .30)))
+		// Escape also dismisses the dialog while a tooltip is showing.
+		panel.Label("当前会话").Style(s.Radius(8), s.Overflow(s.Clip), s.Background(colWhite),
+			s.Shadow(s.BoxShadow{Y: 10, Blur: 28, Color: s.RGBA(0, 0, 0, .20)})).
+			OnShortcut(0, ui.KeyEscape, action(a.closeSessionSwitcher))
+		prev := switcherFocus{key: a.switcherDeviceKey(), index: -1}
+		roster := ui.NewMemoFunc(func() []switcherRow {
+			revision()
+			return a.switcherRows()
+		}, func(a, b []switcherRow) bool {
+			return slices.EqualFunc(a, b, func(x, y switcherRow) bool {
+				return x.key == y.key && x.name == y.name && x.kind == y.kind
 			})
-			if a.sessionsError != "" {
-				note := ui.Text(c, a.sessionsError).Height(noteH).Shrink(0).FontSize(12).TextColor(colQualityError).SingleLine()
-				switcherTooltip(c, note, a.sessionsError, inner)
-			} else {
-				ui.Text(c, "切换窗口不会重新连接。").Height(noteH).Shrink(0).FontSize(12).TextColor(colTxt2).SingleLine()
+		})
+		ui.Dynamic(func() {
+			rows := roster.Get()
+			// Retain the selected window across reorders. Clear its error
+			// before building the note if a neighbour replaces it.
+			at := slices.IndexFunc(rows, func(r switcherRow) bool { return r.key == prev.key })
+			if at < 0 {
+				a.sessionsError = ""
+				at = min(max(0, prev.index), len(rows)-1)
 			}
-			if len(rows) == 0 {
-				ui.Box(c).Grow(1).MinHeight(0).Center().Children(func() {
-					ui.Text(c, "暂无可切换的会话窗口").FontSize(13).TextColor(colTxt2).SingleLine()
-				})
-			} else {
-				a.switcherList(c, panel, rows, inner, listH)
+			if at >= 0 {
+				prev = switcherFocus{key: rows[at].key, index: at}
 			}
-			ui.Row(c.Key("footer")).FillWidth().Height(footerH).Shrink(0).AlignItems(ui.Center).Gap(8).Children(func() {
-				if len(rows) > 0 {
-					hint := "↑↓ 选择   Enter 显示   Esc 取消"
-					if inner < 224 {
-						hint = "↑↓ 选择   Enter 显示"
+			size := c.Size().Get()
+			width, height := size.Width, size.Height
+			pw := min(490, max(1, width-28))
+			pad, gap := float32(16), float32(8)
+			if pw < 380 {
+				pad = 10
+			}
+			if height < 220 {
+				pad, gap = 8, 4
+			}
+			// Reserve the same line for the note and any error, so a failed recall
+			// does not push the focused row below the viewport.
+			const titleH, noteH, footerH = 26, 18, 30
+			fixed := 2*pad + 3*gap + titleH + noteH + footerH
+			visibleRows := min(4, max(1, len(rows)))
+			listH := min(float32(visibleRows*switcherStride-switcherRowGap), max(0, height-24-fixed))
+			inner := max(1, pw-2*pad)
+			panel.Style(s.Width(pw), s.Height(min(fixed+listH, max(1, height-24))))
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(pad), s.Align(s.Stretch), s.Gap(gap)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Height(titleH), s.NoShrink(true), s.Align(s.Center)).Children(func() {
+					ui.Text("当前会话").Style(s.FontSize(18), s.FontWeight(s.Bold), s.TextColor(colTxt), s.SingleLine(true))
+					if len(rows) > 1 {
+						ui.Spacer()
+						ui.Textf("%d 个窗口", len(rows)).Style(s.FontSize(12), s.TextColor(colTxt2), s.SingleLine(true))
 					}
-					ui.Text(c, hint).MinWidth(0).Shrink(1).SingleLine().FontSize(11).TextColor(colTxt2)
-				}
-				ui.Spacer(c)
-				cancel := ui.ButtonBase(c.Key("close")).Size(64, footerH).Radius(4).Border(1, colLine).
-					Label("关闭会话列表").FocusRingColor(colBlue).OnClick(a.closeSessionSwitcher)
+				})
+				ui.Dynamic(func() {
+					revision()
+					if a.sessionsError != "" {
+						note := ui.Text(a.sessionsError).Style(s.Height(noteH), s.NoShrink(true), s.FontSize(12), s.TextColor(colQualityError), s.SingleLine(true))
+						switcherTooltip(note, a.sessionsError, inner)
+					} else {
+						ui.Text("切换窗口不会重新连接。").Style(s.Height(noteH), s.NoShrink(true), s.FontSize(12), s.TextColor(colTxt2), s.SingleLine(true))
+					}
+				})
 				if len(rows) == 0 {
-					cancel.Focus()
+					ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+						ui.Text("暂无可切换的会话窗口").Style(s.FontSize(13), s.TextColor(colTxt2), s.SingleLine(true))
+					})
+				} else {
+					a.switcherList(panel, &prev, rows, inner, listH)
 				}
-				if cancel.Hovered() || cancel.Focused() {
-					cancel.Background(colField)
-				}
-				cancel.Children(func() { ui.Text(c, "取消").FontSize(13).TextColor(colTxt).PassThrough() })
+				ui.Row().Key("footer").Style(s.Width(s.Fill), s.Height(footerH), s.NoShrink(true), s.Align(s.Center), s.Gap(8)).Children(func() {
+					if len(rows) > 0 {
+						hint := "↑↓ 选择   Enter 显示   Esc 取消"
+						if inner < 224 {
+							hint = "↑↓ 选择   Enter 显示"
+						}
+						ui.Text(hint).Style(s.MinWidth(0), s.Shrink(1), s.SingleLine(true), s.FontSize(11), s.TextColor(colTxt2))
+					}
+					ui.Spacer()
+					cancel := ui.ButtonBase().Key("close").Style(s.Width(64), s.Height(footerH), s.Radius(4), s.BorderWidth(1), s.BorderColor(colLine)).
+						Label("关闭会话列表").FocusRingColor(colBlue).OnClick(action(a.closeSessionSwitcher)).
+						Style(s.Hover(s.Background(colField)), s.Focused(s.Background(colField)))
+					if len(rows) == 0 {
+						panel.OnClick(func() { cancel.Focus() })
+						cancel.AutoFocus()
+					}
+					cancel.Children(func() { ui.Text("取消").Style(s.FontSize(13), s.TextColor(colTxt)).PassThrough(true) })
+				})
 			})
 		})
 	})
-	// Escape must dismiss the dialog even when a long name's tooltip is up.
-	if panel.Valid() && (panel.Dismissed() || panel.Shortcut(0, ui.KeyEscape)) {
-		a.closeSessionSwitcher()
-	}
 }

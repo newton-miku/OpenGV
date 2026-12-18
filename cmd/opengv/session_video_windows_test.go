@@ -342,6 +342,9 @@ func runMyGoSource(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedi
 	if os.Getenv("OGV_TEST_COMPACT") == "1" && !probeInput && !watchOnly && apps == nil && uhd == nil && !switchDisplays && len(tagged) == 0 {
 		resizeMyGoFixture(t, cmd.Process.Pid, hwnd)
 	}
+	if os.Getenv("OGV_TEST_VIDEO_PIXELS") == "1" && !probeInput && !watchOnly && apps == nil && uhd == nil && !switchDisplays && len(tagged) == 0 {
+		verifyComposedFixture(t, cmd.Process.Pid, hwnd)
+	}
 	if probeInput {
 		checkMyGoWindowInput(t, hwnd, cmd.Process.Pid, inputEvents)
 	}
@@ -369,6 +372,16 @@ func runMyGoSource(t *testing.T, switchDisplays, watchOnly, probeInput, bindMedi
 		output.mu.Unlock()
 		if !strings.Contains(output.String(), "OpenGV DXGI video presented") {
 			t.Fatal("no successful DXGI output")
+		}
+		if os.Getenv("OGV_TEST_UI_STALL") == "1" {
+			if err := checkUIStall(output.String()); err != nil {
+				t.Fatal(err)
+			}
+			for _, line := range strings.Split(output.String(), "\n") {
+				if strings.Contains(line, "OpenGV test UI stall") {
+					t.Log(line)
+				}
+			}
 		}
 		if err := checkUHDPathLog(output.String(), uhd.pressure, os.Getenv("OGV_DISABLE_SHARED_VIDEO") == "1"); err != nil {
 			t.Fatal(err)
@@ -899,4 +912,17 @@ func resizeMyGoFixture(t *testing.T, pid int, hwnd uintptr) {
 	if w < 400 || w > 520 || h < 240 || h > 340 {
 		t.Fatalf("unexpected compact bounds: %+v", rect)
 	}
+}
+
+// Only a -TestUIStall build emits this marker. Require new decoded presents
+// while the actual GUI callback is blocked, not redraws or queued work.
+func checkUIStall(log string) error {
+	const marker = "OpenGV test UI stall 420 ms: "
+	_, tail, ok := strings.Cut(log, marker)
+	n, _, hasUnit := strings.Cut(tail, " new DXGI frames")
+	frames, err := strconv.Atoi(n)
+	if !ok || !hasUnit || err != nil || frames < 2 || strings.Contains(tail, marker) {
+		return fmt.Errorf("expected one UI pause with multiple new DXGI presentations, got %d", frames)
+	}
+	return nil
 }

@@ -4,8 +4,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-
-	"github.com/egoist/mygo/ui"
 )
 
 func TestKeymapPresetTogglesWholeGroup(t *testing.T) {
@@ -59,7 +57,7 @@ func TestKeymapPanelOpensWithLiveRulesAndApplies(t *testing.T) {
 		t.Fatalf("panel = %v, draft = %q", s.keymapOpen, s.keymapDraft)
 	}
 	s.keymapDraft = keymapToggle(s.keymapDraft, keymapPresets[2])
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	if err := w.Click("应用"); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
@@ -78,7 +76,7 @@ func TestKeymapApplyErrorKeepsPanelOpen(t *testing.T) {
 	*applyErr = errors.New("第 1 行「W=Nosuch」: 不认识的目标按键「Nosuch」")
 	s.askKeymap()
 	s.keymapDraft = []string{"W=Nosuch"}
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	if err := w.Click("应用"); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
@@ -100,7 +98,7 @@ func TestKeymapCancelKeepsLiveRules(t *testing.T) {
 	s, applied, _ := keymapSession()
 	s.askKeymap()
 	s.keymapDraft = nil
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	if err := w.Click("取消"); err != nil {
 		t.Fatalf("cancel: %v", err)
 	}

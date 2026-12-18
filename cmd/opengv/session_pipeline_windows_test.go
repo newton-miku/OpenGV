@@ -77,7 +77,7 @@ func TestLoopbackPipelinePresentation(t *testing.T) {
 		shared := later.hook(onPresent, true)
 		show()
 		r := p.sample(0)
-		if presents != 2 || r.UIWait != (stageReading{2, 0, 1000}) || r.ToPresent != (stageReading{1, 0, 6000}) {
+		if presents != 2 || r.RenderWait != (stageReading{2, 0, 1000}) || r.ToPresent != (stageReading{1, 0, 6000}) {
 			t.Fatalf("incorrect callback association: %+v", r)
 		}
 		if r.SharedPresents != 0 || r.NV12Presents != 1 || r.PresentAgeUS != 0 {
@@ -148,7 +148,7 @@ func TestLoopbackPipelineConcurrent(t *testing.T) {
 		wg.Go(func() {
 			for range 512 {
 				p.record(1, 2, media.ReadbackTiming{Maps: 1})
-				p.elapsed(&p.ui, time.Now())
+				p.elapsed(&p.render, time.Now())
 			}
 		})
 	}

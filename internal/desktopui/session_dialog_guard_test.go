@@ -24,14 +24,14 @@ func TestSessionDialogRevocation(t *testing.T) {
 		t.Run("menu/"+tc.name, func(t *testing.T) {
 			s, _, _ := powerFixture()
 			s.OnKeymap = func([]string) error { return nil }
-			w := ui.NewTester(s.View, 960, 640)
+			w := newTestWindow(t, s.View, 960, 640)
 			if err := w.Click("控制中心"); err != nil {
 				t.Fatal(err)
 			}
 			tc.revoke(s)
-			w.Frame()
+			w.refresh()
 			for _, path := range [][]string{{"电源", "关闭被控端"}, {"外设", "按键映射…"}} {
-				if err := w.ChooseMenuItem(path...); err == nil || !strings.Contains(err.Error(), "disabled") {
+				if err := w.chooseMenuItem(path...); err == nil || !strings.Contains(err.Error(), "disabled") {
 					t.Fatalf("expected disabled %q after revocation, got %v", path, err)
 				}
 			}
@@ -39,14 +39,14 @@ func TestSessionDialogRevocation(t *testing.T) {
 		for _, event := range []string{"dispatch", "repaint", "release"} {
 			revoke := func(t *testing.T, s *Session, button string, dispatch func()) {
 				t.Helper()
-				w := ui.NewTester(s.View, 960, 640)
+				w := newTestWindow(t, s.View, 960, 640)
 				r, ok := w.Find(button)
 				if !ok {
 					t.Fatalf("missing dialog button %q", button)
 				}
 				x, y := r.X+r.W/2, r.Y+r.H/2
 				if event == "release" {
-					w.Press(x, y)
+					w.Press(ui.Point{X: x, Y: y}, 0)
 				}
 				tc.revoke(s)
 				switch event {
@@ -54,9 +54,9 @@ func TestSessionDialogRevocation(t *testing.T) {
 					dispatch()
 					return // Do not let a repaint clean up for the handler.
 				case "repaint":
-					w.Frame()
+					w.refresh()
 				case "release":
-					w.Release(x, y)
+					w.Release(ui.Point{X: x, Y: y})
 				}
 				if w.HasText(button) {
 					t.Fatalf("revoked button %q is still visible", button)
@@ -112,16 +112,16 @@ func TestPowerConfirmationRequiresMatchingPendingAction(t *testing.T) {
 func TestPowerPressCannotConfirmReplacement(t *testing.T) {
 	s, restarts, shutdowns := powerFixture()
 	s.askPower(power.Shutdown)
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	r, ok := w.Find("确认关机")
 	if !ok {
 		t.Fatal("missing shutdown confirmation")
 	}
 	x, y := r.X+r.W/2, r.Y+r.H/2
-	w.Press(x, y)
+	w.Press(ui.Point{X: x, Y: y}, 0)
 	s.OnShutdownDevice = nil
 	s.askPower(power.Restart)
-	w.Release(x, y)
+	w.Release(ui.Point{X: x, Y: y})
 	if *restarts != 0 || *shutdowns != 0 || !w.HasText("确认重启") {
 		t.Fatal("a press on the revoked action consumed the new confirmation")
 	}
@@ -139,11 +139,11 @@ func TestKeymapDismissDiscardsPendingApply(t *testing.T) {
 		t.Fatal("applied a dismissed draft")
 		return nil
 	}
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	if err := w.Click("控制中心"); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.ChooseMenuItem("外设", "按键映射…"); err != nil {
+	if err := w.chooseMenuItem("外设", "按键映射…"); err != nil {
 		t.Fatal(err)
 	}
 	if !s.keymapOpen || !w.HasText("应用") {
@@ -163,8 +163,8 @@ func TestSessionOptionsDismissal(t *testing.T) {
 			s := fixtureQualitySession()
 			s.OnQualitySettings = func(int32, int32, uint32) { t.Fatal("dismissed draft sent to host") }
 			var events []ui.InputEvent
-			w := shortcutInputWindow(s, &events)
-			w.ClickAt(480, 300)
+			w := shortcutInputWindow(t, s, &events)
+			w.ClickAt(ui.Point{X: 480, Y: 300})
 			clickSessionOptions(t, w)
 			clickQuality(t, w, "高级设置")
 			typeQuality(t, w, "24.2")
@@ -174,11 +174,11 @@ func TestSessionOptionsDismissal(t *testing.T) {
 				t.Fatal("applied to an unconfirmed display")
 			}
 			s.DisplayBusy = false
-			w.Frame()
+			w.refresh()
 			if dismissal == "escape" {
 				w.Key(0, ui.KeyEscape)
 			} else {
-				w.ClickAt(65, 190)
+				w.ClickAt(ui.Point{X: 65, Y: 190})
 			}
 			w.Frame()
 			if s.qualityOpen || s.inputArmed || len(events) != 0 {

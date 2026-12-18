@@ -9,6 +9,7 @@ import (
 
 	"github.com/egoist/mygo"
 	"golang.org/x/sys/windows"
+	"opengv/internal/desktopui"
 	"opengv/internal/proto"
 )
 
@@ -40,15 +41,9 @@ func proxyResizeMessage(hwnd, message, wParam, lParam, subclassID, data uintptr)
 	if p := resizingProxies[hwnd]; p != nil {
 		switch message {
 		case 0x0214: // WM_SIZING, not WM_MOVING
-			p.size.dragging = true
-			p.size.changed = true
-			p.size.lastGesture = time.Now()
+			p.resizeGesture(true)
 		case 0x0232: // WM_EXITSIZEMOVE, include the final settled size
-			if p.size.dragging {
-				p.size.dragging = false
-				p.size.changed = true
-				p.size.lastGesture = time.Now()
-			}
+			p.resizeGesture(false)
 		case fixedMainNCDestroy:
 			delete(resizingProxies, hwnd)
 			mainDelSubclass.Call(hwnd, data, subclassID)
@@ -58,26 +53,59 @@ func proxyResizeMessage(hwnd, message, wParam, lParam, subclassID, data uintptr)
 	return result
 }
 
+func (p *appProxy) resizeGesture(dragging bool) {
+	if !dragging && !p.size.dragging {
+		return // moving without resizing
+	}
+	p.video.interrupt()
+	p.size.dragging, p.size.changed = dragging, true
+	p.size.lastGesture = time.Now()
+}
+
 // Piggyback at most one size on a pull. The final size survives throttling;
 // closing or minimizing before the next pull cannot send a deferred resize.
 func (a *appWorkspace) pull(p *appProxy) {
+	if a.closed || a.windows[p.ID] != p || p.view.Surface.Ended || p.video != nil && !p.video.active() {
+		return
+	}
 	q := proto.AppWindowRequest{WindowStream: p.WindowStream, Op: proto.WindowPull}
 	if p.native {
 		q.Op = proto.WindowPullNative
 		if p.size.changed && !p.view.Surface.DisplayBusy && time.Since(p.size.lastSent) >= 160*time.Millisecond {
 			p.size.changed = false
-			if p.view.CanResize && !p.view.LocalScaleOnly && !a.view.Tiled && p.view.Surface.Frame != nil && !p.window.IsMinimized() && !p.window.IsMaximized() {
+			if p.view.CanResize && !p.view.LocalScaleOnly && !a.view.Tiled && p.view.Surface.FrameWidth > 0 && p.view.Surface.FrameHeight > 0 && !p.window.IsMinimized() && !p.window.IsMaximized() {
 				w, h := p.window.ContentSize()
 				if w >= 160 && w <= 8192 && h >= 100 && h <= 8192 {
 					p.view.Surface.ResetInput()
-					p.window.Invalidate()
+					desktopui.Invalidate(p.window)
 					q.Width, q.Height = uint16(w), uint16(h)
 					p.size.lastSent = time.Now()
 				}
 			}
 		}
 	}
+	a.configureAppPoll(p, q, p.window)
 	a.send(q)
+}
+
+// A background proxy can have a successful Present without ever having
+// focused and parked the desktop. Let it poll independently too.
+func (a *appWorkspace) configureAppPoll(p *appProxy, q proto.AppWindowRequest, w appWindowActivity) {
+	v, s := p.video, &p.view.Surface
+	if v == nil || !v.wasPresented() || s.Ended || s.DisplayBusy || s.FrameWidth <= 0 || s.FrameHeight <= 0 ||
+		q.Width != 0 || q.Height != 0 || p.size.changed || p.size.dragging {
+		v.interrupt()
+		return
+	}
+	var previewAt time.Time
+	if a.picker != nil && a.picker.IsVisible() && !a.picker.IsMinimized() {
+		previewAt = p.previewed.Add(time.Second)
+	}
+	v.configure(image.Pt(s.FrameWidth, s.FrameHeight), p.view.InputBlocked, appPollDelay(w), previewAt, func() {
+		if current, _ := a.videos.Load(q.WindowStream); current == v {
+			a.enqueue(q)
+		}
+	})
 }
 
 // The remote app owns the entire client area. Preserve its logical size on

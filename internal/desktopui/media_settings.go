@@ -1,6 +1,9 @@
 package desktopui
 
-import "github.com/egoist/mygo/ui"
+import (
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
 
 const (
 	stillPacingTitle  = "静态画面省流"
@@ -28,7 +31,7 @@ func (a *App) changeMediaPreferences(still, hardware bool) {
 	a.mediaPreferenceError = ""
 }
 
-func (a *App) mediaSettings(c *ui.Context) {
+func (a *App) mediaSettings() {
 	var setStill, setDecode func(bool)
 	if a.OnMediaPreferences != nil {
 		if !a.MediaStillLocked {
@@ -38,69 +41,71 @@ func (a *App) mediaSettings(c *ui.Context) {
 			setDecode = func(on bool) { a.changeMediaPreferences(a.Settings.StillPacing, on) }
 		}
 	}
-	settingsDivider(c)
-	mediaPreferenceRow(c.Key("still"), iconMonitor, stillPacingTitle, stillPacingHint, &a.Settings.StillPacing, setStill)
-	settingsDivider(c)
-	mediaPreferenceRow(c.Key("decode"), iconWatch, decodeTitle, decodeHint, &a.Settings.PreferHardwareDecode, setDecode)
+	settingsDivider()
+	mediaPreferenceRow(iconMonitor, stillPacingTitle, stillPacingHint, &a.Settings.StillPacing, setStill)
+	settingsDivider()
+	mediaPreferenceRow(iconWatch, decodeTitle, decodeHint, &a.Settings.PreferHardwareDecode, setDecode)
 	if a.MediaNote != "" || a.mediaPreferenceError != "" {
-		ui.Column(c.Key("notes")).FillWidth().AlignItems(ui.Stretch).Padding(6, 8, 10, 8).Gap(4).Children(func() {
+		ui.Column().Key("notes").Style(s.Width(s.Fill), s.Align(s.Stretch), s.Padding(6, 8, 10, 8), s.Gap(4)).Children(func() {
 			if a.MediaNote != "" {
-				ui.Text(c, a.MediaNote).FontSize(10).TextColor(colTxt2)
+				ui.Text(a.MediaNote).Style(s.FontSize(10), s.TextColor(colTxt2))
 			}
 			if a.mediaPreferenceError != "" {
-				ui.Text(c, a.mediaPreferenceError).FontSize(10).TextColor(colTxt)
+				ui.Text(a.mediaPreferenceError).Style(s.FontSize(10), s.TextColor(colTxt))
 			}
 		})
 	}
-	settingsDivider(c)
-	ui.Column(c.Key("display")).FillWidth().Padding(12, 8).Gap(6).AlignItems(ui.Stretch).Children(func() {
-		ui.Text(c, "本机显示输出").FontSize(11).TextColor(colTxt)
+	settingsDivider()
+	ui.Column().Key("display").Style(s.Width(s.Fill), s.Padding(12, 8), s.Gap(6), s.Align(s.Stretch)).Children(func() {
+		ui.Text("本机显示输出").Style(s.FontSize(11), s.TextColor(colTxt))
 		result := a.DisplayCheck
 		if result == "" {
 			result = displayIdleHint
 		}
-		ui.Text(c, result).FontSize(10).TextColor(colTxt2)
-		ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
-			mediaDisplayButton(c.Key("check"), displayCheckTitle, a.OnCheckDisplays)
-			mediaDisplayButton(c.Key("open"), displayOpenTitle, a.OnOpenDisplaySettings)
+		ui.Text(result).Style(s.FontSize(10), s.TextColor(colTxt2))
+		ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(8)).Children(func() {
+			mediaDisplayButton(displayCheckTitle, a.OnCheckDisplays)
+			mediaDisplayButton(displayOpenTitle, a.OnOpenDisplaySettings)
 		})
 	})
 }
 
-func mediaPreferenceRow(c *ui.Context, icon *ui.SVG, title, hint string, effective *bool, request func(bool)) {
-	ui.Row(c).FillWidth().MinHeight(64).Padding(10, 8).Gap(14).AlignItems(ui.Center).Children(func() {
-		chromeIcon(c, icon, 24, colTxt)
+func mediaPreferenceRow(icon *ui.SVG, title, hint string, effective *bool, request func(bool)) {
+	ui.Row().Style(s.Width(s.Fill), s.MinHeight(64), s.Padding(10, 8), s.Gap(14), s.Align(s.Center)).Children(func() {
+		chromeIcon(icon, 24, colTxt)
 		var caption, detail ui.Element
-		ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(3).AlignItems(ui.Stretch).Children(func() {
-			caption = ui.Text(c, title).FontSize(11).TextColor(colTxt)
-			detail = ui.Text(c, hint).FontSize(10).TextColor(colTxt2)
+		ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(3), s.Align(s.Stretch)).Children(func() {
+			caption = ui.Text(title).Style(s.FontSize(11), s.TextColor(colTxt))
+			detail = ui.Text(hint).Style(s.FontSize(10), s.TextColor(colTxt2))
 		})
-		stateLabel := ui.Box(c).Shrink(0)
+		stateLabel := ui.Box().Style(s.NoShrink(true))
 		// SwitchBase handles the caption, keyboard and pointer. Bind a proposal,
 		// not the committed setting, so a failed save never appears as enabled.
-		proposed := *effective
-		sw := ui.SwitchBase(c, &proposed).Disabled(request == nil).LabelledBy(caption).DescribedBy(detail)
-		if sw.Changed() && request != nil {
-			request(proposed)
+		proposed := ui.NewSignal(*effective)
+		sw := ui.SwitchBase(proposed).Disabled(request == nil).LabelledBy(caption).DescribedBy(detail)
+		if request != nil {
+			sw.OnChange(action(func() {
+				request(proposed.Peek())
+				proposed.Set(*effective)
+			}))
 		}
 		stateLabel.Children(func() {
 			state := "关"
 			if *effective {
 				state = "开"
 			}
-			ui.Text(c, state).FontSize(10).TextColor(colTxt2).NoWrap()
+			ui.Text(state).Style(s.FontSize(10), s.TextColor(colTxt2), s.NoWrap(true))
 		})
-		styleSettingsSwitch(c, sw.Checked(*effective), *effective)
+		styleSettingsSwitch(sw, *effective)
 	})
 }
 
-func mediaDisplayButton(c *ui.Context, label string, action func()) {
+func mediaDisplayButton(label string, run func()) {
 	fg := colTxt
-	if action == nil {
+	if run == nil {
 		fg = colTxt3
 	}
-	ui.ButtonBase(c).Height(30).PaddingX(12).Shrink(0).Radius(6).Background(colField).Border(1, colLine).
-		Center().Label(label).Disabled(action == nil).OnClick(action).Children(func() {
-		ui.Text(c, label).FontSize(10).TextColor(fg).NoWrap().PassThrough()
+	ui.ButtonBase().Style(s.Height(30), s.Padding(0, 12, 0, 12), s.NoShrink(true), s.Radius(6), s.Background(colField), s.BorderWidth(1), s.BorderColor(colLine), s.Align(s.Center), s.Justify(s.Center)).Label(label).Disabled(run == nil).OnClick(action(run)).Children(func() {
+		ui.Text(label).Style(s.FontSize(10), s.TextColor(fg), s.NoWrap(true)).PassThrough(true)
 	})
 }

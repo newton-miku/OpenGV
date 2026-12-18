@@ -15,12 +15,12 @@ func TestAppWindowEntryAndPicker(t *testing.T) {
 	session := sampleSession()
 	calls := 0
 	session.OnAppWindows = func() { calls++ }
-	header := ui.NewTester(session.View, 800, 480)
+	header := newTestWindow(t, session.View, 800, 480)
 	if err := header.Click("独立窗口"); err != nil || calls != 1 {
 		t.Fatalf("title entry: %v, calls=%d", err, calls)
 	}
 	session.ViewOnly = true
-	header.Frame()
+	header.refresh()
 	if header.HasText("独立窗口") {
 		t.Fatal("watcher offered independent apps")
 	}
@@ -34,7 +34,7 @@ func TestAppWindowEntryAndPicker(t *testing.T) {
 	p.Open = func(w proto.AppWindow) { opened = w.ID }
 	p.Refresh = func() { p.Loading = true }
 	p.Desktop = func() {}
-	w := ui.NewTester(p.View, 540, 675)
+	w := newTestWindow(t, p.View, 540, 675)
 	w.SetScale(1.5)
 	w.Frame()
 	if path := os.Getenv("OGV_APP_PICKER_PREVIEW"); path != "" {
@@ -54,18 +54,18 @@ func TestAppWindowEntryAndPicker(t *testing.T) {
 		t.Fatalf("recall: %v %v", err, opened)
 	}
 	p.Search = "word"
-	w.Frame()
+	w.refresh()
 	if err := w.Click("独立打开"); err != nil || opened != 1 || w.HasText("计算器") {
 		t.Fatalf("filtered open: %v %v", err, opened)
 	}
 	p.Search = "不存在的应用"
-	w.Frame()
+	w.refresh()
 	if !w.HasText("没有匹配的窗口") {
 		t.Fatal(w.Texts())
 	}
 	p.Windows = nil
 	p.Denied = true
-	w.Frame()
+	w.refresh()
 	if !w.HasText("未获得窗口共享许可") || w.HasText("刷新") {
 		t.Fatal(w.Texts())
 	}
@@ -79,10 +79,10 @@ func TestAppWindowConsentDuringActiveLANOnly(t *testing.T) {
 	req := &AssistanceRequest{Peer: s.Peer, AppWindows: true, Decide: func(allow bool) bool { decided = allow; return true }}
 	state := AssistanceStatus{Enabled: true, Session: s}
 	a.SetAssistanceStatus(state)
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	state.Request = req
 	a.SetAssistanceStatus(state)
-	w.Frame()
+	w.refresh()
 	a.SetAssistanceStatus(state) // periodic elapsed-time refresh, not a new prompt
 	if len(alerts) != 1 || !alerts[0] {
 		t.Fatal("missing or repeated local reminder", alerts)
@@ -117,14 +117,14 @@ func TestAppWindowInputRequiresImageAndFocus(t *testing.T) {
 	resets := 0
 	s.OnInput = func(e SessionInput) bool { events = append(events, e); return true }
 	s.OnInputReset = func() { resets++ }
-	w := ui.NewTester(v.View, 800, 520)
+	w := newTestWindow(t, v.View, 800, 520)
 	w.SetFocused(true)
-	w.ClickAt(10, 260)
+	w.ClickAt(ui.Point{X: 10, Y: 260})
 	w.CodeDown(0, ui.CodeKeyA)
 	if len(events) != 0 {
 		t.Fatal("letterbox armed input")
 	}
-	w.ClickAt(400, 260)
+	w.ClickAt(ui.Point{X: 400, Y: 260})
 	if len(events) < 2 || events[0].X != 32768 || events[0].Y != 32768 {
 		t.Fatalf("center projected incorrectly: %+v", events)
 	}
@@ -149,25 +149,25 @@ func TestAppWindowSeamlessSurface(t *testing.T) {
 		}
 		return true
 	}
-	w := ui.NewTester(v.View, 720, 528)
+	w := newTestWindow(t, v.View, 720, 528)
 	w.SetFocused(true)
-	w.Move(300, 220)
+	w.MoveTo(ui.Point{X: 300, Y: 220})
 	w.Frame()
 	r, ok := w.Find("远程画面")
 	if !ok || r.X != 0 || r.Y != 0 || r.W != 720 || r.H != 528 || v.barVisible {
 		t.Fatal("app does not own the full client area", r, w.Texts())
 	}
-	w.Move(28, 10)
+	w.MoveTo(ui.Point{X: 28, Y: 10})
 	if v.barVisible {
 		t.Fatal("remote application menu covered by local controls")
 	}
-	w.Press(360, 240)
-	w.Move(360, 12)
+	w.Press(ui.Point{X: 360, Y: 240}, 0)
+	w.MoveTo(ui.Point{X: 360, Y: 12})
 	if v.barVisible {
 		t.Fatal("controls intercepted a drag")
 	}
-	w.Release(360, 12)
-	w.Move(360, 12)
+	w.Release(ui.Point{X: 360, Y: 12})
+	w.MoveTo(ui.Point{X: 360, Y: 12})
 	w.Frame()
 	if !v.barVisible {
 		t.Fatal("top edge did not reveal controls")
@@ -183,16 +183,16 @@ func TestAppWindowSeamlessSurface(t *testing.T) {
 	if err := w.Click("窗口设置"); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.ChooseMenuItem("拖边同步远端尺寸"); err != nil || !v.LocalScaleOnly {
+	if err := w.chooseMenuItem("拖边同步远端尺寸"); err != nil || !v.LocalScaleOnly {
 		t.Fatal("resize opt-out failed", err)
 	}
-	w.Move(360, 320)
+	w.MoveTo(ui.Point{X: 360, Y: 320})
 	w.Frame()
 	if v.barVisible {
 		t.Fatal("local controls did not recede")
 	}
-	w.SetSize(260, 150)
-	w.Move(130, 12)
+	w.Resize(260, 150)
+	w.MoveTo(ui.Point{X: 130, Y: 12})
 	w.Frame()
 	for _, label := range []string{"拖动本地窗口", "窗口列表", "关闭本地窗口"} {
 		r, ok := w.Find(label)

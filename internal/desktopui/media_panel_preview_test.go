@@ -7,8 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
-	"github.com/egoist/mygo/ui"
 )
 
 var mediaPanelPNG = flag.String("media-panel-preview", "", "write the offline session info preview to a new PNG")
@@ -20,7 +18,7 @@ func TestMediaPanelSyntheticPreview(t *testing.T) {
 	s.PeerName, s.Status = "演示设备", "离线预览"
 	s.Conn = SessionConnection{DeviceID: "演示设备", Version: "演示", OS: "Windows", Transport: "演示链路"}
 	s.Stats = SessionStats{}
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	w.SetScale(1.5)
 	if err := w.Click("连接信息"); err != nil {
 		t.Fatal(err)

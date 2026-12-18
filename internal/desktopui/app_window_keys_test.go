@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"opengv/internal/proto"
 )
@@ -16,13 +17,13 @@ type appKeyProbe struct {
 	resets int
 }
 
-func newAppKeyProbe(ime bool) (*appKeyProbe, *ui.Tester) {
+func newAppKeyProbe(t *testing.T, ime bool) (*appKeyProbe, *testWindow) {
 	p := &appKeyProbe{}
 	s := &p.Surface
 	s.Frame, s.FrameWidth, s.FrameHeight = sampleWindowFrame(true), 1080, 792
 	s.OnInput = func(in SessionInput) bool {
 		switch in.Event.Kind {
-		case ui.InputPointerDown, ui.InputPointerUp, ui.InputPointerMove:
+		case ui.InputPointerDown, ui.InputPointerUp, InputPointerMove:
 		default:
 			p.keys = append(p.keys, in.Event)
 		}
@@ -32,18 +33,18 @@ func newAppKeyProbe(ime bool) (*appKeyProbe, *ui.Tester) {
 	if ime {
 		p.OnText = func(text string) { p.text = append(p.text, text) }
 	}
-	w := ui.NewTester(p.View, 720, 528)
+	w := newTestWindow(t, p.View, 720, 528)
 	w.SetFocused(true)
 	return p, w
 }
 
 func TestAppWindowLocalComposition(t *testing.T) {
-	p, w := newAppKeyProbe(true)
+	p, w := newAppKeyProbe(t, true)
 	w.Type("not armed")
 	if _, ok := w.TextCaret(); ok || len(p.text) != 0 {
 		t.Fatal("IME before click")
 	}
-	w.ClickAt(328, 245)
+	w.ClickAt(ui.Point{X: 328, Y: 245})
 	initial, ok := w.TextCaret()
 	if !ok || initial.X != 328 || initial.Y > 245 || initial.Y+initial.H < 245 {
 		t.Fatal("missing local IME caret", initial, ok)
@@ -60,8 +61,12 @@ func TestAppWindowLocalComposition(t *testing.T) {
 	}
 	w.Type("你好🙂")
 	w.Compose("", 0)
-	w.TypeKey(0, ui.KeyA, "a")
-	w.TypeKey(ui.Shift, ui.Key1, "!")
+	w.KeyPress(0, ui.KeyA)
+	w.Type("a")
+	w.KeyRelease(0, ui.KeyA)
+	w.KeyPress(ui.Shift, ui.Key1)
+	w.Type("!")
+	w.KeyRelease(ui.Shift, ui.Key1)
 	w.CodeDown(0, ui.CodeNumpad1)
 	w.Type("1")
 	w.CodeUp(0, ui.CodeNumpad1)
@@ -74,7 +79,7 @@ func TestAppWindowLocalComposition(t *testing.T) {
 	if !w.HasText("文字未发送，请分段输入单行文字") || w.HasText("ni'hao") || w.HasText("cancel") || len(p.keys) != 0 || !slices.Equal(p.text, []string{"你好🙂", "a", "!", "1", " "}) {
 		t.Fatal("duplicate, rejected or uncommitted text reached the peer", len(p.keys), len(p.text), w.Texts())
 	}
-	w.ClickAt(715, 525)
+	w.ClickAt(ui.Point{X: 715, Y: 525})
 	w.Compose("靠近边缘", 4)
 	if r, ok := w.TextCaret(); !ok || r.X+r.W > 720 || r.Y+r.H > 528 || p.Surface.appKeys.rejected {
 		t.Fatal("edge placement", r)
@@ -85,10 +90,10 @@ func TestAppWindowLocalComposition(t *testing.T) {
 	if p.resets != 1 || w.HasText("靠近边缘") || len(p.text) != 5 || p.Surface.inputArmed {
 		t.Fatal("composition lived across focus change")
 	}
-	w.ClickAt(300, 240)
+	w.ClickAt(ui.Point{X: 300, Y: 240})
 	w.Compose("test", 3)
 	p.Surface.DisplayBusy = true
-	w.Frame()
+	w.refresh()
 	w.Type("lost")
 	if _, ok := w.TextCaret(); ok || len(p.text) != 5 || p.resets != 2 || w.HasText("test") {
 		t.Fatal("IME remained active during resize")
@@ -96,8 +101,8 @@ func TestAppWindowLocalComposition(t *testing.T) {
 }
 
 func TestAppWindowShortcutPairs(t *testing.T) {
-	p, w := newAppKeyProbe(true)
-	w.ClickAt(300, 230)
+	p, w := newAppKeyProbe(t, true)
+	w.ClickAt(ui.Point{X: 300, Y: 230})
 	w.CodeDown(ui.Ctrl, ui.CodeControlLeft)
 	w.CodeDown(ui.Ctrl, ui.CodeKeyC)
 	w.Type("c") // a shortcut must never type the underlying character too
@@ -110,7 +115,9 @@ func TestAppWindowShortcutPairs(t *testing.T) {
 	w.CodeUp(0, ui.CodeKeyZ)
 	w.Key(ui.Alt, ui.KeyF4)
 	w.CodeDown(ui.Super, ui.CodeSuperLeft)
-	w.TypeKey(ui.Super, ui.KeyD, "d")
+	w.KeyPress(ui.Super, ui.KeyD)
+	w.Type("d")
+	w.KeyRelease(ui.Super, ui.KeyD)
 	w.CodeUp(0, ui.CodeSuperLeft)
 	want := []ui.KeyCode{ui.CodeControlLeft, ui.CodeKeyC, ui.CodeControlLeft, ui.CodeKeyC, ui.CodeEnter, ui.CodeEnter, ui.CodeArrowLeft, ui.CodeArrowLeft}
 	if len(p.keys) != len(want) || len(p.text) != 0 {
@@ -125,12 +132,12 @@ func TestAppWindowShortcutPairs(t *testing.T) {
 	w.CodeDown(0, ui.CodeBackspace)
 	w.SetFocused(false)
 	w.SetFocused(true)
-	w.ClickAt(300, 230)
+	w.ClickAt(ui.Point{X: 300, Y: 230})
 	n := len(p.keys)
 	w.CodeUp(0, ui.CodeBackspace)
 	w.KeyRepeat(0, ui.KeyA)
 	w.Type("a")
-	w.KeyUp(ui.KeyA)
+	w.KeyRelease(0, ui.KeyA)
 	if len(p.keys) != n || len(p.text) != 0 || p.resets != 1 {
 		t.Fatal("stale release or repeat after switching back")
 	}
@@ -138,21 +145,21 @@ func TestAppWindowShortcutPairs(t *testing.T) {
 
 func TestAppWindowPhysicalFallback(t *testing.T) {
 	for _, supported := range []bool{true, false} {
-		p, w := newAppKeyProbe(supported)
-		w.ClickAt(300, 230)
+		p, w := newAppKeyProbe(t, supported)
+		w.ClickAt(ui.Point{X: 300, Y: 230})
 		if supported {
 			w.Compose("draft", 2)
-			w.Move(360, 12)
+			w.MoveTo(ui.Point{X: 360, Y: 12})
 			if err := w.Click("窗口设置"); err != nil {
 				t.Fatal(err)
 			}
-			if err := w.ChooseMenuItem("使用本机输入法"); err != nil {
+			if err := w.chooseMenuItem("使用本机输入法"); err != nil {
 				t.Fatal(err)
 			}
 			if p.resets != 1 || p.Surface.inputArmed || p.localIME() || w.HasText("draft") {
 				t.Fatal("menu kept input active")
 			}
-			w.ClickAt(300, 230)
+			w.ClickAt(ui.Point{X: 300, Y: 230})
 		}
 		w.CodeDown(0, ui.CodeKeyA)
 		w.Type("a")
@@ -166,12 +173,13 @@ func TestAppWindowPhysicalFallback(t *testing.T) {
 }
 
 func TestAppWindowCaretProjectionAndPointer(t *testing.T) {
-	p, w := newAppKeyProbe(true)
-	w.SetSize(800, 528)
-	w.ClickAt(380, 200)
+	p, w := newAppKeyProbe(t, true)
+	w.Resize(800, 528)
+	w.ClickAt(ui.Point{X: 380, Y: 200})
 	n := &proto.NativeWindowInfo{Width: 2160, Height: 1584, DPI: 144, WindowHints: proto.WindowHints{Cursor: proto.AppCursorText, CaretX: 540, CaretY: 780, CaretH: 24}}
 	p.UpdateInputHints(n)
-	w.Move(350, 200)
+	w.refresh()
+	w.MoveTo(ui.Point{X: 350, Y: 200})
 	for _, test := range []struct {
 		mode sessionScale
 		x    float32
@@ -179,29 +187,30 @@ func TestAppWindowCaretProjectionAndPointer(t *testing.T) {
 		{sessionScaleFit, 220}, {sessionScaleFill, 200}, {sessionScaleStretch, 200}, {sessionScaleOriginal, 130},
 	} {
 		p.Surface.videoScale = test.mode
-		w.Frame()
+		w.refresh()
 		r, ok := w.TextCaret()
-		if !ok || r.X != test.x || r.Y+r.H/2 != 264 || w.Cursor() != ui.CursorText {
+		if !ok || r.X != test.x || r.Y+r.H/2 != 264 || w.Cursor() != style.CursorText {
 			t.Fatal("misplaced caret or cursor", test.mode, r, w.Cursor())
 		}
 	}
 	p.Surface.videoScale = sessionScaleFit
-	w.Move(10, 210)
-	if w.Cursor() != ui.CursorDefault {
+	w.refresh()
+	w.MoveTo(ui.Point{X: 10, Y: 210})
+	if w.Cursor() != style.CursorDefault {
 		t.Fatal("remote pointer in letterbox")
 	}
-	w.Move(340, 210)
+	w.MoveTo(ui.Point{X: 340, Y: 210})
 	n.WindowHints = proto.WindowHints{Cursor: proto.AppCursorPointer}
 	p.UpdateInputHints(n)
-	w.Frame()
-	if r, ok := w.TextCaret(); !ok || r.X != 380 || r.Y+r.H/2 != 200 || w.Cursor() != ui.CursorPointer {
+	w.refresh()
+	if r, ok := w.TextCaret(); !ok || r.X != 380 || r.Y+r.H/2 != 200 || w.Cursor() != style.CursorPointer {
 		t.Fatal("custom field fallback", r, w.Cursor())
 	}
 	w.SetFocused(false)
 	w.SetFocused(true)
 	p.UpdateInputHints(n)
-	w.Frame()
-	if _, ok := w.TextCaret(); ok || w.Cursor() != ui.CursorDefault {
+	w.refresh()
+	if _, ok := w.TextCaret(); ok || w.Cursor() != style.CursorDefault {
 		t.Fatal("hints rearmed a blurred surface")
 	}
 }

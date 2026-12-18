@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -128,15 +129,22 @@ func (s *Session) keyEchoActive(now time.Time) bool {
 
 // keyEchoLayer draws the last accepted local combination over the bottom of
 // the video. It passes clicks through to the canvas underneath.
-func (s *Session) keyEchoLayer(c *ui.Context) {
+func (s *Session) keyEchoLayer() {
+	c := ui.Current()
 	now := time.Now()
 	if !s.keyEchoActive(now) {
 		return
 	}
-	c.After(s.echoAt.Add(keyEchoHold).Sub(now))
-	ui.Row(c).Absolute().Left(0).Right(0).Bottom(14).Justify(ui.Center).PassThrough().Children(func() {
-		ui.Row(c).Padding(7, 14).Radius(8).Background(colStatLayer).PassThrough().Children(func() {
-			ui.Text(c, s.echoText).FontSize(14).TextColor(colWhite).SingleLine().PassThrough()
+	at := s.echoAt
+	ui.OnCleanup(c.After(at.Add(keyEchoHold).Sub(now), func() {
+		if s.echoAt == at {
+			s.echoText = ""
+			Refresh()
+		}
+	}))
+	ui.Row().Style(style.Position(style.Absolute), style.Left(0), style.Right(0), style.Bottom(14), style.Justify(style.Center)).PassThrough(true).Children(func() {
+		ui.Row().Style(style.Padding(7, 14), style.Radius(8), style.Background(colStatLayer)).PassThrough(true).Children(func() {
+			ui.Text(s.echoText).Style(style.FontSize(14), style.TextColor(colWhite), style.SingleLine(true)).PassThrough(true)
 		})
 	})
 }

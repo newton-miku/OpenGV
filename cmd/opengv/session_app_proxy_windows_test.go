@@ -41,7 +41,7 @@ func TestAppWindowNativeProxies(t *testing.T) {
 func runAppProxyFixture() error {
 	result := errors.New("native proxy fixture did not complete")
 	mygo.App.WhenReady(func() {
-		w := mygo.NewWindow(mygo.WindowOptions{Title: "OpenGV synthetic desktop", Hidden: true, Width: 440, Height: 320, Content: ui.View(func(c *ui.Context) { ui.Text(c, "OpenGV test") })})
+		w := mygo.NewWindow(mygo.WindowOptions{Title: "OpenGV synthetic desktop", Hidden: true, Width: 440, Height: 320, Content: ui.View(func() { ui.Text("OpenGV test") })})
 		a := newAppWorkspace(w, &desktopui.Session{PeerName: "离线测试"}, newLiveInputQueue(40))
 		w.OnClosed(a.close)
 		a.showPicker()
@@ -75,13 +75,13 @@ func runAppProxyFixture() error {
 				result = errors.New("pin was not local to the proxy")
 				return
 			}
-			if len(a.view.Opened) != 2 || a.view.Opened[0].Frame != left.bitmap || a.view.Opened[1].Frame != right.bitmap {
-				result = errors.New("previews do not share the current frames")
+			if len(a.view.Opened) != 2 || a.view.Opened[0].Frame != left.thumbnail || a.view.Opened[1].Frame != right.thumbnail {
+				result = errors.New("picker does not have independent thumbnails")
 				return
 			}
 			left.cancelPoll()
 			a.present(proto.AppWindowFrame{WindowStream: left.WindowStream, Status: proto.WindowResizing}, nil)
-			if !left.view.Surface.DisplayBusy || left.view.Surface.Frame == nil || a.view.Opened[0].Frame == nil {
+			if !left.view.Surface.DisplayBusy || left.view.Surface.FrameWidth == 0 || left.view.Surface.Frame != nil || a.view.Opened[0].Frame == nil {
 				result = errors.New("resize lost last pixels or allowed stale input")
 				return
 			}
@@ -261,4 +261,8 @@ func checkNativeProxy(a *appWorkspace, p *appProxy) error {
 	}
 	p.view.LocalScaleOnly = false
 	return nil
+}
+
+func (a *appWorkspace) present(f proto.AppWindowFrame, pic *image.RGBA) {
+	a.deliverApp(f, pic, func(apply func()) { apply() })
 }

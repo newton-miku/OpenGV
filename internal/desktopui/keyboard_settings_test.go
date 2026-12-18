@@ -25,7 +25,7 @@ func TestKeyboardSettingsSaveAndRetry(t *testing.T) {
 		}
 		return nil
 	}
-	w := basicSettingsWindow(a, 560, 740, 1.5)
+	w := basicSettingsWindow(t, a, 560, 740, 1.5)
 	mediaClick(t, w, "键盘")
 
 	// Verify that the keyboard tab was opened and shortcut labels are visible
@@ -51,7 +51,7 @@ func TestKeyboardSettingsSaveAndRetry(t *testing.T) {
 	}
 	// The switch reflects the last successful write; it is not an optimistic toggle.
 	fail = true
-	w.Scroll(465, 690, 0, 2200)
+	w.Scroll(ui.Point{X: 465, Y: 690}, 0, 2200)
 	w.Frame()
 	clickMediaRect(w, mediaSwitch(t, w, "显示按键提示", false, false))
 	w.Frame()
@@ -76,7 +76,7 @@ func TestKeyboardSettingsUnreadable(t *testing.T) {
 			return nil
 		},
 	}
-	w := basicSettingsWindow(a, 920, 680, 1)
+	w := basicSettingsWindow(t, a, 920, 680, 1)
 	mediaClick(t, w, "键盘")
 	if !w.HasText(a.KeyboardPreferenceError) {
 		t.Fatal("startup error hidden")
@@ -85,7 +85,7 @@ func TestKeyboardSettingsUnreadable(t *testing.T) {
 	assertShortcutReadOnly(t, w, shortcut.Defaults())
 }
 
-func assertShortcutReadOnly(t *testing.T, w *ui.Tester, b shortcut.Bindings) {
+func assertShortcutReadOnly(t *testing.T, w *testWindow, b shortcut.Bindings) {
 	t.Helper()
 	for action := shortcut.Action(0); action < shortcut.ActionCount; action++ {
 		pen := qualityNode(t, w, ui.RoleButton, "设置快捷键："+action.Label())
@@ -103,7 +103,7 @@ func assertShortcutReadOnly(t *testing.T, w *ui.Tester, b shortcut.Bindings) {
 
 func TestKeyboardSettingsUnbound(t *testing.T) {
 	a := &App{Settings: Settings{Shortcuts: shortcut.Defaults()}}
-	w := basicSettingsWindow(a, 920, 680, 1)
+	w := basicSettingsWindow(t, a, 920, 680, 1)
 	mediaClick(t, w, "键盘")
 	mediaSwitch(t, w, "显示按键提示", false, true)
 	assertShortcutReadOnly(t, w, shortcut.Defaults())

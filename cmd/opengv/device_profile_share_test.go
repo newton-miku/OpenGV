@@ -9,8 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo/ui"
-
 	"opengv/internal/account"
 	"opengv/internal/desktopui"
 )
@@ -204,7 +202,7 @@ func TestDeviceProfileLifecycleLoopback(t *testing.T) {
 			}()
 			c.bind()
 			d.bind()
-			w := ui.NewTester(app.View, 920, 680)
+			w := newControllerWindow(t, app.View, 920, 680)
 			click := func(label string) {
 				t.Helper()
 				if err := w.Click(label); err != nil {
@@ -215,7 +213,7 @@ func TestDeviceProfileLifecycleLoopback(t *testing.T) {
 				t.Helper()
 				for !ok() {
 					(awaitDesktopFixture(t, ctx, updates, stage))()
-					w.Frame()
+					w.publish()
 				}
 			}
 			const button = "同意并共享本机设备信息"
@@ -329,14 +327,14 @@ func TestDeviceProfileAutoShareOnBind(t *testing.T) {
 	c := &accountController{ctx: ctx, page: p2, profile: s2, update: post}
 	defer c.pausePoll()
 	c.bind()
-	w := ui.NewTester(app.View, 920, 680)
+	w := newControllerWindow(t, app.View, 920, 680)
 	if !w.HasText("恢复登录") || !w.HasText("MAC") || p2.Profile.OnShare != nil || collects.Load() != 0 {
 		t.Fatal("first frame must disclose reporting without collecting")
 	}
 	check := func(want int32) {
 		t.Helper()
 		s2.workers.Wait()
-		w.Frame()
+		w.publish()
 		if !p2.Profile.Automatic || p2.Profile.Busy || collects.Load() != want || sends.Load() != want {
 			t.Fatalf("want %d completed reports, collected %d, sent %d", want, collects.Load(), sends.Load())
 		}

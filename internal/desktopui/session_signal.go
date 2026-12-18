@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -20,7 +21,7 @@ const (
 	SignalHighFrameLoss
 )
 
-func (s *Session) signalStatus() (string, ui.Color, int) {
+func (s *Session) signalStatus() (string, style.Color, int) {
 	switch {
 	case s.Ended:
 		return "已断开", colSessFaint, 0
@@ -31,10 +32,10 @@ func (s *Session) signalStatus() (string, ui.Color, int) {
 	case strings.TrimSpace(s.Conn.Transport) == "":
 		return "等待连接", colSessFaint, 0
 	}
-	warn, poor := ui.RGB(0xB1, 0x62, 0x06), ui.RGB(0xD2, 0x3B, 0x37)
+	warn, poor := style.RGB(0xB1, 0x62, 0x06), style.RGB(0xD2, 0x3B, 0x37)
 	switch s.Stats.Network {
 	case SignalLowDelay:
-		return "低延迟", ui.RGB(0x00, 0x82, 0x64), 3
+		return "低延迟", style.RGB(0x00, 0x82, 0x64), 3
 	case SignalElevatedDelay:
 		return "延迟偏高", warn, 2
 	case SignalHighDelay:
@@ -47,129 +48,141 @@ func (s *Session) signalStatus() (string, ui.Color, int) {
 	return "暂无测量", colSessFaint, 0
 }
 
-func (s *Session) signalBars(c *ui.Context) {
+func (s *Session) signalBars() {
 	_, tone, lit := s.signalStatus()
 	for i, height := range [...]float32{4, 7, 10} {
 		ink := tone
 		if lit > 0 && i >= lit {
-			ink = ui.RGBA(0x49, 0x50, 0x58, 0.24)
+			ink = style.RGBA(0x49, 0x50, 0x58, 0.24)
 		}
-		ui.Box(c).Size(2, height).Radius(1).Background(ink).PassThrough()
+		ui.Box().Style(style.Width(2), style.Height(height), style.Radius(1), style.Background(ink)).PassThrough(true)
 	}
 }
 
 // Keep the three useful readings and the HUD switch one click away, even
 // for a long display name or a detailed ICE route. Only details scroll.
-func (s *Session) signalPanel(c *ui.Context, anchor ui.Element) {
-	panel := ui.PopoverBase(c, anchor, &s.open, func(p ui.Element) {
-		w, h := c.Size()
-		pad, space, strip, toggle := float32(14), float32(9), float32(54), float32(40)
-		if h < 350 {
-			pad, space, strip, toggle = 9, 4, 44, 32
-		}
-		p.Width(min(312, max(1, w-12))).Height(min(380, max(1, h-SessionTitleBarHeight-8))).Radius(10).Background(colWhite).Border(1, colLine).
-			Shadow(0, 12, 30, -10, colMenuShade).Children(func() {
-			ui.Column(c).Fill().Padding(pad).AlignItems(ui.Stretch).Children(func() {
-				stats := s.currentStats()
-				label, tone, _ := s.signalStatus()
-				ui.Row(c).FillWidth().Height(20).Shrink(0).AlignItems(ui.Center).Gap(6).Children(func() {
-					ui.Text(c, "连接信息").FontSize(13).Bold().TextColor(colTxt).SingleLine()
-					ui.Spacer(c)
-					ui.Box(c).Size(6, 6).Radius(3).Background(tone)
-					ui.Text(c, label).FontSize(11).TextColor(tone).SingleLine()
-				})
-				ui.Box(c).Height(space).Shrink(0)
-				ui.Row(c).FillWidth().Height(strip).Shrink(0).AlignItems(ui.Center).Radius(6).Background(colField).Children(func() {
-					signalNumber(c, "往返延迟", stats.RTT)
-					if stats.PresentFPS != "" {
-						signalNumber(c, "呈现帧率", stats.PresentFPS)
-					} else {
-						signalNumber(c, "解码帧率", stats.FPS)
-					}
-					signalNumber(c, "接收码率", stats.Bitrate)
-				})
-				if !s.Ended {
-					ui.Row(c).FillWidth().Height(toggle).Shrink(0).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, "显示网络状态").FontSize(11).TextColor(colTxt).SingleLine()
-						ui.Spacer(c)
-						switchControl(c, "切换网络状态显示", s.ShowStats, func() { s.setStatsVisible(!s.ShowStats) })
+func (s *Session) signalPanel(anchor ui.Element) {
+	c := ui.Current()
+	open := boolSignal(&s.open)
+	anchor.Checked(open).Style(style.Checked(style.Background(colSessOn)))
+	ui.PopoverBase(anchor, open, func(p ui.Element) {
+		p.Style(style.Width(func() float32 { return min(312, max(1, c.Size().Get().Width-12)) }),
+			style.Height(func() float32 { return min(380, max(1, c.Size().Get().Height-SessionTitleBarHeight-8)) }),
+			style.Radius(10), style.Background(colWhite), style.BorderWidth(1), style.BorderColor(colLine),
+			style.Shadow(style.BoxShadow{Y: 12, Blur: 30, Spread: -10, Color: colMenuShade}))
+		ui.DynamicOn(func() bool { return c.Size().Get().Height < 350 }, func(compact bool) {
+			pad, space, strip, toggle := float32(14), float32(9), float32(54), float32(40)
+			if compact {
+				pad, space, strip, toggle = 9, 4, 44, 32
+			}
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(pad), style.Align(style.Stretch)).Children(func() {
+				ui.Dynamic(func() {
+					revision()
+					stats := s.currentStats()
+					label, tone, _ := s.signalStatus()
+					ui.Row().Style(style.Width(style.Fill), style.Height(20), style.NoShrink(true), style.Align(style.Center), style.Gap(6)).Children(func() {
+						ui.Text("连接信息").Style(style.FontSize(13), style.FontWeight(style.Bold), style.TextColor(colTxt), style.SingleLine(true))
+						ui.Spacer()
+						ui.Box().Style(style.Width(6), style.Height(6), style.Radius(3), style.Background(tone))
+						ui.Text(label).Style(style.FontSize(11), style.TextColor(tone), style.SingleLine(true))
 					})
-				}
-				ui.Box(c).Height(1).Shrink(0).Background(colLine)
-				ui.Box(c).Height(8).Shrink(0)
-				ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
-					ui.Column(c).FillWidth().Padding(0, 10, 0, 0).Children(func() {
-						s.signalTrend(c, h < 270)
-						traffic := stats.videoTraffic()
-						if s.Preview || traffic == "" || h < 270 {
-							sessSection(c, "连接")
+					ui.Box().Style(style.Height(space), style.NoShrink(true))
+					ui.Row().Style(style.Width(style.Fill), style.Height(strip), style.NoShrink(true), style.Align(style.Center), style.Radius(6), style.Background(colField)).Children(func() {
+						signalNumber("往返延迟", stats.RTT)
+						if stats.PresentFPS != "" {
+							signalNumber("呈现帧率", stats.PresentFPS)
 						} else {
-							sessInfoRow(c, "视频接收", traffic)
+							signalNumber("解码帧率", stats.FPS)
 						}
-						for _, f := range s.connectionFields() {
-							sessInfoRow(c, f[0], f[1])
-						}
-						if !s.Preview && h < 270 && traffic != "" {
-							sessInfoRow(c, "视频接收", traffic)
-						}
-						ui.Box(c).Height(10).Shrink(0)
-						section := "实时统计"
-						if s.Ended {
-							section = "统计已停止"
-						} else if s.Preview {
-							section = "演示统计"
-						}
-						sessSection(c, section)
-						sessInfoRow(c, "采集 / 编码", sessDash(stats.CaptureFPS)+" / "+sessDash(stats.EncodeFPS))
-						sessInfoRow(c, "接收帧率", stats.ReceiveFPS)
-						sessInfoRow(c, "解码帧率", stats.FPS)
-						if stats.DecodeQueueP95 != "" {
-							sessInfoRow(c, "解码排队 P95", stats.DecodeQueueP95)
-						}
-						sessInfoRow(c, "解码耗时", stats.DecodeMS)
-						sessInfoRow(c, "绘制帧率", stats.DrawFPS)
-						sessInfoRow(c, "DXGI 呈现帧率", stats.PresentFPS)
-						if stats.PresentFPS != "" && !s.Preview {
-							sessInfoRow(c, "呈现间隔 P95", stats.PresentGapP95)
-							sessInfoRow(c, "最长呈现间隔", stats.PresentGapMax)
-						}
-						sessInfoRow(c, "队列丢弃", stats.QueueDrops)
-						sessInfoRow(c, "画面提交帧率", stats.SubmitFPS)
-						sessInfoRow(c, "待提交帧替换", stats.CoalescedFPS)
-						for _, f := range stats.qualityFields() {
-							sessInfoRow(c, f[0], f[1])
-						}
-						ui.Text(c, "提交指位图更新，呈现不代表屏幕刷新率。").FontSize(10).TextColor(colTxt2).SingleLine()
-						if !s.Preview && !s.Ended && stats.VideoWriteP95 != "" {
-							ui.Box(c).Height(10).Shrink(0)
-							sessSection(c, "被控端视频 · 近 3 秒")
-							if stats.CaptureWriteP95 != "" {
-								sessInfoRow(c, "采集后至写完 P95", stats.CaptureWriteP95)
+						signalNumber("接收码率", stats.Bitrate)
+					})
+				})
+				ui.Show(func() bool { revision(); return !s.Ended }, func() {
+					ui.Row().Style(style.Width(style.Fill), style.Height(toggle), style.NoShrink(true), style.Align(style.Center)).Children(func() {
+						ui.Text("显示网络状态").Style(style.FontSize(11), style.TextColor(colTxt), style.SingleLine(true))
+						ui.Spacer()
+						ui.DynamicOn(func() bool { revision(); return s.ShowStats }, func(visible bool) {
+							switchControl("切换网络状态显示", visible, func() { s.setStatsVisible(!s.ShowStats) })
+						})
+					})
+				})
+				ui.Box().Style(style.Height(1), style.NoShrink(true), style.Background(colLine))
+				ui.Box().Style(style.Height(8), style.NoShrink(true))
+				ui.ScrollView().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill)).Children(func() {
+					ui.Column().Style(style.Width(style.Fill), style.Padding(0, 10, 0, 0)).Children(func() {
+						ui.Dynamic(func() {
+							revision()
+							h := c.Size().Get().Height
+							stats := s.currentStats()
+							s.signalTrend(h < 270)
+							traffic := stats.videoTraffic()
+							if s.Preview || traffic == "" || h < 270 {
+								sessSection("连接")
+							} else {
+								sessInfoRow("视频接收", traffic)
 							}
-							sessInfoRow(c, "分片发送 P95", stats.VideoWriteP95)
-							ui.Text(c, "含发送节奏等待，不含网络传输与显示。").FontSize(10).TextColor(colTxt2).SingleLine()
-						}
-						if !s.ViewOnly && !s.Preview && !s.Ended && s.panelInputWait != "" && s.panelInputWrite != "" {
-							ui.Box(c).Height(10).Shrink(0)
-							sessSection(c, "本机输入 · 打开前的 3 秒采样")
-							sessInfoRow(c, "输入排队 P95", s.panelInputWait)
-							sessInfoRow(c, "输入写出 P95", s.panelInputWrite)
-							ui.Text(c, "仅统计本机发送，不含远端响应。").FontSize(10).TextColor(colTxt2).SingleLine()
-						}
+							for _, f := range s.connectionFields() {
+								sessInfoRow(f[0], f[1])
+							}
+							if !s.Preview && h < 270 && traffic != "" {
+								sessInfoRow("视频接收", traffic)
+							}
+							ui.Box().Style(style.Height(10), style.NoShrink(true))
+							section := "实时统计"
+							if s.Ended {
+								section = "统计已停止"
+							} else if s.Preview {
+								section = "演示统计"
+							}
+							sessSection(section)
+							sessInfoRow("采集 / 编码", sessDash(stats.CaptureFPS)+" / "+sessDash(stats.EncodeFPS))
+							sessInfoRow("接收帧率", stats.ReceiveFPS)
+							sessInfoRow("解码帧率", stats.FPS)
+							if stats.DecodeQueueP95 != "" {
+								sessInfoRow("解码排队 P95", stats.DecodeQueueP95)
+							}
+							sessInfoRow("解码耗时", stats.DecodeMS)
+							sessInfoRow("绘制帧率", stats.DrawFPS)
+							sessInfoRow("DXGI 呈现帧率", stats.PresentFPS)
+							if stats.PresentFPS != "" && !s.Preview {
+								sessInfoRow("呈现间隔 P95", stats.PresentGapP95)
+								sessInfoRow("最长呈现间隔", stats.PresentGapMax)
+							}
+							sessInfoRow("队列丢弃", stats.QueueDrops)
+							sessInfoRow("画面提交帧率", stats.SubmitFPS)
+							sessInfoRow("待提交帧替换", stats.CoalescedFPS)
+							for _, f := range stats.qualityFields() {
+								sessInfoRow(f[0], f[1])
+							}
+							ui.Text("提交指画面更新，呈现不代表屏幕刷新率。").Style(style.FontSize(10), style.TextColor(colTxt2), style.SingleLine(true))
+							if !s.Preview && !s.Ended && stats.VideoWriteP95 != "" {
+								ui.Box().Style(style.Height(10), style.NoShrink(true))
+								sessSection("被控端视频 · 近 3 秒")
+								if stats.CaptureWriteP95 != "" {
+									sessInfoRow("采集后至写完 P95", stats.CaptureWriteP95)
+								}
+								sessInfoRow("分片发送 P95", stats.VideoWriteP95)
+								ui.Text("含发送节奏等待，不含网络传输与显示。").Style(style.FontSize(10), style.TextColor(colTxt2), style.SingleLine(true))
+							}
+							if !s.ViewOnly && !s.Preview && !s.Ended && s.panelInputWait != "" && s.panelInputWrite != "" {
+								ui.Box().Style(style.Height(10), style.NoShrink(true))
+								sessSection("本机输入 · 打开前的 3 秒采样")
+								sessInfoRow("输入排队 P95", s.panelInputWait)
+								sessInfoRow("输入写出 P95", s.panelInputWrite)
+								ui.Text("仅统计本机发送，不含远端响应。").Style(style.FontSize(10), style.TextColor(colTxt2), style.SingleLine(true))
+							}
+						})
 					})
 				})
 			})
 		})
 	})
-	if panel.Valid() && panel.Dismissed() {
-		s.dismissed = true
-	}
 }
 
-func signalNumber(c *ui.Context, label, value string) {
-	ui.Column(c).Width(0).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(2).Children(func() {
-		ui.Text(c, sessDash(value)).FontSize(12).Bold().TextColor(colTxt).SingleLine()
-		ui.Text(c, label).FontSize(10).TextColor(colTxt2).SingleLine()
+func signalNumber(label, value string) {
+	ui.Column().Style(style.Width(0), style.Grow(1), style.MinWidth(0), style.Align(style.Center), style.Gap(2)).Children(func() {
+		ui.Text(sessDash(value)).Style(style.FontSize(12), style.FontWeight(style.Bold), style.TextColor(colTxt), style.SingleLine(true))
+		ui.Text(label).Style(style.FontSize(10), style.TextColor(colTxt2), style.SingleLine(true))
 	})
 }
 

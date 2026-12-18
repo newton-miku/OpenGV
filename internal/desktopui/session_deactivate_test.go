@@ -13,7 +13,7 @@ func TestSessionDeactivateDismissesMenus(t *testing.T) {
 	for _, mode := range []string{"normal", "hidden", "fullscreen"} {
 		for _, menu := range []string{"控制中心", "全部显示屏", "连接信息"} {
 			t.Run(mode+"/"+menu, func(t *testing.T) {
-				f := newMouseFixture()
+				f := newMouseFixture(t)
 				w := f.w
 				f.IsFullscreen = func() bool { return mode == "fullscreen" }
 				f.controlBarHidden = mode == "hidden"
@@ -22,10 +22,10 @@ func TestSessionDeactivateDismissesMenus(t *testing.T) {
 				f.OnDisconnect = func() { calls++ }
 				f.OnSelectDisplay = func(i int) { calls++ }
 				w.SetWindowActive(true)
-				w.Frame()
-				w.ClickAt(480, 300)
+				w.refresh()
+				w.ClickAt(ui.Point{X: 480, Y: 300})
 				if !f.ControlBarVisible() {
-					w.Move(480, 1)
+					w.MoveTo(ui.Point{X: 480, Y: 1})
 					w.Advance(titleDwell)
 				}
 				if err := w.Click(menu); err != nil {
@@ -38,7 +38,7 @@ func TestSessionDeactivateDismissesMenus(t *testing.T) {
 				f.Deactivate()
 				w.SetWindowActive(false)
 				w.SetFocused(false)
-				w.Move(-1, -1)
+				w.MoveTo(ui.Point{X: -1, Y: -1})
 				w.Advance(time.Second)
 				w.SetWindowActive(true)
 				w.SetFocused(true)
@@ -52,7 +52,7 @@ func TestSessionDeactivateDismissesMenus(t *testing.T) {
 }
 
 func TestSessionFullscreenTransitions(t *testing.T) {
-	f := newMouseFixture()
+	f := newMouseFixture(t)
 	w := f.w
 	f.controlBarHidden = true
 	full := false
@@ -60,31 +60,31 @@ func TestSessionFullscreenTransitions(t *testing.T) {
 	f.OnFullscreen = func() { full = !full }
 	f.Window.ToggleMaximize = func() { t.Fatal("native maximize in full screen") }
 	w.SetWindowActive(true)
-	w.Frame()
-	w.Move(480, 12)
+	w.refresh()
+	w.MoveTo(ui.Point{X: 480, Y: 12})
 	w.Advance(titleDwell)
-	w.Move(660, 21)
+	w.MoveTo(ui.Point{X: 660, Y: 21})
 	if !f.peekTitle {
 		t.Fatal("no initial recall")
 	}
 	w.Key(ui.Ctrl|ui.Alt, ui.KeyF)
-	w.SetSize(1600, 900)
+	w.Resize(1600, 900)
 	w.Frame()
 	if !full || f.peekTitle || w.HasText("控制中心") {
 		t.Fatal("stale title on enter")
 	}
-	w.Move(800, 1)
-	w.Advance(titleDwell - 10*time.Millisecond)
+	w.MoveTo(ui.Point{X: 800, Y: 1})
+	w.Advance(titleDwell - hoverFrameTime - 10*time.Millisecond)
 	w.Key(ui.Ctrl|ui.Alt, ui.KeyF)
-	w.SetSize(960, 640)
-	w.Move(480, 12)
+	w.Resize(960, 640)
+	w.MoveTo(ui.Point{X: 480, Y: 12})
 	w.Advance(20 * time.Millisecond)
 	if full || f.peekTitle || !f.controlBarHidden {
 		t.Fatal("stale dwell on exit")
 	}
-	w.Move(480, 290)
+	w.MoveTo(ui.Point{X: 480, Y: 290})
 	w.Key(ui.Ctrl|ui.Alt, ui.KeyF)
-	w.Move(480, 1)
+	w.MoveTo(ui.Point{X: 480, Y: 1})
 	w.Advance(titleDwell)
 	if w.HasText("最大化") || w.HasText("还原") {
 		t.Fatal("full screen offered maximize")

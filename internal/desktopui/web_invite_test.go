@@ -28,7 +28,7 @@ func TestManualShareOwnsOneActionAndGlobalStatus(t *testing.T) {
 		}}
 	}
 	a.OnSetAssistance = func(bool) { lan++ }
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	qualityNode(t, w, ui.RoleGroup, "本设备")
 	if qualityNode(t, w, ui.RoleButton, "复制并分享").Disabled || !w.HasText("暂未分配") || shares != 0 {
 		t.Fatal("a real installation can share explicitly before receiving a device ID; binding must do nothing")
@@ -42,7 +42,7 @@ func TestManualShareOwnsOneActionAndGlobalStatus(t *testing.T) {
 		t.Fatal("one click must delegate one share and block repeated clicks while creating")
 	}
 	a.WebInvite.State, a.WebInvite.URL, a.WebInvite.Message = "invited", fixture, retry
-	w.Frame()
+	w.refresh()
 	if !w.HasText(retry) || w.HasText(fixture) || w.Clipboard() != "" {
 		t.Fatal("copy failure must allow retry without exposing the invitation or copying from the view")
 	}
@@ -79,15 +79,15 @@ func TestShareBlocksOccupiedPhasesAndRolesWithoutSwitchingThem(t *testing.T) {
 	shares := 0
 	a.OnCreateWebInvite = func() { shares++ }
 	a.OnSetAssistance = func(bool) {}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	blocked := func() {
 		t.Helper()
-		w.Frame()
+		w.refresh()
 		b := qualityNode(t, w, ui.RoleButton, "复制并分享")
 		if !b.Disabled || b.Description == "" {
 			t.Fatal("disabled share action must explain why it is unavailable")
 		}
-		w.ClickAt(b.Bounds.X+b.Bounds.W/2, b.Bounds.Y+b.Bounds.H/2)
+		w.ClickAt(b.Bounds.Center())
 		if shares != 0 || w.Clipboard() != "" {
 			t.Fatal("occupied share button must not run the owner callback or write a clipboard")
 		}
@@ -98,7 +98,7 @@ func TestShareBlocksOccupiedPhasesAndRolesWithoutSwitchingThem(t *testing.T) {
 	}
 	a.WebInvite = WebInviteStatus{}
 	a.SetAssistanceStatus(AssistanceStatus{Enabled: true, Code: "fixture"})
-	w.Frame()
+	w.refresh()
 	if qualityNode(t, w, ui.RoleButton, "复制并分享").Disabled || !a.RemoteAssistEnabled {
 		t.Fatal("an idle LAN listener must not block sharing or be switched off")
 	}
@@ -111,7 +111,7 @@ func TestShareBlocksOccupiedPhasesAndRolesWithoutSwitchingThem(t *testing.T) {
 
 func TestWebInviteConsentSourcePriorityAndScopedStop(t *testing.T) {
 	a := &App{Nav: navSettings}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	var denied, allows, stops int
 	web := &AssistanceRequest{Peer: "fixture browser", WebInvite: true, Decide: func(yes bool) bool {
 		if yes {
@@ -125,18 +125,18 @@ func TestWebInviteConsentSourcePriorityAndScopedStop(t *testing.T) {
 	account := &AssistanceRequest{Peer: "fixture account", Public: true, FilesOnly: true}
 	a.SetAssistanceStatus(AssistanceStatus{Enabled: true, Code: "fixture", Request: lan})
 	a.SetWebAssistanceStatus(web, nil, 0)
-	w.Frame()
+	w.refresh()
 	if !w.HasText("网页协助请求") || !w.HasText("同意后，持有本次邀请的人可在浏览器中观看屏幕并操作键鼠。不共享声音、剪贴板或文件。") {
 		t.Fatal("approval must describe only web video and keyboard/mouse")
 	}
 	a.SetAccountAssistanceStatus(account, nil, 0)
 	a.answerAssistance(web, true)
-	w.Frame()
+	w.refresh()
 	if allows != 0 || !w.HasText("同账号文件传输请求") {
 		t.Fatal("pending web invite replaced account prompt or stale action granted consent")
 	}
 	a.SetAccountAssistanceStatus(nil, nil, 0)
-	w.Frame()
+	w.refresh()
 	w.Key(0, ui.KeyEscape)
 	if denied != 1 || allows != 0 {
 		t.Fatal("Escape must deny only the original web request")
@@ -148,14 +148,14 @@ func TestWebInviteConsentSourcePriorityAndScopedStop(t *testing.T) {
 	web2 := &AssistanceRequest{WebInvite: true, Peer: web.Peer, Decide: web.Decide}
 	a.SetWebAssistanceStatus(web2, nil, 0)
 	a.answerAssistance(web, true)
-	w.Frame()
+	w.refresh()
 	accountClick(t, w, "同意网页协助")
 	if allows != 1 {
 		t.Fatal("only the current web pointer may decide")
 	}
 	s := &AssistanceSession{Peer: web.Peer, WebInvite: true, Disconnect: func() { stops++ }}
 	a.SetWebAssistanceStatus(nil, s, 5*time.Second)
-	w.Frame()
+	w.refresh()
 	if !a.outboundBlocked() || !w.HasText("网页协助已连接") || !w.HasText("当前有 1 个受邀浏览器可观看并控制此电脑") {
 		t.Fatal("live web connection not visible outside its page")
 	}

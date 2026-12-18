@@ -53,7 +53,7 @@ func TestDetailOptionsFollowSession(t *testing.T) {
 				return nil
 			}
 			a.OnConnect = func(string, string) error { t.Fatal("directory action called LAN"); return nil }
-			w := ui.NewTester(a.View, 920, 680)
+			w := newTestWindow(t, a.View, 920, 680)
 			// Same label in the preview and options: locate the row by its position
 			// relative to Device Information (also inside the popup).
 			accountClick(t, w, "设备选项")
@@ -64,7 +64,7 @@ func TestDetailOptionsFollowSession(t *testing.T) {
 			if !ok {
 				t.Fatal("missing popup anchor row")
 			}
-			w.ClickAt(info.X+info.W/2, info.Y+info.H/2-34)
+			w.ClickAt(ui.Point{X: info.X + info.W/2, Y: info.Y + info.H/2 - 34})
 			wantStart, wantShow := 0, 0
 			if tc.active {
 				if tc.live {

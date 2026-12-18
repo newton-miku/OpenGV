@@ -153,7 +153,7 @@ func buildIsolationFixture(t *testing.T) string {
 			case "session_isolation_windows_test.go", "session_isolation_main_windows_test.go",
 				"session_live_test.go", "session_video_windows_test.go", "session_display_windows_test.go",
 				"session_app_loopback_windows_test.go", "session_input_windows_test.go", "session_uhd_windows_test.go",
-				"session_repair_uhd_windows_test.go", "session_uhd_gate_windows_test.go":
+				"session_repair_uhd_windows_test.go", "session_uhd_gate_windows_test.go", "session_composition_windows_test.go":
 			default:
 				continue
 			}
@@ -250,7 +250,12 @@ func newIsolationMainView(r *sessionRegistry) *isolationMainView {
 	}}
 }
 
-func (v *isolationMainView) view(c *ui.Context) {
+func (v *isolationMainView) view() {
+	v.snapshot()
+	v.app.View()
+}
+
+func (v *isolationMainView) snapshot() {
 	// Supply only the synthetic peers to the real main sidebar; no discovery.
 	var devices []desktopui.Device
 	var addresses []string
@@ -259,7 +264,6 @@ func (v *isolationMainView) view(c *ui.Context) {
 		addresses = append(addresses, w.Address)
 	}
 	v.app.SetDiscoveredDevices(devices)
-	v.app.View(c)
 	v.drawn.Store(addresses)
 }
 
@@ -287,7 +291,7 @@ func startIsolationMain(t *testing.T, r *sessionRegistry) func(...string) {
 			return
 		}
 		v.app.Window = desktopui.WindowControls{Minimize: w.Minimize, Close: w.Close}
-		r.changed = func() { w.Update(func() {}) }
+		r.changed = func() { desktopui.Update(w, v.snapshot) }
 		w.ShowInactive()
 	})
 	select {
@@ -398,7 +402,10 @@ func TestIsolationMainViewTracksChildExit(t *testing.T) {
 	r.byAddr[first] = &sessionRecord{hwnd: 1}
 	r.byAddr[second] = &sessionRecord{hwnd: 2}
 	v := newIsolationMainView(r)
-	w := ui.NewTester(v.view, 920, 680)
+	var c *ui.Context
+	w := ui.NewTester(func() { c = ui.Current(); v.view() }, 920, 680)
+	defer w.Close()
+	r.changed = func() { c.Post(func() { v.snapshot(); desktopui.Refresh() }) }
 	w.Frame()
 	if !v.matches([]string{first, second}) || !w.HasText(first) || !w.HasText(second) {
 		t.Fatal("missing loopback peers in the main view")

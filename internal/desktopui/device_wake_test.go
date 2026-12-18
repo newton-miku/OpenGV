@@ -29,7 +29,7 @@ func TestWakeDialogForOfflineDirectoryDevice(t *testing.T) {
 		}
 		return nil
 	}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	click := func(label string) {
 		t.Helper()
 		if err := w.Click(label); err != nil {
@@ -55,7 +55,7 @@ func TestWakeDialogForOfflineDirectoryDevice(t *testing.T) {
 		t.Fatalf("expected packet receipt, not synthetic presence: %+v", r)
 	}
 	a.submitWake(r)
-	w.Frame()
+	w.refresh()
 	if calls != 1 {
 		t.Fatal("old confirm emitted twice")
 	}
@@ -68,22 +68,22 @@ func TestWakeDialogForOfflineDirectoryDevice(t *testing.T) {
 func TestWakeCancelAndStaleTargetsNeverSend(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		change func(*App, *ui.Tester)
+		change func(*App, *testWindow)
 	}{
-		{"cancel", func(a *App, w *ui.Tester) {
+		{"cancel", func(a *App, w *testWindow) {
 			if err := w.Click("取消"); err != nil {
 				t.Error(err)
 			}
 		}},
-		{"escape", func(a *App, w *ui.Tester) { w.Key(0, ui.KeyEscape); w.Frame() }},
-		{"select other", func(a *App, w *ui.Tester) { a.SelectAccountDevice("234567890") }},
-		{"navigate", func(a *App, w *ui.Tester) { a.ShowSettings() }},
-		{"change user", func(a *App, w *ui.Tester) { a.Account.SetDirectory("other", a.Account.Devices) }},
-		{"remove", func(a *App, w *ui.Tester) { a.Account.SetDirectory("owner", nil) }},
-		{"inbound", func(a *App, w *ui.Tester) {
+		{"escape", func(a *App, w *testWindow) { w.Key(0, ui.KeyEscape); w.Frame() }},
+		{"select other", func(a *App, w *testWindow) { a.SelectAccountDevice("234567890") }},
+		{"navigate", func(a *App, w *testWindow) { a.ShowSettings() }},
+		{"change user", func(a *App, w *testWindow) { a.Account.SetDirectory("other", a.Account.Devices) }},
+		{"remove", func(a *App, w *testWindow) { a.Account.SetDirectory("owner", nil) }},
+		{"inbound", func(a *App, w *testWindow) {
 			a.SetAssistanceStatus(AssistanceStatus{Enabled: true, Session: &AssistanceSession{Peer: "incoming"}})
 		}},
-		{"drop callback", func(a *App, w *ui.Tester) { a.OnWakeDevice = nil }},
+		{"drop callback", func(a *App, w *testWindow) { a.OnWakeDevice = nil }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := wakeFixture()
@@ -96,10 +96,10 @@ func TestWakeCancelAndStaleTargetsNeverSend(t *testing.T) {
 			it.run()
 			r := a.wakeRequest
 			r.ip, r.mac = "192.168.1.42", wakeFixtureMAC
-			w := ui.NewTester(a.View, 920, 680)
+			w := newTestWindow(t, a.View, 920, 680)
 			tc.change(a, w)
 			a.submitWake(r)
-			w.Frame()
+			w.refresh()
 			if calls != 0 || a.wakeRequest != nil {
 				t.Fatalf("stale wake send=%d form=%+v", calls, a.wakeRequest)
 			}

@@ -12,7 +12,7 @@ import (
 func TestLiveInputRelativeMotionClampsAndSkipsZero(t *testing.T) {
 	move := func(dx, dy int32, button int, inside bool) desktopui.SessionInput {
 		return desktopui.SessionInput{
-			Event:  ui.InputEvent{Kind: ui.InputPointerMove, Pointer: ui.PointerMouse, Button: button},
+			Event:  ui.InputEvent{Kind: desktopui.InputPointerMove, Pointer: ui.PointerMouse, Button: button},
 			Rel:    true,
 			DX:     dx,
 			DY:     dy,
@@ -61,7 +61,7 @@ func TestLiveInputQueueAddsRelativeMotion(t *testing.T) {
 	q := newLiveInputQueue(99)
 	move := func(dx, dy int32) desktopui.SessionInput {
 		return desktopui.SessionInput{
-			Event:  ui.InputEvent{Kind: ui.InputPointerMove, Pointer: ui.PointerMouse, Button: -1},
+			Event:  ui.InputEvent{Kind: desktopui.InputPointerMove, Pointer: ui.PointerMouse, Button: -1},
 			Rel:    true,
 			DX:     dx,
 			DY:     dy,

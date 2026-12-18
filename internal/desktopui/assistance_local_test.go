@@ -21,7 +21,7 @@ func TestHomeSwitchDrivesDeviceIDReceiving(t *testing.T) {
 		g.Enabled, g.DeviceID, g.Temporary = on, "483927164", "fixture-code"
 	}
 	g.OnRotateTemporary = func() { rotates++ }
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	clickQuality(t, w, "允许他人远程协助")
 	w.Frame()
 	if len(guest) != 1 || !guest[0] || lan != 0 || !w.HasText("483 927 164") || w.HasText("fixture-code") {
@@ -36,7 +36,7 @@ func TestHomeSwitchDrivesDeviceIDReceiving(t *testing.T) {
 		t.Fatal("refresh must rotate through the owner and re-mask the code")
 	}
 	a.SetAssistanceStatus(AssistanceStatus{Enabled: true, Code: "fixture-lan"})
-	w.Frame()
+	w.refresh()
 	if qualityNode(t, w, ui.RoleButton, "复制并分享").Disabled || w.HasText("fixture-lan") {
 		t.Fatal("an idle LAN listener must not block sharing or replace the device-ID code")
 	}
@@ -49,7 +49,7 @@ func TestHomeSwitchDrivesDeviceIDReceiving(t *testing.T) {
 	d := &a.Account.Desktop
 	var modes []AccountReceiveMode
 	d.OnMode = func(m AccountReceiveMode) { modes = append(modes, m); d.Mode = m }
-	w.Frame()
+	w.refresh()
 	clickQuality(t, w, "允许他人远程协助")
 	clickQuality(t, w, "允许他人远程协助")
 	if len(modes) != 2 || modes[0] != AccountReceiveAsk || modes[1] != AccountReceiveOff || len(guest) != 2 {

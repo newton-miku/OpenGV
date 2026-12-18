@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
 	"os"
 	"runtime"
 	"sync"
@@ -228,7 +227,7 @@ func (f *feed) decode(ctx context.Context, s proto.ServerInfo, queue <-chan desk
 		return errDecode
 	}
 	defer dec.Close()
-	share := os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1" && os.Getenv("MYGO_GPU") != "0"
+	share := os.Getenv("OGV_DISABLE_SHARED_VIDEO") != "1"
 	return f.decodeFrames(ctx, queue, keyframe, dec, w, h, share)
 }
 
@@ -250,23 +249,11 @@ func (f *feed) decodeFrames(ctx context.Context, queue <-chan desktopcore.Access
 	var order desktopcore.Order
 	var requested time.Time
 	var refresh desktopcore.IdleRefresh
-	var needKey, shared bool
+	var needKey bool
 	out := watchOutput{
+		buffers:      f.buffers,
 		closeTexture: func(handle uintptr) { syscall.CloseHandle(syscall.Handle(handle)) },
-		present: func(frame watchFrame) {
-			if f.trace != nil {
-				f.pool.OnPresented = f.trace.onPresented(frame.serial)
-			}
-			if frame.handle == 0 {
-				f.publish(f.pool.NV12(w, h, frame.pixels, &f.drawn, &f.presented))
-				return
-			}
-			f.publish(f.pool.New(w, h, frame.handle, frame.id, &f.drawn, &f.presented, func() { f.fallback.Store(true) }))
-			if !shared {
-				shared = true
-				log.Print("OpenGV shared D3D11 video")
-			}
-		},
+		present:      func(frame watchFrame) { f.publish(w, h, frame) },
 	}
 	defer out.discard()
 	retry := time.NewTicker(refreshInterval)

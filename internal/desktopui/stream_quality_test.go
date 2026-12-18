@@ -32,7 +32,7 @@ func TestStreamQualityExactDecimalMbps(t *testing.T) {
 	}
 }
 
-func qualityNode(t *testing.T, w *ui.Tester, role ui.Role, label string) ui.AccessInfo {
+func qualityNode(t *testing.T, w *testWindow, role ui.AccessRole, label string) ui.AccessInfo {
 	t.Helper()
 	n, ok := w.AccessByRole(role, label)
 	if !ok {
@@ -41,7 +41,7 @@ func qualityNode(t *testing.T, w *ui.Tester, role ui.Role, label string) ui.Acce
 	return n
 }
 
-func clickQuality(t *testing.T, w *ui.Tester, label string) {
+func clickQuality(t *testing.T, w *testWindow, label string) {
 	t.Helper()
 	if err := w.Click(label); err != nil {
 		t.Fatalf("click %q: %v", label, err)
@@ -49,7 +49,7 @@ func clickQuality(t *testing.T, w *ui.Tester, label string) {
 	w.Frame()
 }
 
-func typeQuality(t *testing.T, w *ui.Tester, value string) {
+func typeQuality(t *testing.T, w *testWindow, value string) {
 	t.Helper()
 	n := qualityNode(t, w, ui.RoleTextField, qualityInputLabel)
 	if n.Disabled || n.ReadOnly || n.Offscreen {
@@ -127,10 +127,15 @@ func TestStreamQualityPreferenceHydration(t *testing.T) {
 		t.Fatal("saved pair not reflected in field and Apply")
 	}
 	typeQuality(t, w, "22")
+	w.Key(ui.Shift, ui.KeyLeft)
 	a.SetStreamQuality(14375, 144)
-	w.Frame()
-	if qualityNode(t, w, ui.RoleTextField, qualityInputLabel).Value != "22" {
-		t.Fatal("refresh of the same saved pair erased a user's draft")
+	w.refresh()
+	if n := qualityNode(t, w, ui.RoleTextField, qualityInputLabel); n.Value != "22" || !n.Focused {
+		t.Fatalf("refresh of the same saved pair erased a user's draft or focus: %+v", n)
+	}
+	w.Type("3")
+	if a.streamDraft.mbps != "23" || a.Settings.QualityKbps != 14375 {
+		t.Fatalf("refresh lost the Mbps selection or committed the draft: draft=%q saved=%d", a.streamDraft.mbps, a.Settings.QualityKbps)
 	}
 }
 
@@ -153,7 +158,7 @@ func TestStreamQualityExplicitFollowHost(t *testing.T) {
 		t.Fatal("offered or ran reset without a saved preference")
 	}
 	a.SetStreamQuality(30000, 144)
-	w.Frame()
+	w.refresh()
 	typeQuality(t, w, "18.25")
 	clickQuality(t, w, "90 FPS")
 	if clears != 0 {
@@ -176,7 +181,7 @@ func TestStreamQualityExplicitFollowHost(t *testing.T) {
 	}
 	a.SetStreamQuality(14200, 60)
 	a.OnFollowHostQuality = nil
-	w.Frame()
+	w.refresh()
 	if !qualityNode(t, w, ui.RoleButton, streamFollowLabel).Disabled {
 		t.Fatal("unbound reset appeared actionable")
 	}
@@ -192,24 +197,24 @@ func fixtureQualitySession() *Session {
 	}
 }
 
-func clickSessionOptions(t *testing.T, w *ui.Tester) {
+func clickSessionOptions(t *testing.T, w *testWindow) {
 	t.Helper()
 	clickQuality(t, w, "控制中心")
-	if err := w.ChooseMenuItem("远控选项"); err != nil {
+	if err := w.chooseMenuItem("远控选项"); err != nil {
 		t.Fatal(err)
 	}
 	w.Frame()
 }
 
-func clickAdvancedOptions(t *testing.T, w *ui.Tester) {
+func clickAdvancedOptions(t *testing.T, w *testWindow) {
 	t.Helper()
 	clickSessionOptions(t, w)
 	clickQuality(t, w, "高级设置")
 }
 
-func openQualityWindow(t *testing.T, s *Session, width, height int, scale float32) *ui.Tester {
+func openQualityWindow(t *testing.T, s *Session, width, height int, scale float32) *testWindow {
 	t.Helper()
-	w := ui.NewTester(s.View, width, height)
+	w := newTestWindow(t, s.View, width, height)
 	w.SetScale(scale)
 	clickAdvancedOptions(t, w)
 	return w
@@ -242,7 +247,7 @@ func TestStreamQualitySessionDraftTelemetryAndMenu(t *testing.T) {
 		t.Fatal("cancel dispatched or left overlay open")
 	}
 	clickQuality(t, w, "控制中心")
-	if err := w.ChooseMenuItem("画质", "帧率", "90 fps"); err != nil {
+	if err := w.chooseMenuItem("画质", "帧率", "90 fps"); err != nil {
 		t.Fatal(err)
 	}
 	w.Frame()
@@ -263,7 +268,7 @@ func TestStreamQualitySessionDraftTelemetryAndMenu(t *testing.T) {
 		t.Fatal("assumed an unknown cap or conflated follow with encoder FPS")
 	}
 	s.Ended = true
-	w.Frame()
+	w.refresh()
 	if w.HasText("6.2 Mbps") || w.HasText("编码目标：8 Mbps") {
 		t.Fatal("ended session presented stale live measurements/target")
 	}
@@ -279,7 +284,7 @@ func TestStreamQualityLocalOptionsPreserveAutomaticMode(t *testing.T) {
 	}
 	s.setStatsVisible(!s.ShowStats)
 	s.QualityDesiredKbps = 24000 // adaptive recommendation changed behind the dialog
-	w.Frame()
+	w.refresh()
 	if !qualityNode(t, w, ui.RoleButton, "应用").Disabled {
 		t.Fatal("local adjustment would disable automatic quality")
 	}
@@ -383,14 +388,14 @@ func TestStreamQualitySessionCapabilities(t *testing.T) {
 		t.Fatal("late permission revocation bypassed")
 	}
 	s.ViewOnly = false
-	w.Frame()
+	w.refresh()
 	clickQuality(t, w, "应用")
 	if len(rates) != 1 || rates[0] != 12500 || s.qualityOpen {
 		t.Fatalf("old peer did not receive exactly one bitrate-only request: %v", rates)
 	}
 }
 
-func assertQualityGeometry(t *testing.T, w *ui.Tester, width, height, left int, rateUnit, apply string, extra ...string) {
+func assertQualityGeometry(t *testing.T, w *testWindow, width, height, left int, rateUnit, apply string, extra ...string) {
 	t.Helper()
 	labels := []string{"原画 30M", "超清 14M", "高清 8M", "流畅 4M", qualityInputLabel, "30 " + rateUnit, "60 " + rateUnit, "90 " + rateUnit, "144 " + rateUnit, "165 " + rateUnit, "240 " + rateUnit, apply}
 	labels = append(labels, extra...)
@@ -455,7 +460,7 @@ func TestStreamQualitySyntheticPreviews(t *testing.T) {
 	}
 	for _, file := range []struct {
 		name string
-		w    *ui.Tester
+		w    *testWindow
 	}{{"stream-settings.png", settings}, {"session-quality.png", session}} {
 		f, err := os.OpenFile(filepath.Join(*streamPreviewDir, file.name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 		if err != nil {
@@ -477,11 +482,11 @@ func TestSessionQualityQuickChoices(t *testing.T) {
 		return true
 	}
 	s.OnQualitySettings = func(kbps, fps int32, _ uint32) { pictures = append(pictures, [2]int32{kbps, fps}) }
-	w := ui.NewTester(s.View, 800, 480)
+	w := newTestWindow(t, s.View, 800, 480)
 	choose := func(path ...string) {
 		t.Helper()
 		clickQuality(t, w, "控制中心")
-		if err := w.ChooseMenuItem(append([]string{"画质"}, path...)...); err != nil {
+		if err := w.chooseMenuItem(append([]string{"画质"}, path...)...); err != nil {
 			t.Fatal(err)
 		}
 		w.Frame()
@@ -491,8 +496,10 @@ func TestSessionQualityQuickChoices(t *testing.T) {
 		t.Fatal("UI claimed a new mode before a presenter update")
 	}
 	s.QualityAutomatic = true
+	w.refresh()
 	choose("适应策略", "帧率优先")
 	s.AdaptationPolicy = "FrameRate"
+	w.refresh()
 	choose("适应策略", "帧率优先")
 	choose("适应策略", "画质优先")
 	if strings.Join(policies, ",") != "Balanced,FrameRate,Quality" || len(pictures) > 0 {
@@ -500,22 +507,25 @@ func TestSessionQualityQuickChoices(t *testing.T) {
 	}
 	// A matching target in auto mode can still be selected explicitly.
 	s.QualityDesiredKbps, s.QualityDesiredFPS = 8000, 60
+	w.refresh()
 	choose("高清")
 	choose("帧率", "60 fps")
 	if len(pictures) != 2 || pictures[0] != [2]int32{8000, 60} || pictures[1] != pictures[0] {
 		t.Fatal(pictures)
 	}
 	s.HostDisplayHz = 60
+	w.refresh()
 	clickQuality(t, w, "控制中心")
-	if err := w.ChooseMenuItem("画质", "帧率", "144 fps"); err == nil || !strings.Contains(err.Error(), "disabled") {
+	if err := w.chooseMenuItem("画质", "帧率", "144 fps"); err == nil || !strings.Contains(err.Error(), "disabled") {
 		t.Fatal("unsupported refresh rate offered", err)
 	}
 	w.Key(0, ui.KeyEscape)
 	s.QualityAutomatic = false
 	for _, state := range []string{"busy", "ended", "legacy", "watching"} {
 		s.QualityBusy, s.Ended, s.QualitySettings, s.ViewOnly = state == "busy", state == "ended", state != "legacy", state == "watching"
+		w.refresh()
 		clickQuality(t, w, "控制中心")
-		if err := w.ChooseMenuItem("画质", "自动推荐"); err == nil {
+		if err := w.chooseMenuItem("画质", "自动推荐"); err == nil {
 			t.Fatalf("auto action available when %s", state)
 		}
 		w.Key(0, ui.KeyEscape)

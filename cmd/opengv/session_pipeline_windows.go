@@ -13,36 +13,36 @@ import (
 // All durations are CPU wall time. Map and native copy are INSIDE Feed;
 // the worker also drains and hands off the output before starting another AU.
 type loopbackPipeline struct {
-	clock                                                    frameclock.Clock
-	mu                                                       sync.Mutex
-	feed, worker, mapping, copy, unmap, handoff, ui, present liveTimeWindow
-	first                                                    bool
-	waitIDR                                                  time.Time
-	inFlight                                                 time.Time // worker started this AU, not yet recorded
-	lastPresent                                              time.Time
-	sharedPresents, nv12Presents                             uint64
-	bootNV12Presents                                         uint64
-	windowHz                                                 uint32
-	interval                                                 pipelineReading
+	clock                                                        frameclock.Clock
+	mu                                                           sync.Mutex
+	feed, worker, mapping, copy, unmap, handoff, render, present liveTimeWindow
+	first                                                        bool
+	waitIDR                                                      time.Time
+	inFlight                                                     time.Time // worker started this AU, not yet recorded
+	lastPresent                                                  time.Time
+	sharedPresents, nv12Presents                                 uint64
+	bootNV12Presents                                             uint64
+	windowHz                                                     uint32
+	interval                                                     pipelineReading
 }
 
 type pipelineReading struct {
-	FirstFeedUS                                                    int64
-	Maps, BusyMaps, IDRRequests                                    uint32
-	Skipped, Throttled                                             uint32
-	ReferenceWaitUS                                                int64
-	Repair                                                         string `json:",omitempty"`
-	RepairAgeUS, RepairRTTUS                                       int64  `json:",omitempty"`
-	PressureDrops                                                  uint64
-	PressureReadback                                               bool           `json:",omitempty"`
-	FirstEviction                                                  *queueEviction `json:",omitempty"`
-	SharedPresents, NV12Presents                                   uint64         // cumulative, DXGI callbacks only
-	BootNV12Presents                                               uint64         // subset: the one unshared initial image
-	WindowHz                                                       uint32         // fixed viewer mode, not estimated from observed FPS
-	PresentAgeUS                                                   int64          // age of the last actual picture at sampling
-	SpikeDepth                                                     int            `json:",omitempty"` // observed above the ordinary forced-readback limit
-	SharedDepth                                                    int            `json:",omitempty"` // observed above the ordinary shared FIFO limit
-	Feed, Worker, MapWait, Copy, Unmap, Handoff, UIWait, ToPresent stageReading
+	FirstFeedUS                                                        int64
+	Maps, BusyMaps, IDRRequests                                        uint32
+	Skipped, Throttled                                                 uint32
+	ReferenceWaitUS                                                    int64
+	Repair                                                             string `json:",omitempty"`
+	RepairAgeUS, RepairRTTUS                                           int64  `json:",omitempty"`
+	PressureDrops                                                      uint64
+	PressureReadback                                                   bool           `json:",omitempty"`
+	FirstEviction                                                      *queueEviction `json:",omitempty"`
+	SharedPresents, NV12Presents                                       uint64         // cumulative, DXGI callbacks only
+	BootNV12Presents                                                   uint64         // subset: the one unshared initial image
+	WindowHz                                                           uint32         // fixed viewer mode, not estimated from observed FPS
+	PresentAgeUS                                                       int64          // age of the last actual picture at sampling
+	SpikeDepth                                                         int            `json:",omitempty"` // observed above the ordinary forced-readback limit
+	SharedDepth                                                        int            `json:",omitempty"` // observed above the ordinary shared FIFO limit
+	Feed, Worker, MapWait, Copy, Unmap, Handoff, RenderWait, ToPresent stageReading
 }
 
 type queueEviction struct {
@@ -155,12 +155,12 @@ func (p *loopbackPipeline) sample(pressure uint64) pipelineReading {
 		r.PresentAgeUS = max(0, p.clock.Now().Sub(p.lastPresent).Microseconds())
 	}
 	p.interval = pipelineReading{}
-	for i, w := range [...]*liveTimeWindow{&p.feed, &p.worker, &p.mapping, &p.copy, &p.unmap, &p.handoff, &p.ui, &p.present} {
+	for i, w := range [...]*liveTimeWindow{&p.feed, &p.worker, &p.mapping, &p.copy, &p.unmap, &p.handoff, &p.render, &p.present} {
 		windows[i].count = len(w.take(windows[i].values[:]))
 	}
 	p.mu.Unlock()
 	r.PressureDrops = pressure
-	for i, dst := range [...]*stageReading{&r.Feed, &r.Worker, &r.MapWait, &r.Copy, &r.Unmap, &r.Handoff, &r.UIWait, &r.ToPresent} {
+	for i, dst := range [...]*stageReading{&r.Feed, &r.Worker, &r.MapWait, &r.Copy, &r.Unmap, &r.Handoff, &r.RenderWait, &r.ToPresent} {
 		w := &windows[i]
 		v := w.values[:w.count]
 		if len(v) > 0 {
@@ -172,7 +172,7 @@ func (p *loopbackPipeline) sample(pressure uint64) pipelineReading {
 	return r
 }
 
-// The bridge binds a callback to one immutable image. Do not associate
+// The native renderer binds a callback to one immutable image. Do not associate
 // the latest submission with an earlier DXGI event or retain its pixels.
 type loopbackFrame struct {
 	pipeline *loopbackPipeline
@@ -185,7 +185,7 @@ func (f *loopbackFrame) hook(presented func(), shared bool) func() {
 		return presented
 	}
 	p := f.pipeline
-	p.elapsed(&p.ui, f.queued)
+	p.elapsed(&p.render, f.queued)
 	return func() {
 		// Classify the immutable image that actually presented. An import
 		// failure followed by NV12 must never count as a shared presentation.

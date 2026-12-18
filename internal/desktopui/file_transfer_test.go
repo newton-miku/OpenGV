@@ -31,7 +31,7 @@ func TestFileTransferLayout(t *testing.T) {
 	}{{"reference", 960, 616}, {"minimum", FileTransferMinWidth, FileTransferMinHeight}} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := sampleFileTransfer()
-			w := ui.NewTester(f.View, tc.w, tc.h)
+			w := newTestWindow(t, f.View, tc.w, tc.h)
 			find := func(label string) ui.Rect {
 				t.Helper()
 				r, ok := w.Find(label)
@@ -76,7 +76,7 @@ func TestFileTransferSelectionAndDirection(t *testing.T) {
 	f.OnRemoteSelect = func(i int, checked bool) { f.RemoteSelected[i] = checked }
 	var sent, received int
 	f.OnSend, f.OnReceive = func() { sent++ }, func() { received++ }
-	w := ui.NewTester(f.View, 960, 616)
+	w := newTestWindow(t, f.View, 960, 616)
 	click := func(label string) {
 		t.Helper()
 		if err := w.Click(label); err != nil {
@@ -117,7 +117,7 @@ func TestFileTransferNavigationAndActions(t *testing.T) {
 	f.OnPauseAll, f.OnStartAll, f.OnCancelAll, f.OnClearCompleted = mark("pause"), mark("start"), mark("cancel"), mark("clear")
 	f.Window.Close, f.OnClose = mark("native close"), mark("close")
 	f.SendReady, f.OnSend = true, mark("send prepared")
-	w := ui.NewTester(f.View, 960, 616)
+	w := newTestWindow(t, f.View, 960, 616)
 	for _, label := range []string{
 		"选择本地路径", "下载目录", "选择本地路径", "此电脑", "选择远程路径", "远程备份",
 		"本地设备：打开 资料", "本地设备：后退", "远程设备：后退", "远程设备：上一级",
@@ -138,7 +138,7 @@ func TestFileTransferNavigationAndActions(t *testing.T) {
 }
 
 func TestFileTransferEmpty(t *testing.T) {
-	w := ui.NewTester(new(FileTransfer).View, FileTransferMinWidth, FileTransferMinHeight)
+	w := newTestWindow(t, new(FileTransfer).View, FileTransferMinWidth, FileTransferMinHeight)
 	for _, label := range []string{"此目录为空", "请选择目录", "暂无传输任务", "就绪"} {
 		if _, ok := w.Find(label); !ok {
 			t.Errorf("missing %q, texts=%q", label, w.Texts())

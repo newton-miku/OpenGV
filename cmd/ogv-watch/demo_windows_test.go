@@ -9,18 +9,21 @@ import (
 	"testing/synctest"
 	"time"
 
-	bridge "github.com/egoist/mygo/opengvbridge"
 	"github.com/egoist/mygo/ui"
+
 	"opengv/internal/streamhud"
 )
 
 func TestDemoWindowHiddenPreservesPause(t *testing.T) {
-	v := newViewer()
+	v, video := testViewer(t)
 	v.preview = make(chan previewState, 1)
 	win := ui.NewTester(v.view, 400, 300)
 	defer win.Close()
 	check := func(want previewState) {
 		t.Helper()
+		if video.minimized != want.hidden {
+			t.Fatalf("native minimized = %t, want %t", video.minimized, want.hidden)
+		}
 		select {
 		case got := <-v.preview:
 			if got != want {
@@ -54,9 +57,10 @@ func TestDemoParksClocksAndBoundsPendingFrames(t *testing.T) {
 		changes := make(chan previewState, 1)
 		var ready, reports int
 		var rows []string
-		f := &feed{video: new(bridge.RetainedVideo), ready: func() { ready++ },
+		video := new(testRenderer)
+		defer video.Close()
+		f := &feed{submit: video.Submit, buffers: make(watchBuffers, 2), ready: func() { ready++ },
 			report: func(next streamhud.Sample) { reports++; rows = next.Rows() }}
-		defer f.video.Close()
 		done := make(chan struct{})
 		go func() { defer close(done); f.preview(ctx, changes) }()
 		set := func(s previewState) {
@@ -74,30 +78,34 @@ func TestDemoParksClocksAndBoundsPendingFrames(t *testing.T) {
 		}
 		set(previewState{hidden: true})
 		quiet()
-		if ready != 0 || reports != 0 || f.video.Frame(nil, nil) != nil {
+		if ready != 0 || reports != 0 || video.latest != nil {
 			t.Fatal("generated the backdrop while initially hidden")
 		}
 		set(previewState{paused: true})
-		still := f.video.Frame(nil, nil)
-		if still == nil || !slices.Contains(rows, "预览已暂停") || !slices.Contains(rows, "0 fps") {
+		still := video.draw(t)
+		if still.Width != demoWidth || still.Height != demoHeight || len(still.NV12) != demoWidth*demoHeight*3/2 ||
+			still.Handle != 0 || still.RGBA != nil || !slices.Contains(rows, "预览已暂停") || !slices.Contains(rows, "0 fps") {
 			t.Fatal("missing initial still or pause indicator", rows)
 		}
 		quiet()
+		still.OnPresented()
 		set(previewState{})
 		time.Sleep(100 * time.Millisecond)
 		synctest.Wait()
-		if f.decoded.Load() != 2 || f.video.Dropped() != 0 || f.video.Frame(nil, nil) == still {
+		if f.decoded.Load() != 2 || f.drawn.Load() != 1 || video.latest == still || slices.Equal(video.latest.NV12, still.NV12) {
 			t.Fatal("expected one fresh frame awaiting paint, not a backlog")
 		}
 		set(previewState{hidden: true})
 		quiet()
 		set(previewState{})
+		// A retry after restore can deliver just the presentation callback.
+		video.latest.OnPresented()
 		time.Sleep(time.Second)
 		synctest.Wait()
-		if ready != 1 || f.decoded.Load() != 3 || !slices.Contains(rows, "1 fps") {
+		if ready != 1 || f.decoded.Load() != 3 || f.drawn.Load() != 1 || !slices.Contains(rows, "1 fps") {
 			t.Fatal("restore should resume without averaging over the idle period", rows)
 		}
-		f.video.Frame(nil, nil)
+		video.draw(t)
 		set(previewState{paused: true})
 		quiet()
 		cancel()

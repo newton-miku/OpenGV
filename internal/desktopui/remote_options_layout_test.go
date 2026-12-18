@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -14,9 +15,9 @@ func TestRemoteOptionsSummaryLongFeedback(t *testing.T) {
 	s.QualityAutoReason = strings.Repeat("3840×2160 · 中转上限 8 Mbps · 硬件编码 · 本机 144 / 对端 165 Hz；", 12)
 	s.QualityNotice = strings.Repeat("正在等待本次画质调整的确认。", 15)
 	s.OnQualitySettings = func(int32, int32, uint32) { t.Fatal("reading feedback sent a request") }
-	w := ui.NewTester(s.View, 1024, 740)
+	w := newTestWindow(t, s.View, 1024, 740)
 	clickSessionOptions(t, w)
-	w.SetSize(784, 462)
+	w.Resize(784, 462)
 	_, current, _ := s.qualitySummary()
 	for _, scale := range []float32{1, 1.25, 1.5, 2} {
 		w.SetScale(scale)
@@ -29,7 +30,7 @@ func TestRemoteOptionsSummaryLongFeedback(t *testing.T) {
 			reason.H < 16 || reason.Y+reason.H >= closeBtn.Y || closeBtn.H < 31 || closeBtn.Y+closeBtn.H > 462 {
 			t.Fatalf("DPI %.2f: reading=%+v reason=%+v close=%+v", scale, value, reason, closeBtn)
 		}
-		w.Scroll(392, reason.Y+5, 0, 5000)
+		w.Scroll(ui.Point{X: 392, Y: reason.Y + 5}, 0, 5000)
 		w.Frame()
 		notice := qualityNode(t, w, ui.RoleText, s.QualityNotice).Bounds
 		if notice.H < 16 || notice.Y <= value.Y+value.H || notice.Y+notice.H >= closeBtn.Y ||
@@ -37,20 +38,20 @@ func TestRemoteOptionsSummaryLongFeedback(t *testing.T) {
 			qualityNode(t, w, ui.RoleText, current).Bounds != value {
 			t.Fatalf("DPI %.2f after scroll: reading=%+v notice=%+v close=%+v", scale, value, notice, closeBtn)
 		}
-		w.Scroll(392, notice.Y+5, 0, -5000)
+		w.Scroll(ui.Point{X: 392, Y: notice.Y + 5}, 0, -5000)
 	}
 	// With no samples, the longer, explicitly qualified ACK can wrap at 200%.
 	s.Stats = SessionStats{}
 	s.QualityAppliedKbps, s.QualityAppliedFPS = 199999, 240
 	w.SetZoom(2)
-	w.Frame()
+	w.refresh()
 	_, current, _ = s.qualitySummary()
 	ack := qualityNode(t, w, ui.RoleText, current).Bounds
 	closeBtn := qualityNode(t, w, ui.RoleButton, "关闭选项").Bounds
 	if ack.H < 60 || ack.Y+ack.H >= closeBtn.Y || closeBtn.H < 62 || closeBtn.Y+closeBtn.H > 462 {
 		t.Fatalf("zoomed fallback=%+v close=%+v", ack, closeBtn)
 	}
-	w.Scroll(392, closeBtn.Y-26, 0, 5000)
+	w.Scroll(ui.Point{X: 392, Y: closeBtn.Y - 26}, 0, 5000)
 	if notice := qualityNode(t, w, ui.RoleText, s.QualityNotice); notice.Offscreen || notice.Bounds.Y+notice.Bounds.H >= closeBtn.Y {
 		t.Fatalf("zoomed feedback=%+v close=%+v", notice.Bounds, closeBtn)
 	}
@@ -71,7 +72,7 @@ func TestRemoteOptionsResizeDuringEdit(t *testing.T) {
 	w := openQualityWindow(t, s, 1024, 740, 1.5)
 	panel := qualityNode(t, w, ui.RoleDialog, "远控选项").Bounds
 	typeQuality(t, w, "20.125")
-	w.SetSize(784, 462)
+	w.Resize(784, 462)
 	// Unlike DPI, content zoom also changes the available layout width.
 	for _, zoom := range []float32{1, 1.25, 1.5, 2, 1} {
 		w.SetZoom(zoom)
@@ -84,20 +85,20 @@ func TestRemoteOptionsResizeDuringEdit(t *testing.T) {
 			t.Fatalf("zoom %.2f: editor=%+v apply=%+v cancel=%+v", zoom, field.Bounds, apply, cancel)
 		}
 	}
-	w.Scroll(392, 231, 0, -5000)
+	w.Scroll(ui.Point{X: 392, Y: 231}, 0, -5000)
 	apply := qualityNode(t, w, ui.RoleButton, "应用").Bounds
-	w.Scroll(392, 231, 0, 340)
+	w.Scroll(ui.Point{X: 392, Y: 231}, 0, 340)
 	notice := qualityNode(t, w, ui.RoleText, s.QualityNotice).Bounds
 	if notice.H < 16 || notice.Y+notice.H >= apply.Y {
 		t.Fatalf("scrolling feedback=%+v crossed footer=%+v", notice, apply)
 	}
-	w.Scroll(392, 231, 0, 5000)
+	w.Scroll(ui.Point{X: 392, Y: 231}, 0, 5000)
 	if qualityNode(t, w, ui.RoleButton, "应用").Bounds != apply {
 		t.Fatal("scrolling moved apply")
 	}
 	// Once manually scrolled away, resizing must not snap back to the editor.
 	for _, size := range [][2]int{{784, 462}, {1024, 740}} {
-		w.SetSize(size[0], size[1])
+		w.Resize(float32(size[0]), float32(size[1]))
 		w.Frame()
 		if !qualityNode(t, w, ui.RoleTextField, qualityInputLabel).Offscreen ||
 			qualityNode(t, w, ui.RoleText, s.QualityNotice).Offscreen {
@@ -106,7 +107,7 @@ func TestRemoteOptionsResizeDuringEdit(t *testing.T) {
 	}
 	clickQuality(t, w, "会话")
 	for _, size := range [][2]int{{784, 462}, {1024, 740}} {
-		w.SetSize(size[0], size[1])
+		w.Resize(float32(size[0]), float32(size[1]))
 		w.Frame()
 		disconnect := qualityNode(t, w, ui.RoleButton, "断开连接").Bounds
 		last := qualityNode(t, w, ui.RoleButton, "连接信息与诊断").Bounds
@@ -127,7 +128,7 @@ func TestRemoteOptionsResizeDuringEdit(t *testing.T) {
 func TestRemoteOptionsTierCaptionsFit(t *testing.T) {
 	s := fixtureQualitySession()
 	w := openQualityWindow(t, s, 784, 462, 1.5)
-	w.SetSize(360, 680)
+	w.Resize(360, 680)
 	w.Frame()
 	for _, mode := range sessionQualityModes {
 		detail := mode.chipDetail()
@@ -152,7 +153,7 @@ func TestRemoteOptionsPictureAndLocalChanges(t *testing.T) {
 	clickQuality(t, w, "画质")
 	clickQuality(t, w, "高清 8M")
 	s.ViewOnly = true
-	w.Frame()
+	w.refresh()
 	if !w.HasText("观看模式不发送画质请求") || w.HasText("退出自动推荐") || !qualityNode(t, w, ui.RoleButton, "应用").Disabled {
 		t.Fatal("watch-only session still offers a manual quality change")
 	}
@@ -167,7 +168,7 @@ func TestRemoteOptionsPictureAndLocalChanges(t *testing.T) {
 	clickAdvancedOptions(t, w)
 	clickQuality(t, w, "超清 14 Mbps · 60 fps")
 	s.QualityDesiredKbps = 6000 // a new recommendation must not replace an explicit draft
-	w.Frame()
+	w.refresh()
 	clickQuality(t, w, "应用")
 	if s.qualityOpen || len(sent) != 1 || sent[0] != [3]int32{14000, 60, 0} {
 		t.Fatalf("manual preset did not take precedence: %v", sent)
@@ -178,14 +179,14 @@ func TestRemoteOptionsMouseReselectAfterFailure(t *testing.T) {
 	for _, mode := range []mousePolicy{mouseSmart, mouseGame} {
 		label := mousePolicies[mode]
 		t.Run(label, func(t *testing.T) {
-			f := newMouseFixture()
+			f := newMouseFixture(t)
 			w := f.w
 			f.setMousePolicy(mode)
 			if mode == mouseSmart {
 				f.scene(true)
 			}
 			f.fail = true
-			w.ClickAt(480, 320)
+			w.ClickAt(ui.Point{X: 480, Y: 320})
 			f.fail = false
 			if !f.mouse.fallback || f.inputArmed || len(f.events) != 0 {
 				t.Fatal("failed capture did not fall back locally", f.mouse, f.events)
@@ -207,11 +208,11 @@ func TestRemoteOptionsMouseReselectAfterFailure(t *testing.T) {
 				t.Fatal("reselecting the current mode did not clear only the failure", f.mouse)
 			}
 			clickQuality(t, w, "取消")
-			w.Move(480, 320)
+			w.MoveTo(ui.Point{X: 480, Y: 320})
 			if f.inputArmed || len(f.events) != 0 || !slices.Equal(f.captures, []bool{true}) {
 				t.Fatal("retry did not wait for a canvas click", f.captures, f.events)
 			}
-			w.ClickAt(480, 320)
+			w.ClickAt(ui.Point{X: 480, Y: 320})
 			if !f.mouse.captured || len(f.events) != 0 || !slices.Equal(f.captures, []bool{true, true}) {
 				t.Fatal("retry failed or clicked through", f.captures, f.events)
 			}
@@ -221,8 +222,8 @@ func TestRemoteOptionsMouseReselectAfterFailure(t *testing.T) {
 
 func TestRemoteOptionsMouseModeAvailability(t *testing.T) {
 	s := &Session{OnCaptureMouse: func(bool) bool { t.Fatal("options attempted capture"); return false }}
-	w := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Gap(4).Children(func() { s.optionsMouseModes(c) })
+	w := newTestFragment(t, func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Gap(4)).Children(func() { s.optionsMouseModes() })
 	}, 320, 160)
 	if w.HasText("重试") || !qualityNode(t, w, ui.RoleRadio, "智能").Checked {
 		t.Fatal("normal smart mode should not offer a retry")
@@ -234,7 +235,7 @@ func TestRemoteOptionsMouseModeAvailability(t *testing.T) {
 	}
 
 	s.MouseUnavailable()
-	w.Frame()
+	w.refresh()
 	w.Key(0, ui.KeySpace)
 	if s.mouse.fallback || w.HasText("重试") || s.mouse.policy != mouseGame {
 		t.Fatal("Space on the checked mode did not clear fallback")
@@ -246,7 +247,7 @@ func TestRemoteOptionsMouseModeAvailability(t *testing.T) {
 		if reason == "no capture" {
 			s.OnCaptureMouse = nil
 		}
-		w.Frame()
+		w.refresh()
 		choice := qualityNode(t, w, ui.RoleRadio, "游戏")
 		if !choice.Disabled || w.HasText("重试") || !w.HasText("当前会话不可控制鼠标") {
 			t.Fatalf("%s still offers retry: %+v", reason, choice)

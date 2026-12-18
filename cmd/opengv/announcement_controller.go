@@ -47,7 +47,7 @@ func attachAnnouncements(ctx context.Context, w *mygo.Window, inbox *desktopui.A
 			store = s
 		}
 	}
-	return bindAnnouncements(ctx, inbox, w.Update, c.FetchAnnouncements, store)
+	return bindAnnouncements(ctx, inbox, desktopui.Updater(w), c.FetchAnnouncements, store)
 }
 
 // The UI owns the view and callbacks. Public fetches and local receipt writes

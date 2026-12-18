@@ -6,6 +6,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"opengv/internal/proto"
 )
@@ -26,34 +27,35 @@ func workspacePreview(t *testing.T, key string, img *image.RGBA) {
 }
 
 func sampleWindowFrame(dark bool) *ui.Bitmap {
-	w := ui.NewTester(func(c *ui.Context) {
-		bg, fg, accent := ui.RGB(0xF3, 0xF6, 0xFA), colTxt, colBlueD
+	w := ui.NewTester(func() {
+		bg, fg, accent := style.RGB(0xF3, 0xF6, 0xFA), colTxt, colBlueD
 		if dark {
-			bg, fg, accent = ui.RGB(0x1A, 0x24, 0x37), colWhite, ui.RGB(0x6C, 0xD9, 0xC2)
+			bg, fg, accent = style.RGB(0x1A, 0x24, 0x37), colWhite, style.RGB(0x6C, 0xD9, 0xC2)
 		}
-		ui.Column(c).Fill().Background(bg).Padding(20).Gap(14).Children(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(bg), style.Padding(20), style.Gap(14)).Children(func() {
 			if dark {
-				ui.Text(c, "OpenGV     /     session.go").FontSize(15).TextColor(fg)
+				ui.Text("OpenGV     /     session.go").Style(style.FontSize(15), style.TextColor(fg))
 				for i, n := range []float32{230, 162, 92, 183, 126, 209, 165, 99, 88, 163, 120} {
 					x := float32((i % 3) * 15)
-					ui.Row(c).PaddingX(x).Height(5).Gap(5).Children(func() {
-						ui.Box(c).Width(30).Height(5).Radius(2).Background(accent)
-						ui.Box(c).Width(n).Height(5).Radius(2).Background(ui.RGB(0x7C, 0x9B, 0xCA))
+					ui.Row().Style(style.Padding(0, x, 0, x), style.Height(5), style.Gap(5)).Children(func() {
+						ui.Box().Style(style.Width(30), style.Height(5), style.Radius(2), style.Background(accent))
+						ui.Box().Style(style.Width(n), style.Height(5), style.Radius(2), style.Background(style.RGB(0x7C, 0x9B, 0xCA)))
 					})
 				}
 				return
 			}
-			ui.Text(c, "年度计划    /    项目进度").Bold().FontSize(18).TextColor(fg)
-			ui.Row(c).FillWidth().Height(125).AlignItems(ui.End).Padding(12).Gap(14).Radius(6).Background(colWhite).Children(func() {
+			ui.Text("年度计划    /    项目进度").Style(style.FontWeight(style.Bold), style.FontSize(18), style.TextColor(fg))
+			ui.Row().Style(style.Width(style.Fill), style.Height(125), style.Align(style.End), style.Padding(12), style.Gap(14), style.Radius(6), style.Background(colWhite)).Children(func() {
 				for _, n := range []float32{45, 33, 55, 62, 72, 54, 88, 87, 98} {
-					ui.Box(c).Width(22).Height(n).Radius(3).Background(accent)
+					ui.Box().Style(style.Width(22), style.Height(n), style.Radius(3), style.Background(accent))
 				}
 			})
 			for _, n := range []float32{278, 222, 246} {
-				ui.Box(c).Width(n).Height(5).Radius(2).Background(colLine)
+				ui.Box().Style(style.Width(n), style.Height(5), style.Radius(2), style.Background(colLine))
 			}
 		})
 	}, 360, 264)
+	defer w.Close()
 	w.SetScale(3)
 	w.Frame()
 	return ui.NewBitmap(w.Image())
@@ -72,9 +74,9 @@ func TestSessionDisplayTabsAndFullscreen(t *testing.T) {
 	s.OnInput = func(SessionInput) bool { return true }
 	resets := 0
 	s.OnInputReset = func() { resets++ }
-	w := ui.NewTester(s.View, 800, 480)
+	w := newTestWindow(t, s.View, 800, 480)
 	w.SetFocused(true)
-	w.ClickAt(400, 220)
+	w.ClickAt(ui.Point{X: 400, Y: 220})
 	if !s.inputArmed {
 		t.Fatal("input not armed")
 	}
@@ -87,20 +89,20 @@ func TestSessionDisplayTabsAndFullscreen(t *testing.T) {
 	}
 	s.DisplayBusy = false
 	s.DisplayIndex, s.DisplayName = 1, s.Displays[1]
-	w.Frame()
+	w.refresh()
 	if err := w.Click("全部显示屏"); err != nil {
 		t.Fatal(err, w.Texts())
 	}
-	if err := w.ChooseMenuItem("投影仪"); err != nil || len(requests) != 2 || requests[1] != 4 {
-		t.Fatal("overflow", err, requests, w.Menu())
+	if err := w.chooseMenuItem("投影仪"); err != nil || len(requests) != 2 || requests[1] != 4 {
+		t.Fatal("overflow", err, requests, w.menuLabels())
 	}
 	s.DisplayIndex, s.DisplayName, s.DisplayBusy = 4, s.Displays[4], false
-	w.Frame()
+	w.refresh()
 	if !w.HasText("显示屏 5") {
 		t.Fatal("active monitor disappeared", w.Texts())
 	}
 	for _, width := range []int{800, 960, 1280, 1600} {
-		w.SetSize(width, 520)
+		w.Resize(float32(width), 520)
 		w.Frame()
 		prev := float32(0)
 		for _, label := range []string{"切换到显示屏 5", "独立窗口", "连接信息", "控制中心", "关闭"} {
@@ -111,24 +113,24 @@ func TestSessionDisplayTabsAndFullscreen(t *testing.T) {
 			prev = r.X + r.W
 		}
 	}
-	w.SetSize(1240, 600)
-	w.Move(630, 290)
+	w.Resize(1240, 600)
+	w.MoveTo(ui.Point{X: 630, Y: 290})
 	w.SetScale(1.25)
 	w.Frame()
 	workspacePreview(t, "OGV_DISPLAY_TABS_PREVIEW", w.Image())
 	full = true
-	w.Frame()
+	w.refresh()
 	if w.HasText("控制中心") || w.HasText("切换显示屏") || w.HasText("远控选项") {
 		t.Fatal("a toolbar covers fullscreen video")
 	}
-	w.Move(620, 2)
+	w.MoveTo(ui.Point{X: 620, Y: 2})
 	w.Advance(titleDwell)
 	w.Frame()
 	if err := w.Click("切换到显示屏 1"); err != nil || len(requests) != 3 || requests[2] != 0 {
 		t.Fatal("full-screen", err, requests)
 	}
 	s.DisplayBusy = false
-	w.Frame()
+	w.refresh()
 	if err := w.Click("独立窗口"); err != nil || apps != 1 {
 		t.Fatal(err, apps)
 	}
@@ -137,12 +139,12 @@ func TestSessionDisplayTabsAndFullscreen(t *testing.T) {
 	}
 	w.Key(0, ui.KeyEscape)
 	s.ViewOnly = true
-	w.Frame()
+	w.refresh()
 	if w.HasText("独立窗口") || !w.HasText("切换到显示屏 2") {
 		t.Fatal("wrong watching scope")
 	}
 	s.OnSelectDisplay = nil
-	w.Frame()
+	w.refresh()
 	if w.HasText("切换到显示屏 2") {
 		t.Fatal("legacy host offered a switch")
 	}
@@ -165,7 +167,7 @@ func TestAppWindowPreviewActions(t *testing.T) {
 	p.Open = func(proto.AppWindow) {}
 	p.Refresh = func() {}
 	p.Desktop = func() {}
-	w := ui.NewTester(p.View, 540, 645)
+	w := newTestWindow(t, p.View, 540, 645)
 	w.SetScale(1.5)
 	w.Frame()
 	workspacePreview(t, "OGV_WORKSPACE_PREVIEW", w.Image())
@@ -178,8 +180,8 @@ func TestAppWindowPreviewActions(t *testing.T) {
 		t.Fatal("wrong proxy control", p.Tiled, active, closed)
 	}
 	p.Opened = append(p.Opened, AppWindowPreview{WindowStream: proto.WindowStream{ID: 5, Stream: 11}, Title: "其他窗口", Status: "远端已最小化"})
-	w.SetSize(420, 450)
-	w.Frame()
+	w.Resize(420, 450)
+	w.refresh()
 	if !w.HasText("已达上限") || !w.HasText("远端已最小化") {
 		t.Fatal(w.Texts())
 	}
@@ -197,28 +199,28 @@ func TestAppWindowZoomTracksPixels(t *testing.T) {
 	s.Frame, s.FrameWidth, s.FrameHeight = ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 360, 264))), 360, 264
 	var events []SessionInput
 	s.OnInput = func(in SessionInput) bool { events = append(events, in); return true }
-	w := ui.NewTester(v.View, 800, 520)
+	w := newTestWindow(t, v.View, 800, 520)
 	w.SetFocused(true)
 	fits := []ui.Fit{ui.Contain, ui.Cover, ui.FillBox, ui.NaturalSize}
 	for i, choice := range []string{"等比适应窗口", "等比填满窗口", "拉伸填满窗口", "原始大小"} {
-		w.Move(400, 12)
+		w.MoveTo(ui.Point{X: 400, Y: 12})
 		w.Frame()
 		if err := w.Click("窗口设置"); err != nil {
 			t.Fatal(err)
 		}
-		if err := w.ChooseMenuItem(choice); err != nil {
+		if err := w.chooseMenuItem(choice); err != nil {
 			t.Fatal(err)
 		}
 		if int(s.videoScale) != i || s.videoFit() != fits[i] || s.inputArmed || s.menuOpen {
 			t.Fatalf("%s: mode %d armed=%v menu=%v", choice, s.videoScale, s.inputArmed, s.menuOpen)
 		}
 		events = nil
-		w.ClickAt(400, 260)
+		w.ClickAt(ui.Point{X: 400, Y: 260})
 		if len(events) < 2 || events[0].X != 32768 || events[0].Y != 32768 {
 			t.Fatalf("%s: center mapping %+v", choice, events)
 		}
 		events = nil
-		w.ClickAt(20, 260)
+		w.ClickAt(ui.Point{X: 20, Y: 260})
 		down := false
 		for _, event := range events {
 			if event.Event.Kind == ui.InputPointerDown {

@@ -4,13 +4,16 @@ package main
 
 import (
 	"bytes"
+	"image"
+	"image/color"
+	"image/draw"
 	"image/png"
 	"os"
-	"sync/atomic"
 	"testing"
 
-	bridge "github.com/egoist/mygo/opengvbridge"
 	"github.com/egoist/mygo/ui"
+
+	"opengv/internal/nativevideo"
 	"opengv/internal/streamhud"
 )
 
@@ -25,14 +28,43 @@ func solidNV12(w, h int, y byte) []byte {
 	return pix
 }
 
-func TestViewerLayers(t *testing.T) {
+func TestViewerAttachesWhileHidden(t *testing.T) {
 	v := newViewer()
-	var drawn, presented atomic.Uint64
-	var pool bridge.Pool
-	paint := func(w, h int, y byte) {
-		if !v.video.Publish(pool.NV12(w, h, solidNV12(w, h, y), &drawn, &presented)) {
+	win := ui.NewTester(v.view, 400, 300)
+	defer win.Close()
+	win.SetWindowHidden(true)
+	video := new(testRenderer)
+	defer video.Close()
+	v.attach(video)
+	if !video.minimized || len(v.hidden) != 1 || !<-v.hidden {
+		t.Fatal("renderer and decoder must inherit the initial hidden state")
+	}
+	v.start(16, 8)
+	win.Frame()
+	if video.redraws != 0 {
+		t.Fatal("hidden window requested a redraw")
+	}
+	win.SetWindowHidden(false)
+	if video.minimized || len(v.hidden) != 1 || <-v.hidden || video.redraws == 0 {
+		t.Fatal("restore must wake both workers and redraw the still")
+	}
+}
+
+func TestViewerLayers(t *testing.T) {
+	v, video := testViewer(t)
+	if video.top != 0 || video.scale != nativevideo.Contain || video.dpi != 1 {
+		t.Fatal("unexpected native video layout")
+	}
+	f := &feed{submit: video.Submit, ready: func() { v.start(16, 8) }}
+	paint := func(y byte) {
+		if !f.publish(16, 8, watchFrame{pixels: solidNV12(16, 8, y)}) {
 			t.Fatal("closed source")
 		}
+		frame := video.draw(t)
+		if frame.NV12[0] != y || frame.Width != 16 || frame.Height != 8 {
+			t.Fatal("wrong picture reached the native renderer")
+		}
+		frame.OnPresented()
 	}
 	toggled, escaped := 0, 0
 	v.fullscreen = func() { toggled++ }
@@ -44,53 +76,53 @@ func TestViewerLayers(t *testing.T) {
 			t.Errorf("untracked=%v static=%v", win.Untracked(), win.StaticEffects())
 		}
 	}()
-	if !win.HasText("正在连接…") {
-		t.Fatal("no initial status")
+	if !win.HasText("正在连接…") || win.Image().RGBAAt(65, 90).A != 255 {
+		t.Fatal("missing opaque initial status")
 	}
 	if len(v.hidden) != 1 || <-v.hidden {
 		t.Fatal("missing initial watch visibility")
 	}
 	win.SetWindowHidden(true)
-	if len(v.hidden) != 1 || !<-v.hidden {
+	if !video.minimized || len(v.hidden) != 1 || !<-v.hidden {
 		t.Fatal("minimize did not reach the watch worker")
 	}
 	// A busy decoder may miss intermediate changes, but never the final restore.
 	win.SetWindowHidden(false)
 	win.SetWindowHidden(true)
 	win.SetWindowHidden(false)
-	if len(v.hidden) != 1 || <-v.hidden {
+	if video.minimized || len(v.hidden) != 1 || <-v.hidden {
 		t.Fatal("stale watch visibility after restore")
 	}
-	paint(16, 8, 235)
-	v.status.Set("")
+	paint(235)
 	sample := streamhud.Sample{Duration: "00:05:12", Transport: "UDP P2P", FPS: "2 fps", Bitrate: "639.4 Kbps", RTT: "27 ms", Interval: "31 ms", Loss: "0.0%", Resolution: "1920 × 1080"}
 	v.stats.Set(sample)
 	win.Frame()
-	if !win.HasText("27 ms") || win.Image().RGBAAt(130, 150).R < 225 || win.Image().RGBAAt(130, 30).R > 20 {
-		t.Fatal("missing frame / letterbox / HUD")
+	if !win.HasText("27 ms") || win.Image().RGBAAt(130, 150).A != 0 || win.Image().RGBAAt(130, 30).A != 0 {
+		t.Fatal("expected only the HUD above a transparent picture and letterbox")
 	}
 	r, ok := win.Find("会话统计")
 	if !ok || r.X < 0 || r.X+r.W > 400 || r.Y < 250 || r.Y+r.H > 300 || r.H > 36 {
 		t.Fatal("unexpected HUD bounds", r)
 	}
-	before := win.Stats()
+	before, redraws := win.Stats(), video.redraws
 	for i := range 144 {
 		y := byte(16)
 		if i%2 == 1 {
 			y = 235
 		}
-		paint(16, 8, y)
+		paint(y)
 		win.Frame()
 	}
 	after := win.Stats()
-	if after.Bindings != before.Bindings || after.Measured != before.Measured || after.Arranged != before.Arranged || drawn.Load() != 145 {
+	if after.Bindings != before.Bindings || after.Measured != before.Measured || after.Arranged != before.Arranged ||
+		f.drawn.Load() != 145 || f.presented.Load() != 145 || video.redraws != redraws {
 		t.Fatalf("unexpected UI work: bindings %+d measure %+d arrange %+d draws %d",
-			after.Bindings-before.Bindings, after.Measured-before.Measured, after.Arranged-before.Arranged, drawn.Load())
+			after.Bindings-before.Bindings, after.Measured-before.Measured, after.Arranged-before.Arranged, f.drawn.Load())
 	}
 	sample.RTT = "4 ms"
 	v.stats.Set(sample)
 	win.Frame()
-	if !win.HasText("4 ms") || win.HasText("27 ms") || drawn.Load() != 145 {
+	if !win.HasText("4 ms") || win.HasText("27 ms") || f.drawn.Load() != 145 || video.redraws != redraws {
 		t.Fatal("HUD-only refresh failed")
 	}
 	win.ClickAt(ui.Point{X: r.X + 16, Y: r.Y + 15})
@@ -106,17 +138,16 @@ func TestViewerLayers(t *testing.T) {
 	if toggled != 1 || escaped != 1 {
 		t.Fatal("missing local full screen shortcuts")
 	}
-	win.Resize(600, 300)
-	paint(8, 16, 235)
-	win.Frame()
-	if win.Image().RGBAAt(260, 100).R < 225 || win.Image().RGBAAt(160, 100).R > 20 {
-		t.Fatal("pillarbox after source resize")
+	win.Key(0, ui.KeyH)
+	win.Resize(900, 300)
+	if video.redraws <= redraws || win.Image().RGBAAt(260, 100).A != 0 || win.Image().RGBAAt(100, 100).A != 0 {
+		t.Fatal("resize with HUD hidden must redraw the still and keep the pillarbox transparent")
 	}
+	redraws = video.redraws
 	win.SetScale(1.5)
-	paint(16, 8, 16)
-	win.Frame()
-	if win.Image().RGBAAt(210, 100).R > 20 || !win.HasText("4 ms") {
-		t.Fatal("stale frame after DPI change")
+	win.Key(0, ui.KeyH)
+	if video.redraws <= redraws || win.Image().RGBAAt(260, 100).A != 0 || !win.HasText("4 ms") {
+		t.Fatal("stale native layout after DPI change")
 	}
 	v.stats.Set(streamhud.Sample{FPS: "0 fps"})
 	win.Frame()
@@ -125,18 +156,17 @@ func TestViewerLayers(t *testing.T) {
 	}
 	v.end("观看已结束")
 	win.Frame()
-	if win.HasText("0 fps") || !win.HasText("观看已结束") || win.Image().RGBAAt(65, 90).R > 20 {
+	bg := win.Image().RGBAAt(65, 90)
+	if win.HasText("0 fps") || !win.HasText("观看已结束") || bg.A != 255 || bg.R > 20 || video.latest != nil {
 		t.Fatal("ended viewer retained video or stats")
 	}
 }
 
 func TestViewerSmallHUD(t *testing.T) {
-	v := newViewer()
-	defer v.video.Close()
-	var drawn, presented atomic.Uint64
-	var pool bridge.Pool
-	v.video.Publish(pool.NV12(32, 18, solidNV12(32, 18, 235), &drawn, &presented))
-	v.status.Set("")
+	v, video := testViewer(t)
+	f := &feed{submit: video.Submit, ready: func() { v.start(32, 18) }}
+	f.publish(32, 18, watchFrame{pixels: solidNV12(32, 18, 235)})
+	video.draw(t)
 	sample := streamhud.Sample{Duration: "00:05:12", Transport: "LAN P2P", FPS: "60 fps", Bitrate: "12.5 Mbps",
 		RTT: "27 ms", Interval: "16.7 ms", Loss: "0.0%", Resolution: "1920 × 1080"}
 	v.stats.Set(sample)
@@ -199,32 +229,29 @@ func TestViewerSmallHUD(t *testing.T) {
 	if !win.HasExactText("0 fps") || !win.HasExactText("0.0 Kbps") || !win.HasExactText("0.0% loss") || win.HasText("ms") {
 		t.Fatal("missing RTT should not be filled by the frame interval; keep zero measurements", win.Texts())
 	}
-	if drawn.Load() != 1 || len(win.Untracked()) != 0 || len(win.StaticEffects()) != 0 {
-		t.Errorf("draws=%d untracked=%v static=%v", drawn.Load(), win.Untracked(), win.StaticEffects())
+	if f.drawn.Load() != 1 || len(win.Untracked()) != 0 || len(win.StaticEffects()) != 0 {
+		t.Errorf("draws=%d untracked=%v static=%v", f.drawn.Load(), win.Untracked(), win.StaticEffects())
 	}
 }
 
 func TestWatchPreview(t *testing.T) {
-	v := newViewer()
+	v, video := testViewer(t)
 	v.preview = make(chan previewState, 1)
-	defer v.video.Close()
-	var p bridge.Pool
-	var draws, presents atomic.Uint64
-	v.video.Publish(p.NV12(demoWidth, demoHeight, demoSweep(demoBackdrop(), 36), &draws, &presents))
-	v.status.Set("")
+	v.start(demoWidth, demoHeight)
 	v.stats.Set(streamhud.Sample{Transport: "本机预览", Resolution: "1280 × 720", Duration: "00:00:08", FPS: "60 fps", Preview: true})
 	w := ui.NewTester(v.view, 960, 540)
 	defer w.Close()
-	if !w.HasText(streamhud.PreviewLabel) || !w.HasText("720p") {
+	if !w.HasText(streamhud.PreviewLabel) || !w.HasText("720p") || w.Image().RGBAAt(300, 300).A != 0 {
 		t.Fatal("unlabelled demonstration")
 	}
 	if path := os.Getenv("OGV_RETAINED_SNAPSHOT"); path != "" {
+		video.Submit(nativevideo.Frame{Width: demoWidth, Height: demoHeight, NV12: demoSweep(demoBackdrop(), 36)})
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer f.Close()
-		if err = png.Encode(f, w.Image()); err != nil {
+		if err = png.Encode(f, previewSnapshot(video.latest, w.Image())); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -237,4 +264,24 @@ func TestWatchPreview(t *testing.T) {
 	if !w.HasText("预览已暂停") || !w.HasExactText("0 fps") || w.HasText(streamhud.PreviewLabel) {
 		t.Fatal("compact HUD lost the pause status", w.Texts())
 	}
+}
+
+// The optional PNG fixture combines the separate surfaces in memory.
+// Its synthetic 16:9 NV12 backdrop never enters a MyGo view.
+func previewSnapshot(f *nativevideo.Frame, hud *image.RGBA) *image.RGBA {
+	dst := image.NewRGBA(hud.Bounds())
+	channel := func(x float64) byte { return byte(min(255, max(0, x*255+0.5))) }
+	for y := range dst.Rect.Dy() {
+		sy := y * f.Height / dst.Rect.Dy()
+		for x := range dst.Rect.Dx() {
+			sx := x * f.Width / dst.Rect.Dx()
+			uv := f.Width*f.Height + (sy/2)*f.Width + sx&^1
+			luma := (float64(f.NV12[sy*f.Width+sx]) - 16) / 219
+			u, v := (float64(f.NV12[uv])-128)/224, (float64(f.NV12[uv+1])-128)/224
+			dst.SetRGBA(x, y, color.RGBA{R: channel(luma + 1.5748*v),
+				G: channel(luma - 0.1873*u - 0.4681*v), B: channel(luma + 1.8556*u), A: 255})
+		}
+	}
+	draw.Draw(dst, dst.Rect, hud, image.Point{}, draw.Over)
+	return dst
 }

@@ -3,6 +3,7 @@ package desktopui
 import (
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -165,7 +166,7 @@ func (a *App) disconnectAssistance(s *AssistanceSession) {
 	s.Disconnect()
 }
 
-func (a *App) assistanceIndicator(c *ui.Context) {
+func (a *App) assistanceIndicator() {
 	if !a.assistBusy {
 		return
 	}
@@ -173,8 +174,8 @@ func (a *App) assistanceIndicator(c *ui.Context) {
 	if a.assistReceiver.Enabled {
 		label = "正在停止局域网协助…"
 	}
-	ui.Row(c).FillWidth().Height(28).Shrink(0).PaddingX(14).AlignItems(ui.Center).Background(colBluePale).Children(func() {
-		ui.Text(c, label).FontSize(11).TextColor(colTxt2).Grow(1).MinWidth(0).SingleLine()
+	ui.Row().Style(style.Width(style.Fill), style.Height(28), style.NoShrink(true), style.Padding(0, 14, 0, 14), style.Align(style.Center), style.Background(colBluePale)).Children(func() {
+		ui.Text(label).Style(style.FontSize(11), style.TextColor(colTxt2), style.Grow(1), style.MinWidth(0), style.SingleLine(true))
 	})
 }
 
@@ -190,11 +191,36 @@ func (a *App) answerAssistance(r *AssistanceRequest, allow bool) {
 	}
 }
 
-func (a *App) assistanceConsent(c *ui.Context) {
-	r := a.pendingAssistance()
-	if r == nil || !a.assistConsentOpen {
-		return
-	}
+func (a *App) assistanceConsent() {
+	// Scope both affirmative and dismissal handlers to the same request.
+	// Replacing or withdrawing the request tears down the layer silently.
+	ui.DynamicOn(func() *AssistanceRequest {
+		revision()
+		if !a.assistConsentOpen {
+			return nil
+		}
+		return a.pendingAssistance()
+	}, func(r *AssistanceRequest) {
+		if r == nil {
+			return
+		}
+		open := ui.NewSignal(true)
+		ui.Watch(open.Get, func(show, _ bool) {
+			if show || !a.assistConsentOpen || a.pendingAssistance() != r {
+				return
+			}
+			a.answerAssistance(r, false)
+			if a.assistConsentOpen && a.pendingAssistance() == r {
+				open.Set(true) // The receiver was busy. Offer the same decision again.
+			}
+			Refresh()
+		})
+		a.requestDialog(r, open)
+	})
+}
+
+func (a *App) requestDialog(r *AssistanceRequest, open *ui.Signal[bool]) {
+	c := ui.Current()
 	title, allow := "远程协助请求", "同意协助"
 	scope := "同意后，对方可查看屏幕、听取声音并操作键鼠。"
 	switch {
@@ -217,25 +243,22 @@ func (a *App) assistanceConsent(c *ui.Context) {
 	case r.WatchOnly:
 		scope = "同意后，对方仅可观看屏幕和听取声音。"
 	}
-	width, _ := c.Size()
-	panel := ui.DialogBase(c, &a.assistConsentOpen, func(back, panel ui.Element) {
-		back.Background(ui.RGBA(0, 0, 0, .32))
-		panel.Label(title).Size(min(430, max(1, width-32)), 206).Radius(8).Background(colWhite).
-			Shadow(0, 12, 30, 0, ui.RGBA(0, 0, 0, .22))
-		ui.Column(c).Fill().Padding(20).Gap(10).AlignItems(ui.Stretch).Children(func() {
-			ui.Text(c, title).FontSize(19).Bold().TextColor(colTxt)
-			ui.Text(c, "来源："+r.Peer).FontSize(13).TextColor(colTxt).SingleLine()
-			ui.Text(c, scope).FontSize(12).TextColor(colTxt2).FillWidth()
-			ui.Text(c, "请核对对方身份，仅批准你正在等待的连接。").FontSize(12).TextColor(colTxt2).FillWidth()
-			ui.Spacer(c)
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Spacer(c)
-				deviceDialogButton(c.Key("deny"), "不同意", 90, 32, false, func() { a.answerAssistance(r, false) })
-				deviceDialogButton(c.Key("allow"), allow, 104, 32, true, func() { a.answerAssistance(r, true) })
+	ui.DialogBase(open, func(back, panel ui.Element) {
+		back.Style(style.Background(style.RGBA(0, 0, 0, .32)))
+		panel.Label(title).Style(style.Width(func() float32 { return min(430, max(1, c.Size().Get().Width-32)) }),
+			style.Height(206), style.Radius(8), style.Background(colWhite),
+			style.Shadow(style.BoxShadow{Y: 12, Blur: 30, Color: style.RGBA(0, 0, 0, .22)}))
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(20), style.Gap(10), style.Align(style.Stretch)).Children(func() {
+			ui.Text(title).Style(style.FontSize(19), style.FontWeight(style.Bold), style.TextColor(colTxt))
+			ui.Text("来源："+r.Peer).Style(style.FontSize(13), style.TextColor(colTxt), style.SingleLine(true))
+			ui.Text(scope).Style(style.FontSize(12), style.TextColor(colTxt2), style.Width(style.Fill))
+			ui.Text("请核对对方身份，仅批准你正在等待的连接。").Style(style.FontSize(12), style.TextColor(colTxt2), style.Width(style.Fill))
+			ui.Spacer()
+			ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center)).Children(func() {
+				ui.Spacer()
+				deviceDialogButton("不同意", 90, 32, false, func() { a.answerAssistance(r, false) })
+				deviceDialogButton(allow, 104, 32, true, func() { a.answerAssistance(r, true) })
 			})
 		})
 	})
-	if panel.Valid() && panel.Dismissed() {
-		a.answerAssistance(r, false)
-	}
 }

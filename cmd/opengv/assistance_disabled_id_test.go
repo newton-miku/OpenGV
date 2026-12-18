@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo/ui"
 	"opengv/internal/account"
 	"opengv/internal/desktopui"
 )
@@ -91,7 +90,7 @@ func TestHomeKeepsAssignedIDAcrossGuestToggle(t *testing.T) {
 	d.guestDisplay = newGuestDisplayIdentity(ctx, &app.Account, d.post, d.guestKey, srv.URL, nil)
 	defer func() { stop(); d.workers.Wait(); d.guestDisplay.workers.Wait() }()
 	d.bind()
-	w := ui.NewTester(app.View, 920, 780)
+	w := newControllerWindow(t, app.View, 920, 780)
 	click := func(label string) {
 		t.Helper()
 		if err := w.Click(label); err != nil {
@@ -103,7 +102,7 @@ func TestHomeKeepsAssignedIDAcrossGuestToggle(t *testing.T) {
 		t.Helper()
 		for !ready() {
 			(awaitDesktopFixture(t, ctx, updates, stage))()
-			w.Frame()
+			w.publish()
 		}
 	}
 	click("开始协助")
@@ -234,7 +233,7 @@ func checkColdGuestDisplay(t *testing.T, origin string, loadKey func() (*account
 		t.Fatal("a passive lookup made credentials or device information shareable")
 	}
 	if want != "" {
-		w := ui.NewTester(app.View, 920, 780)
+		w := newControllerWindow(t, app.View, 920, 780)
 		if err := w.Click("开始协助"); err != nil {
 			t.Fatal(err)
 		}

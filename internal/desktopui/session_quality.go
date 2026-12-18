@@ -115,16 +115,20 @@ func (s *Session) qualityMenu(sub *ui.Menu) {
 	enabled := s.canEditQuality()
 	kbps, fps := s.qualityRequestBase()
 	if s.hasExtendedQuality() && s.OnAutomaticQuality != nil && !s.ViewOnly && !s.Ended {
-		if sub.Item("自动推荐").Radio(s.QualityAutomatic).Disabled(!enabled).
-			Tooltip("根据设备和网络自动调整，本次会话生效").Chosen() && enabled && !s.QualityAutomatic {
-			s.OnAutomaticQuality("Balanced")
-		}
+		sub.Item("自动推荐").Radio(s.QualityAutomatic).Disabled(!enabled).
+			Tooltip("根据设备和网络自动调整，本次会话生效").OnClick(action(func() {
+			if s.canRestoreAuto() && !s.QualityAutomatic {
+				s.OnAutomaticQuality("Balanced")
+			}
+		}))
 		sub.Submenu("适应策略", func(pol *ui.Menu) {
 			for _, p := range sessionAdaptationPolicies {
 				active := s.QualityAutomatic && (s.AdaptationPolicy == p.policy || s.AdaptationPolicy == "" && p.policy == "Balanced")
-				if pol.Item(p.label).Trailing(p.detail).Radio(active).Disabled(!enabled).Chosen() && !active && enabled {
-					s.OnAutomaticQuality(p.policy)
-				}
+				pol.Item(p.label).Trailing(p.detail).Radio(active).Disabled(!enabled).OnClick(action(func() {
+					if !active && s.canRestoreAuto() {
+						s.OnAutomaticQuality(p.policy)
+					}
+				}))
 			}
 		}).Tooltip("选择策略即恢复自动调整")
 	}
@@ -132,9 +136,10 @@ func (s *Session) qualityMenu(sub *ui.Menu) {
 	for _, preset := range sessionQualityPresets {
 		selected := !s.QualityAutomatic && kbps == preset.kbps
 		selectable := enabled && (!selected || s.QualityNotice != "")
-		if sub.Item(preset.label).Trailing(preset.detail).Radio(selected).Disabled(!selectable).Chosen() && selectable {
+		sub.Item(preset.label).Trailing(preset.detail).Radio(selected).Disabled(!selectable).OnClick(action(func() {
+			_, fps := s.qualityRequestBase()
 			s.requestPicture(preset.kbps, fps, s.QualityColor)
-		}
+		}))
 	}
 	if s.hasExtendedQuality() {
 		change := enabled && proto.ValidQualityKbps(uint32(kbps))
@@ -147,18 +152,24 @@ func (s *Session) qualityMenu(sub *ui.Menu) {
 				if !s.fpsSupported(rate.fps) {
 					it.Tooltip(s.qualityCeilingNote())
 				}
-				if it.Chosen() && selectable {
-					s.requestPicture(kbps, rate.fps, s.QualityColor)
-				}
+				it.OnClick(action(func() {
+					if s.hasExtendedQuality() && s.fpsSupported(rate.fps) {
+						kbps, _ := s.qualityRequestBase()
+						s.requestPicture(kbps, rate.fps, s.QualityColor)
+					}
+				}))
 			}
 		})
 		sub.Submenu("色彩", func(col *ui.Menu) {
 			for _, item := range sessionColors {
 				selectable := change && s.QualityColor != item.color
-				if col.Item(item.label).Trailing(item.detail).Radio(s.QualityColor == item.color).
-					Disabled(!selectable).Chosen() && selectable {
-					s.requestPicture(kbps, fps, item.color)
-				}
+				col.Item(item.label).Trailing(item.detail).Radio(s.QualityColor == item.color).
+					Disabled(!selectable).OnClick(action(func() {
+					if s.hasExtendedQuality() {
+						kbps, fps := s.qualityRequestBase()
+						s.requestPicture(kbps, fps, item.color)
+					}
+				}))
 			}
 		})
 	}
@@ -171,7 +182,5 @@ func (s *Session) qualityMenu(sub *ui.Menu) {
 		sub.Item(s.QualityNotice).Disabled(true)
 	}
 	sub.Separator()
-	if sub.Item("查看实时画质").Chosen() {
-		s.openConnectionInfo()
-	}
+	sub.Item("查看实时画质").OnClick(action(s.openConnectionInfo))
 }

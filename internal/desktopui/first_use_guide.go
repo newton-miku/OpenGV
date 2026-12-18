@@ -3,6 +3,7 @@ package desktopui
 import (
 	"strconv"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -143,71 +144,72 @@ func (a *App) FirstUseAdvancedChanged(open bool) {
 	}
 }
 
-func guideLink(c *ui.Context, label string, run func()) {
-	b := ui.ButtonBase(c).Height(28).Shrink(0).PaddingX(8).Radius(4).Center().Label(label).OnClick(run)
-	if b.Hovered() || b.Focused() {
-		b.Background(colBluePale)
-	}
-	b.Children(func() { ui.Text(c, label).FontSize(12).TextColor(colBlueD).NoWrap().PassThrough() })
+func guideLink(label string, run func()) {
+	b := ui.ButtonBase().Style(style.Height(28), style.NoShrink(true), style.Padding(0, 8, 0, 8), style.Radius(4), style.Align(style.Center), style.Justify(style.Center)).Label(label).OnClick(action(run))
+	b.Style(style.Hover(style.Background(colBluePale)), style.Focused(style.Background(colBluePale)))
+	b.Children(func() {
+		ui.Text(label).Style(style.FontSize(12), style.TextColor(colBlueD), style.NoWrap(true)).PassThrough(true)
+	})
 }
 
-func (a *App) guideSaveNotice(c *ui.Context) {
-	ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, "本次选择已生效，教学进度未保存；下次打开可能再次提示。").FontSize(12).TextColor(colTxt2).Grow(1).MinWidth(0)
-		guideLink(c.Key("hide-notice"), "收起提示", func() { a.FirstUseGuide.saveFailed = false })
+func (a *App) guideSaveNotice() {
+	ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
+		ui.Text("本次选择已生效，教学进度未保存；下次打开可能再次提示。").Style(style.FontSize(12), style.TextColor(colTxt2), style.Grow(1), style.MinWidth(0))
+		guideLink("收起提示", func() { a.FirstUseGuide.saveFailed = false })
 	})
 }
 
 // Render in normal page flow, not a dialog: devices, inputs and connect actions
 // remain usable without a single guide click. No widget requests focus.
-func (a *App) firstUseHomeCard(c *ui.Context) {
+func (a *App) firstUseHomeCard() {
+	c := ui.Current()
 	g := &a.FirstUseGuide
 	if (!g.homeVisible() && !g.saveFailed) || a.firstUseInterrupted() {
 		return
 	}
-	space(c, 10)
+	space(10)
 	if g.homeVisible() {
 		i := g.pageIndex()
 		s := firstUseSteps[i]
-		width, _ := c.Size()
+		width := c.Size().Get().Width
 		compact := width < 760 // sidebar + gutters leave less than 440 DIP for the card
-		ui.Column(c.Key("guide-card")).FillWidth().MinWidth(0).Shrink(0).Radius(5).Border(1, colLine).Background(colWhite).Padding(10, 14).Gap(5).AlignItems(ui.Stretch).Children(func() {
-			ui.Row(c).FillWidth().Height(28).Gap(9).AlignItems(ui.Center).Children(func() {
-				ui.Box(c).Height(22).Shrink(0).PaddingX(8).Radius(4).Center().Background(colBluePale).Children(func() {
-					ui.Text(c, "使用引导  "+strconv.Itoa(i+1)+" / "+strconv.Itoa(len(firstUseSteps))).FontSize(11).Bold().TextColor(colBlueD).NoWrap()
+		ui.Column().Key("guide-card").Style(style.Width(style.Fill), style.MinWidth(0), style.NoShrink(true), style.Radius(5), style.BorderWidth(1), style.BorderColor(colLine), style.Background(colWhite), style.Padding(10, 14), style.Gap(5), style.Align(style.Stretch)).Children(func() {
+			ui.Row().Style(style.Width(style.Fill), style.Height(28), style.Gap(9), style.Align(style.Center)).Children(func() {
+				ui.Box().Style(style.Height(22), style.NoShrink(true), style.Padding(0, 8, 0, 8), style.Radius(4), style.Align(style.Center), style.Justify(style.Center), style.Background(colBluePale)).Children(func() {
+					ui.Text("使用引导  "+strconv.Itoa(i+1)+" / "+strconv.Itoa(len(firstUseSteps))).Style(style.FontSize(11), style.FontWeight(style.Bold), style.TextColor(colBlueD), style.NoWrap(true))
 				})
 				if !compact {
-					ui.Text(c, s.title).FontSize(15).Bold().TextColor(colTxt).MinWidth(0).SingleLine()
+					ui.Text(s.title).Style(style.FontSize(15), style.FontWeight(style.Bold), style.TextColor(colTxt), style.MinWidth(0), style.SingleLine(true))
 				}
-				ui.Spacer(c)
-				guideLink(c.Key("skip"), "跳过教学", func() { a.finishGuide(i, true) })
+				ui.Spacer()
+				guideLink("跳过教学", func() { a.finishGuide(i, true) })
 			})
 			if compact {
-				ui.Text(c, s.title).FontSize(15).Bold().TextColor(colTxt).FillWidth()
+				ui.Text(s.title).Style(style.FontSize(15), style.FontWeight(style.Bold), style.TextColor(colTxt), style.Width(style.Fill))
 			}
-			ui.Text(c, s.body).FontSize(13).TextColor(colTxt).FillWidth().MinWidth(0)
-			ui.Row(c).FillWidth().Height(32).Gap(7).AlignItems(ui.Center).Children(func() {
+			ui.Text(s.body).Style(style.FontSize(13), style.TextColor(colTxt), style.Width(style.Fill), style.MinWidth(0))
+			ui.Row().Style(style.Width(style.Fill), style.Height(32), style.Gap(7), style.Align(style.Center)).Children(func() {
 				if !compact {
 					hint := "可以直接连接，不必看完引导"
 					if i == len(firstUseSteps)-1 {
 						hint = "以后可在常规设置里重看"
 					}
-					ui.Text(c, hint).FontSize(12).TextColor(colTxt2).MinWidth(0).SingleLine()
+					ui.Text(hint).Style(style.FontSize(12), style.TextColor(colTxt2), style.MinWidth(0), style.SingleLine(true))
 				}
-				ui.Spacer(c)
+				ui.Spacer()
 				if i > 0 {
-					accountButton(c.Key("previous"), "上一步", func() { a.turnGuidePage(i, i-1) }, false)
+					accountButton("上一步", func() { a.turnGuidePage(i, i-1) }, false)
 				}
 				if i+1 < len(firstUseSteps) {
-					accountButton(c.Key("next"), "下一步", func() { a.turnGuidePage(i, i+1) }, true)
+					accountButton("下一步", func() { a.turnGuidePage(i, i+1) }, true)
 				} else {
-					accountButton(c.Key("finish"), "完成教学", func() { a.finishGuide(i, false) }, true)
+					accountButton("完成教学", func() { a.finishGuide(i, false) }, true)
 				}
 			})
 		})
 	}
 	if g.saveFailed {
-		a.guideSaveNotice(c.Key("guide-save-notice"))
+		a.guideSaveNotice()
 	}
 }
 
@@ -266,7 +268,7 @@ func (a *App) acknowledgeDeviceTip(target firstUseDevice) {
 // FirstUseDeviceTip explains the existing buttons. Painting never requests a
 // session, changes permissions or records progress. An explicit acknowledgement
 // advances the home tutorial once; otherwise the device actions work as usual.
-func (a *App) FirstUseDeviceTip(c *ui.Context) {
+func (a *App) FirstUseDeviceTip() {
 	g := &a.FirstUseGuide
 	target := g.deviceTip
 	if watch, canControl := a.showingDeviceTip(target); watch || canControl {
@@ -281,31 +283,31 @@ func (a *App) FirstUseDeviceTip(c *ui.Context) {
 		} else if !canControl {
 			text = "这台设备当前只支持「观看模式」：查看画面，不操作对方的键鼠。"
 		}
-		space(c, 6)
-		ui.Row(c.Key("device-guide")).FillWidth().MinWidth(0).Padding(8, 12).Gap(8).AlignItems(ui.Center).Background(colBluePale).Radius(4).Children(func() {
-			ui.Text(c, text).FontSize(12).TextColor(colTxt).Grow(1).MinWidth(0)
-			guideLink(c.Key("acknowledge"), "知道了", func() { a.acknowledgeDeviceTip(target) })
+		space(6)
+		ui.Row().Key("device-guide").Style(style.Width(style.Fill), style.MinWidth(0), style.Padding(8, 12), style.Gap(8), style.Align(style.Center), style.Background(colBluePale), style.Radius(4)).Children(func() {
+			ui.Text(text).Style(style.FontSize(12), style.TextColor(colTxt), style.Grow(1), style.MinWidth(0))
+			guideLink("知道了", func() { a.acknowledgeDeviceTip(target) })
 		})
 	}
 	if g.saveFailed && a.Nav == navDevice && !a.firstUseInterrupted() {
-		a.guideSaveNotice(c.Key("guide-save-notice"))
+		a.guideSaveNotice()
 	}
 }
 
 // FirstUseQualityTip draws an optional inline hint on the advanced page.
 // Calling it from an immediate-mode render does not mutate durable state.
-func (a *App) FirstUseQualityTip(c *ui.Context) {
+func (a *App) FirstUseQualityTip() {
 	g := &a.FirstUseGuide
 	if (!g.qualityTipOpen && !g.saveFailed) || a.firstUseInterrupted() {
 		return
 	}
 	if g.qualityTipOpen {
-		ui.Row(c.Key("advanced-hint")).FillWidth().MinWidth(0).Padding(8, 12).Gap(8).AlignItems(ui.Center).Background(colBluePale).Radius(4).Children(func() {
-			ui.Text(c, "不确定怎么选？保留自动推荐即可。手动调整后，也能在常规设置里恢复自动。").FontSize(12).TextColor(colTxt).Grow(1).MinWidth(0)
-			guideLink(c.Key("acknowledge"), "知道了", func() { g.qualityTipOpen = false })
+		ui.Row().Key("advanced-hint").Style(style.Width(style.Fill), style.MinWidth(0), style.Padding(8, 12), style.Gap(8), style.Align(style.Center), style.Background(colBluePale), style.Radius(4)).Children(func() {
+			ui.Text("不确定怎么选？保留自动推荐即可。手动调整后，也能在常规设置里恢复自动。").Style(style.FontSize(12), style.TextColor(colTxt), style.Grow(1), style.MinWidth(0))
+			guideLink("知道了", func() { g.qualityTipOpen = false })
 		})
 	}
 	if g.saveFailed {
-		a.guideSaveNotice(c.Key("guide-save-notice"))
+		a.guideSaveNotice()
 	}
 }

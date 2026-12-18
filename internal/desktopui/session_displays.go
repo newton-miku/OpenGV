@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -18,15 +19,14 @@ func (s *Session) chooseDisplay(i int) {
 		return
 	}
 	s.ResetInput()
+	s.menuOpen, s.displayMenu = false, false
 	s.OnSelectDisplay(i)
 }
 
 func (s *Session) displayChoices(m *ui.Menu) {
 	for i, label := range s.Displays {
-		if m.Item(label).ID("select-display-" + strconv.Itoa(i)).Radio(s.DisplayIndex == i).
-			Disabled(s.DisplayBusy || s.DisplayIndex == i).Chosen() {
-			s.chooseDisplay(i)
-		}
+		m.Item(label).ID("select-display-" + strconv.Itoa(i)).Radio(s.DisplayIndex == i).
+			Disabled(s.DisplayBusy || s.DisplayIndex == i).OnClick(action(func() { s.chooseDisplay(i) }))
 	}
 }
 
@@ -38,66 +38,63 @@ func displayTabCapacity(width float32) int {
 	return min(6, max(2, int((width-620)/85)))
 }
 
-func (s *Session) displayTabs(c *ui.Context) {
-	width, _ := c.Size()
+func (s *Session) displayTabs(width float32) {
 	count := min(len(s.Displays), displayTabCapacity(width))
 	if count == 0 {
-		s.displayPickerButton(c.Key("more-displays"))
+		s.displayPickerButton()
 		return
 	}
 	start := min(max(0, s.DisplayIndex-count/2), len(s.Displays)-count)
 	tabWidth := min(float32(144), max(float32(72), (width-620)/float32(count)-3))
-	ui.Row(c).Height(34).AlignSelf(ui.End).AlignItems(ui.Center).Shrink(0).Gap(3).Children(func() {
+	ui.Row().Style(style.Height(34), style.AlignSelf(style.End), style.Align(style.Center), style.NoShrink(true), style.Gap(3)).Children(func() {
 		for i := start; i < start+count; i++ {
 			selected := i == s.DisplayIndex
 			label := fmt.Sprintf("显示屏 %d", i+1)
-			tab := ui.ButtonBase(c.Key("display-"+strconv.Itoa(i))).Width(tabWidth).Height(34).
-				Label("切换到"+label).Tooltip(s.Displays[i]).Radius(8, 8, 0, 0).Center().Disabled(s.modalOpen() || !selected && s.DisplayBusy)
+			tab := ui.ButtonBase().Key("display-"+strconv.Itoa(i)).Style(style.Width(tabWidth), style.Height(34), style.Align(style.Center), style.Justify(style.Center), style.Radius(8, 8, 0, 0)).Label("切换到" + label).Tooltip(s.Displays[i]).Disabled(s.modalOpen() || !selected && s.DisplayBusy)
 			fg := colSessTime
 			if selected {
-				tab.Background(colWhite)
+				tab.Style(style.Background(colWhite))
 				fg = colBlueD
 			} else if !s.DisplayBusy {
-				tab.OnClick(func() { s.chooseDisplay(i) })
-				if tab.Hovered() {
-					tab.Background(colSessOn)
-				}
+				tab.OnClick(action(func() { s.chooseDisplay(i) })).Style(style.Hover(style.Background(colSessOn)))
 			}
 			tab.Children(func() {
-				ui.Row(c).Gap(5).AlignItems(ui.Center).PassThrough().Children(func() {
-					chromeIcon(c, iconMonitor, 15, fg)
-					ui.Text(c, label).FontSize(12).TextColor(fg).SingleLine().PassThrough()
+				ui.Row().Style(style.Gap(5), style.Align(style.Center)).PassThrough(true).Children(func() {
+					chromeIcon(iconMonitor, 15, fg)
+					ui.Text(label).Style(style.FontSize(12), style.TextColor(fg), style.SingleLine(true)).PassThrough(true)
 				})
 				if selected {
-					ui.Box(c).Absolute().Top(0).Left(13).Right(13).Height(2).Radius(1).Background(colBlueD).PassThrough()
+					ui.Box().Style(style.Position(style.Absolute), style.Top(0), style.Left(13), style.Right(13), style.Height(2), style.Radius(1), style.Background(colBlueD)).PassThrough(true)
 				}
 			})
 		}
 		if len(s.Displays) > count {
-			s.displayPickerButton(c.Key("more-displays"))
+			s.displayPickerButton()
 		}
 	})
 }
 
-func (s *Session) displayPickerButton(c *ui.Context) {
-	options := ui.PopoverMenuButtonOptions{At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd, Open: &s.displayMenu}
-	btn := ui.ButtonBase(c).Size(28, 28).Center().Radius(8).Label("全部显示屏").Tooltip("全部显示屏").Disabled(s.DisplayBusy || s.modalOpen())
-	btn.PopoverMenuButton(s.displayChoices, options)
-	if s.displayMenu {
-		s.open, s.menuOpen = false, false
-		s.ResetInput()
-	}
-	if s.displayMenu || btn.Hovered() {
-		btn.Background(colSessHover)
-	}
-	btn.Children(func() { chromeIcon(c, iconChevronDown, 14, colSessTitle) })
+func (s *Session) displayPickerButton() {
+	open := boolSignal(&s.displayMenu)
+	ui.Watch(open.Get, func(on, _ bool) {
+		if on {
+			s.open, s.menuOpen = false, false
+			s.ResetInput()
+		}
+	})
+	btn := ui.ButtonBase().Style(style.Width(28), style.Height(28), style.Align(style.Center), style.Justify(style.Center), style.Radius(8),
+		style.Hover(style.Background(colSessHover)), style.Checked(style.Background(colSessHover))).
+		Checked(open).Label("全部显示屏").Tooltip("全部显示屏").Disabled(s.DisplayBusy || s.modalOpen())
+	btn.PopoverMenuButton(func(m *ui.Menu) {
+		revision()
+		s.displayChoices(m)
+	}, ui.PopoverMenuButtonOptions{Placement: ui.Placement{Align: style.End}, Open: open})
+	btn.Children(func() { chromeIcon(iconChevronDown, 14, colSessTitle) })
 }
 
 func (s *Session) scaleChoices(m *ui.Menu) {
 	for i, label := range []string{"等比适应窗口", "等比填满窗口", "拉伸填满窗口", "原始大小"} {
 		mode := sessionScale(i)
-		if m.Item(label).Radio(s.videoScale == mode).Chosen() {
-			s.setVideoScale(mode)
-		}
+		m.Item(label).Radio(s.videoScale == mode).OnClick(action(func() { s.setVideoScale(mode) }))
 	}
 }

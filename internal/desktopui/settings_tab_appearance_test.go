@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -12,11 +13,11 @@ func TestSettingsTabAppearance(t *testing.T) {
 	for _, scale := range []float32{1, 1.5} {
 		t.Run(fmt.Sprintf("scale%g", scale), func(t *testing.T) {
 			a := &App{}
-			w := basicSettingsWindow(a, 920, 680, scale)
+			w := basicSettingsWindow(t, a, 920, 680, scale)
 			// A dark Windows accent must never paint over the app-owned light tab strip.
-			w.SetPreferences(ui.Preferences{Accent: ui.RGB(0, 0, 0)})
+			w.SetPreferences(ui.Preferences{Accent: s.RGB(0, 0, 0)})
 			w.Frame()
-			checkPixel := func(name, part string, x, y float32, want ui.Color) {
+			checkPixel := func(name, part string, x, y float32, want s.Color) {
 				t.Helper()
 				got := w.Image().RGBAAt(int(x*scale), int(y*scale))
 				if got.R != want.R || got.G != want.G || got.B != want.B || got.A != want.A {
@@ -25,7 +26,7 @@ func TestSettingsTabAppearance(t *testing.T) {
 			}
 			for active, label := range labels {
 				clickQuality(t, w, label)
-				w.Move(1, 1)
+				w.MoveTo(ui.Point{X: 1, Y: 1})
 				w.Frame()
 				for i, name := range labels {
 					n := qualityNode(t, w, ui.RoleButton, name)
@@ -61,13 +62,13 @@ func TestSettingsTabAppearance(t *testing.T) {
 				}
 				r := qualityNode(t, w, ui.RoleButton, label).Bounds
 				x, y := r.X+r.W/2, r.Y+5
-				w.Move(x, y)
+				w.MoveTo(ui.Point{X: x, Y: y})
 				w.Frame()
 				checkPixel(label, "hover", x, y, colBluePale)
-				w.Press(x, y)
+				w.Press(ui.Point{X: x, Y: y}, 0)
 				w.Frame()
 				checkPixel(label, "press", x, y, colSel)
-				w.Release(x, y)
+				w.Release(ui.Point{X: x, Y: y})
 			}
 		})
 	}

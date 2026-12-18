@@ -1,16 +1,19 @@
 package desktopui
 
-import "github.com/egoist/mygo/ui"
+import (
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
 
 // chromeIcon uses one 24-unit grid throughout the two window title bars and
 // the device toolbar. Set TextColor explicitly: MyGo tints template icons.
-func chromeIcon(c *ui.Context, icon *ui.SVG, size float32, color ui.Color) ui.Element {
-	return ui.Icon(c, icon).Size(size, size).Shrink(0).TextColor(color).PassThrough()
+func chromeIcon(icon *ui.SVG, size float32, color s.Color) ui.Element {
+	return ui.Icon(icon).Style(s.Width(size), s.Height(size), s.NoShrink(true), s.TextColor(color)).PassThrough(true)
 }
 
-func brandMark(c *ui.Context, size float32) {
+func brandMark(size float32) {
 	// Image preserves the two-color OpenGV mark, unlike the tinted Icon API.
-	ui.Image(c, iconBrand).Size(size, size).Shrink(0).Fit(ui.Contain).PassThrough()
+	ui.Image(iconBrand).Fit(ui.Contain).Style(s.Width(size), s.Height(size), s.NoShrink(true)).PassThrough(true)
 }
 
 func lineIcon(shape string) *ui.SVG {

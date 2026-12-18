@@ -7,15 +7,15 @@ import (
 	"opengv/internal/shortcut"
 )
 
-func openKeyboardPage(t *testing.T, a *App) *ui.Tester {
+func openKeyboardPage(t *testing.T, a *App) *testWindow {
 	t.Helper()
-	w := basicSettingsWindow(a, 920, 680, 1)
+	w := basicSettingsWindow(t, a, 920, 680, 1)
 	w.SetFocused(true)
 	clickQuality(t, w, "键盘")
 	return w
 }
 
-func openKeyboardEditor(t *testing.T, w *ui.Tester, action shortcut.Action) {
+func openKeyboardEditor(t *testing.T, w *testWindow, action shortcut.Action) {
 	t.Helper()
 	clickQuality(t, w, "设置快捷键："+action.Label())
 	qualityNode(t, w, ui.RoleDialog, action.Label())
@@ -25,7 +25,7 @@ func openKeyboardEditor(t *testing.T, w *ui.Tester, action shortcut.Action) {
 	}
 }
 
-func checkKeyboardDraft(t *testing.T, w *ui.Tester, value string, canSave bool) {
+func checkKeyboardDraft(t *testing.T, w *testWindow, value string, canSave bool) {
 	t.Helper()
 	field := qualityNode(t, w, ui.RoleButton, "录入快捷键")
 	save := qualityNode(t, w, ui.RoleButton, "保存")
@@ -34,7 +34,7 @@ func checkKeyboardDraft(t *testing.T, w *ui.Tester, value string, canSave bool) 
 	}
 }
 
-func tryDisabledSave(t *testing.T, w *ui.Tester) {
+func tryDisabledSave(t *testing.T, w *testWindow) {
 	t.Helper()
 	save := qualityNode(t, w, ui.RoleButton, "保存")
 	if !save.Disabled {
@@ -45,7 +45,7 @@ func tryDisabledSave(t *testing.T, w *ui.Tester) {
 	qualityNode(t, w, ui.RoleDialog, "")
 }
 
-func checkKeyboardClosed(t *testing.T, w *ui.Tester) {
+func checkKeyboardClosed(t *testing.T, w *testWindow) {
 	t.Helper()
 	if d, ok := w.AccessByRole(ui.RoleDialog, ""); ok {
 		t.Fatalf("dialog still open: %q", d.Name)
@@ -78,7 +78,7 @@ func TestKeyboardDialogDismissalDropsDraft(t *testing.T) {
 			case "window blur", "blur after inside click":
 				if how == "blur after inside click" {
 					p := qualityNode(t, w, ui.RoleDialog, shortcut.Fullscreen.Label()).Bounds
-					w.ClickAt(p.X+10, p.Y+10) // Top padding is inside the dialog, not its backdrop.
+					w.ClickAt(ui.Point{X: p.X + 10, Y: p.Y + 10}) // Top padding is inside the dialog, not its backdrop.
 					w.Frame()
 					checkKeyboardDraft(t, w, "F8", true)
 				}
@@ -90,14 +90,15 @@ func TestKeyboardDialogDismissalDropsDraft(t *testing.T) {
 			case "settings tab":
 				// Real host navigation can change pages without a click on the inert background.
 				a.selectSettingsTab(0)
-				w.Frame()
+				w.refresh()
 				checkKeyboardClosed(t, w)
 				clickQuality(t, w, "键盘")
 			case "leave settings":
 				a.setNav(navDevices)
-				w.Frame()
+				w.refresh()
 				checkKeyboardClosed(t, w)
 				a.ShowSettings()
+				w.refresh()
 			}
 			w.Key(ui.Ctrl, ui.KeyH)
 			w.Frame()
@@ -150,15 +151,20 @@ func TestKeyboardDialogPhysicalLayoutAndRawKeys(t *testing.T) {
 	w := openKeyboardPage(t, a)
 	openKeyboardEditor(t, w, shortcut.Fullscreen)
 	// Ctrl on an unmapped layout uses the same position as the session shortcut.
-	w.KeyAt(ui.Ctrl, ui.KeyS)
+	w.KeyPress(ui.Ctrl, ui.KeyS)
+	w.KeyRelease(ui.Ctrl, ui.KeyS)
 	w.Frame()
 	checkKeyboardDraft(t, w, "Ctrl+S", true)
 	// An unmodified unmapped key and raw lock keys must not invent US key names.
-	w.KeyAt(0, ui.KeyS)
+	w.ctx.Post(func() {
+		a.recordKeyboardDraft(ui.InputEvent{Kind: ui.InputKeyDown, Physical: ui.KeyS})
+		Refresh()
+	})
 	w.Frame()
 	tryDisabledSave(t, w)
 	clickQuality(t, w, "录入快捷键")
-	w.KeyAt(ui.Ctrl, ui.KeyS)
+	w.KeyPress(ui.Ctrl, ui.KeyS)
+	w.KeyRelease(ui.Ctrl, ui.KeyS)
 	w.CodeDown(0, ui.CodeCapsLock)
 	w.CodeUp(0, ui.CodeCapsLock)
 	w.Frame()
@@ -212,7 +218,7 @@ func TestKeyboardDraftYieldsToAssistanceConfirmation(t *testing.T) {
 	var writes, decisions int
 	a := &App{Settings: Settings{Shortcuts: shortcut.Defaults()}}
 	a.OnKeyboardPreferences = func(shortcut.Bindings, bool) error { writes++; return nil }
-	w := basicSettingsWindow(a, 920, 680, 1)
+	w := basicSettingsWindow(t, a, 920, 680, 1)
 	w.SetFocused(true)
 	clickQuality(t, w, "键盘")
 	clickQuality(t, w, "设置快捷键：切换全屏")
@@ -223,7 +229,7 @@ func TestKeyboardDraftYieldsToAssistanceConfirmation(t *testing.T) {
 	w.Frame()
 	r := &AssistanceRequest{Peer: "本地测试", Decide: func(bool) bool { decisions++; return true }}
 	a.SetAssistanceStatus(AssistanceStatus{Enabled: true, Request: r})
-	w.Frame()
+	w.refresh()
 	if _, open := w.AccessByRole(ui.RoleDialog, "切换全屏"); open {
 		t.Fatal("editor still above consent")
 	}
@@ -234,7 +240,7 @@ func TestKeyboardDraftYieldsToAssistanceConfirmation(t *testing.T) {
 		t.Fatalf("transition committed a decision (%d) or a binding (%d)", decisions, writes)
 	}
 	a.SetAssistanceStatus(AssistanceStatus{})
-	w.Frame()
+	w.refresh()
 	if _, open := w.AccessByRole(ui.RoleDialog, "切换全屏"); open {
 		t.Fatal("discarded draft resurrected")
 	}

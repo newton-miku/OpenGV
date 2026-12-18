@@ -85,7 +85,11 @@ Windows x64 桌面端请从 [Releases](../../releases) 下载。发布页提供 
 
 ## 编译
 
-**Windows 串流**：[自动省流与实测](docs/video-traffic.md) · [画质与呈现统计](docs/uhd-quality.md) · [MyGo 分层与 1.0 beta 只读预览](docs/mygo-migration.md) · [与 uulan 的技术对照](docs/uulan-comparison.md)
+**Windows 串流** · [自动省流与实测](docs/video-traffic.md) · [画质与呈现统计](docs/uhd-quality.md) · [MyGo 界面与原生视频](docs/mygo-migration.md) · [与 uulan 的技术对照](docs/uulan-comparison.md)
+
+Windows 主客户端和可选的局域网只读查看器统一使用 MyGo `v1.0.0-beta.14`，仅用于界面。每个视频窗口都有独立的 [D3D11 渲染器和 DXGI 交换链](internal/nativevideo/)，DirectComposition 将视频放在透明界面下方。共享纹理路径用 GPU 端 `CopyResource` 保留重绘所需的画面，无需 CPU 回读。硬解回退到 NV12 时，像素需先读回系统内存再上传。
+
+普通构建已包含 DXGI 呈现统计。[UI 与渲染停顿测试](docs/uhd-quality.md#ui-与渲染停顿测试)统计 DXGI 接受的新画面数，物理显示器的扫描输出需要另测。
 
 **Windows 联网测试版**：在仓库根目录运行 `go run ./tools/windows-preview`。设置 `OGV_ACCOUNT_URL`（HTTPS 源），可同时设置 `OGV_VIEWER_BASE`（HTTPS）和 `OGV_HOST_SIGNAL`（WSS，路径为 `/v1/host`）。也可以通过 `-config` 显式指定仓库外的 UTF-8 JSON 文件，文件模式不会混用环境变量：
 
@@ -99,7 +103,7 @@ go run ./tools/windows-preview -config "$env:LOCALAPPDATA\OpenGV-Build\windows-p
 
 工具使用客户端自身的校验规则读取公开配置，经验证后才替换 `dist/OpenGV-local-windows-amd64.exe`。构建失败时请勿误用上次产物。仅写入允许公开的服务地址，不要填写密码或令牌。测试版不自动注册桌面协议；EXE 旁已有的 `opengv-webinvite.json` 优先于内置网页邀请配置。旧版 Android 客户端也使用编译环境中的 `OGV_ACCOUNT_URL` 作为登录页建议地址，未配置时留空。
 
-**环境要求：** Go 1.27.3+、MinGW-w64 GCC（用于 cgo）、Windows 10/11。
+Windows 构建需要 Windows 10/11 x64、Go 1.27.3+、MinGW-w64 GCC/G++ 并启用 cgo。PowerShell 7 命令见[构建与测试](docs/mygo-migration.md#构建与测试)。
 
 ```bash
 # 桌面端（内嵌账户服务器地址）
@@ -108,6 +112,7 @@ OGV_PUBLIC_STRIP=1 OGV_ACCOUNT_URL=https://your-account-server.example.com \
 
 # 单独编译各组件
 go build -o bin/OpenGV.exe        ./cmd/opengv
+go build -tags mygo_retained -o bin/OpenGV-watch.exe ./cmd/ogv-watch  # 只读查看器，仅支持 Windows
 go build -o bin/ogv-host.exe      ./cmd/ogv-host
 go build -o bin/ogv-accountd.exe  ./cmd/ogv-accountd
 
@@ -121,10 +126,11 @@ OGV_ACCOUNT_URL=https://account.example.org OGV_WEB_SIGNAL_HOST=signal.example.o
 python tools/build-hosted-invite.py --signal linux-amd64
 ```
 
-运行完整测试：
+在 Windows 上分别运行默认测试和带构建标签的只读查看器测试。
 
 ```bash
 go test ./...
+go test -tags mygo_retained ./cmd/ogv-watch
 ```
 
 ---

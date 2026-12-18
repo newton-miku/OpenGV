@@ -78,7 +78,7 @@ func shareURLFromText(raw, base string) string {
 
 func shareURLValid(raw, base string) bool { return shareURLFromText(raw, base) != "" }
 
-func shareAssertPrivate(t *testing.T, w *ui.Tester, raw string) {
+func shareAssertPrivate(t *testing.T, w *controllerWindow, raw string) {
 	t.Helper()
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -168,7 +168,7 @@ func TestOneClickShareBeforeConsent(t *testing.T) {
 				},
 			})
 			t.Cleanup(func() { cancel(); c.workers.Wait(); clear(first[:]) })
-			w := ui.NewTester(a.View, 920, 680)
+			w := newControllerWindow(t, a.View, 920, 680)
 			w.SetScale(1.25)
 			w.Frame()
 			click := func(label string) {
@@ -195,9 +195,9 @@ func TestOneClickShareBeforeConsent(t *testing.T) {
 			wantLoads := int32(1)
 			if tc.missingOnce {
 				q.until(t, func() bool { return a.WebInvite.State == "closed" })
-				w.Frame()
+				w.publish()
 				bar, ok := w.AccessByRole(ui.RoleStatus, "邀请状态")
-				card := shareLocalRow(t, w, 920, 680)
+				card := shareLocalRow(t, w.Tester, 920, 680)
 				if !ok || bar.Offscreen || !strings.Contains(bar.Description, "未找到网页邀请配置") ||
 					min(bar.Bounds.Y+bar.Bounds.H, card.Y+card.H) > max(bar.Bounds.Y, card.Y) ||
 					attempts != 0 || upgrades.Load() != 0 || nativeCalls.Load() != 0 || loads.Load() != 1 || a.WebInvite.URL != "" {
@@ -213,12 +213,12 @@ func TestOneClickShareBeforeConsent(t *testing.T) {
 			q.until(t, func() bool { return attempts > 0 || a.WebInvite.State == "closed" })
 			assertLive := func(n int, feedback string) {
 				t.Helper()
-				w.Frame()
+				w.publish()
 				if attempts != n || loads.Load() != wantLoads || upgrades.Load() != 1 || nativeCalls.Load() != 0 || a.WebInvite.State != "invited" {
 					t.Fatal("expected one unclaimed broker round and the requested number of memory-only writes")
 				}
 				shareAssertPrivate(t, w, a.WebInvite.URL)
-				card := shareLocalRow(t, w, 920, 680)
+				card := shareLocalRow(t, w.Tester, 920, 680)
 				bar, ok := w.AccessByRole(ui.RoleStatus, "邀请状态")
 				stop, hasStop := w.AccessByRole(ui.RoleButton, "撤销网页邀请")
 				if !ok || bar.Offscreen || !hasStop || stop.Offscreen || stop.Disabled || !shareContains(bar.Bounds, stop.Bounds) ||
@@ -241,7 +241,7 @@ func TestOneClickShareBeforeConsent(t *testing.T) {
 			assertLive(2, "已复制协助信息")
 			click("撤销网页邀请")
 			q.until(t, func() bool { return c.current == nil })
-			w.Frame()
+			w.publish()
 			if a.WebInvite.State != "closed" || a.WebInvite.URL != "" || attempts != 2 || nativeCalls.Load() != 0 ||
 				w.Clipboard() != "" || len(w.OpenedURLs()) != 0 {
 				t.Fatal("revoke did not clear the invite or an unintended host/browser action was observed")

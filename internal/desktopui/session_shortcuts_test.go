@@ -8,7 +8,7 @@ import (
 	"opengv/internal/shortcut"
 )
 
-func shortcutInputWindow(s *Session, events *[]ui.InputEvent) *ui.Tester {
+func shortcutInputWindow(t *testing.T, s *Session, events *[]ui.InputEvent) *testWindow {
 	s.FrameWidth, s.FrameHeight = 32, 32
 	s.Frame = ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, s.FrameWidth, s.FrameHeight)))
 	s.OnInput = func(in SessionInput) bool {
@@ -17,7 +17,7 @@ func shortcutInputWindow(s *Session, events *[]ui.InputEvent) *ui.Tester {
 		}
 		return true
 	}
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	w.SetFocused(true)
 	return w
 }
@@ -41,8 +41,8 @@ func TestSessionConfiguredShortcutEvents(t *testing.T) {
 			s.OnSwitchDisplay = func() { local[shortcut.NextDisplay]++ }
 			s.OnDisconnect = func() { local[shortcut.Disconnect]++ }
 			var forwarded []ui.InputEvent
-			w := shortcutInputWindow(s, &forwarded)
-			w.ClickAt(480, 340)
+			w := shortcutInputWindow(t, s, &forwarded)
+			w.ClickAt(ui.Point{X: 480, Y: 340})
 			if !s.inputArmed {
 				t.Fatal("picture click did not arm the input surface")
 			}
@@ -79,7 +79,7 @@ func TestSessionConfiguredShortcutEvents(t *testing.T) {
 func TestSessionZeroValueDisconnectEvent(t *testing.T) {
 	var calls int
 	s := &Session{OnDisconnect: func() { calls++ }}
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	w.Key(ui.Ctrl, ui.KeyQ)
 	if calls != 1 {
 		t.Fatalf("Ctrl+Q in a zero-valued binding set: %d callbacks", calls)
@@ -91,10 +91,10 @@ func TestSessionConfiguredShortcutInControlCenter(t *testing.T) {
 	s.Shortcuts.Fullscreen = "Ctrl+F4"
 	var calls int
 	s.OnFullscreen = func() { calls++ }
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	mediaClick(t, w, "控制中心")
 	w.Frame()
-	if len(w.Menu()) == 0 {
+	if len(w.menuLabels()) == 0 {
 		t.Fatal("control center did not open")
 	}
 	w.Key(ui.Ctrl|ui.Alt, ui.KeyF)
@@ -113,22 +113,22 @@ func TestSessionShortcutReleaseAfterCanvasRearmed(t *testing.T) {
 	var local int
 	s.OnFullscreen = func() { local++ }
 	var sent []ui.InputEvent
-	w := shortcutInputWindow(s, &sent)
-	w.ClickAt(480, 340)
-	w.KeyDown(ui.KeyF3)
+	w := shortcutInputWindow(t, s, &sent)
+	w.ClickAt(ui.Point{X: 480, Y: 340})
+	w.KeyPress(0, ui.KeyF3)
 	if local != 1 || len(sent) != 0 || s.inputArmed {
 		t.Fatalf("shortcut press: local=%d sent=%v armed=%t", local, sent, s.inputArmed)
 	}
 	// A press that the window consumed cannot start generating remote edges
 	// just because the user clicks the picture before lifting the key.
-	w.ClickAt(480, 340)
+	w.ClickAt(ui.Point{X: 480, Y: 340})
 	w.KeyRepeat(0, ui.KeyF3)
-	w.KeyUp(ui.KeyF3)
+	w.KeyRelease(0, ui.KeyF3)
 	if local != 1 || len(sent) != 0 || !s.inputArmed {
 		t.Fatalf("repeat/release after rearming: local=%d sent=%v armed=%t", local, sent, s.inputArmed)
 	}
 	s.Shortcuts.Fullscreen = "Ctrl+F4"
-	w.Frame()
+	w.refresh()
 	w.Key(0, ui.KeyF3)
 	if local != 1 || len(sent) != 2 || sent[0].Kind != ui.InputKeyDown || sent[1].Kind != ui.InputKeyUp {
 		t.Fatalf("ordinary F3 after release: local=%d sent=%v", local, sent)
@@ -141,8 +141,8 @@ func TestSessionShortcutLayoutAndRawKeys(t *testing.T) {
 	var local int
 	s.OnFullscreen = func() { local++ }
 	var sent []ui.InputEvent
-	w := shortcutInputWindow(s, &sent)
-	w.ClickAt(480, 340)
+	w := shortcutInputWindow(t, s, &sent)
+	w.ClickAt(ui.Point{X: 480, Y: 340})
 	// CodeDown/Up deliver Windows raw edges (unmapped key, lock, modifier),
 	// not the named KeyPressed/Released of a shortcut. Do not infer a US key.
 	for _, raw := range []ui.KeyCode{ui.CodeControlLeft, ui.CodeCapsLock} {
@@ -153,12 +153,20 @@ func TestSessionShortcutLayoutAndRawKeys(t *testing.T) {
 		}
 		sent = nil
 	}
-	w.KeyAt(0, ui.KeyS) // an unmapped layout key is ordinary typing without Ctrl
-	if len(sent) != 2 || sent[0].Key != ui.KeyUnknown || sent[0].PhysicalKey != ui.KeyS || local != 0 {
+	// Tester.KeyPress always supplies a logical key. Feed the canvas the
+	// physical-only events a non-US layout delivers for ordinary typing.
+	w.ctx.Post(func() {
+		s.canvasKey(nil, ui.InputKeyDown, ui.KeyEvent{Physical: ui.KeyS})
+		s.canvasKey(nil, ui.InputKeyUp, ui.KeyEvent{Physical: ui.KeyS})
+	})
+	w.Frame()
+	if len(sent) != 2 || sent[0].Key != ui.KeyUnknown || sent[0].Physical != ui.KeyS || local != 0 {
 		t.Fatalf("plain physical key: local=%d sent=%v", local, sent)
 	}
 	sent = nil
-	w.KeyAt(ui.Ctrl, ui.KeyS)
+	// With Ctrl held MyGo resolves that same position to S before dispatch.
+	w.KeyPress(ui.Ctrl, ui.KeyS)
+	w.KeyRelease(ui.Ctrl, ui.KeyS)
 	if local != 1 || len(sent) != 0 {
 		t.Fatalf("shortcut on non-US layout: local=%d sent=%v", local, sent)
 	}
@@ -170,10 +178,10 @@ func TestSessionShortcutPressedBeforeCanvasFocus(t *testing.T) {
 	var local int
 	s.OnFullscreen = func() { local++ }
 	var sent []ui.InputEvent
-	w := shortcutInputWindow(s, &sent)
-	w.KeyDown(ui.KeyF3) // no element has received focus yet
-	w.ClickAt(480, 340)
-	w.KeyUp(ui.KeyF3)
+	w := shortcutInputWindow(t, s, &sent)
+	w.KeyPress(0, ui.KeyF3) // no element has received focus yet
+	w.ClickAt(ui.Point{X: 480, Y: 340})
+	w.KeyRelease(0, ui.KeyF3)
 	if local != 1 || len(sent) != 0 || !s.inputArmed {
 		t.Fatalf("shortcut before focus: local=%d sent=%v armed=%t", local, sent, s.inputArmed)
 	}
@@ -192,8 +200,8 @@ func TestSessionClearedShortcutsReachCanvas(t *testing.T) {
 	local := func() { t.Fatal("cleared shortcut ran a local action") }
 	s.OnFullscreen, s.OnDisconnect, s.OnSwitchDisplay = local, local, local
 	var sent []ui.InputEvent
-	w := shortcutInputWindow(s, &sent)
-	w.ClickAt(480, 340)
+	w := shortcutInputWindow(t, s, &sent)
+	w.ClickAt(ui.Point{X: 480, Y: 340})
 	for a := shortcut.Action(0); a < shortcut.ActionCount; a++ {
 		mods, key, err := shortcut.ParseToMyGo(shortcut.Defaults().Get(a))
 		if err != nil {
@@ -213,7 +221,7 @@ func TestSessionConfiguredShortcutMenu(t *testing.T) {
 	s.Shortcuts = shortcut.Bindings{Fullscreen: "F6", NextDisplay: "F7", ControlBar: "F8", Disconnect: "F9"}
 	full := 0
 	s.OnFullscreen = func() { full++ }
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	if err := w.Click("控制中心"); err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +238,7 @@ func TestSessionConfiguredShortcutMenu(t *testing.T) {
 	}
 
 	s.Shortcuts.Fullscreen = "F11"
-	w.Frame()
+	w.refresh()
 	w.Key(0, ui.KeyF6)
 	w.Frame()
 	if full != 1 {
@@ -250,7 +258,7 @@ func TestSessionConfiguredShortcutMenu(t *testing.T) {
 	}
 
 	s.Shortcuts.Set(shortcut.Fullscreen, shortcut.Unbound)
-	w.Frame()
+	w.refresh()
 	if w.HasText("F11") || w.HasText(shortcut.Unbound) || !w.HasText("F7") {
 		t.Fatal("clearing fullscreen left its hint visible or hid another shortcut")
 	}

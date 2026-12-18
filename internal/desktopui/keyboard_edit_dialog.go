@@ -3,6 +3,7 @@ package desktopui
 import (
 	"runtime"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"opengv/internal/shortcut"
 )
@@ -96,87 +97,124 @@ func (a *App) saveKeyboardEdit() {
 }
 
 // DialogBase owns the full-window scrim, focus containment, Escape and outside-click dismissal.
-func (a *App) keyboardEditDialog(c *ui.Context) {
+func (a *App) keyboardEditDialog() {
+	c := ui.Current()
 	e := &a.keyEditor
-	if !e.open {
-		return
-	}
-	if a.Nav != navSettings || a.SettingsTab != settingsKeyboardTab || a.assistExpanded || a.keyboardReadOnly() ||
-		(a.assistConsentOpen && a.pendingAssistance() != nil) || !c.WindowActive() {
-		a.closeKeyboardEdit()
-		return
-	}
-	w, h := c.Size()
-	panel := ui.DialogBase(c, &e.open, func(back, panel ui.Element) {
-		back.Background(ui.RGBA(0, 0, 0, .30))
-		note := e.invalid
-		if note == "" {
-			note = e.saveError
+	ui.Watch(func() bool {
+		revision()
+		return e.open && (a.Nav != navSettings || a.SettingsTab != settingsKeyboardTab || a.assistExpanded ||
+			a.keyboardReadOnly() || (a.assistConsentOpen && a.pendingAssistance() != nil) || !c.WindowActive().Get())
+	}, func(cancel, _ bool) {
+		if cancel {
+			a.closeKeyboardEdit()
+			Refresh()
 		}
-		pw, ph := min(float32(470), max(float32(1), w-32)), float32(282)
-		if note != "" {
-			ph += 34
-		}
-		// Padding and disabled buttons fall back to the panel on pointer presses.
-		// This keeps focus inside the dialog without adding a stop to its tab order.
-		panel.TabStop(false).Label(e.action.Label()).Size(pw, min(ph, max(float32(1), h-24))).Radius(8).Clip().Background(colWhite).
-			Shadow(0, 10, 28, 0, ui.RGBA(0, 0, 0, .20))
-		ui.Column(c).Fill().AlignItems(ui.Stretch).Children(func() {
-			ui.Column(c).FillWidth().Grow(1).MinHeight(0).Padding(20, 23, 20, 23).AlignItems(ui.Stretch).Gap(6).Children(func() {
-				ui.Text(c, e.action.Label()).FontSize(19).TextColor(colTxt).SingleLine()
-				space(c, 3)
-				ui.Text(c, "按下组合键以设置快捷键，按 Backspace 清除。").FontSize(13).TextColor(colTxt).FillWidth()
-				field := ui.ButtonBase(c.Key("capture")).FillWidth().Grow(1).MinHeight(48).Radius(4).
-					Background(colWhite).Border(1, colLine).Center().FocusRingColor(colBlue).
-					Label("录入快捷键").InputMethod(false).HandleInput(a.recordKeyboardDraft).AutoFocus()
-				if e.candidate == shortcut.Unbound {
-					field.Description("当前草稿：未设置")
-				} else {
-					field.Description("当前草稿：" + e.candidate)
-				}
-				field.Children(func() { keyboardCaps(c.Key("draft"), e.candidate, true) })
-				if note != "" {
-					ui.Text(c, note).FillWidth().FontSize(12).TextColor(colQualityError)
-				} else if runtime.GOOS == "windows" {
-					ui.Text(c, "请避开 Alt+F4（关闭窗口）等系统快捷键。").FillWidth().FontSize(11).TextColor(colTxt2)
-				}
-			})
-			ui.Row(c).FillWidth().Height(78).Shrink(0).PaddingX(23).Gap(8).AlignItems(ui.Center).
-				Background(colPage).BorderWidth(1, 0, 0, 0).BorderColor(colLine).Children(func() {
-				defaultKey := shortcut.Defaults().Get(e.action)
-				keyboardDialogButton(c.Key("save"), "保存", true, e.candidate != e.initial && e.invalid == "", a.saveKeyboardEdit)
-				keyboardDialogButton(c.Key("reset"), "重置", false, e.candidate != defaultKey || e.invalid != "", func() { a.previewKeyboardChord(defaultKey) })
-				keyboardDialogButton(c.Key("cancel"), "取消", false, true, a.closeKeyboardEdit)
-			})
-		})
 	})
-	// WindowActive is appearance. A real keyboard blur also leaves this panel,
-	// whereas tabbing between the recorder and footer buttons stays inside it.
-	if !e.open || (panel.Valid() && (panel.Dismissed() || panel.FocusLeft())) {
-		a.closeKeyboardEdit()
-	}
+	ui.Show(func() bool { revision(); return e.open }, func() {
+		open := ui.NewSignal(true)
+		ui.Watch(open.Get, func(show, _ bool) {
+			if !show && e.open {
+				a.closeKeyboardEdit()
+				Refresh()
+			}
+		})
+		ui.DialogBase(open, a.keyboardDialogContent)
+	})
 }
 
-func keyboardDialogButton(c *ui.Context, label string, primary, enabled bool, run func()) {
+func (a *App) keyboardDialogContent(back, panel ui.Element) {
+	c := ui.Current()
+	e := &a.keyEditor
+	back.Style(s.Background(s.RGBA(0, 0, 0, .30)))
+	note := ui.NewMemo(func() string {
+		revision()
+		if e.invalid != "" {
+			return e.invalid
+		}
+		return e.saveError
+	})
+	// Keep the capture field and footer mounted when the candidate changes.
+	// Focus can move between them freely. A window blur drops this draft.
+	panel.TabStop(false).Label(e.action.Label()).OnFocusLeave(func() {
+		if e.open {
+			a.closeKeyboardEdit()
+			Refresh()
+		}
+	}).Style(s.Width(func() float32 { return min(470, max(1, c.Size().Get().Width-32)) }),
+		s.Height(func() float32 {
+			h := float32(282)
+			if note.Get() != "" {
+				h += 34
+			}
+			return min(h, max(1, c.Size().Get().Height-24))
+		}), s.Radius(8), s.Overflow(s.Clip), s.Background(colWhite), s.Shadow(s.BoxShadow{Y: 10, Blur: 28, Color: s.RGBA(0, 0, 0, .20)}))
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Stretch)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(20, 23, 20, 23), s.Align(s.Stretch), s.Gap(6)).Children(func() {
+			ui.Text(e.action.Label()).Style(s.FontSize(19), s.TextColor(colTxt), s.SingleLine(true))
+			space(3)
+			ui.Text("按下组合键以设置快捷键，按 Backspace 清除。").Style(s.FontSize(13), s.TextColor(colTxt), s.Width(s.Fill))
+			field := ui.ButtonBase().Key("capture").Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(48), s.Radius(4), s.Background(colWhite), s.BorderWidth(1), s.BorderColor(colLine), s.Align(s.Center), s.Justify(s.Center)).FocusRingColor(colBlue).
+				Label("录入快捷键").OnKey(func(k ui.KeyEvent) bool {
+				before := *e
+				used := a.recordKeyboardDraft(ui.InputEvent{
+					Kind: ui.InputKeyDown, Key: k.Key, Code: k.Code, Mods: k.Mods, Physical: k.Physical, Repeat: k.Repeat,
+				})
+				if *e != before {
+					Refresh()
+				}
+				return used
+			}).AutoFocus()
+			field.Description(func() string {
+				revision()
+				if e.candidate == shortcut.Unbound {
+					return "当前草稿：未设置"
+				}
+				return "当前草稿：" + e.candidate
+			})
+			field.Children(func() {
+				ui.DynamicOn(func() string { revision(); return e.candidate }, func(chord string) {
+					keyboardCaps(chord, true)
+				})
+			})
+			ui.DynamicOn(note.Get, func(text string) {
+				if text != "" {
+					ui.Text(text).Style(s.Width(s.Fill), s.FontSize(12), s.TextColor(colQualityError))
+				} else if runtime.GOOS == "windows" {
+					ui.Text("请避开 Alt+F4（关闭窗口）等系统快捷键。").Style(s.Width(s.Fill), s.FontSize(11), s.TextColor(colTxt2))
+				}
+			})
+		})
+		ui.Row().Style(s.Width(s.Fill), s.Height(78), s.NoShrink(true), s.Padding(0, 23, 0, 23), s.Gap(8), s.Align(s.Center), s.Background(colPage), s.BorderColor(colLine), s.BorderWidth(1, 0, 0, 0)).Children(func() {
+			defaultKey := shortcut.Defaults().Get(e.action)
+			keyboardDialogButton("保存", true, func() bool { return e.candidate != e.initial && e.invalid == "" }, a.saveKeyboardEdit)
+			keyboardDialogButton("重置", false, func() bool { return e.candidate != defaultKey || e.invalid != "" }, func() { a.previewKeyboardChord(defaultKey) })
+			keyboardDialogButton("取消", false, nil, a.closeKeyboardEdit)
+		})
+	})
+}
+
+func keyboardDialogButton(label string, primary bool, enabled func() bool, run func()) {
 	bg, border, ink := colWhite, colLine, colTxt
+	off, offBorder, offInk := colSide, colLine, colTxt3
 	if primary {
 		bg, border, ink = colBlueD, colBlueD, colWhite
+		off = s.RGB(0xBE, 0xC1, 0xC5)
+		offBorder, offInk = off, colWhite
 	}
-	if !enabled {
-		bg, border, ink = colSide, colLine, colTxt3
-		if primary {
-			bg = ui.RGB(0xBE, 0xC1, 0xC5)
-			border = bg
-			ink = colWhite
-		}
+	disabled := func() bool {
+		revision()
+		return enabled != nil && !enabled()
 	}
-	b := ui.ButtonBase(c).Grow(1).Basis(0).MinWidth(0).Height(34).Center().Radius(4).Border(1, border).
-		Background(bg).Label(label).Disabled(!enabled).FocusRingColor(colBlue).OnClick(run)
-	if !enabled {
-		b.KeepFocus() // A disabled action must not disarm the recorder or dismiss its draft.
+	// A disabled button would otherwise clear focus on pointer down and
+	// dismiss the draft as though the window had lost focus.
+	b := ui.ButtonBase().Key(label).KeepFocus().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Height(34), s.Align(s.Center), s.Justify(s.Center),
+		s.Radius(4), s.BorderWidth(1), s.BorderColor(border), s.Background(bg),
+		s.Disabled(s.Background(off), s.BorderColor(offBorder))).
+		Label(label).Disabled(disabled).FocusRingColor(colBlue).OnClick(action(run))
+	if !primary {
+		b.Style(s.Hover(s.Background(colBluePale)))
 	}
-	if enabled && !primary && b.Hovered() {
-		b.Background(colBluePale)
-	}
-	b.Children(func() { ui.Text(c, label).FontSize(14).TextColor(ink).NoWrap().PassThrough() })
+	b.Children(func() {
+		ui.Text(label).Style(s.FontSize(14), s.TextColor(ink), s.When(disabled, s.TextColor(offInk)), s.NoWrap(true)).PassThrough(true)
+	})
 }

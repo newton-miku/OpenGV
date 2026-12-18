@@ -35,8 +35,6 @@ jobs:
           $patch = Join-Path $env:RUNNER_TEMP 'mygo.patch'
           $locks = @(
             'go.mod', 'go.sum'
-            'internal/mygobridge/go.mod', 'internal/mygobridge/go.sum'
-            'internal/mygobridge/beta13.mod', 'internal/mygobridge/beta13.sum'
             'mobile/tools/bind/android.mod', 'mobile/tools/bind/android.sum'
           )
           git diff --binary "--output=$patch" -- $locks

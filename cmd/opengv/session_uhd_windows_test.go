@@ -335,8 +335,8 @@ func checkUHDPresentation(t *testing.T, output *mygoFixtureLog, done <-chan stru
 			if p.BusyMaps > p.Maps || p.Feed.N != p.Worker.N || p.MapWait.N != p.Copy.N {
 				t.Fatalf("inconsistent local pipeline sample: %+v", p)
 			}
-			t.Logf("UHD pipeline %.2fs first_us=%d maps=%d busy=%d pressure=%d IDRs=%d (n:p95/max us) feed=%s worker=%s map=%s nativeCopy=%s unmap=%s handoff=%s ui=%s toDXGI=%s",
-				float64(cur.ElapsedMS)/1000, p.FirstFeedUS, p.Maps, p.BusyMaps, p.PressureDrops, p.IDRRequests, p.Feed, p.Worker, p.MapWait, p.Copy, p.Unmap, p.Handoff, p.UIWait, p.ToPresent)
+			t.Logf("UHD pipeline %.2fs first_us=%d maps=%d busy=%d pressure=%d IDRs=%d (n:p95/max us) feed=%s worker=%s map=%s nativeCopy=%s unmap=%s handoff=%s render=%s toDXGI=%s",
+				float64(cur.ElapsedMS)/1000, p.FirstFeedUS, p.Maps, p.BusyMaps, p.PressureDrops, p.IDRRequests, p.Feed, p.Worker, p.MapWait, p.Copy, p.Unmap, p.Handoff, p.RenderWait, p.ToPresent)
 			if p.SharedDepth != 0 {
 				t.Logf("UHD shared spike %.2fs depth=%d", float64(cur.ElapsedMS)/1000, p.SharedDepth)
 				if p.SharedDepth <= liveQueueDepth || p.SharedDepth > sharedQueueDepth || os.Getenv("OGV_DISABLE_SHARED_VIDEO") == "1" {

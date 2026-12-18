@@ -8,13 +8,11 @@ import (
 	"encoding/json"
 	"io"
 	"maps"
-	"reflect"
 	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	bridge "github.com/egoist/mygo/opengvbridge"
 	"opengv/internal/desktopcore"
 	"opengv/internal/nat"
 	"opengv/internal/proto"
@@ -41,8 +39,7 @@ func TestWatchLoopbackMetricsScope(t *testing.T) {
 	}
 }
 
-// A private pipe handle stands in for a decoder-owned texture. Neither
-// Frame nor the overlay callback opens it on a GPU.
+// A private pipe handle stands in for a decoder-owned texture.
 type traceWatchCodec struct {
 	stillWatchCodec
 	id uint64
@@ -67,9 +64,10 @@ func TestWatchLoopbackCounters(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var buf bytes.Buffer
 			hidden := make(chan bool, 1)
-			f := &feed{video: new(bridge.RetainedVideo), hidden: hidden, ready: func() {},
+			video := new(testRenderer)
+			defer video.Close()
+			f := &feed{submit: video.Submit, hidden: hidden, ready: func() {},
 				report: func(streamhud.Sample) {}, trace: newWatchTrace("127.0.0.1:42", &buf)}
-			defer f.video.Close()
 			link := &stillWatchLink{stalledWatchLink: stalledWatchLink{
 				closed: make(chan struct{}), video: make(chan []byte, 1), control: make(chan nat.DesktopMessage, 1),
 			}}
@@ -110,7 +108,10 @@ func TestWatchLoopbackCounters(t *testing.T) {
 			dec.buffer = false
 			push(2)
 			f.trace.hwnd.Store(42)
-			first := f.video.Frame(nil, nil)
+			first := video.draw(t)
+			if first.Width != 2 || first.Height != 2 || len(first.NV12) != 6 || first.Handle != 0 {
+				t.Fatal("first frame must use NV12")
+			}
 			// A buffered input is received but not decoded; a paint alone
 			// is not DXGI feedback. One HUD interval was already consumed.
 			check()
@@ -123,23 +124,31 @@ func TestWatchLoopbackCounters(t *testing.T) {
 				want["LastShared"] = 3
 			}
 			check()
+			// The late presentation still names its own decoder output,
+			// even though the decoder has moved ahead by two frames.
+			first.OnPresented()
 			hidden <- false
 			synctest.Wait()
-			last := f.video.Frame(nil, nil)
-			if last == nil || last == first {
+			last := video.draw(t)
+			if last == first || (last.Handle != 0) != shared || last.TextureID != dec.id || (len(last.NV12) == 6) == shared {
 				t.Fatal("restore did not publish the parked frame")
 			}
 			want["ElapsedMS"], want["Hidden"], want["Submitted"], want["Drawn"] = 4000, 0, 2, 2
-			// Exercise the actual per-image callback when build-video adds
-			// it. A delayed present must still name its own decoder output.
-			if cb := reflect.ValueOf(first).Elem().FieldByName("VideoPresent"); cb.IsValid() {
-				cb.Interface().(func(bool))(true)
-				want["Presented"], want["LastPresented"] = 1, 1
-				check()
-				present := reflect.ValueOf(last).Elem().FieldByName("VideoPresent").Interface().(func(bool))
-				present(true)
-				present(true)
-				want["ElapsedMS"], want["Presented"], want["LastPresented"] = 5000, 2, 3
+			want["Presented"], want["LastPresented"] = 1, 1
+			check()
+			last.OnPresented()
+			last.OnDrawn()
+			last.OnPresented()
+			want["ElapsedMS"], want["Presented"], want["LastPresented"] = 5000, 2, 3
+			check()
+			// Replace a pending native picture before it reaches Draw.
+			push(5)
+			push(6)
+			video.draw(t).OnPresented()
+			want["ElapsedMS"], want["Received"], want["Decoded"], want["Submitted"] = 6000, 6, 5, 4
+			want["Coalesced"], want["Drawn"], want["Presented"], want["LastPresented"] = 1, 3, 3, 5
+			if shared {
+				want["LastShared"] = 5
 			}
 			check()
 			cancel()

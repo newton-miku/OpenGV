@@ -16,35 +16,35 @@ import (
 var mediaPreview = flag.String("media-settings-preview", "", "write the synthetic MyGo settings view to a new PNG (never overwrite)")
 
 // Exercise the real settings page, scroll container and sidebar, not a mock layout.
-func basicSettingsWindow(a *App, width, height int, scale float32) *ui.Tester {
+func basicSettingsWindow(t *testing.T, a *App, width, height int, scale float32) *testWindow {
 	a.ShowSettings()
-	w := ui.NewTester(a.View, width, height)
+	w := newTestWindow(t, a.View, width, height)
 	w.SetScale(scale)
 	return w
 }
 
-func advancedSettingsWindow(t *testing.T, a *App, width, height int, scale float32) *ui.Tester {
+func advancedSettingsWindow(t *testing.T, a *App, width, height int, scale float32) *testWindow {
 	t.Helper()
-	w := basicSettingsWindow(a, width, height, scale)
+	w := basicSettingsWindow(t, a, width, height, scale)
 	clickQuality(t, w, openAdvancedLabel)
 	return w
 }
 
-func mediaWindow(t *testing.T, a *App, width, height int, scale float32) *ui.Tester {
+func mediaWindow(t *testing.T, a *App, width, height int, scale float32) *testWindow {
 	t.Helper()
 	w := advancedSettingsWindow(t, a, width, height, scale)
-	w.Scroll(float32(width-80), float32(height-80), 0, 4000)
+	w.Scroll(ui.Point{X: float32(width - 80), Y: float32(height - 80)}, 0, 4000)
 	return w
 }
 
-func mediaClick(t *testing.T, w *ui.Tester, name string) {
+func mediaClick(t *testing.T, w *testWindow, name string) {
 	t.Helper()
 	if err := w.Click(name); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func mediaSwitch(t *testing.T, w *ui.Tester, name string, checked, disabled bool) ui.Rect {
+func mediaSwitch(t *testing.T, w *testWindow, name string, checked, disabled bool) ui.Rect {
 	t.Helper()
 	n, ok := w.AccessByRole(ui.RoleSwitch, name)
 	if !ok || n.Checked != checked || n.Disabled != disabled || n.Description == "" || n.Offscreen || n.Bounds.W <= 0 || n.Bounds.H <= 0 {
@@ -53,7 +53,7 @@ func mediaSwitch(t *testing.T, w *ui.Tester, name string, checked, disabled bool
 	return n.Bounds
 }
 
-func clickMediaRect(w *ui.Tester, r ui.Rect) { w.ClickAt(r.X+r.W/2, r.Y+r.H/2) }
+func clickMediaRect(w *testWindow, r ui.Rect) { w.ClickAt(r.Center()) }
 
 func TestMediaSettingsExplicitSaveAndRetry(t *testing.T) {
 	a := &App{MediaNote: "本机配置说明（合成）", OnSettingsChange: func() { t.Fatal("media wrote via the legacy callback") }}
@@ -163,13 +163,13 @@ func TestMediaSettingsLocalDisplayActions(t *testing.T) {
 	a.OnTool = func(string, string) error { t.Fatal("a local diagnostic dispatched a device tool"); return nil }
 	a.OnMediaPreferences = func(bool, bool) error { t.Fatal("a local diagnostic saved preferences"); return nil }
 	a.OnCheckDisplays = func() { check++; a.DisplayCheck = result }
-	w.Frame()
+	w.refresh()
 	mediaClick(t, w, displayCheckTitle)
 	if n, ok := w.AccessByRole(ui.RoleButton, displayOpenTitle); !ok || !n.Disabled || !w.HasText(result) || check != 1 || open != 0 {
 		t.Fatal("check must update just the local result; opening settings is independently bound")
 	}
 	a.OnOpenDisplaySettings = func() { open++ }
-	w.Frame()
+	w.refresh()
 	mediaClick(t, w, displayOpenTitle)
 	if check != 1 || open != 1 || a.DisplayCheck != result {
 		t.Fatalf("local dispatch crossed actions: check=%d open=%d result=%q", check, open, a.DisplayCheck)

@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -53,9 +52,8 @@ func demoBackdrop() []byte {
 	return pix
 }
 
-func demoSweep(base []byte, step int) []byte {
+func demoSweep(pix []byte, step int) []byte {
 	const w, h = demoWidth, demoHeight
-	pix := bytes.Clone(base)
 	x := (step * 5) % w
 	for y := 0; y < h; y++ {
 		for dx := 0; dx < 24 && x >= dx; dx++ {
@@ -74,7 +72,7 @@ func (f *feed) preview(ctx context.Context, changes <-chan previewState) {
 	start := time.Now()
 	m := meter{start: start}
 	// Wait for the first WindowHidden snapshot. Stop both clocks when idle;
-	// the retained image stays available for resize, HUD and restore.
+	// the native renderer keeps the still available for resize and restore.
 	stats := time.NewTicker(time.Second)
 	stats.Stop()
 	defer stats.Stop()
@@ -84,7 +82,7 @@ func (f *feed) preview(ctx context.Context, changes <-chan previewState) {
 	var base []byte
 	step := 0
 	draw := func() {
-		f.publish(f.pool.NV12(demoWidth, demoHeight, demoSweep(base, step), &f.drawn, &f.presented))
+		f.publish(demoWidth, demoHeight, watchFrame{pixels: demoSweep(f.buffers.clone(base), step)})
 		step++
 	}
 	for ctx.Err() == nil {
@@ -123,9 +121,9 @@ func (f *feed) preview(ctx context.Context, changes <-chan previewState) {
 		case <-stats.C:
 			f.report(m.sample(f, time.Now(), true, 0))
 		case <-frames.C:
-			// No need to clone another 1.38 MB while the previous frame
-			// is still waiting for its first paint.
-			if f.drawn.Load() == f.decoded.Load() {
+			// Keep one picture in flight. A retry after occlusion can
+			// present successfully without a separate draw notification.
+			if f.presented.Load() == f.decoded.Load() {
 				draw()
 			}
 		}

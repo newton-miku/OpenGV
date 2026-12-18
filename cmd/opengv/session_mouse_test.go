@@ -72,7 +72,7 @@ func TestSmartMouseHighRateInput(t *testing.T) {
 	w := ui.NewTester(s.View, 960, 640)
 	w.SetFocused(true)
 	s.SetMouseScene(true, time.Now().Add(time.Minute))
-	w.ClickAt(480, 340)
+	w.ClickAt(ui.Point{X: 480, Y: 340})
 	if q.count != 0 {
 		t.Fatal("first click leaked")
 	}
@@ -80,9 +80,9 @@ func TestSmartMouseHighRateInput(t *testing.T) {
 	for range 8000 {
 		s.RawMouse(36, -8)
 	}
-	w.PressButton(1, 480, 340)
+	w.PressButton(ui.Point{X: 480, Y: 340}, 1, 1)
 	s.RawMouse(-6, 7)
-	w.ReleaseButton(1, 480, 340)
+	w.ReleaseButton(ui.Point{X: 480, Y: 340}, 1)
 	w.CodeUp(0, ui.CodeKeyW)
 	var x, y int32
 	i := 1

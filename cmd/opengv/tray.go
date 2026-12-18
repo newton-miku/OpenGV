@@ -73,7 +73,11 @@ func bindMainWindowPrivacy(w interface {
 }, app *desktopui.App) {
 	mask := func() {
 		app.HideSensitiveDisplays()
-		w.Invalidate()
+		if win, ok := w.(*mygo.Window); ok {
+			desktopui.Invalidate(win)
+		} else {
+			w.Invalidate()
+		}
 	}
 	w.OnHide(mask)
 	w.OnMinimize(mask)
@@ -96,7 +100,7 @@ func newResidentTray(w *mygo.Window, app *desktopui.App) *residentTray {
 	menu := mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "打开主界面", Click: func(*mygo.MenuItem, *mygo.Window) { show() }},
 		{Label: "远控选项", Click: func(*mygo.MenuItem, *mygo.Window) {
-			w.Update(func() { app.ShowSettings() })
+			desktopui.Update(w, func() { app.ShowSettings() })
 			show()
 		}},
 		mygo.Separator(),
@@ -132,7 +136,7 @@ func newResidentTray(w *mygo.Window, app *desktopui.App) *residentTray {
 func smokeResidentTray(w *mygo.Window, t *residentTray, out string) {
 	time.Sleep(1500 * time.Millisecond)
 	decision := make(chan mainCloseAction, 1)
-	w.Update(func() {
+	desktopui.Update(w, func() {
 		decision <- t.closeAction()
 		w.Close()
 	})

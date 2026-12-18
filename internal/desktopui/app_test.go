@@ -15,7 +15,7 @@ func TestTitleBarWindowControls(t *testing.T) {
 		Minimize: func() { minimized++ },
 		Close:    func() { closed++ },
 	}}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	for _, label := range []string{"最大化", "还原", "全屏"} {
 		if _, ok := w.AccessByRole(ui.RoleButton, label); ok {
 			t.Fatalf("fixed main window exposes %q", label)
@@ -32,12 +32,12 @@ func TestTitleBarWindowControls(t *testing.T) {
 func TestMainMenuQuitIsIndependentOfWindowClose(t *testing.T) {
 	var closed, quit int
 	a := &App{Window: WindowControls{Close: func() { closed++ }}}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	if err := w.Click("主菜单"); err != nil || w.HasText("退出 OpenGV") {
 		t.Fatal("demo menu should not expose an unbound quit command", err)
 	}
 	a.OnQuit = func() { quit++ }
-	w.Frame()
+	w.refresh()
 	if err := w.Click("退出 OpenGV"); err != nil || quit != 1 || closed != 0 || a.mainMenuOpen {
 		t.Fatalf("menu exit: err=%v quit=%d closed=%d open=%v", err, quit, closed, a.mainMenuOpen)
 	}
@@ -48,7 +48,7 @@ func TestMainMenuQuitIsIndependentOfWindowClose(t *testing.T) {
 
 func TestAboutUsesOpenGVAndCreditsUILibrary(t *testing.T) {
 	a := &App{Version: "0.4.1-beta1"}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	for _, label := range []string{"主菜单", "关于"} {
 		if err := w.Click(label); err != nil {
 			t.Fatalf("open %s: %v", label, err)
@@ -61,7 +61,7 @@ func TestAboutUsesOpenGVAndCreditsUILibrary(t *testing.T) {
 		}
 	}
 	a.Version = "ci-bdf124"
-	w.Frame()
+	w.refresh()
 	if !w.HasText("ci-bdf124") || w.HasText("v0.4.1-beta1") {
 		t.Fatal("About did not use the build identifier")
 	}
@@ -82,9 +82,9 @@ func TestUnavailableToolUsesProductName(t *testing.T) {
 func TestBasicSettingsHideUnimplementedOptions(t *testing.T) {
 	changes := 0
 	a := &App{Nav: navSettings, OnSettingsChange: func() { changes++ }}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	for _, name := range []string{"自动更新", "开机自动启动", "代理设置", "客户端锁定"} {
-		if _, ok := w.Access(name); ok || w.HasText(name) {
+		if _, ok := w.AccessNamed(name); ok || w.HasText(name) {
 			t.Fatalf("basic page still offers unimplemented option %q", name)
 		}
 	}
@@ -125,7 +125,7 @@ func TestEditingConnectionAddressClearsPreviousPassword(t *testing.T) {
 		sentAddr, sentPassword = addr, password
 		return nil
 	}
-	window := ui.NewTester(a.View, 920, 680)
+	window := newTestWindow(t, a.View, 920, 680)
 	if err := window.Click("连接地址"); err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +199,7 @@ func TestDeviceToolbarOrderAndMoreMenu(t *testing.T) {
 	if !a.SelectDevice(d.Addr) {
 		t.Fatal("could not select fixture device")
 	}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	lastX := float32(-1)
 	for _, label := range []string{"文件传输", "观看模式", "终端", "端口映射", "更多功能"} {
 		r, ok := w.Find(label)
@@ -251,8 +251,8 @@ func TestConnectionFormStaysVisibleAfterResize(t *testing.T) {
 				}
 				return nil
 			}
-			w := ui.NewTester(a.View, 920, 680)
-			w.SetSize(800, 520)
+			w := newTestWindow(t, a.View, 920, 680)
+			w.Resize(800, 520)
 			assertControls := func() {
 				t.Helper()
 				for _, label := range []string{"连接地址", "访问密码", "连接"} {
@@ -293,7 +293,7 @@ func TestFileTransferToolbarOpensStandalone(t *testing.T) {
 			t.Error("standalone callback did not get the selected endpoint and exact password")
 		}
 	}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	if err := w.Click("文件传输"); err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +317,7 @@ func TestDeviceCardReflectsEstablishedSession(t *testing.T) {
 		return nil
 	}
 	a.SelectDevice(first.Addr)
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	click := func(label string) {
 		t.Helper()
 		if err := w.Click(label); err != nil {
@@ -337,7 +337,7 @@ func TestDeviceCardReflectsEstablishedSession(t *testing.T) {
 		t.Fatalf("launches = %v", started)
 	}
 	connected[first.Addr] = true
-	w.Frame()
+	w.refresh()
 	if !w.HasText("已建立远程连接") || !w.HasText("控制中") || w.HasText("进入桌面") {
 		t.Fatal("established control session does not replace idle UI")
 	}
@@ -346,11 +346,11 @@ func TestDeviceCardReflectsEstablishedSession(t *testing.T) {
 		t.Fatalf("shows=%v launches=%v", shown, started)
 	}
 	a.SelectDevice(second.Addr)
-	w.Frame()
+	w.refresh()
 	idle()
 	a.SetDiscoveredDevices([]Device{second})
 	a.selected = first // Simulate first expiring from the LAN roster while still selected.
-	w.Frame()
+	w.refresh()
 	click("显示远控窗口")
 	if len(shown) != 2 || shown[1] != first.Addr {
 		t.Fatalf("shows = %v", shown)

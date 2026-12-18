@@ -5,8 +5,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/egoist/mygo/ui"
-
 	"opengv/internal/accountsession"
 	"opengv/internal/desktopui"
 	"opengv/internal/mediapref"
@@ -74,10 +72,10 @@ func firstUseFixtureStore(t *testing.T) (mediapref.FirstUseStore, string) {
 	return s, filepath.Dir(s.Path)
 }
 
-func firstUseBoundWindow() (*desktopui.App, *ui.Tester) {
+func firstUseBoundWindow(t *testing.T) (*desktopui.App, *controllerWindow) {
 	a := &desktopui.App{}
 	attachFirstUse(a)
-	return a, ui.NewTester(a.View, 920, 680)
+	return a, newControllerWindow(t, a.View, 920, 680)
 }
 
 func TestFirstUseBoundWindowProgressOverRestart(t *testing.T) {
@@ -94,40 +92,40 @@ func TestFirstUseBoundWindowProgressOverRestart(t *testing.T) {
 			t.Fatalf("persisted %+v, %v; want %+v", got, err, want)
 		}
 	}
-	click := func(w *ui.Tester, label string) {
+	click := func(w *controllerWindow, label string) {
 		t.Helper()
 		if err := w.Click(label); err != nil {
 			t.Fatal(err)
 		}
 		w.Frame()
 	}
-	_, w := firstUseBoundWindow()
+	_, w := firstUseBoundWindow(t)
 	if !w.HasText("跳过教学") {
 		t.Fatal("the instance lock was mistaken for an old installation")
 	}
 	recorded(mediapref.FirstUseState{})
 	// Simulate unrelated startup provisioning after the early guide snapshot.
 	firstUseFixtureFile(t, filepath.Join(dir, "device-id.json"), "synthetic later marker")
-	_, w = firstUseBoundWindow()
+	_, w = firstUseBoundWindow(t)
 	click(w, "下一步")
 	recorded(mediapref.FirstUseState{Step: 1})
-	_, w = firstUseBoundWindow()
+	_, w = firstUseBoundWindow(t)
 	if !w.HasText("使用引导  2 / 3") {
 		t.Fatal("binding did not restore the saved page")
 	}
 	click(w, "跳过教学")
 	done := mediapref.FirstUseState{Step: 1, Dismissed: true, QualityTipSeen: true}
 	recorded(done)
-	a, w := firstUseBoundWindow()
+	a, w := firstUseBoundWindow(t)
 	if w.HasText("跳过教学") {
 		t.Fatal("dismissed guide reopened on launch")
 	}
 	a.ReplayFirstUseGuide()
-	w.Frame()
+	w.publish()
 	click(w, "下一步")
 	click(w, "跳过教学")
 	recorded(done)
-	_, w = firstUseBoundWindow()
+	_, w = firstUseBoundWindow(t)
 	if w.HasText("跳过教学") {
 		t.Fatal("deliberate replay rearmed the automatic guide")
 	}
@@ -142,7 +140,7 @@ func TestFirstUseBoundWindowMigratesWithoutChangingPreferences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, w := firstUseBoundWindow()
+	a, w := firstUseBoundWindow(t)
 	a.FirstUseAdvancedChanged(true)
 	if w.HasText("跳过教学") {
 		t.Fatal("returning user unexpectedly received the automatic guide")

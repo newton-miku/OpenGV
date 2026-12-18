@@ -15,7 +15,7 @@ func TestSoftwareUpdatesRequireCheck(t *testing.T) {
 		OnDownload:  func() { t.Fatal("unexpected download") },
 		OnRestart:   func() { t.Fatal("unexpected restart") },
 	}}
-	w := basicSettingsWindow(a, 920, 680, 1)
+	w := basicSettingsWindow(t, a, 920, 680, 1)
 	absentControl(t, w, ui.RoleSwitch, "自动更新")
 	absentControl(t, w, ui.RoleButton, "查看版本与更新")
 	clickQuality(t, w, "主菜单")
@@ -32,11 +32,11 @@ func TestSoftwareUpdatesAboutActions(t *testing.T) {
 	u := &a.Updates
 	u.Progress = -1
 	u.OnCheck = func() { calls = append(calls, "check") }
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	clickQuality(t, w, "检查更新")
 	busyClick := func(label string) {
 		t.Helper()
-		w.Frame()
+		w.refresh()
 		n := qualityNode(t, w, ui.RoleButton, label)
 		if !n.Disabled || n.Offscreen {
 			t.Fatalf("busy action %q: %+v", label, n)
@@ -52,7 +52,7 @@ func TestSoftwareUpdatesAboutActions(t *testing.T) {
 	absentControl(t, w, ui.RoleProgress, "")
 	u.Busy, u.Status, u.Latest = false, "发现新版本", "v0.4.6-beta2"
 	u.OnDownload = func() { calls = append(calls, "download") }
-	w.Frame()
+	w.refresh()
 	absentControl(t, w, ui.RoleButton, "检查更新")
 	clickQuality(t, w, "下载更新")
 	u.OnDownload = nil
@@ -68,7 +68,7 @@ func TestSoftwareUpdatesAboutActions(t *testing.T) {
 		absentControl(t, w, ui.RoleButton, "立即重启更新")
 	}
 	for _, label := range []string{"v0.4.5", u.Latest, u.Status, "MyGo UI", "局域网自动发现、访问口令与隐私屏", "OpenGV · 开源远程桌面"} {
-		n, ok := w.Access(label)
+		n, ok := w.AccessNamed(label)
 		if !ok || n.Offscreen || n.Bounds.X < 240 || n.Bounds.X+n.Bounds.W > 920 || n.Bounds.Y+n.Bounds.H > 680 {
 			t.Fatalf("%q not visible: %+v", label, n)
 		}
@@ -79,7 +79,7 @@ func TestSoftwareUpdatesAboutActions(t *testing.T) {
 	absentControl(t, w, ui.RoleProgress, "")
 	absentControl(t, w, ui.RoleButton, "下载更新")
 	u.Busy = false
-	w.Frame()
+	w.refresh()
 	clickQuality(t, w, "立即重启更新")
 	if !slices.Equal(calls, []string{"check", "download", "restart"}) {
 		t.Fatalf("unexpected update actions: %v", calls)
@@ -90,19 +90,19 @@ func TestSoftwareUpdatesRequireFreshRestartClick(t *testing.T) {
 	a := &App{Nav: navAbout, Updates: SoftwareUpdates{
 		Progress: -1, OnCheck: func() {}, OnDownload: func() { t.Fatal("stale download") },
 	}}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	r := qualityNode(t, w, ui.RoleButton, "下载更新").Bounds
 	x, y := r.X+r.W/2, r.Y+r.H/2
-	w.Press(x, y)
+	w.Press(ui.Point{X: x, Y: y}, 0)
 	a.Updates.OnRestart = func() { t.Fatal("releasing the download button restarted the app") }
-	w.Frame()
-	w.Release(x, y)
+	w.refresh()
+	w.Release(ui.Point{X: x, Y: y})
 }
 
 func TestSoftwareUpdateMenu(t *testing.T) {
 	checks := 0
 	a := &App{Updates: SoftwareUpdates{Progress: -1, OnCheck: func() { checks++ }}}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	for _, label := range []string{"检查更新", "查看更新进度", "发现新版本", "更新已就绪"} {
 		a.setNav(NavDevices)
 		a.Updates.Busy = label == "查看更新进度"
@@ -113,7 +113,7 @@ func TestSoftwareUpdateMenu(t *testing.T) {
 		if label == "更新已就绪" {
 			a.Updates.OnRestart = func() { t.Fatal("menu restarted application") }
 		}
-		w.Frame()
+		w.refresh()
 		clickQuality(t, w, "主菜单")
 		clickQuality(t, w, label)
 		if a.Nav != navAbout || checks != 1 {
@@ -129,7 +129,7 @@ func TestSoftwareUpdatesAutomaticAndShortcut(t *testing.T) {
 	u.OnCheck = func() { t.Fatal("navigating checked for updates") }
 	u.Progress = -1
 	u.OnAutomatic = func(v bool) { requests = append(requests, v) }
-	w := basicSettingsWindow(a, 920, 680, 1.5)
+	w := basicSettingsWindow(t, a, 920, 680, 1.5)
 	w.Frame()
 	for _, label := range []string{openAdvancedLabel, replayGuideLabel, "查看版本与更新"} {
 		n := qualityNode(t, w, ui.RoleButton, label)
@@ -143,11 +143,11 @@ func TestSoftwareUpdatesAutomaticAndShortcut(t *testing.T) {
 		t.Fatalf("switch committed before controller: %+v", requests)
 	}
 	u.Automatic, u.Busy = true, true
-	w.Frame()
+	w.refresh()
 	mediaSwitch(t, w, "自动更新", true, false)
 	clickQuality(t, w, "自动更新")
 	u.Automatic = false
-	w.Frame()
+	w.refresh()
 	clickMediaRect(w, mediaSwitch(t, w, "自动更新", false, true))
 	clickQuality(t, w, "查看版本与更新")
 	if a.Nav != navAbout || !w.HasText("关于 OpenGV") || !qualityNode(t, w, ui.RoleButton, "检查更新").Disabled {

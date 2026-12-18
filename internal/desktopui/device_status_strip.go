@@ -3,6 +3,7 @@ package desktopui
 import (
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -26,7 +27,8 @@ func (k detailSessionKey) current(a *App) bool {
 
 // Keep the endpoint visible even for identical or empty names. Return the
 // unabridged identity for the adjacent buttons' accessible descriptions.
-func (k detailSessionKey) renderTarget(c *ui.Context, state, name string) string {
+func (k detailSessionKey) renderTarget(state, name string) string {
+	c := ui.Current()
 	target := "设备 ID · " + k.accountID
 	if k.accountID == "" {
 		target = "局域网 · " + k.addr
@@ -39,25 +41,25 @@ func (k detailSessionKey) renderTarget(c *ui.Context, state, name string) string
 	if name != "" {
 		identity = name + " · " + target
 	}
-	ui.Row(c).Basis(152).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(8).Children(func() {
-		chromeIcon(c, k.link.icon(), 20, colBlueD)
-		info := ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(2).AlignItems(ui.Stretch)
-		width, _ := c.Size()
-		switcherTooltip(c, info, identity, width-24)
+	ui.Row().Style(s.Basis(152), s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Children(func() {
+		chromeIcon(k.link.icon(), 20, colBlueD)
+		info := ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(2), s.Align(s.Stretch))
+		width := c.Size().Get().Width
+		switcherTooltip(info, identity, width-24)
 		info.Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-				ui.Text(c, state).FontSize(14).Bold().TextColor(colBlueD).Shrink(0).NoWrap()
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Text(state).Style(s.FontSize(14), s.FontWeight(s.Bold), s.TextColor(colBlueD), s.NoShrink(true), s.NoWrap(true))
 				if name != "" {
-					ui.Text(c, name).MinWidth(0).Shrink(1).FontSize(13).TextColor(colTxt).SingleLine().TruncateMiddle()
+					ui.Text(name).Style(s.MinWidth(0), s.Shrink(1), s.FontSize(13), s.TextColor(colTxt), s.SingleLine(true)).TruncateMiddle()
 				}
 			})
-			ui.Text(c, target).FontSize(11).TextColor(colTxt2).SingleLine().TruncateMiddle()
+			ui.Text(target).Style(s.FontSize(11), s.TextColor(colTxt2), s.SingleLine(true)).TruncateMiddle()
 		})
 	})
 	return identity
 }
 
-func (a *App) deviceStatusStrip(c *ui.Context, d Device, key detailSessionKey) {
+func (a *App) deviceStatusStrip(d Device, key detailSessionKey) {
 	if key.accountID == "" {
 		key.lanID = d.ID
 	}
@@ -69,22 +71,20 @@ func (a *App) deviceStatusStrip(c *ui.Context, d Device, key detailSessionKey) {
 	if key.link == deviceLinkWatch {
 		state, kind, stop, hint = "观看中", "只读观看", "结束观看", "仅观看画面，不能操作对方电脑"
 	}
-
-	line := ui.RGB(0xC8, 0xE4, 0xFF)
-	ui.Column(c).FillWidth().Shrink(0).Background(colBluePale).Border(1, line).Radius(6).Children(func() {
-		// MyGo delivers clicks on a rebuilt view. A new target or mode must
-		// not inherit the old buttons' focus or an in-flight press.
-		header := ui.Row(c.Key(key)).FillWidth().Wrap().Padding(7, 10).Gap(6).Justify(ui.End).AlignItems(ui.Center)
+	line := s.RGB(0xC8, 0xE4, 0xFF)
+	ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Background(colBluePale), s.BorderWidth(1), s.BorderColor(line), s.Radius(6)).Children(func() {
+		// Every callback verifies its target, even before the next refresh.
+		header := ui.Row().Key(key).Style(s.Width(s.Fill), s.Wrap(true), s.Padding(7, 10), s.Gap(6), s.Justify(s.End), s.Align(s.Center))
 		header.Children(func() {
-			identity := key.renderTarget(c, state, d.Name)
+			identity := key.renderTarget(state, d.Name)
 			// Keep the two hit targets together, below the identity if necessary.
-			ui.Row(c).Gap(8).Shrink(0).AlignItems(ui.Center).Children(func() {
-				a.detailStopButton(c, header, key, stop, kind+" · "+identity)
+			ui.Row().Style(s.Gap(8), s.NoShrink(true), s.Align(s.Center)).Children(func() {
+				a.detailStopButton(header, key, stop, kind+" · "+identity)
 				label, caret := "展开连接详情", iconChevronDown
 				if opened {
 					label, caret = "收起连接详情", iconChevronUp
 				}
-				iconButton(c.Key("toggle"), label, caret, 30, 30, 17, opened, func() {
+				iconButton(label, caret, 30, 30, 17, opened, func() {
 					if !key.current(a) {
 						return
 					}
@@ -97,16 +97,17 @@ func (a *App) deviceStatusStrip(c *ui.Context, d Device, key detailSessionKey) {
 			})
 		})
 		if opened {
-			ui.Box(c).FillWidth().Height(1).Background(line)
-			ui.Row(c).FillWidth().Wrap().Padding(8, 10).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "本机会话："+kind).FontSize(12).TextColor(colTxt).NoWrap()
-				ui.Text(c, hint).FontSize(12).TextColor(colTxt2)
+			ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(line))
+			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Padding(8, 10), s.Gap(8), s.Align(s.Center)).Children(func() {
+				ui.Text("本机会话："+kind).Style(s.FontSize(12), s.TextColor(colTxt), s.NoWrap(true))
+				ui.Text(hint).Style(s.FontSize(12), s.TextColor(colTxt2))
 			})
 		}
 	})
 }
 
-func (a *App) detailStopButton(c *ui.Context, header ui.Element, key detailSessionKey, label, description string) {
+func (a *App) detailStopButton(header ui.Element, key detailSessionKey, label, description string) {
+	c := ui.Current()
 	var end func()
 	if key.accountID != "" {
 		end = a.Account.Desktop.OnCancel
@@ -115,37 +116,49 @@ func (a *App) detailStopButton(c *ui.Context, header ui.Element, key detailSessi
 	}
 	// Changing the button's identity also cancels a held press when the
 	// window deactivates without losing keyboard focus.
-	enabled := end != nil && c.WindowActive() && !c.WindowHidden()
-	b := ui.ButtonBase(c.Key(enabled)).Size(96, 30).Shrink(0).Radius(5).Background(colWhite).
-		Border(1, colLine).Label(label).Description(description).Disabled(!enabled).Center()
+	enabled := end != nil && c.WindowActive().Get() && !c.WindowHidden().Get()
+	b := ui.ButtonBase().Key(enabled).Style(s.Width(96), s.Height(30), s.NoShrink(true), s.Radius(5), s.Background(colWhite), s.BorderWidth(1), s.BorderColor(colLine), s.Align(s.Center), s.Justify(s.Center)).Label(label).Description(description).Disabled(!enabled)
 	if enabled {
 		// OnCancel belongs to one window. Do not pick up its replacement,
 		// even at the same account ID, between press and release.
-		bound := ui.Local(b, "action", func() func() { return end })
-		if _, held := b.PressedButton(); held || b.Pressed() {
-			if !b.Focused() {
-				*bound = nil // Tabbing back must not rearm the same press.
+		// A fresh button owns a single callback for its entire lifetime.
+		// Losing focus during a press must invalidate it even after Tab back.
+		interrupted := false
+		visible := header.InView(ui.InViewOptions{Amount: .95})
+		b.OnPress(func(down bool) {
+			if down {
+				interrupted = false
 			}
-		} else if !b.Clicked() {
-			*bound = end
-		}
-		b.HandleInput(func(ev ui.InputEvent) bool {
-			return ev.Kind == ui.InputKeyDown && ev.Key == ui.KeyEnter && ev.Repeat
+		}).OnFocusLeave(func() { interrupted = true }).OnKey(func(ev ui.KeyEvent) bool {
+			if ev.Key == ui.KeyEnter {
+				if ev.Repeat {
+					return true
+				}
+				interrupted = false
+			}
+			return false
 		}).OnClick(func() {
-			if *bound == nil || !b.Focused() || !key.current(a) {
+			// A roster change may arrive before the release is processed.
+			// Reject it and retire the stale controls before another press.
+			if !key.current(a) || (key.accountID != "" && a.Account.Desktop.OnCancel == nil) {
+				Refresh()
 				return
 			}
-			// A keyboard user may have scrolled away. Reveal the target
-			// as well as the button and require a fresh activation.
-			if !header.InViewAmount(.95) {
-				header.ScrollIntoView()
+			if interrupted || !b.Focused() || !c.WindowActive().Peek() || c.WindowHidden().Peek() {
 				return
 			}
-			(*bound)()
+			// Reveal a scrolled-off keyboard target before accepting a fresh activation.
+			if !visible.Peek() {
+				header.ScrollIntoView(ui.ScrollIntoViewOptions{})
+				return
+			}
+			end()
+			Refresh()
 		})
-		if b.Hovered() || b.Focused() {
-			b.Background(colField).BorderColor(colBlue)
-		}
+		highlight := s.Of(s.Background(colField), s.BorderColor(colBlue))
+		b.Style(s.Hover(highlight), s.Focused(highlight))
 	}
-	b.Children(func() { ui.Text(c, label).FontSize(12).TextColor(colTxt).NoWrap().PassThrough() })
+	b.Children(func() {
+		ui.Text(label).Style(s.FontSize(12), s.TextColor(colTxt), s.NoWrap(true)).PassThrough(true)
+	})
 }

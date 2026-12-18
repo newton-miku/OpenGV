@@ -96,11 +96,15 @@ Self-host the browser viewer and account server: see [docs/hosted-web-quickstart
 
 ## Build
 
-**Windows streaming (Chinese):** [Automatic traffic savings and measurements](docs/video-traffic.md) · [Quality and presentation metrics](docs/uhd-quality.md) · [MyGo layers and read-only 1.0 beta preview](docs/mygo-migration.md) · [Comparison with uulan](docs/uulan-comparison.md)
+**Windows streaming guides (Chinese)** · [Traffic measurements](docs/video-traffic.md) · [Quality and presentation metrics](docs/uhd-quality.md) · [MyGo UI and native video](docs/mygo-migration.md) · [Comparison with uulan](docs/uulan-comparison.md)
+
+The Windows client and the optional read-only LAN viewer use MyGo `v1.0.0-beta.14` for the UI only. Each video window has its own [D3D11 renderer and DXGI swap chain](internal/nativevideo/). DirectComposition places the video beneath a transparent UI layer. The renderer uses GPU `CopyResource` to keep a copy of each shared frame for redraws without CPU readback. With hardware decoding, the NV12 fallback reads pixels back to system memory and uploads them again.
+
+Ordinary builds include DXGI presentation counters. The [UI and render stall tests](docs/uhd-quality.md#ui-与渲染停顿测试) count new frames accepted by DXGI. Measuring how many frames reach the physical display requires a separate test.
 
 **Windows preview with live services:** with PowerShell 7 (pwsh) available, run `go run ./tools/windows-preview` with `OGV_ACCOUNT_URL` (HTTPS origin) and optionally both `OGV_VIEWER_BASE` (HTTPS) and `OGV_HOST_SIGNAL` (WSS, path `/v1/host`). Alternatively, pass `-config` with an external JSON file containing `accountURL`, `viewerBase` and `hostSignal`. The builder validates the public client configuration before replacing `dist/OpenGV-local-windows-amd64.exe`. Endpoints are public in the binary; never supply credentials. This build does not register the desktop protocol.
 
-**Requirements:** Go 1.27.3+, MinGW-w64 GCC (for cgo), Windows 10/11.
+Windows builds require Windows 10/11 x64, Go 1.27.3+ and MinGW-w64 GCC/G++ with cgo enabled. For PowerShell 7 build commands, see the [Windows guide](docs/mygo-migration.md#构建与测试).
 
 ```bash
 # Desktop client (with account server URL baked in)
@@ -109,6 +113,7 @@ OGV_PUBLIC_STRIP=1 OGV_ACCOUNT_URL=https://your-account-server.example.com \
 
 # Individual binaries
 go build -o bin/OpenGV.exe        ./cmd/opengv
+go build -tags mygo_retained -o bin/OpenGV-watch.exe ./cmd/ogv-watch  # Read-only viewer (Windows only)
 go build -o bin/ogv-host.exe      ./cmd/ogv-host
 go build -o bin/ogv-accountd.exe  ./cmd/ogv-accountd
 
@@ -122,10 +127,11 @@ OGV_ACCOUNT_URL=https://account.example.org OGV_WEB_SIGNAL_HOST=signal.example.o
 python tools/build-hosted-invite.py --signal linux-amd64
 ```
 
-Run the full test suite:
+Run the default tests and the separately tagged viewer tests on Windows.
 
 ```bash
 go test ./...
+go test -tags mygo_retained ./cmd/ogv-watch
 ```
 
 ---

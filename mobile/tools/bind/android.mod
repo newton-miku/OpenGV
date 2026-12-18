@@ -5,7 +5,7 @@ go 1.27.3
 tool golang.org/x/mobile/cmd/gobind
 
 require (
-	github.com/egoist/mygo v0.11.2-0.20261213140746-f94f6f9d7fe4
+	github.com/egoist/mygo v1.0.0-beta.14
 	github.com/huin/goupnp v1.3.0
 	github.com/pion/ice/v4 v4.4.9
 	github.com/pion/logging v0.2.4
@@ -32,12 +32,14 @@ require (
 	github.com/pion/srtp/v3 v3.1.3 // indirect
 	github.com/pion/stun/v4 v4.0.1 // indirect
 	github.com/wlynxg/anet v0.0.5 // indirect
-	golang.org/x/crypto v0.57.0 // indirect
+	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/image v0.48.0 // indirect
-	golang.org/x/net v0.59.0 // indirect
+	golang.org/x/mod v0.43.0 // indirect
+	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/time v0.14.0 // indirect
+	golang.org/x/tools v0.53.0 // indirect
 )
 
 // Android bind only: select public bionic enumeration, never the desktop module.

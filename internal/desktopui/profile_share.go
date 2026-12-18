@@ -3,6 +3,7 @@ package desktopui
 import (
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -23,14 +24,14 @@ const (
 )
 
 // The policy is visible before there is a valid target or a share button.
-func (p *AccountPage) profileNotice(c *ui.Context, when string) {
+func (p *AccountPage) profileNotice(when string) {
 	if p.Configured && p.Profile.Automatic {
-		ui.Text(c, when+"，OpenGV 会自动收集并尝试向本服务上报一次本机设备信息，供管理员查看。包括"+profileFields).
-			FillWidth().MinWidth(0).Shrink(0).FontSize(12).TextColor(colTxt2)
+		ui.Text(when+"，OpenGV 会自动收集并尝试向本服务上报一次本机设备信息，供管理员查看。包括"+profileFields).
+			Style(style.Width(style.Fill), style.MinWidth(0), style.NoShrink(true), style.FontSize(12), style.TextColor(colTxt2))
 	}
 }
 
-func (p *AccountPage) profileSharing(c *ui.Context) {
+func (p *AccountPage) profileSharing() {
 	s := &p.Profile
 	if !p.Configured || s.Active == nil || !s.Active() || s.OnShare == nil {
 		return
@@ -43,14 +44,14 @@ func (p *AccountPage) profileSharing(c *ui.Context) {
 		}
 		scope, when = "当前访客设备", profileGuest
 	}
-	ui.Column(c).FillWidth().Gap(6).Padding(8).Radius(5).Background(colField).AlignItems(ui.Stretch).Children(func() {
+	ui.Column().Style(style.Width(style.Fill), style.Gap(6), style.Padding(8), style.Radius(5), style.Background(colField), style.Align(style.Stretch)).Children(func() {
 		label := "手动更新设备信息"
 		if s.Automatic {
-			ui.Text(c, scope+" · 自动上报").FontSize(14).Bold().TextColor(colTxt)
-			p.profileNotice(c, when)
+			ui.Text(scope+" · 自动上报").Style(style.FontSize(14), style.FontWeight(style.Bold), style.TextColor(colTxt))
+			p.profileNotice(when)
 		} else {
-			ui.Text(c, "共享本机设备信息（可选）").FontSize(14).Bold().TextColor(colTxt)
-			ui.Text(c, "仅在点击时收集，并发送给此服务的管理员，归入"+scope+"。内容包括"+profileFields+"不会自动更新。").FontSize(12).TextColor(colTxt2).FillWidth()
+			ui.Text("共享本机设备信息（可选）").Style(style.FontSize(14), style.FontWeight(style.Bold), style.TextColor(colTxt))
+			ui.Text("仅在点击时收集，并发送给此服务的管理员，归入"+scope+"。内容包括"+profileFields+"不会自动更新。").Style(style.FontSize(12), style.TextColor(colTxt2), style.Width(style.Fill))
 			label = "同意并共享本机设备信息"
 			if strings.HasPrefix(s.Status, "已共享") {
 				label = "重新共享本机设备信息"
@@ -60,9 +61,11 @@ func (p *AccountPage) profileSharing(c *ui.Context) {
 		if p.Busy || s.Busy {
 			run = nil
 		}
-		ui.Row(c).FillWidth().Children(func() { accountButton(c.Key("share-once"), label, run, false) })
+		ui.Row().Style(style.Width(style.Fill)).Children(func() {
+			accountButton(label, run, false)
+		})
 		if s.Status != "" {
-			ui.Text(c, s.Status).FontSize(12).TextColor(colTxt2).FillWidth()
+			ui.Text(s.Status).Style(style.FontSize(12), style.TextColor(colTxt2), style.Width(style.Fill))
 		}
 	})
 }

@@ -12,7 +12,6 @@ import (
 	"time"
 	"unsafe"
 
-	bridge "github.com/egoist/mygo/opengvbridge"
 	"opengv/internal/desktopcore"
 	"opengv/internal/lanlink"
 	"opengv/internal/nat"
@@ -103,7 +102,7 @@ func TestWatchShutdownInterruptsBlockedIO(t *testing.T) {
 						return ctx.Err()
 					}
 				}
-				f := &feed{video: new(bridge.RetainedVideo), report: func(streamhud.Sample) { t.Error("late HUD update") }}
+				f := &feed{report: func(streamhud.Sample) { t.Error("late HUD update") }}
 				done := make(chan error, 1)
 				go func() { done <- f.play(ctx, link, proto.ServerInfo{}, decode) }()
 				synctest.Wait()
@@ -154,10 +153,11 @@ func TestWatchHeartbeatDeadlines(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ctx, cancel := context.WithTimeoutCause(t.Context(), runFor, finished)
 			defer cancel()
-			f := &feed{video: new(bridge.RetainedVideo), ready: func() {}, report: func(streamhud.Sample) {}}
-			defer f.video.Close()
+			video := new(testRenderer)
+			defer video.Close()
+			f := &feed{submit: video.Submit, ready: func() {}, report: func(streamhud.Sample) {}}
 			if tc.picture {
-				f.publish(f.pool.NV12(2, 2, make([]byte, 6), &f.drawn, &f.presented))
+				f.publish(2, 2, watchFrame{pixels: make([]byte, 6)})
 			}
 			pongs := make(chan time.Time, 1)
 			start := time.Now()
@@ -261,15 +261,21 @@ func TestWatchRefreshOnStillDesktop(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				hidden := make(chan bool, 1)
-				f := &feed{video: new(bridge.RetainedVideo), hidden: hidden, ready: func() {}, report: func(streamhud.Sample) {}}
-				defer f.video.Close()
+				video := new(testRenderer)
+				defer video.Close()
+				f := &feed{submit: video.Submit, hidden: hidden, ready: func() {}, report: func(streamhud.Sample) {}}
 				dec := new(stillWatchCodec)
+				var codec watchCodec = dec
+				if scenario == "renderer fallback" {
+					shared := new(traceWatchCodec)
+					codec, dec = shared, &shared.stillWatchCodec
+				}
 				link := &stillWatchLink{stalledWatchLink: stalledWatchLink{
 					closed: make(chan struct{}), video: make(chan []byte, 1), control: make(chan nat.DesktopMessage, 1),
 				}}
 				done := make(chan error, 1)
 				decode := func(ctx context.Context, _ proto.ServerInfo, queue <-chan desktopcore.AccessUnit, request func() error) error {
-					return f.decodeFrames(ctx, queue, request, dec, 2, 2, true)
+					return f.decodeFrames(ctx, queue, request, codec, 2, 2, true)
 				}
 				go func() { done <- f.play(ctx, link, proto.ServerInfo{}, decode) }()
 				synctest.Wait()
@@ -307,10 +313,13 @@ func TestWatchRefreshOnStillDesktop(t *testing.T) {
 				case "renderer fallback":
 					push(1, 0x65)
 					push(2, 0x41)
-					if !dec.sharing {
+					if !dec.sharing || video.latest.Handle == 0 {
 						t.Fatal("expected sharing after the first frame")
 					}
-					f.fallback.Store(true)
+					video.latest.OnFailure(errors.New("texture import failed"))
+					if !f.fallback.Load() {
+						t.Fatal("shared import failure did not request NV12")
+					}
 				case "throttled gap":
 					advance(1)
 					push(1, 0x65)
@@ -343,20 +352,22 @@ func TestWatchRefreshOnStillDesktop(t *testing.T) {
 					want = 3
 				case "restore idle desktop":
 					push(65532, 0x65)
-					first := f.video.Frame(nil, nil)
+					first := video.draw(t)
 					hidden <- true
 					synctest.Wait()
 					for id := 65533; id <= 65535; id++ {
 						dec.pixels[0] = byte(id)
 						push(uint16(id), 0x41)
 					}
-					if f.decoded.Load() != 1 || f.video.Dropped() != 0 {
+					if f.decoded.Load() != 1 || video.latest != first {
 						t.Fatal("hidden decoder kept publishing to the renderer")
 					}
+					dec.pixels[0] = 0 // Pop permits the decoder to reuse its bytes.
 					hidden <- false
 					synctest.Wait()
-					if f.decoded.Load() != 2 || f.video.Frame(nil, nil) == first {
-						t.Fatal("restore waited for a new packet")
+					last := video.draw(t)
+					if f.decoded.Load() != 2 || last == first || len(last.NV12) != 6 || last.NV12[0] != 255 {
+						t.Fatal("restore did not deliver the newest NV12 picture without a new packet")
 					}
 					want = 0
 				case "normal stream":
@@ -385,7 +396,8 @@ func TestWatchRefreshOnStillDesktop(t *testing.T) {
 				push(5, 0x65)
 				time.Sleep(2 * time.Second)
 				synctest.Wait()
-				if f.decoded.Load() != before+1 || len(link.requests) != want || f.fallback.Load() && dec.sharing {
+				if f.decoded.Load() != before+1 || len(link.requests) != want ||
+					f.fallback.Load() && (dec.sharing || video.latest.Handle != 0 || len(video.latest.NV12) != 6) {
 					t.Fatal("did not settle on a usable still picture")
 				}
 				cancel()

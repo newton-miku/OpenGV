@@ -22,7 +22,8 @@ jobs:
       - run: python3 -B tools/test_update_mygo.py
       - run: go test ./internal/appupdate ./tools/sign-update
       - run: go test ./internal/desktopcore ./internal/streamhud ./mobile/mobileapi
-      - run: go test -race ./internal/nat -run '^Test(DirectPeer|SwitchLink|PacedDirectFrame)'
+      - run: go test -race ./internal/nat -run '^Test(DirectPeer|SwitchLink|PacedDirectFrame|DesktopControl)'
+      - run: go test -count=1 ./internal/nat -run '^TestDesktopAcrossTwoNATs$/weak-input'
       - run: python3 tools/test_hosted_viewer_assets.py
       - run: node tools/hosted-invite-qa/viewport-check.mjs
       - run: node --test cmd/ogv-webcontroller/web.test.mjs
@@ -39,9 +40,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-          cache-dependency-path: |
-            go.sum
-            internal/mygobridge/beta13.sum
+          cache-dependency-path: go.sum
       - name: Add MinGW to PATH (CGO)
         run: echo "C:\\mingw64\\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
         shell: powershell
@@ -52,6 +51,11 @@ jobs:
           $env:GOARCH = "amd64"
           $env:CC = "gcc"
           $env:CXX = "g++"
+          $deps = go list -mod=readonly -deps ./internal/nativevideo ./internal/media
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($deps -match '^(github\.com/egoist/mygo|opengv/internal/desktopui)(/|$)') {
+            throw 'Decoder and native presenter must remain independent of the UI'
+          }
           go build ./cmd/opengv/ ./cmd/benchmark-encode/
         shell: powershell
       - name: go test (desktop UI, session video, quality and keyboard preferences)
@@ -60,7 +64,7 @@ jobs:
           $env:CGO_ENABLED = "1"
           $env:CC = "gcc"
           $env:CXX = "g++"
-          go test ./cmd/benchmark-encode/ ./internal/frameclock/ ./internal/desktopui/ ./internal/desktopcore/ ./internal/deviceprofilecollector/ ./internal/streamhud/ ./internal/shortcut/ ./internal/mediapref/ ./internal/appupdate/ ./internal/systemproxy/ ./tools/windows-preview/ github.com/egoist/mygo/opengvbridge
+          go test ./cmd/benchmark-encode/ ./internal/frameclock/ ./internal/desktopui/ ./internal/desktopcore/ ./internal/deviceprofilecollector/ ./internal/streamhud/ ./internal/shortcut/ ./internal/mediapref/ ./internal/appupdate/ ./internal/systemproxy/ ./tools/windows-preview/ ./internal/nativevideo/
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Exercise decoder decisions and compile the synthetic NVENC
           # fixture, but never require a GPU or acquire the runner desktop.
@@ -81,7 +85,8 @@ jobs:
             'TestRemoteClipboard.*', 'TestSyncClipboard.*', 'TestClipboardWarning.*', 'TestAppWindowLANScopeDoesNotSyncClipboard', 'TestWatchClientRejectsClipboardHeader'
             'TestLiveSessionAssemblerWindowAndWrap', 'TestLiveSessionReceiveCounters', 'TestLiveSessionVideoOrderRecoversAtKeyframe'
             'TestVideoQueueFreshKey', 'TestSessionDecoder.*', 'TestDesktopCodecFallback', 'TestSessionMediaSampleBeforeFirstAndWhenIdle'
-            'TestLiveInputLatency.*', 'TestLiveSignal.*', 'TestLiveTraffic.*', 'TestAppWindowPixelsOnly', 'TestAppWindowDispatch'
+            'TestLiveInput.*', 'TestLiveSignal.*', 'TestLiveTraffic.*', 'TestAppWindowPixelsOnly', 'TestAppWindowDispatch', 'TestAppWindowVideo.*', 'TestModelMailbox.*'
+            'TestDesktopPunch.*', 'TestDirectSetupReason.*', 'TestDesktopEndBeforeRender.*'
             'TestAdaptive.*', 'TestQualityWindow.*', 'TestQualitySource.*', 'TestLiveQuality.*', 'TestLiveAutoQuality.*', 'TestLiveSavedQuality.*'
             'TestLiveSettingsCommitOnlyAppliedValues', 'TestQualityCeilingNotice', 'TestEasyDefaultQualityWireAndClamp'
             'TestMainStreamQuality.*', 'TestUnreadableStreamQuality.*', 'TestBeginnerMedia.*', 'TestIncompleteMedia.*'
@@ -89,15 +94,7 @@ jobs:
             'TestReuseGuestDeviceKeyRetriesStorageFailure', 'TestKeyboardPreferencesMainAndSession', 'TestPartnerWindowNativeFactory.*'
           ) -join '|'
           go test ./cmd/opengv/ -run "^($tests)$"
-      - name: MyGo retained video compatibility (isolated beta)
-        working-directory: internal/mygobridge
-        shell: pwsh
-        run: |
-          # The viewer also needs the beta's transitive x/sys, unlike the standalone bridge.
-          go mod download "-modfile=beta13.mod" github.com/egoist/mygo golang.org/x/sys
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test -mod=readonly "-modfile=beta13.mod" -tags mygo_retained -count=1 ./...
-      - name: Test and compile read-only MyGo viewer (beta overlay)
+      - name: Test and compile read-only viewer with native video
         shell: pwsh
         env:
           CGO_ENABLED: '1'
@@ -116,7 +113,7 @@ jobs:
           $env:CXX = "g++"
           go test -count=1 ./internal/mobilelive/ ./internal/mobiledial/ ./internal/lanlink/ ./mobile/mobileapi/
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test -count=1 ./internal/host/ -run "SmartMouse|DesktopInput|VideoTiming|TestVideoInteraction|TestPreview|TestTinyRepaint|TestStill|TestMFTTail|TestPeerReport|TestAdaptiveHost|TestVideoTail|TestVideoRepair|TestVideoSendStop"
+          go test -count=1 ./internal/host/ -run "SmartMouse|DesktopInput|ReceiverInput|Punch|VideoTiming|TestVideoInteraction|TestPreview|TestTinyRepaint|TestStill|TestMFTTail|TestPeerReport|TestAdaptiveHost|TestVideoTail|TestVideoRepair|TestVideoSendStop"
         shell: powershell
       - name: go test (non-CGO packages)
         run: |
@@ -156,7 +153,7 @@ jobs:
             bin/SHA256SUMS.txt
 
   package-windows:
-    # Check the main client's stable MyGo overlay on PRs too. Only
+    # Check the main client's tray integration on PRs too. Only
     # publish unconfigured artifacts from pushes to master.
     if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
     runs-on: windows-latest

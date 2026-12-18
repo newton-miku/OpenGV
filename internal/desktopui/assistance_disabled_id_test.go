@@ -4,11 +4,12 @@ import (
 	"image/color"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 // Check the rendered ID glyphs, not a gray caption elsewhere on the card.
-func checkHomeIDInk(t *testing.T, w *ui.Tester, id string, want ui.Color) {
+func checkHomeIDInk(t *testing.T, w *testWindow, id string, want s.Color) {
 	t.Helper()
 	b, ok := w.Find(formatAssistID(id))
 	if !ok {
@@ -26,7 +27,7 @@ func checkHomeIDInk(t *testing.T, w *ui.Tester, id string, want ui.Color) {
 	t.Fatalf("device ID was not painted in %v", want)
 }
 
-func checkHomeCodeUnavailable(t *testing.T, w *ui.Tester, a *App, codes ...string) {
+func checkHomeCodeUnavailable(t *testing.T, w *testWindow, a *App, codes ...string) {
 	t.Helper()
 	if a.assistCodeVisible || !w.HasText("临时验证码") || !w.HasText("●●●●●●●●") {
 		t.Fatal("unavailable code must leave only the old masked placeholder")
@@ -49,10 +50,10 @@ func TestHomeAssistAssignedIDInkAndCredentialLifecycle(t *testing.T) {
 	d, g := &p.Desktop, &p.Desktop.Guest
 	d.GuestDisplayID, g.DeviceID, g.Temporary = id, id, guest // Stale lease fields while off.
 	g.OnRotateTemporary = func() { t.Fatal("unrequested rotation") }
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	unavailable := func(status string) {
 		t.Helper()
-		w.Frame()
+		w.refresh()
 		checkHomeIDInk(t, w, id, colTxt2)
 		checkHomeCodeUnavailable(t, w, a, guest, account, lan)
 		if !w.HasText(status) {
@@ -61,7 +62,7 @@ func TestHomeAssistAssignedIDInkAndCredentialLifecycle(t *testing.T) {
 	}
 	ready := func(code string) {
 		t.Helper()
-		w.Frame()
+		w.refresh()
 		checkHomeIDInk(t, w, id, colTxt)
 		if w.HasText(code) {
 			t.Fatal("code shown without an explicit click")
@@ -99,7 +100,7 @@ func TestHomeAssistNoNumberRecordAndLANFallback(t *testing.T) {
 	a := &App{Nav: navRemote, Self: Device{ID: "987654321"}, RemoteAssistEnabled: true, RemoteAssistCode: lan}
 	a.Account.Configured = true
 	a.Account.Desktop.GuestDisplayID = "invalid"
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	checkNoRecord := func() {
 		t.Helper()
 		if !w.HasText("暂无号码记录") || !w.HasText("可能暂未分配") || !w.HasText("未保存") || w.HasText("987 654 321") {
@@ -110,12 +111,12 @@ func TestHomeAssistNoNumberRecordAndLANFallback(t *testing.T) {
 	checkNoRecord()
 	a.Account.SetDirectory("alice", nil)
 	a.Account.Desktop.Mode, a.Account.Desktop.IDTemporary = AccountReceiveAsk, "old-account-code"
-	w.Frame()
+	w.refresh()
 	checkNoRecord()
 	for _, demo := range []bool{false, true} {
 		a := &App{Nav: navRemote, AssistDemo: demo, RemoteAssistEnabled: true, RemoteAssistCode: lan}
 		a.Account.Configured = demo // Demo uses LAN even if an account service is configured.
-		w := ui.NewTester(a.View, 920, 680)
+		w := newTestWindow(t, a.View, 920, 680)
 		if w.HasText(lan) {
 			t.Fatal("LAN code was not masked initially")
 		}
@@ -124,7 +125,7 @@ func TestHomeAssistNoNumberRecordAndLANFallback(t *testing.T) {
 			t.Fatalf("lost explicit LAN reveal (demo=%v)", demo)
 		}
 		a.RemoteAssistEnabled = false
-		w.Frame()
+		w.refresh()
 		checkHomeCodeUnavailable(t, w, a, lan)
 	}
 }
@@ -139,10 +140,10 @@ func TestHomeAssistRejectsStaleCodeButtons(t *testing.T) {
 				p.Configured, g.Enabled, g.DeviceID, g.Temporary = true, true, id, before
 				rotations := 0
 				g.OnRotateTemporary = func() { rotations++ }
-				w := ui.NewTester(a.View, 920, 680)
+				w := newTestWindow(t, a.View, 920, 680)
 				b := qualityNode(t, w, ui.RoleButton, label).Bounds
 				x, y := b.X+b.W/2, b.Y+b.H/2
-				w.Press(x, y)
+				w.Press(ui.Point{X: x, Y: y}, 0)
 				switch change { // Change the live state before releasing on the previous frame.
 				case "close":
 					g.Enabled = false
@@ -152,7 +153,7 @@ func TestHomeAssistRejectsStaleCodeButtons(t *testing.T) {
 					p.SetDirectory("alice", []AccountDevice{{ID: id, Current: true}})
 					d.Mode, d.IDTemporary, d.OnRotateIDPassword = AccountReceiveAsk, before, g.OnRotateTemporary
 				}
-				w.Release(x, y)
+				w.Release(ui.Point{X: x, Y: y})
 				w.Frame()
 				if rotations != 0 || a.assistCodeVisible || w.HasText(before) || w.HasText(after) {
 					t.Fatal("a button from an old frame revealed or rotated a credential")

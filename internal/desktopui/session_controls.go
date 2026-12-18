@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"opengv/internal/power"
@@ -18,13 +19,13 @@ const (
 
 var sessionControlTheme = func() *ui.Theme {
 	t := ui.LightTheme()
-	t.Background = ui.RGB(0xFA, 0xFA, 0xFB)
-	t.Border = ui.RGB(0xE9, 0xEB, 0xEE)
+	t.Background = style.RGB(0xFA, 0xFA, 0xFB)
+	t.Border = style.RGB(0xE9, 0xEB, 0xEE)
 	t.Text = colSessTitle
-	t.TextMuted = ui.RGB(0x70, 0x76, 0x7E)
-	t.Accent = ui.RGB(0xE5, 0xE9, 0xEE)
+	t.TextMuted = style.RGB(0x70, 0x76, 0x7E)
+	t.Accent = style.RGB(0xE5, 0xE9, 0xEE)
 	t.AccentText = colSessTitle
-	t.Danger = ui.RGB(0xC8, 0x2F, 0x26)
+	t.Danger = style.RGB(0xC8, 0x2F, 0x26)
 	t.FontSize = 13
 	return t
 }()
@@ -54,22 +55,19 @@ var (
 )
 
 type sessionControlLayout struct {
-	width, maxHeight, shift        float32
+	width, maxHeight               float32
 	rowHeight, gap, padY           float32
 	displaySeparator, actionsFirst bool
 }
 
 func (s *Session) controlLayout(w, h float32) sessionControlLayout {
-	// A submenu flips sides but can't slide across its parent. Shift the
-	// root just far enough to fit a second panel on the left, narrowing
-	// both only when they no longer fit even side by side.
+	// Start-align the popup so the right edge clamps it, leaving
+	// space for a submenu on the left.
 	const edge = 4
-	afterButton := 8 + 3*sessionWindowButtonWidth(w) // gap and window buttons in titleBar
 	width := min(sessionControlWidth, max(1, w/2-edge))
 	layout := sessionControlLayout{
 		width:     width,
 		maxHeight: max(1, h-2*edge),
-		shift:     max(0, 2*width+edge+afterButton-w),
 		gap:       10,
 		padY:      sessionControlPad,
 	}
@@ -106,57 +104,79 @@ func (s *Session) controlLayout(w, h float32) sessionControlLayout {
 	return layout
 }
 
-func (s *Session) controlCenterButton(c *ui.Context) {
-	w, h := c.Size()
-	// The display tabs don't shrink. Leave room for the connection button
-	// beside them; keep the same label, tooltip and menu anchor.
-	buttonWidth := float32(84)
-	compact := w < 480 || w <= 640 && s.canChooseDisplay()
-	if compact {
-		buttonWidth = 24
+func (s *Session) controlCenterButton() {
+	c := ui.Current()
+	compact := func() bool {
+		revision()
+		w := c.Size().Get().Width
+		return w < 480 || w <= 640 && s.canChooseDisplay()
 	}
-	ui.Themed(c, sessionControlTheme).Background(colSessBar).Size(buttonWidth, 30).Shrink(0).Children(func() {
-		btn := ui.ButtonBase(c).Fill().Radius(5).Disabled(s.modalOpen()).Label("控制中心").Tooltip("控制中心")
-		wasOpen := s.menuOpen
-		layout := s.controlLayout(w, h)
-		btn.PopoverMenuButton(func(m *ui.Menu) { s.controlCenterMenu(c, m, layout) }, ui.PopoverMenuButtonOptions{
-			At: ui.AnchorBottomEnd, Self: ui.AnchorTop, Open: &s.menuOpen,
-			Panel: func(p ui.Element) {
-				// Anchor by the center so MyGo doesn't flip the root before
-				// we align its right edge. Leave side-attached submenus alone.
-				if _, self := p.AttachedAnchors(); self == ui.AnchorTop {
-					p.Left(layout.shift - layout.width/2)
-				}
-				p.Width(layout.width).MinWidth(0).MaxHeight(layout.maxHeight).
-					Padding(layout.padY, sessionControlPad).Radius(8).KeepScrollbars(true).
-					NoShadow().Shadow(0, 12, 30, -8, colMenuShade)
-			},
-			Item: func(row ui.Element) {
-				pad := min(sessionControlPad, (layout.rowHeight-sessionControlIcon)/2)
-				row.Height(layout.rowHeight).Padding(pad, layout.gap).Gap(layout.gap).Radius(4)
-			},
+	buttonWidth := func() float32 {
+		if compact() {
+			return 24
+		}
+		return 84
+	}
+	layout := func() sessionControlLayout {
+		revision()
+		size := c.Size().Get()
+		return s.controlLayout(size.Width, size.Height)
+	}
+	ui.Themed(sessionControlTheme).Style(style.Background(colSessBar), style.Width(buttonWidth), style.Height(30), style.NoShrink(true)).Children(func() {
+		open := ui.NewSignal(s.menuOpen)
+		ui.Watch(revision, func(_, _ uint64) { open.Set(s.menuOpen) })
+		ui.Watch(open.Get, func(on, _ bool) {
+			if on {
+				s.ResetInput()
+				s.open, s.displayMenu = false, false
+			}
 		})
-		if s.menuOpen && !wasOpen {
-			s.ResetInput()
-			s.open, s.displayMenu = false, false
-		}
-		if s.menuOpen {
-			btn.Background(colSessOn)
-		} else if btn.Hovered() {
-			btn.Background(colSessHover)
-		}
+		btn := ui.ButtonBase().Style(style.Width(style.Fill), style.Height(style.Fill), style.Radius(5),
+			style.Hover(style.Background(colSessHover)), style.Checked(style.Background(colSessOn))).
+			Disabled(func() bool { revision(); return s.modalOpen() }).Checked(open).Label("控制中心").Tooltip("控制中心")
+
+		// The menu keeps its opening styles. Reopen only the popup on
+		// layout changes, keeping the trigger and its access ID mounted.
+		btn.PopoverMenuButton(func(m *ui.Menu) {
+			l := layout()
+			pad := min(sessionControlPad, (l.rowHeight-sessionControlIcon)/2)
+			m.Style(style.Width(l.width), style.MinWidth(0), style.MaxHeight(l.maxHeight),
+				style.Padding(l.padY, sessionControlPad), style.Radius(8),
+				style.Shadow(style.BoxShadow{Y: 12, Blur: 30, Spread: -8, Color: colMenuShade}))
+			m.ItemStyle(style.Height(l.rowHeight), style.MinHeight(l.rowHeight), style.Padding(pad, l.gap), style.Gap(l.gap), style.Radius(4))
+			s.controlCenterMenu(m, l)
+		}, ui.PopoverMenuButtonOptions{Placement: ui.Placement{Align: style.Start, Offset: 5}, Open: open})
+		reopen := false
+		ui.Watch(layout, func(_, _ sessionControlLayout) {
+			if open.Peek() {
+				reopen = true
+				open.Set(false)
+			}
+		})
+		ui.Watch(open.Get, func(on, _ bool) {
+			if !on && reopen {
+				reopen = false
+				open.Set(s.menuOpen)
+				return
+			}
+			if s.menuOpen != on {
+				s.menuOpen = on
+				Refresh()
+			}
+		})
 		btn.Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-				chromeIcon(c, iconControl, 18, colSessTitle)
-				if !compact {
-					ui.Text(c, "控制中心").FontSize(12).TextColor(colSessTitle).SingleLine()
-				}
+			ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+				chromeIcon(iconControl, 18, colSessTitle)
+				ui.Show(func() bool { return !compact() }, func() {
+					ui.Text("控制中心").Style(style.FontSize(12), style.TextColor(colSessTitle), style.SingleLine(true))
+				})
 			})
 		})
 	})
 }
 
-func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu, layout sessionControlLayout) {
+func (s *Session) controlCenterMenu(m *ui.Menu, layout sessionControlLayout) {
+	c := ui.Current()
 	bindings := s.Shortcuts.OrDefaults()
 	// Trailing text doesn't shrink. Prefer the command to its shortcut
 	// if the two would compete for space in a narrow column.
@@ -168,8 +188,8 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu, layout sessionCon
 			return ""
 		}
 		key := displayedBinding(raw)
-		text, _ := c.MeasureText(0, ui.Span{Text: label + key, Size: sessionControlTheme.FontSize})
-		if text > textWidth {
+		glyphs := ui.Shape(label+key, ui.Font{Size: sessionControlTheme.FontSize})
+		if n := len(glyphs); n > 0 && glyphs[n-1].X+glyphs[n-1].Advance > textWidth {
 			return ""
 		}
 		return key
@@ -191,9 +211,12 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu, layout sessionCon
 		if s.DisplayBusy {
 			next.Tooltip("正在等待新显示屏的首帧")
 		}
-		if next.Chosen() && !s.DisplayBusy && !s.Ended {
-			s.OnSwitchDisplay()
-		}
+		next.OnClick(action(func() {
+			if !s.DisplayBusy && !s.Ended && s.OnSwitchDisplay != nil {
+				s.menuOpen = false
+				s.OnSwitchDisplay()
+			}
+		}))
 	}
 	if layout.displaySeparator {
 		m.Separator()
@@ -205,46 +228,53 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu, layout sessionCon
 	}).Icon(menuResolution).Tooltip("仅调整本机画面缩放，不改被控端显示设置")
 	m.Submenu("画质", s.qualityMenu).Icon(menuQuality)
 	m.Submenu("窗口", func(sub *ui.Menu) {
-		canFit := s.OnFitWindow != nil && s.Frame != nil && s.FrameWidth > 0 && s.FrameHeight > 0 && !s.Ended &&
-			!s.DisplayBusy && (s.IsFullscreen == nil || !s.IsFullscreen()) &&
-			(s.Window.IsMaximized == nil || !s.Window.IsMaximized())
-		if sub.Item("适应画面比例").Disabled(!canFit).Tooltip("调整本机窗口大小以减少黑边").Chosen() && canFit {
-			s.ResetInput()
-			s.OnFitWindow()
+		canFit := func() bool {
+			return s.OnFitWindow != nil && s.hasFrame() && s.FrameWidth > 0 && s.FrameHeight > 0 && !s.Ended &&
+				!s.DisplayBusy && (s.IsFullscreen == nil || !s.IsFullscreen()) &&
+				(s.Window.IsMaximized == nil || !s.Window.IsMaximized())
 		}
+		sub.Item("适应画面比例").Disabled(!canFit()).Tooltip("调整本机窗口大小以减少黑边").OnClick(action(func() {
+			if canFit() {
+				s.ResetInput()
+				s.OnFitWindow()
+			}
+		}))
 		const label = "显示标题栏"
-		if sub.Item(label).Checked(!s.controlBarHidden).Trailing(hint(label, shortcut.ControlBar)).
-			Tooltip("窗口模式生效；隐藏时将指针停在屏幕顶部中央可临时查看").Chosen() {
-			s.ToggleControlBar()
-		}
+		sub.Item(label).Checked(!s.controlBarHidden).Trailing(hint(label, shortcut.ControlBar)).
+			Tooltip("窗口模式生效；隐藏时将指针停在屏幕顶部中央可临时查看").OnClick(action(s.ToggleControlBar))
 		pinned := s.IsAlwaysOnTop != nil && s.IsAlwaysOnTop()
-		if sub.Item("窗口置顶").Checked(pinned).Disabled(s.SetAlwaysOnTop == nil || s.IsAlwaysOnTop == nil).Chosen() && s.SetAlwaysOnTop != nil {
-			s.SetAlwaysOnTop(!pinned)
-		}
+		sub.Item("窗口置顶").Checked(pinned).Disabled(s.SetAlwaysOnTop == nil || s.IsAlwaysOnTop == nil).OnClick(action(func() {
+			if s.SetAlwaysOnTop != nil && s.IsAlwaysOnTop != nil {
+				s.SetAlwaysOnTop(!s.IsAlwaysOnTop())
+			}
+		}))
 	}).Icon(menuWindow)
 	m.Submenu("声音", func(sub *ui.Menu) {
 		mute := sub.Item("静音远端声音").Checked(s.AudioMuted).Disabled(!s.AudioReady || s.OnAudioMute == nil || s.Ended)
 		if !s.AudioReady || s.OnAudioMute == nil || s.Ended {
 			mute.Tooltip("当前会话没有可播放的远端音频")
 		}
-		if mute.Chosen() && s.AudioReady && s.OnAudioMute != nil && !s.Ended {
-			s.AudioMuted = !s.AudioMuted
-			s.OnAudioMute(s.AudioMuted)
-		}
+		mute.OnClick(action(func() {
+			if s.AudioReady && s.OnAudioMute != nil && !s.Ended {
+				s.AudioMuted = !s.AudioMuted
+				s.OnAudioMute(s.AudioMuted)
+			}
+		}))
 	}).Icon(menuSound)
 	m.Submenu("安全", func(sub *ui.Menu) {
 		status, _ := s.protectionBadge()
 		sub.Item("连接保护").Trailing(status).Disabled(true)
-		if sub.Item("查看连接信息").Chosen() {
-			s.openConnectionInfo()
-		}
-		if sub.Item("复制连接信息").Disabled(s.Conn.Transport == "").Chosen() && s.Conn.Transport != "" {
+		sub.Item("查看连接信息").OnClick(action(s.openConnectionInfo))
+		sub.Item("复制连接信息").Disabled(s.Conn.Transport == "").OnClick(func() {
+			if s.Conn.Transport == "" {
+				return
+			}
 			lines := []string{"设备：" + s.peerLabel()}
 			for _, f := range s.connectionFields() {
 				lines = append(lines, f[0]+"："+sessDash(f[1]))
 			}
 			c.WriteClipboard(strings.Join(lines, "\n"))
-		}
+		})
 	}).Icon(menuShield)
 	m.Submenu("外设", func(sub *ui.Menu) {
 		status := "等待会话就绪"
@@ -263,9 +293,11 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu, layout sessionCon
 			sub.Submenu("鼠标", func(m *ui.Menu) {
 				for i, label := range mousePolicies {
 					mode := mousePolicy(i)
-					if m.Item(label).Radio(s.mouse.policy == mode).Chosen() && s.inputAvailable() && s.OnCaptureMouse != nil {
-						s.setMousePolicy(mode)
-					}
+					m.Item(label).Radio(s.mouse.policy == mode).OnClick(action(func() {
+						if s.inputAvailable() && s.OnCaptureMouse != nil {
+							s.setMousePolicy(mode)
+						}
+					}))
 				}
 			}).Trailing(mousePolicies[s.mouse.policy])
 		} else {
@@ -276,8 +308,8 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu, layout sessionCon
 		keymap := sub.Item("按键映射…")
 		if tip := s.keymapMenuTip(); tip != "" {
 			keymap.Disabled(true).Tooltip(tip)
-		} else if keymap.Chosen() {
-			s.askKeymap()
+		} else {
+			keymap.OnClick(action(s.askKeymap))
 		}
 	}).Icon(menuDevice)
 	m.Submenu("电源", func(sub *ui.Menu) {
@@ -285,14 +317,14 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu, layout sessionCon
 		powerItem(sub, s, "关闭被控端", power.Shutdown, s.OnShutdownDevice)
 	}).Icon(menuPower)
 	m.Submenu("工具", func(sub *ui.Menu) {
-		if sub.Item("显示网络状态").Checked(s.ShowStats).Chosen() {
-			s.setStatsVisible(!s.ShowStats)
-		}
+		sub.Item("显示网络状态").Checked(s.ShowStats).OnClick(action(func() { s.setStatsVisible(!s.ShowStats) }))
 		tool := func(label string, open func()) {
 			available := !s.ViewOnly && !s.Ended && open != nil
-			if sub.Item(label).Disabled(!available).Chosen() && available {
-				open()
-			}
+			sub.Item(label).Disabled(!available).OnClick(action(func() {
+				if !s.ViewOnly && !s.Ended && open != nil {
+					open()
+				}
+			}))
 		}
 		tool("远程终端", s.OnOpenTerminal)
 		tool("端口映射", s.OnOpenPortMap)
@@ -304,31 +336,27 @@ func (s *Session) controlCenterMenu(c *ui.Context, m *ui.Menu, layout sessionCon
 }
 
 func (s *Session) controlCenterActions(m *ui.Menu, hint func(string, shortcut.Action) string) {
-	if m.Item("远控选项").Icon(menuOptions).Chosen() {
-		s.openOptionsPanel()
-	}
+	m.Item("远控选项").Icon(menuOptions).OnClick(action(s.openOptionsPanel))
 	m.Separator()
 	full := "全屏"
 	if s.IsFullscreen != nil && s.IsFullscreen() {
 		full = "退出全屏"
 	}
-	if m.Item(full).ID("fullscreen").Icon(menuFull).Tooltip("全屏时将指针停在屏幕顶部中央可临时查看标题栏").Trailing(hint(full, shortcut.Fullscreen)).
-		Disabled(s.OnFullscreen == nil).Chosen() {
-		s.toggleFullscreen()
-	}
+	m.Item(full).ID("fullscreen").Icon(menuFull).Tooltip("全屏时将指针停在屏幕顶部中央可临时查看标题栏").Trailing(hint(full, shortcut.Fullscreen)).
+		Disabled(s.OnFullscreen == nil).OnClick(action(s.toggleFullscreen))
 	exit := "退出远控"
 	if s.ViewOnly {
 		exit = "退出观看"
 	}
-	if m.Item(exit).ID("exit-session").Icon(menuExit).Trailing(hint(exit, shortcut.Disconnect)).Danger().Disabled(s.OnDisconnect == nil).Chosen() && s.OnDisconnect != nil {
-		s.OnDisconnect()
-	}
+	m.Item(exit).ID("exit-session").Icon(menuExit).Trailing(hint(exit, shortcut.Disconnect)).
+		Danger().Disabled(s.OnDisconnect == nil).OnClick(action(s.OnDisconnect))
 }
 
 func (s *Session) openConnectionInfo() {
 	// Opening the panel disarms and clears the sender queue. Keep the
 	// pre-open aggregate readable until this instance of the panel closes.
 	s.panelInputWait, s.panelInputWrite = s.Stats.InputWaitP95, s.Stats.InputWriteP95
+	s.ResetInput()
 	s.menuOpen, s.displayMenu, s.open = false, false, true
 }
 
@@ -337,38 +365,59 @@ type sessionChord struct {
 	key  ui.Key
 }
 
-// Return exactly the shortcuts registered this frame. The input capture must
-// pair releases only with presses this window claimed, not disabled actions.
-func (s *Session) controlShortcuts(c *ui.Context) (active [shortcut.ActionCount]sessionChord) {
+func (s *Session) controlCommand(cmd shortcut.Action) func() {
+	switch cmd {
+	case shortcut.Fullscreen:
+		return s.fullscreenAction()
+	case shortcut.NextDisplay:
+		if !s.Ended && !s.DisplayBusy {
+			return s.OnSwitchDisplay
+		}
+	case shortcut.ControlBar:
+		return s.ToggleControlBar
+	case shortcut.Disconnect:
+		return s.OnDisconnect
+	}
+	return nil
+}
+
+// Return only active bindings. The canvas must pair releases with the
+// presses this window claimed, including presses before the canvas focused.
+func (s *Session) controlShortcuts() (active [shortcut.ActionCount]sessionChord) {
+	revision()
 	bindings := s.Shortcuts.OrDefaults()
-	dispatch := func(action shortcut.Action, run func()) {
-		if run == nil {
-			return
+	for cmd := range shortcut.ActionCount {
+		if s.controlCommand(cmd) != nil {
+			if mods, key, err := shortcut.ParseToMyGo(bindings.Get(cmd)); err == nil {
+				active[cmd] = sessionChord{mods, key}
+			}
 		}
-		mods, key, err := shortcut.ParseToMyGo(bindings.Get(action))
-		if err != nil {
-			return
-		}
-		active[action] = sessionChord{mods, key}
-		if !c.Shortcut(mods, key) || c.ShortcutRepeated() {
-			return
-		}
-		// The canvas can acquire the mouse later in the frame that
-		// registered this shortcut. Resolve the conflict on delivery.
-		if s.mouse.captured && mods == ui.Shift && key == ui.KeyEscape {
-			s.ResetInput()
-			return
-		}
-		s.menuOpen, s.open, s.displayMenu = false, false, false
-		s.ResetInput()
-		run()
 	}
-	dispatch(shortcut.Fullscreen, s.fullscreenAction())
-	if !s.Ended && !s.DisplayBusy {
-		dispatch(shortcut.NextDisplay, s.OnSwitchDisplay)
-	}
-	// Also register the recovery shortcut when its control bar is hidden.
-	dispatch(shortcut.ControlBar, s.ToggleControlBar)
-	dispatch(shortcut.Disconnect, s.OnDisconnect)
 	return active
+}
+
+func (s *Session) bindControlShortcuts(active [shortcut.ActionCount]sessionChord) {
+	c := ui.Current()
+	for i, chord := range active {
+		if chord.key == ui.KeyUnknown {
+			continue
+		}
+		ui.Shortcut(chord.mods, chord.key, func() {
+			if c.ShortcutRepeated() || s.modalOpen() {
+				return
+			}
+			// Shift+Esc always releases a captured game mouse.
+			if s.mouse.captured && chord.mods == ui.Shift && chord.key == ui.KeyEscape {
+				s.ResetInput()
+				Refresh()
+				return
+			}
+			if run := s.controlCommand(shortcut.Action(i)); run != nil {
+				s.menuOpen, s.open, s.displayMenu = false, false, false
+				s.ResetInput()
+				run()
+				Refresh()
+			}
+		})
+	}
 }

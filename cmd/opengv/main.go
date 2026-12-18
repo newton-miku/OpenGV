@@ -90,7 +90,7 @@ func main() {
 	liveAddr := flag.String("connect-session", "", "打开独立 OpenGV 会话（密码通过标准输入传入）")
 	sessionTool := flag.String("tool", "", "进入会话后自动打开的工具（terminal 或 portmap）")
 	accountChild := flag.Bool(desktopChildFlag, false, "内部：从父进程的私有管道打开账户会话")
-	punch := flag.Bool("desktop-punch", false, "尝试用 P2P 打洞替换公网桌面传输（默认关闭，失败留在 ICE）")
+	punch := flag.Bool("desktop-punch", false, "实验性音视频打洞（默认关闭，控制保留在 ICE，媒体失败时回退）")
 	iceFlags := registerDesktopICEFlags(flag.CommandLine)
 	if err := flag.CommandLine.Parse(args); err != nil {
 		log.Fatal(err)
@@ -307,7 +307,7 @@ func main() {
 		bindMainWindowPrivacy(w, a)
 		if mainWindowErr = installFixedMainWindow(w.NativeHandle(), func() {
 			// Queue outside the subclass callback, just like other UI updates.
-			w.Update(func() {
+			desktopui.Update(w, func() {
 				if !w.IsDestroyed() {
 					revealMainWindow(w)
 				}
@@ -320,7 +320,7 @@ func main() {
 		a.Window = desktopui.WindowControls{Minimize: w.Minimize, Close: w.Close}
 
 		if demoMode {
-			invalidateDemo = w.Invalidate
+			invalidateDemo = func() { desktopui.Invalidate(w) }
 		}
 		if !demoMode {
 			startup.mark("tray")
@@ -332,7 +332,7 @@ func main() {
 			ctx, cancel := context.WithCancel(context.Background())
 			sessions.changed = func() {
 				if ctx.Err() == nil {
-					w.Update(func() {})
+					desktopui.Invalidate(w)
 				}
 			}
 			w.OnClosed(cancel)
@@ -351,7 +351,7 @@ func main() {
 			if !preview {
 				joinInvite = attachWebInvite(ctx, w, a, *webInviteConfig)
 				if !*accountDevHTTP && !*assistDevLoopback {
-					updates = attachUpdates(ctx, w.Update, a, sessions, tray.quit)
+					updates = attachUpdates(ctx, desktopui.Updater(w), a, sessions, tray.quit)
 				}
 			}
 			stopAssistance = func() { cancel(); joinInvite(); <-finished; accountDone(); announcementsDone() }
@@ -401,7 +401,7 @@ func discoverDevices(ctx context.Context, w *mygo.Window, app *desktopui.App) {
 			for _, d := range found {
 				rows = append(rows, discoveredRow(d))
 			}
-			w.Update(func() {
+			desktopui.Update(w, func() {
 				if ctx.Err() == nil {
 					app.SetDiscoveredDevices(rows)
 				}
@@ -410,7 +410,7 @@ func discoverDevices(ctx context.Context, w *mygo.Window, app *desktopui.App) {
 	}
 	if err != nil && ctx.Err() == nil {
 		log.Printf("LAN discovery on UDP %d: %v", proto.PortDisc, err)
-		w.Update(func() {
+		desktopui.Update(w, func() {
 			if ctx.Err() == nil {
 				app.SetDiscoveredDevices(nil)
 				app.DiscoveryStatus = fmt.Sprintf("局域网发现不可用（UDP %d），仍可手动连接", proto.PortDisc)

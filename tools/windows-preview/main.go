@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"opengv/internal/account"
+	"opengv/internal/appupdate"
 	"opengv/internal/hostedinvite"
 )
 
@@ -69,12 +70,33 @@ func readProfile(path string) (profile, error) {
 	return p, nil
 }
 
-func build(path string) error {
+func previewFlags(values []string, version string, updates bool) (string, error) {
+	if version != "" && !appupdate.ValidVersion(version) {
+		return "", errors.New("invalid preview version")
+	}
+	if updates && version == "" {
+		return "", errors.New("GitHub updates require an explicit version")
+	}
+	ld := "-s -w -H windowsgui -X " + strings.Join(values, " -X ")
+	if version != "" {
+		ld += " -X main.version=" + version
+	}
+	if updates {
+		ld += " -X main.updateSource=github"
+	}
+	return ld, nil
+}
+
+func build(path, version string, updates bool) error {
 	p, err := readProfile(path)
 	if err != nil {
 		return err
 	}
 	client, values, err := endpoints(p.Account, p.Viewer, p.Signal)
+	if err != nil {
+		return err
+	}
+	ld, err := previewFlags(values, version, updates)
 	if err != nil {
 		return err
 	}
@@ -95,8 +117,7 @@ func build(path string) error {
 	defer os.RemoveAll(tmp)
 	const name = "OpenGV-local-windows-amd64.exe"
 	exe := filepath.Join(tmp, name)
-	ld := "-s -w -H windowsgui -X " + strings.Join(values, " -X ")
-	// Use the same per-frame DXGI presentation hooks as Windows CI.
+	// Use the same native video build and tray integration as Windows CI.
 	cmd := exec.Command("pwsh", "-NoProfile", "-NonInteractive", "-Command", "./tools/build-video.ps1 -Output $env:OGV_PREVIEW_OUT -LinkFlags $env:OGV_PREVIEW_FLAGS")
 	cmd.Env = append(os.Environ(), "OGV_PREVIEW_OUT="+exe, "OGV_PREVIEW_FLAGS="+ld, "CGO_ENABLED=1", "GOOS=windows", "GOARCH=amd64", "CGO_LDFLAGS=-Wl,-Bstatic -l:libstdc++.a -l:libwinpthread.a -l:libgcc_eh.a -l:libgcc.a -Wl,-Bdynamic")
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
@@ -122,12 +143,14 @@ func build(path string) error {
 
 func main() {
 	path := flag.String("config", "", "JSON file of public endpoints (instead of environment variables)")
+	version := flag.String("version", "", "version label for the Windows preview, e.g. v0.4.6-beta3")
+	updates := flag.Bool("github-updates", false, "opt in to signed official updates, which replace the deployment settings")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := build(*path); err != nil {
+	if err := build(*path, *version, *updates); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

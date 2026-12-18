@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/ui"
 
 	"opengv/internal/desktopui"
 )
@@ -36,7 +35,7 @@ func TestMainWindowPrivacyOnHideAndMinimize(t *testing.T) {
 			if mask == nil {
 				t.Fatal("missing privacy handler")
 			}
-			w := ui.NewTester(a.View, 920, 680)
+			w := newControllerWindow(t, a.View, 920, 680)
 			click := func(label string) {
 				t.Helper()
 				if err := w.Click(label); err != nil {
@@ -51,7 +50,7 @@ func TestMainWindowPrivacyOnHideAndMinimize(t *testing.T) {
 				}
 				window.invalidated = false
 				mask()
-				w.Frame()
+				w.publish()
 				if !window.invalidated || w.HasText(code) {
 					t.Fatal("wake would retain a revealed code")
 				}

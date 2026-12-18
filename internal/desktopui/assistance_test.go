@@ -14,7 +14,7 @@ func TestAssistancePageActionsAndSeparateManualRoute(t *testing.T) {
 	a := &App{Devs: []Device{d}, Self: Device{ID: "296942792"}, AssistDemo: true, RemoteAssistEnabled: true,
 		RemoteAssistCode: code, AssistRecent: []string{"946981916", "123456789"}}
 	a.SelectDevice(d.Addr)
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	click := func(s string) {
 		t.Helper()
 		if err := w.Click(s); err != nil {
@@ -29,7 +29,7 @@ func TestAssistancePageActionsAndSeparateManualRoute(t *testing.T) {
 	if !b.Disabled {
 		t.Fatal("demo share button must not create or copy an invitation")
 	}
-	w.ClickAt(b.Bounds.X+b.Bounds.W/2, b.Bounds.Y+b.Bounds.H/2)
+	w.ClickAt(b.Bounds.Center())
 	if w.Clipboard() != "" {
 		t.Fatal("demo share button wrote to the tester clipboard")
 	}
@@ -64,7 +64,7 @@ func TestSignedOutDeviceIDAccessIsManagedOnlyInSecurity(t *testing.T) {
 	g := &a.Account.Desktop.Guest
 	*g = GuestDesktopControls{Enabled: true, DeviceID: "483927164", Temporary: "fixture-only",
 		OnSet: func(on bool) { set = append(set, on) }, OnRotateTemporary: func() { rotates++ }}
-	w := ui.NewTester(a.View, 920, 780)
+	w := newTestWindow(t, a.View, 920, 780)
 	if !w.HasText("本机设备 ID") || !w.HasText("483 927 164") || w.HasText(guestAccessLabel) || w.HasText(lanAccessLabel) || w.HasText("刷新临时密码") {
 		t.Fatal("home must show the current guest routing ID without access settings")
 	}
@@ -86,7 +86,7 @@ func TestSignedOutDeviceIDAccessIsManagedOnlyInSecurity(t *testing.T) {
 		t.Fatal("leaving Security must forget an unsaved password and mask any revealed one")
 	}
 	b = qualityNode(t, w, ui.RoleButton, guestAccessLabel)
-	w.ClickAt(b.Bounds.X+b.Bounds.W/2, b.Bounds.Y+b.Bounds.H/2)
+	w.ClickAt(b.Bounds.Center())
 	if len(set) != 1 || set[0] {
 		t.Fatal("only the explicit switch may request guest shutdown")
 	}
@@ -96,13 +96,13 @@ func TestSecurityAccountAccessNavigatesWithoutGranting(t *testing.T) {
 	a := &App{Nav: navRemote}
 	a.Account.Configured = true
 	a.Account.OnLogin = func(string, string) { t.Fatal("navigation submitted a login") }
-	w := ui.NewTester(a.View, 680, 560)
+	w := newTestWindow(t, a.View, 680, 560)
 	w.SetScale(1.25)
 	clickQuality(t, w, "设置")
 	clickQuality(t, w, "安全")
 	absentControl(t, w, ui.RoleButton, "前往登录") // An installation without account receiving must not offer a dead shortcut.
 	a.Account.Desktop.OnMode = func(AccountReceiveMode) { t.Fatal("navigation changed the account receiving policy") }
-	w.Frame()
+	w.refresh()
 	login := qualityNode(t, w, ui.RoleButton, "前往登录")
 	if login.Disabled || login.Offscreen {
 		t.Fatal("configured signed-out receiver lost its Security → login route")
@@ -168,7 +168,7 @@ func TestAssistancePanelShowsOneRoutableDeviceID(t *testing.T) {
 	a.SetAssistanceStatus(AssistanceStatus{Enabled: true, Address: addr, Code: code})
 	check := func(want, absent string) {
 		t.Helper()
-		w := ui.NewTester(a.View, 920, 780)
+		w := newTestWindow(t, a.View, 920, 780)
 		if !w.HasText(want) || w.HasText("本机局域网地址："+addr) || w.HasText(addr) || w.HasText(code) || w.HasText("987 654 321") || w.HasText(absent) {
 			t.Fatal("home did not show exclusively the current routable ID or its unassigned state")
 		}
@@ -191,7 +191,7 @@ func TestLocalAssistanceConsentAndStop(t *testing.T) {
 	a.OnSetAssistance = func(on bool) { enabled = append(enabled, on) }
 	ready := AssistanceStatus{Enabled: true, Address: addr, Code: code}
 	a.SetAssistanceStatus(ready)
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	click := func(label string) {
 		t.Helper()
 		if err := w.Click(label); err != nil {
@@ -222,7 +222,7 @@ func TestLocalAssistanceConsentAndStop(t *testing.T) {
 	pending := ready
 	pending.Request = first
 	a.SetAssistanceStatus(pending)
-	w.Frame()
+	w.refresh()
 	if w.HasText(code) || !w.HasText("同意后，对方可查看屏幕、听取声音并操作键鼠。") {
 		t.Fatal("the request must hide the code and state its control permission")
 	}
@@ -241,7 +241,7 @@ func TestLocalAssistanceConsentAndStop(t *testing.T) {
 	pending.Request = second
 	a.SetAssistanceStatus(pending)
 	a.answerAssistance(first, true)
-	w.Frame()
+	w.refresh()
 	if denied != 1 || !w.HasText("同意后，对方仅可观看屏幕和听取声音。") {
 		t.Fatal("a stale dialog affected the new request or its watch-only scope")
 	}
@@ -254,7 +254,7 @@ func TestLocalAssistanceConsentAndStop(t *testing.T) {
 	active.Elapsed = 32*time.Minute + 51*time.Second
 	active.Session = &AssistanceSession{Peer: second.Peer, WatchOnly: true, Disconnect: func() { stopped++ }}
 	a.SetAssistanceStatus(active)
-	w.Frame()
+	w.refresh()
 	if !w.HasText("本机被观看中") || !w.HasText("00:32:51") || !w.HasText("仅观看") || w.HasText("全部设备") {
 		t.Fatal("approved watch did not enter the full-width overview")
 	}
@@ -270,19 +270,19 @@ func TestLocalAssistanceConsentAndStop(t *testing.T) {
 		t.Fatal("row stop must end only this session and be one-shot")
 	}
 	a.SetAssistanceStatus(ready)
-	w.Frame()
+	w.refresh()
 	if w.HasText("本机被观看中") || a.assistEnding || !a.RemoteAssistEnabled {
 		t.Fatal("disconnect left stale UI or turned off the listener")
 	}
 	active.Session = &AssistanceSession{Peer: "another fixture device", Disconnect: func() { stopped++ }}
 	a.SetAssistanceStatus(active)
-	w.Frame()
+	w.refresh()
 	click("断开所有远控")
 	if stopped != 2 || len(enabled) != 0 {
 		t.Fatal("overview stop disconnected the wrong scope")
 	}
 	a.SetAssistanceStatus(ready)
-	w.Frame()
+	w.refresh()
 	click("设置")
 	click("安全")
 	switchButton, ok := w.AccessByRole(ui.RoleButton, lanAccessLabel)
@@ -290,12 +290,12 @@ func TestLocalAssistanceConsentAndStop(t *testing.T) {
 		t.Fatal("receiver switch is missing or disabled")
 	}
 	bounds := switchButton.Bounds
-	w.ClickAt(bounds.X+bounds.W/2, bounds.Y+bounds.H/2)
+	w.ClickAt(bounds.Center())
 	if len(enabled) != 1 || enabled[0] || !a.assistBusy {
 		t.Fatal("switch did not request receiver shutdown")
 	}
 	a.SetAssistanceStatus(AssistanceStatus{})
-	w.Frame()
+	w.refresh()
 	if w.HasText("本机被控中") || w.HasText(active.Session.Peer) || a.assistBusy {
 		t.Fatal("receiver shutdown left a stale session indicator")
 	}
@@ -339,7 +339,7 @@ func TestAssistanceBlocksOutgoingActionsUntilDisconnect(t *testing.T) {
 
 func TestAccountViewConsentAndStop(t *testing.T) {
 	a := &App{}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	var denied, accepted, stopped int
 	newRequest := func() *AssistanceRequest {
 		return &AssistanceRequest{Peer: "fixture viewer", Public: true, WatchOnly: true, Decide: func(ok bool) bool {
@@ -353,7 +353,7 @@ func TestAccountViewConsentAndStop(t *testing.T) {
 	}
 	first := newRequest()
 	a.SetAccountAssistanceStatus(first, nil, 0)
-	w.Frame()
+	w.refresh()
 	if !w.HasText("同账号观看请求") || !w.HasText("仅共享本机画面，不传声音。对方不能操作键鼠或传输文件。") || w.HasText("同意协助") {
 		t.Fatal("public view consent advertised the wrong permissions")
 	}
@@ -364,7 +364,7 @@ func TestAccountViewConsentAndStop(t *testing.T) {
 	second := newRequest()
 	a.SetAccountAssistanceStatus(second, nil, 0)
 	a.answerAssistance(first, true)
-	w.Frame()
+	w.refresh()
 	if err := w.Click("同意观看"); err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +373,7 @@ func TestAccountViewConsentAndStop(t *testing.T) {
 	}
 	session := &AssistanceSession{Peer: second.Peer, Public: true, WatchOnly: true, Disconnect: func() { stopped++ }}
 	a.SetAccountAssistanceStatus(nil, session, time.Second)
-	w.Frame()
+	w.refresh()
 	if !w.HasText("本机被观看中") || w.HasText("本机被控中") {
 		t.Fatal("public view indicator lost its scope")
 	}
@@ -385,7 +385,7 @@ func TestAccountViewConsentAndStop(t *testing.T) {
 		t.Fatal("stop must close one view session and leave the LAN receiver alone")
 	}
 	a.SetAccountAssistanceStatus(nil, nil, 0)
-	w.Frame()
+	w.refresh()
 	if w.HasText("本机被观看中") || a.outboundBlocked() {
 		t.Fatal("stale viewing status after stop")
 	}

@@ -57,10 +57,12 @@ func TestLiveInputOrdersEventsAndReleasesBeforeDisplay(t *testing.T) {
 	mouse := func(kind ui.InputKind, button int) ui.InputEvent {
 		return ui.InputEvent{Kind: kind, Button: button, Pointer: ui.PointerMouse}
 	}
-	put(mouse(ui.InputPointerMove, -1), 1, 2)
-	put(mouse(ui.InputPointerMove, -1), 3, 4)
+	put(mouse(desktopui.InputPointerMove, -1), 1, 2)
+	put(mouse(desktopui.InputPointerMove, -1), 3, 4)
 	put(mouse(ui.InputPointerDown, 0), 5, 6)
-	put(ui.InputEvent{Kind: ui.InputScroll, DY: -99}, 7, 8)
+	if !q.handle(desktopui.SessionInput{Event: ui.InputEvent{Kind: desktopui.InputScroll}, ScrollDY: -99, X: 7, Y: 8, Inside: true}) {
+		t.Fatal("wheel not queued")
+	}
 	put(ui.InputEvent{Kind: ui.InputKeyDown, Code: ui.CodeKeyA, Repeat: true}, 0, 0) // not held yet
 	put(ui.InputEvent{Kind: ui.InputKeyDown, Code: ui.CodeKeyA}, 0, 0)
 

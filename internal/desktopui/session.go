@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"opengv/internal/power"
@@ -47,7 +48,7 @@ type SessionStats struct {
 	VideoWriteP95, CaptureWriteP95                                               string
 	FPS                                                                          string // Decoder output rate.
 	PresentFPS, CaptureFPS, EncodeFPS, ReceiveFPS, DrawFPS, DecodeMS, QueueDrops string
-	SubmitFPS                                                                    string // MyGo bitmap submissions, not monitor refreshes.
+	SubmitFPS                                                                    string // Video frame submissions, not monitor refreshes.
 	CoalescedFPS                                                                 string // Pending frames replaced before submission.
 	Bitrate                                                                      string
 	VideoBytes                                                                   uint64  // Received video datagrams, excluding IP/UDP, control and audio.
@@ -67,7 +68,9 @@ type Session struct {
 	DisplayName             string
 	Status                  string
 	Ended                   bool
-	Frame                   ui.ImageSource
+	Frame                   ui.ImageSource                                // Static previews only.
+	NativeVideo             bool                                          // The presenter draws behind the transparent window.
+	OnVideoLayout           func(topDIP float32, fit ui.Fit, dpi float32) // dpi is pixels per content DIP.
 	FrameWidth, FrameHeight int
 	Conn                    SessionConnection
 	Stats                   SessionStats
@@ -158,16 +161,15 @@ type Session struct {
 	KeymapRules []string
 
 	// These are UI-thread state, retained across view rebuilds.
-	open, menuOpen, dismissed       bool
+	open, menuOpen                  bool
 	controlBarHidden, displayMenu   bool
 	refocusAfterMenu                bool
 	panelInputWait, panelInputWrite string // frozen at panel open, not live while disarmed
 	peekTitle                       bool
-	peekSince                       time.Time
+	stopDwell, hudDrag              func()
 	videoScale                      sessionScale
 	mouse                           desktopMouse
-	inputSurface                    ui.Handle
-	inputServices                   ui.Services // weak window handle for canceling a video gesture on reset
+	inputSurface                    ui.Element
 	inputArmed                      bool
 	appKeys                         appWindowKeys
 	localShortcutKeys               map[shortcutKeyID]bool
@@ -190,16 +192,16 @@ type Session struct {
 }
 
 var (
-	colSessBar    = ui.RGB(0xD7, 0xDC, 0xE0)
-	colSessCanvas = ui.RGB(0x08, 0x09, 0x0B)
-	colSessTitle  = ui.RGB(0x18, 0x1C, 0x22)
-	colSessTime   = ui.RGB(0x49, 0x50, 0x58)
-	colSessInk    = ui.RGB(0xD5, 0xD9, 0xDF)
-	colSessFaint  = ui.RGB(0x5E, 0x66, 0x71)
-	colSessHover  = ui.RGBA(0x00, 0x00, 0x00, 0.07)
-	colSessOn     = ui.RGBA(0xFF, 0xFF, 0xFF, 0.72)
-	colStatLayer  = ui.RGBA(0x0B, 0x14, 0x22, 0.88)
-	colMenuShade  = ui.RGBA(0x00, 0x00, 0x00, 0.28)
+	colSessBar    = style.RGB(0xD7, 0xDC, 0xE0)
+	colSessCanvas = style.RGB(0x08, 0x09, 0x0B)
+	colSessTitle  = style.RGB(0x18, 0x1C, 0x22)
+	colSessTime   = style.RGB(0x49, 0x50, 0x58)
+	colSessInk    = style.RGB(0xD5, 0xD9, 0xDF)
+	colSessFaint  = style.RGB(0x5E, 0x66, 0x71)
+	colSessHover  = style.RGBA(0x00, 0x00, 0x00, 0.07)
+	colSessOn     = style.RGBA(0xFF, 0xFF, 0xFF, 0.72)
+	colStatLayer  = style.RGBA(0x0B, 0x14, 0x22, 0.88)
+	colMenuShade  = style.RGBA(0x00, 0x00, 0x00, 0.28)
 )
 
 // Deactivate is for window transitions, not opening a local menu. A stale
@@ -209,7 +211,8 @@ func (s *Session) Deactivate() {
 		s.refocusAfterMenu = true
 	}
 	s.ResetInput()
-	s.peekTitle, s.peekSince = false, time.Time{}
+	s.cancelTitleDwell()
+	s.peekTitle = false
 	s.open, s.menuOpen, s.displayMenu = false, false, false
 	s.panelInputWait, s.panelInputWrite = "", ""
 }
@@ -245,34 +248,93 @@ func (s *Session) ControlBarVisible() bool {
 	return s.IsFullscreen == nil || !s.IsFullscreen()
 }
 
-// View renders the whole session window.
-func (s *Session) View(c *ui.Context) {
-	s.dismissed = false
-	active := s.controlShortcuts(c)
-	width, _ := c.Size()
-	docked := s.ControlBarVisible()
-	if !s.canChooseDisplay() || len(s.Displays) <= displayTabCapacity(width) || s.modalOpen() {
-		s.displayMenu = false
-	}
+func (s *Session) hasFrame() bool {
+	return s.NativeVideo && s.FrameWidth > 0 && s.FrameHeight > 0 || s.Frame != nil
+}
 
-	// Keep the root in the focus chain even before the first picture click.
-	// It observes shortcut edges without arming input or adding a Tab stop.
-	root := ui.Column(c).Fill().AlignItems(ui.Stretch).Background(colSessCanvas).
-		TabStop(false).FocusRing(false).AutoFocus().
-		ObserveInput(func(ev ui.InputEvent) { s.observeShortcutPress(active, ev) })
-	if s.refocusAfterMenu {
-		// Menu dismissal normally restores focus to its trigger. On an
-		// external deactivation Enter should not reopen that menu either.
-		s.refocusAfterMenu = false
-		if !s.modalOpen() {
-			root.Focus()
-		}
+// Keep the native presenter and pointer projection in the same content DIPs.
+// Window size participates even when the title inset and fit stay unchanged.
+func (s *Session) watchVideoLayout() {
+	c := ui.Current()
+	type layout struct {
+		size                                  ui.Size
+		fit                                   ui.Fit
+		scale                                 float32
+		fullscreen, hidden, native, connected bool
 	}
-	root.Children(func() {
-		if docked {
-			s.titleBar(c)
+	ui.Watch(func() layout {
+		revision()
+		return layout{c.Size().Get(), s.videoFit(), c.Scale().Get() * c.Zoom(),
+			s.IsFullscreen != nil && s.IsFullscreen(), s.controlBarHidden, s.NativeVideo, s.hasFrame() && !s.Ended}
+	}, func(v, _ layout) {
+		if s.OnVideoLayout != nil {
+			var top float32
+			if !v.fullscreen && !v.hidden {
+				top = SessionTitleBarHeight
+			}
+			s.OnVideoLayout(top, v.fit, v.scale)
 		}
-		s.stage(c, docked)
+	})
+}
+
+// View mounts the session once. Controller updates change the surrounding
+// chrome without replacing the focused input surface or a pending gesture.
+func (s *Session) View() {
+	mount()
+	c := ui.Current()
+	c.Root().Style(style.Background(style.RGBA(0, 0, 0, 0)))
+	s.watchVideoLayout()
+	ui.Watch(c.WindowActive().Get, func(active, wasActive bool) {
+		if wasActive && !active {
+			s.Deactivate()
+			Refresh()
+		}
+	})
+	ui.Watch(func() bool {
+		revision()
+		return s.canChooseDisplay() && len(s.Displays) > displayTabCapacity(c.Size().Get().Width) && !s.modalOpen()
+	}, func(canPick, _ bool) {
+		if !canPick && s.displayMenu {
+			s.displayMenu = false
+			Refresh()
+		}
+	})
+
+	// Keep shortcuts available even before the first picture click.
+	var active [shortcut.ActionCount]sessionChord
+	root := ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Align(style.Stretch),
+		style.Background(func() style.Color {
+			revision()
+			if s.NativeVideo && s.hasFrame() && !s.Ended {
+				return style.RGBA(0, 0, 0, 0)
+			}
+			return colSessCanvas
+		})).TabStop(false).FocusRing(false).AutoFocus().
+		ObserveInput(func(ev ui.InputEvent) {
+			s.observeShortcutPress(active, ev)
+			if ev.Kind == ui.InputPointerDown {
+				s.cancelTitleDwell()
+			}
+		})
+	root.Children(func() {
+		ui.DynamicOn(s.controlShortcuts, func(chords [shortcut.ActionCount]sessionChord) {
+			active = chords
+			s.bindControlShortcuts(chords)
+		})
+		ui.Show(func() bool {
+			revision()
+			return s.ControlBarVisible()
+		}, s.titleBar)
+		s.stage()
+	})
+	ui.Watch(revision, func(_, _ uint64) {
+		if s.refocusAfterMenu {
+			s.refocusAfterMenu = false
+			if !s.modalOpen() {
+				// Don't let Enter reopen the last menu after switching apps.
+				root.Focus()
+			}
+		}
 	})
 }
 
@@ -290,185 +352,242 @@ func (s *Session) clipboardWarning() bool {
 		s.ClipboardLimit > 0 && !s.ViewOnly && !s.Ended
 }
 
-func (s *Session) titleBar(c *ui.Context) {
-	var signal ui.Element
-	width, _ := c.Size()
-	compact := width < 640
-	warn := s.clipboardWarning()
-	gap, pad := float32(8), float32(14)
-	if compact {
-		gap, pad = 4, 8
+func (s *Session) titleDisplays() {
+	size := ui.Current().Size()
+	type tabs struct {
+		labels string
+		index  int
+		busy   bool
+		width  float32
 	}
+	ui.Show(func() bool { revision(); return s.canChooseDisplay() }, func() {
+		ui.DynamicOn(func() tabs {
+			revision()
+			return tabs{strings.Join(s.Displays, "\x00"), s.DisplayIndex, s.DisplayBusy, size.Get().Width}
+		}, func(t tabs) { s.displayTabs(t.width) })
+	}, func() {
+		ui.Show(func() bool { return size.Get().Width >= 400 }, func() {
+			screen := func() string { revision(); return s.screenLabel() }
+			ui.Row().Style(style.Width(224), style.MinWidth(0), style.Height(34), style.AlignSelf(style.End), style.Shrink(1), style.Padding(0, 10), style.Gap(7), style.Align(style.Center), style.Background(colWhite), style.Radius(10, 10, 0, 0)).Children(func() {
+				chromeIcon(iconMonitor, 17, colSessTitle)
+				ui.Text(screen).Style(style.MinWidth(0), style.Shrink(1), style.SingleLine(true), style.FontSize(12), style.TextColor(colSessTitle)).Tooltip(screen)
+			})
+		})
+	})
+}
 
+// Keep the title buttons and their accessibility IDs alive across display
+// requests and acknowledgements, including an in-flight connection info press.
+func (s *Session) titleBar() {
+	size := ui.Current().Size()
+	var signal ui.Element
+	gap := func() float32 {
+		if size.Get().Width < 640 {
+			return 4
+		}
+		return 8
+	}
+	pad := func() float32 {
+		if size.Get().Width < 640 {
+			return 8
+		}
+		return 14
+	}
 	full := s.IsFullscreen != nil && s.IsFullscreen()
-	bar := ui.Row(c).FillWidth().Height(SessionTitleBarHeight).Shrink(0).Padding(0, 0, 0, pad).
-		AlignItems(ui.Center).Background(colSessBar).Cache()
+	bar := ui.Row().Style(style.Width(style.Fill), style.Height(SessionTitleBarHeight), style.NoShrink(true), style.PaddingLeft(pad), style.Align(style.Center), style.Background(colSessBar))
 	if full {
 		// A recalled full-screen header is not a draggable window. Its
 		// blank area still belongs to the local UI, never to the desktop.
-		bar.OnClick(s.ResetInput)
+		bar.OnClick(action(s.ResetInput))
 	} else {
 		bar.DragWindow()
 	}
 	bar.Children(func() {
-		ui.Row(c).Height(SessionTitleBarHeight).Shrink(1).MinWidth(0).Gap(gap).
-			AlignItems(ui.Center).Children(func() {
-			if width >= 400 {
-				brandMark(c, 22)
-				ui.Text(c, s.peerLabel()).MaxWidth(132).MinWidth(0).Shrink(1).
-					SingleLine().FontSize(12).TextColor(colSessTitle).Tooltip(s.peerLabel())
-			}
-			label, shield := s.protectionBadge()
-			tip := label
-			if width < 400 {
-				tip = s.peerLabel() + " · " + label
-			}
-			ui.Image(c, shield).Size(16, 16).Shrink(0).Label(label).Tooltip(tip)
-			if s.ViewOnly {
-				ui.Row(c).Height(20).Shrink(0).Radius(4).PaddingX(6).Gap(4).AlignItems(ui.Center).Background(colSessOn).Children(func() {
-					chromeIcon(c, iconWatch, 13, colSessTitle)
-					if width >= 320 {
-						ui.Text(c, "观看模式").FontSize(10).TextColor(colSessTitle).NoWrap()
-					} else {
-						ui.Text(c, "观看").Label("观看模式").FontSize(10).TextColor(colSessTitle).NoWrap()
+		ui.Row().Style(style.Height(SessionTitleBarHeight), style.Shrink(1), style.MinWidth(0), style.Gap(gap), style.Align(style.Center)).Children(func() {
+			peer := func() string { revision(); return s.peerLabel() }
+			ui.Show(func() bool { return size.Get().Width >= 400 }, func() {
+				brandMark(22)
+				ui.Text(peer).Style(style.MaxWidth(132), style.MinWidth(0), style.Shrink(1), style.SingleLine(true), style.FontSize(12), style.TextColor(colSessTitle)).Tooltip(peer)
+			})
+			ui.DynamicOn(func() string { revision(); label, _ := s.protectionBadge(); return label }, func(string) {
+				label, shield := s.protectionBadge()
+				tip := func() string {
+					if size.Get().Width < 400 {
+						return peer() + " · " + label
 					}
-				})
-			}
-			if s.canChooseDisplay() {
-				s.displayTabs(c)
-			} else if width >= 400 {
-				ui.Row(c).Width(224).MinWidth(0).Height(34).AlignSelf(ui.End).Shrink(1).
-					PaddingX(10).Gap(7).AlignItems(ui.Center).Radius(10, 10, 0, 0).Background(colWhite).Children(func() {
-					chromeIcon(c, iconMonitor, 17, colSessTitle)
-					ui.Text(c, s.screenLabel()).MinWidth(0).Shrink(1).SingleLine().
-						FontSize(12).TextColor(colSessTitle).Tooltip(s.screenLabel())
-				})
-			}
-			if s.OnAppWindows != nil && !s.ViewOnly && !s.Ended {
-				appWidth := float32(88)
-				compactApp := compact || warn && width < 720 && s.canChooseDisplay()
-				if compactApp {
-					appWidth = 28
+					return label
 				}
-				s.titleButton(c, "独立窗口", appWidth, 28, false, s.OnAppWindows, func() {
-					ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
-						chromeIcon(c, appWindowIcon, 16, colSessTitle)
-						if !compactApp {
-							ui.Text(c, "独立窗口").SingleLine().FontSize(12).TextColor(colSessTitle)
-						}
+				ui.Image(shield).Style(style.Width(16), style.Height(16), style.NoShrink(true)).Label(label).Tooltip(tip)
+			})
+			ui.Show(func() bool { revision(); return s.ViewOnly }, func() {
+				ui.Row().Style(style.Height(20), style.NoShrink(true), style.Radius(4), style.Padding(0, 6, 0, 6), style.Gap(4), style.Align(style.Center), style.Background(colSessOn)).Children(func() {
+					chromeIcon(iconWatch, 13, colSessTitle)
+					ui.Show(func() bool { return size.Get().Width >= 320 }, func() {
+						ui.Text("观看模式").Style(style.FontSize(10), style.TextColor(colSessTitle), style.NoWrap(true))
+					}, func() {
+						ui.Text("观看").Label("观看模式").Style(style.FontSize(10), style.TextColor(colSessTitle), style.NoWrap(true))
 					})
 				})
-			}
-			signal = s.titleButton(c, "连接信息", 24, 28, s.open, s.toggleSignal, func() {
-				ui.Row(c).AlignItems(ui.End).Gap(2).Children(func() {
-					s.signalBars(c)
+			})
+			s.titleDisplays()
+			ui.Show(func() bool { revision(); return s.OnAppWindows != nil && !s.ViewOnly && !s.Ended }, func() {
+				ui.DynamicOn(func() bool {
+					revision()
+					width := size.Get().Width
+					return width < 640 || s.clipboardWarning() && width < 720 && s.canChooseDisplay()
+				}, func(compactApp bool) {
+					appWidth := float32(88)
+					if compactApp {
+						appWidth = 28
+					}
+					s.titleButton("独立窗口", appWidth, 28, func() {
+						if s.OnAppWindows != nil && !s.Ended && !s.ViewOnly {
+							s.OnAppWindows()
+						}
+					}, func() {
+						ui.Row().Style(style.Gap(5), style.Align(style.Center)).Children(func() {
+							chromeIcon(appWindowIcon, 16, colSessTitle)
+							if !compactApp {
+								ui.Text("独立窗口").Style(style.SingleLine(true), style.FontSize(12), style.TextColor(colSessTitle))
+							}
+						})
+					})
 				})
 			})
-			duration := func() {
-				if !compact {
-					ui.Text(c, sessDash(s.Stats.Duration)).MinWidth(48).Shrink(0).FontSize(12).TextColor(colSessTime).SingleLine()
-				}
-			}
-			if warn {
-				// Use the duration slot, not another button or a layer on the video.
-				ui.Column(c).Shrink(0).AlignItems(ui.Center).Children(func() {
-					duration()
-					label := "复制超限，未同步"
-					switch {
-					case width < 320:
-						ui.Text(c, "复制").FontSize(10).TextColor(colQualityError).NoWrap().PassThrough()
-						label = "未同步"
-					case width < 720:
-						label = "复制未同步"
-					}
-					ui.Text(c, label).FontSize(10).TextColor(colQualityError).NoWrap().PassThrough()
+			signal = s.titleButton("连接信息", 24, 28, s.toggleSignal, func() {
+				ui.Row().Style(style.Align(style.End), style.Gap(2)).Children(func() {
+					ui.DynamicOn(func() NetworkSignal {
+						revision()
+						_, _, count := s.signalStatus()
+						if count == 0 {
+							return SignalUnknown
+						}
+						return s.Stats.Network
+					}, func(NetworkSignal) { s.signalBars() })
 				})
-			} else {
-				duration()
+			})
+			type timing struct {
+				width   float32
+				warning bool
 			}
+			ui.DynamicOn(func() timing { revision(); return timing{size.Get().Width, s.clipboardWarning()} }, func(t timing) {
+				width, warn := t.width, t.warning
+				compact := width < 640
+				duration := func() {
+					if !compact {
+						ui.Text(func() string { revision(); return sessDash(s.Stats.Duration) }).Style(style.MinWidth(48), style.NoShrink(true), style.FontSize(12), style.TextColor(colSessTime), style.SingleLine(true))
+					}
+				}
+				if warn {
+					// Use the duration slot, not another button or a layer on the video.
+					ui.Column().Style(style.NoShrink(true), style.Align(style.Center)).Children(func() {
+						duration()
+						label := "复制超限，未同步"
+						switch {
+						case width < 320:
+							ui.Text("复制").Style(style.FontSize(10), style.TextColor(colQualityError), style.NoWrap(true)).PassThrough(true)
+							label = "未同步"
+						case width < 720:
+							label = "复制未同步"
+						}
+						ui.Text(label).Style(style.FontSize(10), style.TextColor(colQualityError), style.NoWrap(true)).PassThrough(true)
+					})
+				} else {
+					duration()
+				}
+			})
 		})
-		ui.Spacer(c)
-		ui.Row(c).Height(SessionTitleBarHeight).Shrink(0).AlignItems(ui.Center).Children(func() {
-			s.controlCenterButton(c)
-			ui.Box(c).Width(8).Shrink(0)
-			s.windowButton(c, "最小化", iconMin, s.Window.Minimize, false)
-			label, icon, action := "最大化", iconMax, s.Window.ToggleMaximize
-			if full {
-				label, icon, action = "退出全屏", iconExitFull, s.fullscreenAction()
-			} else if s.Window.IsMaximized != nil && s.Window.IsMaximized() {
-				label, icon = "还原", iconRestore
-			}
-			s.windowButton(c, label, icon, action, false)
-			s.windowButton(c, "关闭", iconClose, s.Window.Close, true)
+		ui.Spacer()
+		ui.Row().Style(style.Height(SessionTitleBarHeight), style.NoShrink(true), style.Align(style.Center)).Children(func() {
+			s.controlCenterButton()
+			ui.Box().Style(style.Width(8), style.NoShrink(true))
+			s.windowButton(func() (string, *ui.SVG, func()) { return "最小化", iconMin, s.Window.Minimize }, false)
+			s.windowButton(func() (string, *ui.SVG, func()) {
+				if s.IsFullscreen != nil && s.IsFullscreen() {
+					return "退出全屏", iconExitFull, s.fullscreenAction()
+				}
+				if s.Window.IsMaximized != nil && s.Window.IsMaximized() {
+					return "还原", iconRestore, s.Window.ToggleMaximize
+				}
+				return "最大化", iconMax, s.Window.ToggleMaximize
+			}, false)
+			s.windowButton(func() (string, *ui.SVG, func()) { return "关闭", iconClose, s.Window.Close }, true)
 		})
 	})
 
-	s.signalPanel(c, signal)
+	s.signalPanel(signal)
 }
 
 // titleButton disables commands whose implementation is not connected yet.
-func (s *Session) titleButton(c *ui.Context, label string, width, height float32, active bool, action, content func()) ui.Element {
-	btn := ui.ButtonBase(c).Size(width, height).Shrink(0).Radius(5).Label(label).Tooltip(label)
-	if action == nil || s.modalOpen() {
-		btn = btn.Disabled(true)
-	} else {
-		btn = btn.OnClick(action)
-	}
-	switch {
-	case active:
-		btn = btn.Background(colSessOn)
-	case action != nil && btn.Hovered():
-		btn = btn.Background(colSessHover)
+func (s *Session) titleButton(label string, width, height float32, run, content func()) ui.Element {
+	btn := ui.ButtonBase().Style(style.Width(width), style.Height(height), style.NoShrink(true), style.Radius(5),
+		style.Hover(style.Background(colSessHover))).Label(label).Tooltip(label)
+	btn.Disabled(func() bool { revision(); return run == nil || s.modalOpen() })
+	if run != nil {
+		btn.OnClick(action(run))
 	}
 	btn.Children(content)
 	return btn
 }
 
 // windowButton builds a min/max/close button sized for the 40 DIP title bar.
-func (s *Session) windowButton(c *ui.Context, label string, icon *ui.SVG, action func(), closeButton bool) {
-	width, _ := c.Size()
-	btn := ui.ButtonBase(c).Size(sessionWindowButtonWidth(width), SessionTitleBarHeight).Shrink(0).
-		Label(label).Tooltip(label).Disabled(action == nil)
-	color := colSessTitle
-	if action != nil {
-		btn = btn.OnClick(action)
-		if btn.Hovered() {
-			if closeButton {
-				btn = btn.Background(ui.RGB(0xE8, 0x11, 0x23))
-				color = colWhite
-			} else {
-				btn = btn.Background(colSessHover)
-			}
+func (s *Session) windowButton(state func() (string, *ui.SVG, func()), closeButton bool) {
+	size := ui.Current().Size()
+	label := func() string { revision(); name, _, _ := state(); return name }
+	icon := func() *ui.SVG { revision(); _, img, _ := state(); return img }
+	btn := ui.ButtonBase().Style(style.Width(func() float32 { return sessionWindowButtonWidth(size.Get().Width) }), style.Height(SessionTitleBarHeight),
+		style.NoShrink(true), style.TextColor(colSessTitle)).Label(label).Tooltip(label).
+		Disabled(func() bool { revision(); _, _, run := state(); return run == nil })
+	btn.OnClick(action(func() {
+		if _, _, run := state(); run != nil {
+			run()
 		}
+	}))
+	if closeButton {
+		btn.Style(style.Hover(style.Background(style.RGB(0xE8, 0x11, 0x23)), style.TextColor(colWhite)))
+	} else {
+		btn.Style(style.Hover(style.Background(colSessHover)))
 	}
-	btn.Children(func() { chromeIcon(c, icon, 14, color) })
+	btn.Children(func() {
+		ui.Icon(icon).Style(style.Width(14), style.Height(14), style.NoShrink(true)).PassThrough(true)
+	})
 }
 
-func (s *Session) stage(c *ui.Context, docked bool) {
-	canvas := ui.Box(c.Key("desktop-canvas")).Fill().MinHeight(0).Background(colSessCanvas)
-	if s.OnSurfaceClick != nil && !s.ViewOnly {
-		canvas = canvas.OnClick(s.OnSurfaceClick)
+func (s *Session) stage() {
+	canvas := ui.Box().Key("desktop-canvas").Style(style.Width(style.Fill), style.Height(style.Fill), style.MinHeight(0))
+	if s.OnSurfaceClick != nil {
+		canvas.OnClick(func() {
+			if s.OnSurfaceClick != nil && !s.ViewOnly && !s.modalOpen() {
+				s.OnSurfaceClick()
+				Refresh()
+			}
+		})
 	}
-	canvas = s.inputCanvas(c, canvas, nil)
-	var overTop bool
+	canvas = s.inputCanvas(canvas, nil)
 	canvas.Children(func() {
-		s.videoLayer(c)
-		s.overlayLayer(c, canvas, docked)
-		if !docked && !s.mouse.captured && !s.modalOpen() {
-			// A passive child: hover transitions rebuild the view, moves
-			// elsewhere do not. Its parent still handles all input.
-			width, _ := c.Size()
-			overTop = ui.Box(c.Key("title-edge")).Absolute().Top(0).Left(width/2-90).
-				Size(180, s.titleEdge()).Hovered()
-		}
+		s.videoLayer()
+		s.overlayLayer()
+		s.titleTrigger()
 	})
 
-	// A sibling, not a child of the input surface. Reuse the exact same
-	// title bar, including display tabs, window controls and menu anchors.
-	if s.revealTitle(c, canvas, docked, overTop) {
-		ui.Column(c.Key("recalled-title")).Absolute().Top(0).Left(0).Right(0).
-			Height(SessionTitleBarHeight).Children(func() { s.titleBar(c) })
-	}
+	// A temporary title covers the top of the picture without changing its
+	// projection. Keep its menu anchor mounted until the menu closes.
+	ui.Show(func() bool {
+		revision()
+		return !s.ControlBarVisible() && !s.mouse.captured && !s.modalOpen() &&
+			(s.peekTitle || s.menuOpen || s.displayMenu || s.open)
+	}, func() {
+		ui.Column().Key("recalled-title").Style(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0), style.Height(SessionTitleBarHeight)).
+			OnHover(func(in bool) {
+				if !in && s.peekTitle {
+					s.peekTitle = false
+					Refresh()
+				}
+			}).Children(s.titleBar)
+	})
+	s.optionsPanel()
+	s.powerDialog()
+	s.keymapDialog()
 }
 
 const titleDwell = 420 * time.Millisecond
@@ -482,72 +601,99 @@ func (s *Session) titleEdge() float32 {
 	return 5
 }
 
-// The hidden title has no interactive hit target. A brief pass over the top,
-// a remote drag or a captured game mouse must never open controls or eat a click.
-func (s *Session) revealTitle(c *ui.Context, canvas ui.Element, docked, overTop bool) bool {
-	if docked || s.mouse.captured || s.modalOpen() {
-		s.peekTitle, s.peekSince = false, time.Time{}
-		return false
+func (s *Session) cancelTitleDwell() {
+	if s.stopDwell != nil {
+		s.stopDwell()
+		s.stopDwell = nil
 	}
-	_, held := canvas.PressedButton()
-	// Once revealed, the sibling title itself covers the hover strip.
-	if s.peekTitle && c.WindowActive() && !held {
-		_, y, over := canvas.PointerPosition()
-		if over && y >= 0 && y < SessionTitleBarHeight {
-			return true
-		}
-	}
-	switch {
-	case s.menuOpen || s.displayMenu || s.open:
-		s.peekTitle = true // keep the anchor until the popover closes
-	case overTop && c.WindowActive() && !held:
-		if s.peekSince.IsZero() {
-			s.peekSince = c.Now()
-		}
-		if left := titleDwell - c.Now().Sub(s.peekSince); left > 0 {
-			c.After(left)
-			return false
-		}
-		s.peekTitle = true
-	default:
-		s.peekTitle = false
-	}
-	s.peekSince = time.Time{}
-	return s.peekTitle
 }
 
-// The video image is never cached as part of the control layers.
-func (s *Session) videoLayer(c *ui.Context) {
-	if s.Frame != nil {
-		ui.Image(c, s.Frame).Fill().Fit(s.videoFit()).PassThrough()
-	} else {
-		ui.Column(c).Fill().AlignItems(ui.Center).Justify(ui.Center).Gap(8).Children(func() {
-			chromeIcon(c, iconMonitor, 32, colSessFaint)
-			ui.Text(c, s.statusLabel()).FontSize(11).TextColor(colSessInk).NoWrap()
-			hint := "等待远端画面"
-			if s.Ended {
-				hint = "请关闭会话窗口后，从首页重试"
+// A passive hover strip never takes the press from the canvas. Only an
+// uninterrupted dwell in an active window may recall the controls.
+func (s *Session) titleTrigger() {
+	c := ui.Current()
+	eligible := func() bool {
+		revision()
+		return !s.ControlBarVisible() && !s.mouse.captured && !s.modalOpen() && c.WindowActive().Get()
+	}
+	ui.Watch(eligible, func(enabled, _ bool) {
+		if !enabled {
+			s.cancelTitleDwell()
+			if s.peekTitle {
+				s.peekTitle = false
+				Refresh()
 			}
-			ui.Text(c, hint).FontSize(9).TextColor(colSessFaint).NoWrap()
-		})
-	}
+		}
+	})
+	ui.Show(eligible, func() {
+		ui.OnCleanup(s.cancelTitleDwell)
+		ui.Box().Key("title-edge").Style(style.Position(style.Absolute), style.Top(0),
+			style.Left(func() float32 { return c.Size().Get().Width/2 - 90 }),
+			style.Width(180), style.Height(func() float32 { revision(); return s.titleEdge() })).
+			OnHover(func(in bool) {
+				s.cancelTitleDwell()
+				if !in || s.peekTitle || s.mouse.held() {
+					return
+				}
+				s.stopDwell = c.After(titleDwell, func() {
+					s.stopDwell = nil
+					if eligible() && !s.mouse.held() {
+						s.peekTitle = true
+						Refresh()
+					}
+				})
+			})
+	})
 }
 
-func (s *Session) overlayLayer(c *ui.Context, canvas ui.Element, docked bool) {
-	if s.Frame != nil && s.DisplayNotice != "" {
-		ui.Row(c).Absolute().Left(12).Top(12).Padding(6, 10).Radius(5).
-			Background(colStatLayer).PassThrough().Children(func() {
-			ui.Text(c, s.DisplayNotice).FontSize(11).TextColor(colWhite).SingleLine().PassThrough()
+// Only static previews have a MyGo image. In a connected native session
+// there is no picture element or opaque layer above the presenter.
+func (s *Session) videoLayer() {
+	ui.Show(func() bool {
+		revision()
+		return s.hasFrame() && !s.Ended
+	}, func() {
+		ui.Show(func() bool { revision(); return !s.NativeVideo }, func() {
+			ui.DynamicOn(func() ui.Fit { revision(); return s.videoFit() }, func(fit ui.Fit) {
+				ui.Image(func() ui.ImageSource { revision(); return s.Frame }).Fit(fit).
+					Style(style.Width(style.Fill), style.Height(style.Fill)).PassThrough(true)
+			})
 		})
-	}
-	if s.ShowStats && !s.mouse.captured {
-		s.statsLayer(c, canvas, docked)
-	}
-	s.keyEchoLayer(c)
-	s.desktopMouseHint(c)
-	s.optionsPanel(c)
-	s.powerDialog(c)
-	s.keymapDialog(c)
+	}, func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Align(style.Center), style.Justify(style.Center), style.Gap(8)).Children(func() {
+			chromeIcon(iconMonitor, 32, colSessFaint)
+			ui.Text(func() string { revision(); return s.statusLabel() }).Style(style.FontSize(11), style.TextColor(colSessInk), style.NoWrap(true))
+			ui.Text(func() string {
+				revision()
+				if s.Ended {
+					return "请关闭会话窗口后，从首页重试"
+				}
+				return "等待远端画面"
+			}).Style(style.FontSize(9), style.TextColor(colSessFaint), style.NoWrap(true))
+		})
+	})
+}
+
+func (s *Session) overlayLayer() {
+	ui.DynamicOn(func() string {
+		revision()
+		if s.hasFrame() && !s.Ended {
+			return s.DisplayNotice
+		}
+		return ""
+	}, func(notice string) {
+		if notice != "" {
+			ui.Row().Style(style.Position(style.Absolute), style.Left(12), style.Top(12), style.Padding(6, 10), style.Radius(5), style.Background(colStatLayer)).PassThrough(true).Children(func() {
+				ui.Text(notice).Style(style.FontSize(11), style.TextColor(colWhite), style.SingleLine(true)).PassThrough(true)
+			})
+		}
+	})
+	ui.Show(func() bool { revision(); return s.ShowStats && !s.mouse.captured }, s.statsLayer)
+	ui.Dynamic(func() {
+		revision()
+		s.keyEchoLayer()
+		s.desktopMouseHint()
+	})
 }
 
 func (s *Session) setStatsVisible(show bool) {
@@ -560,56 +706,83 @@ func (s *Session) setStatsVisible(show bool) {
 	}
 }
 
-// statsLayer is the translucent readout in the bottom-right corner. The layer
-// and every child pass clicks through to the canvas underneath.
-func (s *Session) statsLayer(c *ui.Context, canvas ui.Element, docked bool) {
-	width, height := c.Size()
-	if docked {
-		height -= SessionTitleBarHeight
+// During a drag MyGo freezes hover. The input handler can update just the
+// HUD hit test without rerendering the desktop on every pointer movement.
+func (s *Session) trackHUDPointer() {
+	if s.hudDrag != nil {
+		s.hudDrag()
 	}
-	sx, sy := s.videoScales(width, height)
-	layout := streamhud.Placed(width, height, sx*float32(s.FrameWidth), sy*float32(s.FrameHeight))
-	rows := s.statsRows(layout.Compact && !s.Preview && !s.Ended)
-	if len(rows) == 0 {
-		return
+}
+
+func (s *Session) statsLayer() {
+	c := ui.Current()
+	ui.OnCleanup(func() { s.hudDrag = nil })
+	type placement struct {
+		layout streamhud.Layout
+		count  int
+		avoid  bool
 	}
-	right, bottom := float32(streamhud.Inset), float32(streamhud.Inset)
-	w, h := float32(sessionStatsWidth), float32(2*streamhud.Padding+streamhud.RowHeight*len(rows))
-	if layout.Band {
-		cols, lines := streamhud.BandGrid(len(rows))
-		right, bottom = float32(streamhud.BandInset), 1
-		w, h = float32(cols*streamhud.BandCell), float32(lines*streamhud.RowHeight)
-	}
-	// Observe only the corner, not every mouse move on the desktop.
-	// This unpainted child has no click handler or focus: events travel
-	// to the canvas underneath. During a drag hover is frozen by MyGo.
-	if s.Frame != nil && !s.modalOpen() && !s.menuOpen && !s.open && !s.displayMenu {
-		zone := ui.Box(c.Key("stats-corner")).Absolute().Bottom(0).Right(0).Size(w+right+4, h+bottom+4)
-		over := zone.Hovered()
-		if _, held := canvas.PressedButton(); held {
-			_, _, over = zone.PointerPosition()
+	ui.DynamicOn(func() placement {
+		revision()
+		size := c.Size().Get()
+		if s.ControlBarVisible() {
+			size.Height -= SessionTitleBarHeight
 		}
-		if over && c.WindowActive() {
+		sx, sy := s.videoScales(size.Width, size.Height)
+		layout := streamhud.Placed(size.Width, size.Height, sx*float32(s.FrameWidth), sy*float32(s.FrameHeight))
+		layout.Compact = layout.Compact && !s.Preview && !s.Ended
+		return placement{layout, len(s.statsRows(layout.Compact)),
+			s.hasFrame() && !s.Ended && !s.modalOpen() && !s.menuOpen && !s.open && !s.displayMenu}
+	}, func(p placement) {
+		s.hudDrag = nil
+		if p.count == 0 {
 			return
 		}
-	}
-	var panel ui.Element
-	if layout.Band {
-		panel = ui.Row(c).Wrap().Justify(ui.Center)
-	} else {
-		panel = ui.Column(c).Padding(streamhud.Padding, streamhud.PadX)
-	}
-	panel.Absolute().Right(right).Bottom(bottom).Size(w, h).Radius(4).Background(ui.RGBA(0, 0, 0, streamhud.BackgroundAlpha)).
-		Label("会话统计").Cache().PassThrough().Children(func() {
-		for _, value := range rows {
-			text := ui.Text(c, value).Height(streamhud.RowHeight).Font(streamhud.Font).FontSize(streamhud.FontSize).TextColor(colWhite).
-				SingleLine().TruncateMiddle().PassThrough()
-			if layout.Band {
-				text.Width(streamhud.BandCell).TextAlign(ui.Center)
-			} else {
-				text.FillWidth()
+		right, bottom := float32(streamhud.Inset), float32(streamhud.Inset)
+		w, h := float32(sessionStatsWidth), float32(2*streamhud.Padding+streamhud.RowHeight*p.count)
+		if p.layout.Band {
+			cols, lines := streamhud.BandGrid(p.count)
+			right, bottom = float32(streamhud.BandInset), 1
+			w, h = float32(cols*streamhud.BandCell), float32(lines*streamhud.RowHeight)
+		}
+		over := ui.NewSignal(false)
+		if p.avoid {
+			zoneW, zoneH := w+right+4, h+bottom+4
+			ui.Box().Key("stats-corner").Style(style.Position(style.Absolute), style.Bottom(0), style.Right(0),
+				style.Width(zoneW), style.Height(zoneH)).OnHover(over.Set)
+			s.hudDrag = func() {
+				b := s.inputSurface.Bounds()
+				x, y := s.mouse.x, s.mouse.y
+				over.Set(x >= b.W-zoneW && x < b.W && y >= b.H-zoneH && y < b.H)
 			}
 		}
+		ui.Show(func() bool { return !over.Get() || !c.WindowActive().Get() }, func() {
+			var panel ui.Element
+			if p.layout.Band {
+				panel = ui.Row().Style(style.Wrap(true), style.Justify(style.Center))
+			} else {
+				panel = ui.Column().Style(style.Padding(streamhud.Padding, streamhud.PadX))
+			}
+			panel.Style(style.Position(style.Absolute), style.Right(right), style.Bottom(bottom),
+				style.Width(w), style.Height(h), style.Radius(4), style.Background(style.RGBA(0, 0, 0, streamhud.BackgroundAlpha))).
+				Label("会话统计").Cache().PassThrough(true).Children(func() {
+				for i := range p.count {
+					text := ui.Text(func() string {
+						revision()
+						if rows := s.statsRows(p.layout.Compact); i < len(rows) {
+							return rows[i]
+						}
+						return ""
+					}).Style(style.Height(streamhud.RowHeight), style.Font(streamhud.Font), style.FontSize(streamhud.FontSize),
+						style.TextColor(colWhite), style.SingleLine(true)).TruncateMiddle().PassThrough(true)
+					if p.layout.Band {
+						text.Style(style.Width(streamhud.BandCell), style.TextAlign(style.Center))
+					} else {
+						text.Style(style.Width(style.Fill))
+					}
+				}
+			})
+		})
 	})
 }
 
@@ -696,10 +869,6 @@ func (s *Session) connectionFields() [][2]string {
 }
 
 func (s *Session) toggleSignal() {
-	if s.dismissed {
-		s.dismissed = false
-		return
-	}
 	if s.open {
 		s.open = false
 		return
@@ -771,16 +940,15 @@ func (s *Session) statusLabel() string {
 	return "正在连接远端画面"
 }
 
-func sessSection(c *ui.Context, title string) {
-	ui.Text(c, title).FontSize(9).Bold().TextColor(colTxt3).NoWrap()
-	ui.Box(c).FillWidth().Height(4).Shrink(0)
+func sessSection(title string) {
+	ui.Text(title).Style(style.FontSize(9), style.FontWeight(style.Bold), style.TextColor(colTxt3), style.NoWrap(true))
+	ui.Box().Style(style.Width(style.Fill), style.Height(4), style.NoShrink(true))
 }
 
-func sessInfoRow(c *ui.Context, label, value string) {
-	ui.Row(c).FillWidth().Height(22).Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, label).Width(92).Shrink(0).FontSize(10).TextColor(colTxt2).SingleLine()
-		ui.Text(c, sessDash(value)).Grow(1).MinWidth(0).TextAlign(ui.End).FontSize(10).TextColor(colTxt).
-			SingleLine().TruncateMiddle().Tooltip(sessDash(value))
+func sessInfoRow(label, value string) {
+	ui.Row().Style(style.Width(style.Fill), style.Height(22), style.NoShrink(true), style.Gap(8), style.Align(style.Center)).Children(func() {
+		ui.Text(label).Style(style.Width(92), style.NoShrink(true), style.FontSize(10), style.TextColor(colTxt2), style.SingleLine(true))
+		ui.Text(sessDash(value)).Style(style.Grow(1), style.MinWidth(0), style.TextAlign(style.End), style.FontSize(10), style.TextColor(colTxt), style.SingleLine(true)).TruncateMiddle().Tooltip(sessDash(value))
 	})
 }
 

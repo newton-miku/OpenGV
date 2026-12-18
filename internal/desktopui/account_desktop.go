@@ -1,6 +1,9 @@
 package desktopui
 
-import "github.com/egoist/mygo/ui"
+import (
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
 
 type AccountReceiveMode uint8
 
@@ -63,52 +66,64 @@ type GuestDesktopControls struct {
 	guestNewPermanent           string
 }
 
-func (p *AccountPage) desktopSettings(c *ui.Context) {
+func (p *AccountPage) desktopSettings() {
 	d := &p.Desktop
-	if d.OnMode == nil {
-		if d.Status != "" {
-			ui.Text(c, d.Status).FontSize(12).TextColor(colTxt2).FillWidth()
+	appSection(func() {
+		if d.OnMode == nil {
+			if d.Status != "" {
+				ui.Text(d.Status).Style(s.FontSize(12), s.TextColor(colTxt2), s.Width(s.Fill))
+			}
+			return
 		}
-		return
-	}
-	ui.Column(c).FillWidth().Gap(7).Padding(8).Radius(5).Background(colField).Children(func() {
-		label := "已关闭"
-		switch d.Mode {
-		case AccountReceiveAsk:
-			label = "逐次确认"
-		case AccountReceiveTrusted:
-			label = "同账号免密"
-		}
-		if d.Applying {
-			label = "正在更新"
-		}
-		ui.Text(c, "本机公网接收："+label).FontSize(13).Bold().TextColor(colTxt)
-		ui.Text(c, "免密仅用于同账号远控。观看模式每次都需在本机同意，只共享画面，不共享声音、键鼠或文件。关闭接收或切换确认方式会结束当前公网会话。").FontSize(12).TextColor(colTxt2).FillWidth()
-		ui.Row(c).FillWidth().Gap(6).Children(func() {
-			for _, choice := range []struct {
-				mode  AccountReceiveMode
-				label string
-			}{
-				{AccountReceiveOff, "关闭公网接收"}, {AccountReceiveAsk, "逐次确认"}, {AccountReceiveTrusted, "开启同账号免密"},
-			} {
-				var action func()
-				if d.Mode != choice.mode && (choice.mode == AccountReceiveOff || (!p.Busy && !d.Applying)) {
-					action = func() { d.OnMode(choice.mode) }
+		ui.Column().Style(s.Width(s.Fill), s.Gap(7), s.Padding(8), s.Radius(5), s.Background(colField)).Children(func() {
+			label := "已关闭"
+			switch d.Mode {
+			case AccountReceiveAsk:
+				label = "逐次确认"
+			case AccountReceiveTrusted:
+				label = "同账号免密"
+			}
+			if d.Applying {
+				label = "正在更新"
+			}
+			ui.Text("本机公网接收："+label).Style(s.FontSize(13), s.FontWeight(s.Bold), s.TextColor(colTxt))
+			ui.Text("免密仅用于同账号远控。观看模式每次都需在本机同意，只共享画面，不共享声音、键鼠或文件。关闭接收或切换确认方式会结束当前公网会话。").Style(s.FontSize(12), s.TextColor(colTxt2), s.Width(s.Fill))
+			ui.Row().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				for _, choice := range []struct {
+					mode  AccountReceiveMode
+					label string
+				}{
+					{AccountReceiveOff, "关闭公网接收"}, {AccountReceiveAsk, "逐次确认"}, {AccountReceiveTrusted, "开启同账号免密"},
+				} {
+					var action func()
+					if d.Mode != choice.mode && (choice.mode == AccountReceiveOff || (!p.Busy && !d.Applying)) {
+						action = func() { d.OnMode(choice.mode) }
+					}
+					accountButton(choice.label, action, false)
 				}
-				accountButton(c.Key(choice.label), choice.label, action, false)
+			})
+			if d.Status != "" {
+				ui.Text(d.Status).Style(s.FontSize(12), s.TextColor(colTxt2), s.Width(s.Fill))
 			}
 		})
-		if d.Status != "" {
-			ui.Text(c, d.Status).FontSize(12).TextColor(colTxt2).FillWidth()
+	})
+
+	ui.Show(func() bool {
+		revision()
+		return d.OnMode != nil && d.OnRotateIDPassword != nil
+	}, p.idPasswordSettings)
+	appSection(func() {
+		if d.OnMode == nil {
+			return
+		}
+		if d.Outgoing != "" {
+			ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+				ui.Text(d.Outgoing).Style(s.FontSize(12), s.TextColor(colTxt2), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+				if d.OnCancel != nil {
+					accountButton("关闭公网会话窗口", d.OnCancel, false)
+				}
+			})
 		}
 	})
-	p.idPasswordSettings(c.Key("id-password-settings"))
-	if d.Outgoing != "" {
-		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, d.Outgoing).FontSize(12).TextColor(colTxt2).Grow(1).MinWidth(0).SingleLine()
-			if d.OnCancel != nil {
-				accountButton(c.Key("end-account-desktop"), "关闭公网会话窗口", d.OnCancel, false)
-			}
-		})
-	}
+
 }

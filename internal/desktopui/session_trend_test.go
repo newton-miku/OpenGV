@@ -22,15 +22,15 @@ func sampleRTTTrend() RTTTrend {
 func TestSessionRTTTrendClosed(t *testing.T) {
 	s := sampleSession()
 	s.ShowStats = true
-	w := ui.NewTester(s.View, 640, 360)
+	w := newTestWindow(t, s.View, 640, 360)
 	hud := s.statsCache.rows
 	if len(hud) == 0 || !w.HasText("会话统计") {
 		t.Fatal("missing HUD")
 	}
 	before := bytes.Clone(w.Image().Pix)
 	s.Stats.RTTTrend = sampleRTTTrend()
-	w.Frame()
-	if w.FramePending() || !bytes.Equal(before, w.Image().Pix) || &hud[0] != &s.statsCache.rows[0] {
+	w.refresh()
+	if w.FrameRequested() || !bytes.Equal(before, w.Image().Pix) || &hud[0] != &s.statsCache.rows[0] {
 		t.Fatal("closed panel: trend update changed the view or invalidated the HUD")
 	}
 	clickQuality(t, w, "控制中心")
@@ -42,7 +42,7 @@ func TestSessionRTTTrendClosed(t *testing.T) {
 func TestSessionRTTTrendVisibility(t *testing.T) {
 	s := sampleSession()
 	s.Stats.RTTTrend = sampleRTTTrend()
-	w := ui.NewTester(s.View, 640, 360)
+	w := newTestWindow(t, s.View, 640, 360)
 	hidden := func() {
 		t.Helper()
 		if w.HasText("延迟趋势") || w.HasText("峰值") || w.HasText("次采样") {
@@ -55,43 +55,43 @@ func TestSessionRTTTrendVisibility(t *testing.T) {
 		t.Fatal(w.Texts())
 	}
 	s.Stats.RTTTrend.Valid &^= 1 << 17
-	w.Frame()
+	w.refresh()
 	if w.HasText("峰值 156 ms") || !w.HasText("峰值 31 ms") || !w.HasText("26 次采样") {
 		t.Fatal("discarded spike still affects the panel", w.Texts())
 	}
 	// Ignore the unused high bits and stale payload in unmeasured slots.
 	for _, mask := range []uint32{0, 1 << 31, 1<<31 | 1<<30 | 1<<29} {
 		s.Stats.RTTTrend.Valid = mask
-		w.Frame()
+		w.refresh()
 		hidden()
 	}
 	s.Stats.RTTTrend = RTTTrend{Valid: 1<<28 | 1<<29}
-	w.Frame()
+	w.refresh()
 	if !w.HasText("峰值 0 ms") || !w.HasText("2 次采样") {
 		t.Fatal("lost real zero readings", w.Texts())
 	}
 	s.Stats.RTTTrend.Samples[28] = 65535
 	s.Stats.RTTTrend.Valid = ^uint32(0)
-	w.Frame()
+	w.refresh()
 	if !w.HasText("峰值 65535 ms") || w.HasText("次采样") {
 		t.Fatal(w.Texts())
 	}
 	s.Preview = true
-	w.Frame()
+	w.refresh()
 	hidden()
 	s.Preview = false
 	for _, route := range []string{"  ", SessionTransportUnavailable} {
 		s.Conn.Transport = route
-		w.Frame()
+		w.refresh()
 		hidden()
 	}
 	s.Conn.Transport = "UDP"
-	w.Frame()
+	w.refresh()
 	if !w.HasText("峰值 65535 ms") {
 		t.Fatal("trend did not return on a live path")
 	}
 	s.Ended = true
-	w.Frame()
+	w.refresh()
 	hidden()
 }
 
@@ -103,7 +103,7 @@ func TestSessionRTTTrendBars(t *testing.T) {
 	trend.Valid = 1<<0 | 1<<8 | 1<<10 | 1<<27 | 1<<29
 	trend.Samples[0], trend.Samples[8], trend.Samples[9], trend.Samples[10] = 12, 200, 65535, 100
 	trend.Samples[29] = 25
-	w := ui.NewTester(s.View, 784, 462)
+	w := newTestWindow(t, s.View, 784, 462)
 	clickQuality(t, w, "连接信息")
 	for _, scale := range []float32{1, 1.25, 1.5, 2} {
 		w.SetScale(scale)
@@ -151,7 +151,7 @@ func TestSessionRTTTrendLayout(t *testing.T) {
 			s.Stats.Network = SignalLowDelay
 			s.Stats.VideoBytes, s.Stats.VideoKbps = 579600000, 18400
 			s.ViewOnly = tc.width <= 320
-			w := ui.NewTester(s.View, tc.width, tc.height)
+			w := newTestWindow(t, s.View, tc.width, tc.height)
 			w.SetScale(tc.scale)
 			clickQuality(t, w, "连接信息")
 			const toggle = "切换网络状态显示"
@@ -159,7 +159,7 @@ func TestSessionRTTTrendLayout(t *testing.T) {
 			sw, _ := w.Find(toggle)
 			canvas, _ := w.Find("远程画面")
 			s.Stats.RTTTrend = sampleRTTTrend()
-			w.Frame()
+			w.refresh()
 			plot := qualityNode(t, w, ui.RoleImage, "往返延迟趋势图").Bounds
 			if got := qualityNode(t, w, ui.RolePopup, "").Bounds; panel != got || panel.W > 312 || panel.H > 380 {
 				t.Fatalf("popover changed: %v -> %v", panel, got)
@@ -189,7 +189,7 @@ func TestSessionRTTTrendLayout(t *testing.T) {
 			}
 			// Check the longest possible peak alongside a two-digit sample count.
 			s.Stats.RTTTrend.Samples[17] = 65535
-			w.Frame()
+			w.refresh()
 			left := plot.X
 			for _, label := range []string{"延迟趋势 · 近 30 秒", "27 次采样", "峰值 65535 ms"} {
 				r, ok := w.Find(label)
@@ -202,7 +202,7 @@ func TestSessionRTTTrendLayout(t *testing.T) {
 			if !s.open || !s.ShowStats {
 				t.Fatal("switch no longer reachable")
 			}
-			w.Scroll(plot.X+plot.W/2, plot.Y+plot.H/2, 0, 1800)
+			w.Scroll(plot.Center(), 0, 1800)
 			w.Frame()
 			if r, ok := w.Find("分辨率"); !ok || r.H < 9 {
 				t.Fatal("details unreachable by scrolling over chart", r)
@@ -239,10 +239,10 @@ func TestSessionVideoTraffic(t *testing.T) {
 	}
 	s := sampleSession()
 	s.ShowStats = true
-	w := ui.NewTester(s.View, 640, 360)
+	w := newTestWindow(t, s.View, 640, 360)
 	before := bytes.Clone(w.Image().Pix)
 	s.Stats.VideoBytes, s.Stats.VideoKbps = 3800000, 18400
-	w.Frame()
+	w.refresh()
 	if !bytes.Equal(before, w.Image().Pix) {
 		t.Fatal("byte counters invalidated the HUD")
 	}
@@ -251,13 +251,13 @@ func TestSessionVideoTraffic(t *testing.T) {
 		t.Fatal("no video accounting")
 	}
 	s.Preview = true
-	w.Frame()
+	w.refresh()
 	if w.HasText("视频接收") || w.HasText("3.80 MB") {
 		t.Fatal("demo used live bytes")
 	}
 	s.Preview = false
 	s.Ended = true
-	w.Frame()
+	w.refresh()
 	if w.HasText("视频接收") || w.HasText("3.80 MB") {
 		t.Fatal("stale traffic")
 	}

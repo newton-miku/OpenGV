@@ -29,13 +29,13 @@ func TestDeviceStatusDisclosure(t *testing.T) {
 			v.OnConnect = func(string) { t.Fatal("disclosure started a control invitation") }
 			v.OnWatch = func(string) { t.Fatal("disclosure started a watch invitation") }
 			v.OnShow = func(string) error { t.Fatal("disclosure activated a remote window"); return nil }
-			w := ui.NewTester(a.View, 920, 680)
+			w := newTestWindow(t, a.View, 920, 680)
 			row := "本机会话：" + kind
 			if w.HasText("展开连接详情") || w.HasText(row) {
 				t.Fatal("session shown before first frame")
 			}
 			v.OutgoingPhase = DesktopStreaming
-			w.Frame()
+			w.refresh()
 			button, ok := w.AccessByRole(ui.RoleButton, stop)
 			if !ok || button.Disabled || button.Description != kind+" · Target · 设备 ID · "+id {
 				t.Fatalf("wrong action or target for %s: %q", kind, button.Description)
@@ -55,23 +55,23 @@ func TestDeviceStatusDisclosure(t *testing.T) {
 			}
 			accountClick(t, w, "展开连接详情")
 			a.SelectAccountDevice(other)
-			w.Frame()
+			w.refresh()
 			if w.HasText(row) || w.HasText("收起连接详情") {
 				t.Fatal("previous session leaked to another device")
 			}
 			a.SelectAccountDevice(id)
-			w.Frame()
+			w.refresh()
 			if !w.HasText("展开连接详情") {
 				t.Fatal("selection did not reset disclosure")
 			}
 			accountClick(t, w, "展开连接详情")
 			v.OutgoingPhase = DesktopEnded
-			w.Frame()
+			w.refresh()
 			if w.HasText(row) || w.HasText(stop) || w.HasText("收起连接详情") {
 				t.Fatal("ended session kept stale controls")
 			}
 			v.OutgoingPhase = DesktopStreaming
-			w.Frame()
+			w.refresh()
 			if !w.HasText("展开连接详情") {
 				t.Fatal("new session inherited old expansion")
 			}
@@ -103,7 +103,7 @@ func TestDeviceStatusTargetsOnlySelectedSession(t *testing.T) {
 	cancels := 0
 	v.OnCancel = func() { cancels++ }
 	a.SelectDevice(second)
-	w := ui.NewTester(a.View, 560, 680)
+	w := newTestWindow(t, a.View, 560, 680)
 	stop, ok := w.AccessByRole(ui.RoleButton, "断开本次远控")
 	if !ok || !strings.Contains(stop.Description, second) || !w.HasText("局域网 · "+second) || w.HasText("断开所有远控") {
 		t.Fatal("collapsed strip must distinguish same-name LAN sessions")
@@ -119,7 +119,7 @@ func TestDeviceStatusTargetsOnlySelectedSession(t *testing.T) {
 		t.Fatalf("LAN stop affected other sessions: disconnected=%v cancels=%d", disconnected, cancels)
 	}
 	a.SelectAccountDevice(id)
-	w.Frame()
+	w.refresh()
 	accountClick(t, w, "断开本次远控")
 	if cancels != 1 || len(disconnected) != 1 || !active[first] || a.Nav != navDevice || a.selectedAccountID != id {
 		t.Fatal("account stop touched LAN or changed navigation")
@@ -138,7 +138,7 @@ func TestDeviceStatusRejectsInterruptedPress(t *testing.T) {
 	v.OutgoingID, v.OutgoingPhase = id, DesktopStreaming
 	v.OnCancel = func() { stops++ }
 	a.SelectDevice(first)
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	interrupt := func(label string, change func()) {
 		t.Helper()
 		b, ok := w.AccessByRole(ui.RoleButton, label)
@@ -146,9 +146,9 @@ func TestDeviceStatusRejectsInterruptedPress(t *testing.T) {
 			t.Fatalf("expected a live %q", label)
 		}
 		x, y := b.Bounds.X+b.Bounds.W/2, b.Bounds.Y+b.Bounds.H/2
-		w.Press(x, y)
+		w.Press(ui.Point{X: x, Y: y}, 0)
 		change() // Release on the old frame, not a new click on the replacement.
-		w.Release(x, y)
+		w.Release(ui.Point{X: x, Y: y})
 		if stops != 0 || a.openStatus != (detailSessionKey{}) {
 			t.Fatalf("interrupted %q activated a session: stops=%d open=%+v", label, stops, a.openStatus)
 		}
@@ -170,7 +170,7 @@ func TestDeviceStatusRejectsInterruptedPress(t *testing.T) {
 		t.Fatal("missing account callback must not fall back to LAN")
 	}
 	v.OnCancel = func() { stops++ }
-	w.Frame()
+	w.refresh()
 	accountClick(t, w, "结束观看")
 	if stops != 1 {
 		t.Fatalf("explicit watch stop after cancellation dispatched %d times", stops)
@@ -190,23 +190,23 @@ func TestDeviceStatusKeyboardRequiresVisibleOriginalWindow(t *testing.T) {
 			stops++
 		}
 	}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	accountClick(t, w, "展开连接详情")
 	w.Key(ui.Shift, ui.KeyTab)
 	if !w.Focused("断开本次远控") {
 		t.Fatal("scoped stop is not keyboard accessible")
 	}
-	w.KeyDown(ui.KeySpace)
+	w.KeyPress(0, ui.KeySpace)
 	current = false
 	v.OnCancel = func() { stops++ }
-	w.KeyUp(ui.KeySpace)
+	w.KeyRelease(0, ui.KeySpace)
 	if stops != 0 {
 		t.Fatal("a held key cancelled a replacement window at the same ID")
 	}
 	// After manual scrolling, reveal a focused but unseen target before
 	// accepting a new keyboard activation.
-	w.SetSize(640, 420)
-	w.Scroll(400, 260, 0, 2000)
+	w.Resize(640, 420)
+	w.Scroll(ui.Point{X: 400, Y: 260}, 0, 2000)
 	if b, ok := w.AccessByRole(ui.RoleButton, "断开本次远控"); !ok || !b.Offscreen || !b.Focused {
 		t.Fatal("expected a scrolled-off, focused button")
 	}
@@ -235,8 +235,8 @@ func TestDeviceStatusNarrowLayout(t *testing.T) {
 			stops := 0
 			a.OnDisconnectSession = func(string) error { stops++; return nil }
 			key := detailSessionKey{addr: addr, link: deviceLinkControl}
-			w := ui.NewTester(func(c *ui.Context) {
-				a.deviceStatusStrip(c, a.selected, key)
+			w := newTestFragment(t, func() {
+				a.deviceStatusStrip(a.selected, key)
 			}, tc.width, 300)
 			w.SetScale(tc.scale)
 			// Find reports unabridged text. Compare rendered pixels to ensure
@@ -244,7 +244,7 @@ func TestDeviceStatusNarrowLayout(t *testing.T) {
 			render := func(left, middle, right string) []byte {
 				side := strings.Repeat("共享工作站-STUDIO-", 5)
 				a.selected.Name = left + side + middle + side + right
-				w.Frame()
+				w.refresh()
 				return bytes.Clone(w.Image().Pix)
 			}
 			base := render("A", "1", "01")
@@ -257,7 +257,7 @@ func TestDeviceStatusNarrowLayout(t *testing.T) {
 			if !ok || !found || name.W < 50 || endpoint.W < 100 || endpoint.Y < name.Y+name.H {
 				t.Fatalf("lost identity: name=%+v endpoint=%+v", name, endpoint)
 			}
-			w.Move(name.X+5, name.Y+5)
+			w.MoveTo(ui.Point{X: name.X + 5, Y: name.Y + 5})
 			w.Advance(time.Second)
 			if tip, ok := w.Find(a.selected.Name + " · " + target); !ok || tip.X < 0 || tip.X+tip.W > float32(tc.width) {
 				t.Fatalf("full name/address not available inside window: %+v", tip)

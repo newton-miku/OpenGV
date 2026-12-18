@@ -3,6 +3,7 @@ package desktopui
 import (
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -109,7 +110,7 @@ func (s WebInviteStatus) stopAction() func() {
 
 // An invitation is revocable from every regular page, including the home page.
 // Once connected, the global receiver overview/sidebar already owns its Stop.
-func (a *App) webInviteIndicator(c *ui.Context) {
+func (a *App) webInviteIndicator() {
 	s := a.WebInvite
 	result := s.State == "closed" && s.Message != "" && !s.resultHidden
 	var note, actionLabel string
@@ -142,11 +143,10 @@ func (a *App) webInviteIndicator(c *ui.Context) {
 	if note == "" {
 		return
 	}
-	ui.Row(c).Role(ui.RoleStatus).Label("邀请状态").Description(note).FillWidth().MinHeight(38).Shrink(0).Padding(3, 14).Gap(8).
-		AlignItems(ui.Center).Background(colBluePale).Children(func() {
-		ui.Text(c, note).FontSize(12).TextColor(colTxt).Grow(1).Basis(0).MinWidth(0)
+	ui.Row().Role(ui.RoleStatus).Label("邀请状态").Description(note).Style(style.Width(style.Fill), style.MinHeight(38), style.NoShrink(true), style.Padding(3, 14), style.Gap(8), style.Align(style.Center), style.Background(colBluePale)).Children(func() {
+		ui.Text(note).Style(style.FontSize(12), style.TextColor(colTxt), style.Grow(1), style.Basis(0), style.MinWidth(0))
 		if actionLabel != "" {
-			accountButton(c.Key("invite-action"), actionLabel, action, false)
+			accountButton(actionLabel, action, false)
 		}
 	})
 }

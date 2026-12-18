@@ -1,23 +1,19 @@
 package desktopui
 
-import (
-	"testing"
-
-	"github.com/egoist/mygo/ui"
-)
+import "testing"
 
 func TestSignedInSidebarLeadsWithMyDevices(t *testing.T) {
 	a := &App{}
 	a.Account.Configured = true
 	a.Account.SetDirectory("alice", []AccountDevice{{ID: "204958173", Name: "Fixture local device", Online: true, Current: true}})
-	w := ui.NewTester(a.sidebar, 240, 680)
+	w := newTestWindow(t, a.sidebar, 240, 680)
 	mine, ok := w.Find("我的设备")
 	lan, found := w.Find("局域网设备")
 	if !ok || !found || mine.Y >= lan.Y || !w.HasText("暂无其他设备") || w.HasText("Fixture local device") {
 		t.Fatalf("signed-in self-only groups: My Devices y=%v, LAN y=%v", mine.Y, lan.Y)
 	}
 	a.Account.SetDirectory("", nil)
-	w.Frame()
+	w.refresh()
 	if w.HasText("我的设备") || w.HasText("暂无其他设备") || !w.HasText("局域网设备") {
 		t.Fatal("signed-out sidebar still shows the account group")
 	}
@@ -42,7 +38,7 @@ func TestSidebarBadgeFollowsRenderedPeer(t *testing.T) {
 			a.SelectAccountDevice(other)
 			v := &a.Account.Desktop
 			v.OutgoingID, v.OutgoingPhase, v.OutgoingWatch = tc.target, tc.phase, tc.watch
-			w := ui.NewTester(a.sidebar, 240, 680)
+			w := newTestWindow(t, a.sidebar, 240, 680)
 			badge, ok := w.Find("1")
 			if ok != tc.want {
 				t.Fatalf("rendered badge=%t, want %t for %s", ok, tc.want, tc.name)

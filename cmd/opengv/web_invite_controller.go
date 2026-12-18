@@ -54,7 +54,7 @@ type foregroundRound struct {
 }
 
 func attachWebInvite(ctx context.Context, w *mygo.Window, a *desktopui.App, config string) func() {
-	c := bindWebInvite(ctx, a, w.Update, webInviteDeps{
+	c := bindWebInvite(ctx, a, desktopui.Updater(w), webInviteDeps{
 		load:    func() (hostedinvite.Config, error) { return loadWebInviteConfig(config) },
 		run:     hostedinvite.Run,
 		local:   realWebInviteLocal,

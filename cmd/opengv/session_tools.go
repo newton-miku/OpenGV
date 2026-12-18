@@ -73,7 +73,6 @@ type terminalState struct {
 	lines   []string
 	partial string
 	status  string
-	input   string
 	window  *mygo.Window
 }
 
@@ -109,7 +108,7 @@ func (t *terminalState) appendData(data []byte) {
 	w := t.window
 	t.mu.Unlock()
 	if w != nil {
-		w.Update(func() {})
+		desktopui.Invalidate(w)
 	}
 }
 
@@ -119,14 +118,14 @@ func (t *terminalState) setStatus(status string) {
 	w := t.window
 	t.mu.Unlock()
 	if w != nil {
-		w.Update(func() {})
+		desktopui.Invalidate(w)
 	}
 }
 
-func (t *terminalState) snapshot() (lines []string, partial, status, input string) {
+func (t *terminalState) snapshot() (lines []string, partial, status string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return append([]string(nil), t.lines...), t.partial, t.status, t.input
+	return append([]string(nil), t.lines...), t.partial, t.status
 }
 
 // ensureTerminal creates the scrollback holder on first use.
@@ -209,12 +208,14 @@ func (p *livePresenter) openTerminal() {
 	w = mygo.NewWindow(mygo.WindowOptions{
 		Title: "OpenGV · 远程终端", Width: 960, Height: 620, UseContentSize: true,
 		MinWidth: 640, MinHeight: 400,
-		Content: ui.View(func(c *ui.Context) {
-			lines, partial, status, input := t.snapshot()
-			view.Lines, view.Partial, view.Status, view.Input = lines, partial, status, input
-			view.OnSubmit = p.submitTerminal
-			view.OnClose = w.Close
-			view.View(c)
+		Content: ui.View(func() {
+			view.Snapshot = func() { view.Lines, view.Partial, view.Status = t.snapshot() }
+			view.OnSubmit = func() {
+				p.submitTerminal(view.Input)
+				view.Input = ""
+			}
+			view.OnClose = func() { w.Close() }
+			view.View()
 		}),
 	})
 	t.mu.Lock()
@@ -238,12 +239,9 @@ func (p *livePresenter) openTerminal() {
 
 // submitTerminal sends the typed line. It runs on the UI thread, so the wire
 // write happens on a worker.
-func (p *livePresenter) submitTerminal() {
+func (p *livePresenter) submitTerminal(input string) {
 	t := p.ensureTerminal()
-	t.mu.Lock()
-	text := strings.TrimRight(t.input, "\r\n")
-	t.input = ""
-	t.mu.Unlock()
+	text := strings.TrimRight(input, "\r\n")
 	if text == "" {
 		return
 	}
@@ -317,12 +315,12 @@ func (p *livePresenter) openPortMap() {
 	w = mygo.NewWindow(mygo.WindowOptions{
 		Title: "OpenGV · 端口映射", Width: 880, Height: 560, UseContentSize: true,
 		MinWidth: 640, MinHeight: 420,
-		Content: ui.View(func(c *ui.Context) {
-			h.fill(view)
+		Content: ui.View(func() {
+			view.Snapshot = func() { h.fill(view) }
 			view.OnStart = func() { h.start(view.LocalPort, view.Target) }
 			view.OnStop = func() { h.stop("已停止转发") }
-			view.OnClose = w.Close
-			view.View(c)
+			view.OnClose = func() { w.Close() }
+			view.View()
 		}),
 	})
 	h.mu.Lock()
@@ -350,7 +348,7 @@ func (h *portMapHub) repaint() {
 	w := h.window
 	h.mu.Unlock()
 	if w != nil {
-		w.Update(func() {})
+		desktopui.Invalidate(w)
 	}
 }
 

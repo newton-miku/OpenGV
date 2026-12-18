@@ -37,12 +37,12 @@ func TestSessionStatsAvoidsPointer(t *testing.T) {
 			}
 			return true
 		}
-		w := ui.NewTester(s.View, 800, 480)
+		w := newTestWindow(t, s.View, 800, 480)
 		w.SetFocused(true)
 		w.SetWindowActive(true)
 		for _, scale := range []float32{1, 1.25, 1.5, 2} {
 			w.SetScale(scale)
-			w.Move(350, 250)
+			w.MoveTo(ui.Point{X: 350, Y: 250})
 			w.Frame()
 			before, ok := w.Find("远程画面")
 			if !ok || !w.HasText("会话统计") {
@@ -57,18 +57,18 @@ func TestSessionStatsAvoidsPointer(t *testing.T) {
 			if pixel() == bg {
 				t.Fatal("invisible stats")
 			}
-			w.Move(x, y)
+			w.MoveTo(ui.Point{X: x, Y: y})
 			if w.HasText("会话统计") || pixel() != bg {
 				t.Fatalf("%v @%.2f blocked at %.1f,%.1f: %+v, %q", full, scale, x, y, pixel(), w.Texts())
 			}
 			n := downs
-			w.Press(x, y)
-			w.Move(x+5, y+17)
-			w.Release(x+5, y+17)
+			w.Press(ui.Point{X: x, Y: y}, 0)
+			w.MoveTo(ui.Point{X: x + 5, Y: y + 17})
+			w.Release(ui.Point{X: x + 5, Y: y + 17})
 			if downs != n+1 || ups != downs || !s.inputArmed {
 				t.Fatalf("drag: %d/%d armed=%v", downs, ups, s.inputArmed)
 			}
-			w.Move(350, 250)
+			w.MoveTo(ui.Point{X: 350, Y: 250})
 			if after, ok := w.Find("远程画面"); !ok || after != before || !w.HasText("会话统计") || pixel() == bg {
 				t.Fatalf("canvas shifted or HUD didn't return: %v %v", after, before)
 			}
@@ -95,7 +95,7 @@ func TestSessionSignalQuickStats(t *testing.T) {
 	s.Frame, s.FrameWidth, s.FrameHeight = sampleWindowFrame(true), 1080, 792
 	var saved []bool
 	s.OnStatsChanged = func(b bool) { saved = append(saved, b) }
-	w := ui.NewTester(s.View, 784, 462)
+	w := newTestWindow(t, s.View, 784, 462)
 	w.SetScale(1.25)
 	w.SetFocused(true)
 	click := func(label string) {
@@ -135,12 +135,12 @@ func TestSessionSignalQuickStats(t *testing.T) {
 	s.Stats.InputWaitP95, s.Stats.InputWriteP95 = "", ""
 	s.Stats.Network = SignalLowDelay
 	s.Stats.RTT = "8 ms"
-	w.Frame()
+	w.refresh()
 	if !w.HasText("低延迟") || w.HasText("95 ms") || !w.HasText("1.23 ms") || !w.HasText("0.11 ms") || !w.HasText("5.60 ms") || !w.HasText("0.35 ms") || !w.HasText("采集后至写完 P95") {
 		t.Fatal(w.Texts())
 	}
 	box, _ := w.Find("设备 ID")
-	w.Scroll(box.X+10, box.Y+5, 0, 1800)
+	w.Scroll(ui.Point{X: box.X + 10, Y: box.Y + 5}, 0, 1800)
 	w.Frame()
 	for _, label := range []string{"输入排队 P95", "输入写出 P95", "1.23 ms", "0.11 ms", "切换网络状态显示"} {
 		if r, ok := w.Find(label); !ok || r.Y < 0 || r.Y+r.H > 463 || r.H < 9 {
@@ -153,12 +153,12 @@ func TestSessionSignalQuickStats(t *testing.T) {
 		t.Fatal("stale input")
 	}
 	s.Conn.Transport = SessionTransportUnavailable
-	w.Frame()
+	w.refresh()
 	if w.HasText("低延迟") {
 		t.Fatal("unavailable path still marked good")
 	}
 	s.Ended = true
-	w.Frame()
+	w.refresh()
 	if w.HasText("8 ms") || w.HasText("18.37 ms") || w.HasText("29.10 ms") || w.HasText("切换网络状态显示") || !w.HasText("已断开") {
 		t.Fatal(w.Texts())
 	}
@@ -185,21 +185,21 @@ func TestSessionSignalNeedsEvidence(t *testing.T) {
 }
 
 func TestSessionHUDKeepsNoticeAccessible(t *testing.T) {
-	f := newMouseFixture()
+	f := newMouseFixture(t)
 	f.DisplayNotice = "被控端未切换显示屏，已保留原画面"
 	f.ShowStats = true
-	f.w.Frame()
+	f.w.refresh()
 	qualityNode(t, f.w, ui.RoleGroup, "远程画面")
 	qualityNode(t, f.w, ui.RoleText, f.DisplayNotice)
 	f.controlBarHidden = true
-	f.w.Frame()
+	f.w.refresh()
 	qualityNode(t, f.w, ui.RoleText, f.DisplayNotice)
 }
 
 // The full window is 800x580 with a 40 DIP title. A 16:9 video leaves
 // 45 DIP above and below. Reuse that space without changing projection.
 func TestSessionHUDUsesLetterbox(t *testing.T) {
-	f := newMouseFixture()
+	f := newMouseFixture(t)
 	f.ShowStats = true
 	pic := image.NewRGBA(image.Rect(0, 0, 160, 90))
 	bg := color.RGBA{R: 70, G: 120, B: 180, A: 255}
@@ -207,12 +207,12 @@ func TestSessionHUDUsesLetterbox(t *testing.T) {
 	f.Frame, f.FrameWidth, f.FrameHeight = ui.NewBitmap(pic), 160, 90
 	w := f.w
 	w.SetWindowActive(true)
-	w.SetSize(800, 580)
-	w.Move(300, 220)
+	w.Resize(800, 580)
+	w.MoveTo(ui.Point{X: 300, Y: 220})
 	for _, scale := range []float32{1, 1.25, 1.5, 2} {
 		w.SetScale(scale)
 		f.setVideoScale(sessionScaleFit)
-		w.Frame()
+		w.refresh()
 		r, ok := w.Find("会话统计")
 		if !ok || r.H != 32 || r.Y < 535 || r.Y+r.H > 580 || r.X+r.W > 800 {
 			t.Fatal("overlapping black band", r)
@@ -226,14 +226,14 @@ func TestSessionHUDUsesLetterbox(t *testing.T) {
 		if got := w.Image().RGBAAt(int(745*scale), int(525*scale)); got != bg {
 			t.Fatal("covered actual video", got)
 		}
-		w.Move(r.X+20, r.Y+4)
+		w.MoveTo(ui.Point{X: r.X + 20, Y: r.Y + 4})
 		if w.HasText("会话统计") {
 			t.Fatal("corner did not yield")
 		}
-		w.Move(640, 300)
+		w.MoveTo(ui.Point{X: 640, Y: 300})
 		for _, mode := range []sessionScale{sessionScaleStretch, sessionScaleFill} {
 			f.setVideoScale(mode)
-			w.Frame()
+			w.refresh()
 			r, ok = w.Find("会话统计")
 			if !ok || r.W != 96 || r.H != 136 || r.X != 694 || r.Y != 434 {
 				t.Fatalf("wrong corner %v: %v", mode, r)
@@ -245,17 +245,17 @@ func TestSessionHUDUsesLetterbox(t *testing.T) {
 func TestSessionHUDSingleRowLetterbox(t *testing.T) {
 	// Below the 40 DIP title, the fitted image spans [60, 510).
 	// The 20 DIP bottom margin fits one row even in a regular window.
-	f := newMouseFixture()
+	f := newMouseFixture(t)
 	pic := image.NewRGBA(image.Rect(0, 0, 160, 90))
 	draw.Draw(pic, pic.Bounds(), image.White, image.Point{}, draw.Src)
 	f.Frame, f.FrameWidth, f.FrameHeight = ui.NewBitmap(pic), 160, 90
 	w := f.w
-	w.SetSize(800, 530)
+	w.Resize(800, 530)
 	w.SetWindowActive(true)
 	click := func() SessionInput {
 		t.Helper()
 		f.events = nil
-		w.ClickAt(600, 480)
+		w.ClickAt(ui.Point{X: 600, Y: 480})
 		if len(f.events) != 2 || f.events[0].Event.Kind != ui.InputPointerDown ||
 			f.events[1].Event.Kind != ui.InputPointerUp || !f.events[0].Inside {
 			t.Fatalf("click did not reach video: %+v", f.events)
@@ -265,7 +265,7 @@ func TestSessionHUDSingleRowLetterbox(t *testing.T) {
 	for _, scale := range []float32{1, 1.25, 1.5, 2} {
 		w.SetScale(scale)
 		f.setStatsVisible(false)
-		w.Frame()
+		w.refresh()
 		canvas, ok := w.Find("远程画面")
 		if !ok || w.HasText("会话统计") {
 			t.Fatalf("scale %g: unexpected canvas or HUD", scale)
@@ -275,7 +275,7 @@ func TestSessionHUDSingleRowLetterbox(t *testing.T) {
 		start, end := img.PixOffset(0, int(60*scale)), img.PixOffset(0, int(510*scale))
 		video := bytes.Clone(img.Pix[start:end])
 		f.setStatsVisible(true)
-		w.Frame()
+		w.refresh()
 		r, ok := w.Find("会话统计")
 		if !ok || r.H != 16 || r.Y < 510 || r.Y+r.H > 530 || r.X < 0 || r.X+r.W > 800 {
 			t.Fatalf("scale %g: HUD outside single-row letterbox: %+v", scale, r)

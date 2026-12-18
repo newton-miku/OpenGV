@@ -1,9 +1,9 @@
 package desktopui
 
 import (
-	"fmt"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -50,53 +50,77 @@ func (b *AnnouncementInbox) openItem(id string, version uint64) {
 	}
 }
 
-func (a *App) announcementButton(c *ui.Context) ui.Element {
+func (a *App) announcementButton() ui.Element {
 	b := &a.Inbox
-	unread := 0
-	now := time.Now()
-	for _, n := range b.Items {
-		if n.visible(now) && b.Read[n.ID] < n.Version {
-			unread++
+	ready := ui.NewMemo(func() bool {
+		revision()
+		return b.OnRefresh != nil && a.pendingAssistance() == nil
+	})
+	btn := ui.ButtonBase().Key("inbox").Style(s.Width(48), s.Height(36), s.NoShrink(true), s.Radius(5),
+		s.Hover(s.Background(colSel)), s.Focused(s.Background(colSel)),
+		s.When(func() bool { revision(); return b.open }, s.Background(colSel))).
+		Label("消息中心").Tooltip("消息中心").Disabled(func() bool { return !ready.Get() })
+	btn.OnClick(action(func() {
+		if b.open {
+			b.close()
+			return
 		}
-	}
-	ready := b.OnRefresh != nil && a.pendingAssistance() == nil
-	btn := ui.ButtonBase(c).Size(48, 36).Shrink(0).Radius(5).Label("消息中心").Tooltip("消息中心").Disabled(!ready)
-	fg := colTxt2
-	if ready {
-		fg = colTxt
-		btn.OnClick(func() {
-			if b.open {
-				b.close()
-				return
-			}
-			a.closeSessionSwitcher()
-			a.mainMenuOpen, a.deviceMenuOpen = false, false
-			b.open = true
-			b.OnRefresh()
-		})
-		if btn.Hovered() || btn.Focused() || b.open {
-			btn.Background(colSel)
+		a.closeSessionSwitcher()
+		a.mainMenuOpen, a.deviceMenuOpen = false, false
+		if b.OnRefresh == nil || a.pendingAssistance() != nil {
+			return
 		}
-	}
+		b.open = true
+		b.OnRefresh()
+	}))
 	btn.Children(func() {
-		ui.Row(c).Fill().Center().Gap(2).PassThrough().Children(func() {
-			chromeIcon(c, iconBell, 20, fg)
-			if unread > 0 {
-				ui.Box(c).Size(7, 7).Radius(4).Shrink(0).Background(colBlueD).PassThrough()
-			}
+		ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(2)).PassThrough(true).Children(func() {
+			chromeIcon(iconBell, 20, colTxt).Style(s.When(func() bool { return !ready.Get() }, s.TextColor(colTxt2)))
+			ui.Show(func() bool {
+				revision()
+				now := time.Now()
+				for _, n := range b.Items {
+					if n.visible(now) && b.Read[n.ID] < n.Version {
+						return true
+					}
+				}
+				return false
+			}, func() {
+				ui.Box().Style(s.Width(7), s.Height(7), s.Radius(4), s.NoShrink(true), s.Background(colBlueD)).PassThrough(true)
+			})
 		})
 	})
 	return btn
 }
 
-func (a *App) announcementPopup(c *ui.Context, anchor ui.Element) {
+func (a *App) announcementPopup(anchor ui.Element) {
+	c := ui.Current()
 	b := &a.Inbox
-	if a.pendingAssistance() != nil {
-		b.close()
-	}
-	if !b.open {
-		return
-	}
+	open := boolSignal(&b.open)
+	ui.Watch(open.Get, func(show, wasOpen bool) {
+		if wasOpen && !show {
+			b.close()
+		}
+	})
+	ui.Watch(func() bool {
+		revision()
+		return b.open && a.pendingAssistance() != nil
+	}, func(blocked, _ bool) {
+		if blocked {
+			b.close()
+			open.Set(false)
+		}
+	})
+	ui.PopoverBase(anchor, open, func(p ui.Element) {
+		p.Label("公告消息面板").Style(s.Width(func() float32 { return min(390, max(1, c.Size().Get().Width-16)) }),
+			s.Height(func() float32 { return min(420, max(1, c.Size().Get().Height-60)) }),
+			s.Radius(8), s.BorderWidth(1), s.BorderColor(colLine), s.Background(colWhite),
+			s.Shadow(s.BoxShadow{Y: 6, Blur: 20, Spread: -6, Color: colMenuShade}))
+		appSection(b.announcementContents)
+	})
+}
+
+func (b *AnnouncementInbox) announcementContents() {
 	now := time.Now()
 	items := make([]AnnouncementItem, 0, len(b.Items))
 	var detail *AnnouncementItem
@@ -116,70 +140,59 @@ func (a *App) announcementPopup(c *ui.Context, anchor ui.Element) {
 	if detail == nil {
 		b.selected, b.version = "", 0
 	}
-	width, height := c.Size()
-	p := ui.PopoverBase(c, anchor, &b.open, func(p ui.Element) {
-		p.Label("公告消息面板").Size(min(390, max(1, width-16)), min(420, max(1, height-60))).
-			Radius(8).Border(1, colLine).Background(colWhite).Shadow(0, 6, 20, -6, colMenuShade)
-		ui.Column(c).Fill().Padding(14).Gap(8).AlignItems(ui.Stretch).Children(func() {
-			ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "消息中心").FontSize(16).Bold().TextColor(colTxt)
-				ui.Spacer(c)
-				deviceDialogButton(c.Key("refresh"), "刷新公告", 76, 28, false, b.OnRefresh)
-				deviceDialogButton(c.Key("close"), "关闭", 52, 28, false, b.close)
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(14), s.Gap(8), s.Align(s.Stretch)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(8), s.Align(s.Center)).Children(func() {
+			ui.Text("消息中心").Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(colTxt))
+			ui.Spacer()
+			deviceDialogButton("刷新公告", 76, 28, false, b.OnRefresh)
+			deviceDialogButton("关闭", 52, 28, false, b.close)
+		})
+		if b.Status != "" {
+			ui.Text(b.Status).Style(s.FontSize(12), s.TextColor(colTxt2))
+		}
+		if b.ReadStatus != "" {
+			ui.Text(b.ReadStatus).Style(s.FontSize(12), s.TextColor(colTxt2))
+		}
+		if detail != nil {
+			ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(8), s.Align(s.Center)).Children(func() {
+				deviceDialogButton("返回列表", 76, 28, false, func() { b.selected, b.version = "", 0 })
+				if b.Read[detail.ID] < detail.Version && b.ReadStatus != "" {
+					deviceDialogButton("重试保存已读", 104, 28, false, func() { b.openItem(detail.ID, detail.Version) })
+				}
 			})
-			if b.Status != "" {
-				ui.Text(c, b.Status).FontSize(12).TextColor(colTxt2)
-			}
-			if b.ReadStatus != "" {
-				ui.Text(c, b.ReadStatus).FontSize(12).TextColor(colTxt2)
-			}
-			if detail != nil {
-				ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
-					deviceDialogButton(c.Key("back"), "返回列表", 76, 28, false, func() { b.selected, b.version = "", 0 })
-					if b.Read[detail.ID] < detail.Version && b.ReadStatus != "" {
-						deviceDialogButton(c.Key("retry-read"), "重试保存已读", 104, 28, false, func() { b.openItem(detail.ID, detail.Version) })
+			ui.ScrollView().Key("body-"+detail.ID).Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Padding(0, 2, 0, 2), s.Gap(6), s.Align(s.Stretch)).Children(func() {
+					ui.Text(detail.Title).Style(s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(colTxt))
+					ui.Text("发布于 "+detail.PublishedAt.Local().Format("2006-01-02 15:04")).Style(s.FontSize(11), s.TextColor(colTxt2))
+					if !detail.ExpiresAt.IsZero() {
+						ui.Text("到期于 "+detail.ExpiresAt.Local().Format("2006-01-02 15:04")).Style(s.FontSize(11), s.TextColor(colTxt2))
 					}
+					ui.Text(detail.Body).Style(s.FontSize(13), s.TextColor(colTxt))
 				})
-				ui.Scroll(c.Key("body-" + detail.ID)).Grow(1).MinHeight(0).FillWidth().Children(func() {
-					ui.Column(c).FillWidth().PaddingX(2).Gap(6).AlignItems(ui.Stretch).Children(func() {
-						ui.Text(c, detail.Title).FontSize(15).Bold().TextColor(colTxt)
-						ui.Text(c, "发布于 "+detail.PublishedAt.Local().Format("2006-01-02 15:04")).FontSize(11).TextColor(colTxt2)
-						if !detail.ExpiresAt.IsZero() {
-							ui.Text(c, "到期于 "+detail.ExpiresAt.Local().Format("2006-01-02 15:04")).FontSize(11).TextColor(colTxt2)
-						}
-						ui.Text(c, detail.Body).FontSize(13).TextColor(colTxt)
-					})
-				})
-				return
-			}
-			ui.Text(c, fmt.Sprintf("公告 · %d 条未读", unread)).FontSize(12).TextColor(colTxt2)
-			if len(items) == 0 {
-				ui.Box(c).Grow(1).MinHeight(0).Center().Children(func() { ui.Text(c, "暂无公告").FontSize(13).TextColor(colTxt2) })
-				return
-			}
-			ui.Scroll(c.Key("list")).Grow(1).MinHeight(0).FillWidth().Children(func() {
-				ui.Column(c).FillWidth().Gap(5).AlignItems(ui.Stretch).Children(func() {
-					for _, n := range items {
-						row := c.Key(n.ID)
-						rowButton := ui.ButtonBase(row).FillWidth().Height(48).Shrink(0).Radius(5).Label(n.Title).
-							Background(colField).OnClick(func() { b.openItem(n.ID, n.Version) })
-						if rowButton.Hovered() || rowButton.Focused() {
-							rowButton.Background(colBluePale)
-						}
-						rowButton.Children(func() {
-							ui.Row(row).Fill().PaddingX(9).Gap(8).AlignItems(ui.Center).PassThrough().Children(func() {
-								ui.Text(row, n.Title).Grow(1).MinWidth(0).SingleLine().FontSize(13).TextColor(colTxt).PassThrough()
-								if b.Read[n.ID] < n.Version {
-									ui.Text(row, "未读").Shrink(0).FontSize(11).TextColor(colBlueD).PassThrough()
-								}
-							})
+			})
+			return
+		}
+		ui.Textf("公告 · %d 条未读", unread).Style(s.FontSize(12), s.TextColor(colTxt2))
+		if len(items) == 0 {
+			ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Align(s.Center), s.Justify(s.Center)).Children(func() { ui.Text("暂无公告").Style(s.FontSize(13), s.TextColor(colTxt2)) })
+			return
+		}
+		ui.ScrollView().Key("list").Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(5), s.Align(s.Stretch)).Children(func() {
+				for _, n := range items {
+					rowButton := ui.ButtonBase().Key(n.ID).Style(s.Width(s.Fill), s.Height(48), s.NoShrink(true), s.Radius(5), s.Background(colField)).Label(n.Title).
+						OnClick(action(func() { b.openItem(n.ID, n.Version) }))
+					rowButton.Style(s.Hover(s.Background(colBluePale)), s.Focused(s.Background(colBluePale)))
+					rowButton.Children(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(0, 9, 0, 9), s.Gap(8), s.Align(s.Center)).PassThrough(true).Children(func() {
+							ui.Text(n.Title).Style(s.Grow(1), s.MinWidth(0), s.SingleLine(true), s.FontSize(13), s.TextColor(colTxt)).PassThrough(true)
+							if b.Read[n.ID] < n.Version {
+								ui.Text("未读").Style(s.NoShrink(true), s.FontSize(11), s.TextColor(colBlueD)).PassThrough(true)
+							}
 						})
-					}
-				})
+					})
+				}
 			})
 		})
 	})
-	if p.Valid() && p.Dismissed() {
-		b.close()
-	}
 }

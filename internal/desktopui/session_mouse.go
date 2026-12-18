@@ -3,6 +3,7 @@ package desktopui
 import (
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -24,6 +25,12 @@ type desktopMouse struct {
 	gameButtons                      uint8 // releases must not reposition the pointer after a mode change
 	notice                           string
 	noticeUntil                      time.Time
+
+	// The same canvas can own more than one Windows mouse button.
+	buttons                   uint8
+	x, y                      float32
+	over, positioned, pending bool
+	invalidate                func()
 }
 
 // SetMouseScene is a hint, never permission to acquire input. Only a clicked,
@@ -53,6 +60,8 @@ func (s *Session) setMousePolicy(policy mousePolicy) {
 	}
 }
 
+func (m *desktopMouse) held() bool { return m.buttons != 0 }
+
 func (m *desktopMouse) game() bool {
 	return !m.fallback && (m.policy == mouseGame ||
 		m.policy == mouseSmart && !m.until.IsZero() && time.Now().Before(m.until))
@@ -65,11 +74,15 @@ func (m *desktopMouse) flash(text string) {
 func (s *Session) releaseMouse() {
 	if s.mouse.captured {
 		s.mouse.captured = false
-		s.OnCaptureMouse(false)
+		if s.OnCaptureMouse != nil {
+			s.OnCaptureMouse(false)
+		}
 		s.mouse.notice = ""
 		// A native WM_INPUT failure can bypass the UI event loop. Restore
 		// the pointer and overlays without waiting for another full build.
-		s.inputServices.Invalidate()
+		if s.mouse.invalidate != nil {
+			s.mouse.invalidate()
+		}
 	}
 }
 
@@ -100,31 +113,47 @@ func (s *Session) expireMouse() bool {
 	return false
 }
 
-func (s *Session) updateDesktopMouse(c *ui.Context, canvas ui.Element) {
+// Re-evaluate a scene change against the retained canvas. Only a primary
+// click can arm it. A pointer over the title bar or letterbox cannot lock it.
+func (s *Session) updateDesktopMouse() {
 	m := &s.mouse
 	if s.OnCaptureMouse == nil {
+		s.releaseMouse()
 		return
 	}
 	if m.policy == mouseSmart && !m.until.IsZero() {
 		if left := time.Until(m.until); left > 0 {
-			c.After(left)
-		} else {
-			s.expireMouse()
+			until := m.until
+			ui.OnCleanup(ui.Current().After(left, func() {
+				if m.until == until && m.policy == mouseSmart {
+					s.expireMouse()
+					Refresh()
+				}
+			}))
+		} else if s.expireMouse() {
+			Refresh()
+			return
 		}
 	}
 	if !m.game() {
 		s.releaseMouse()
 		return
 	}
-	if s.inputArmed && !m.captured {
-		x, y, over := canvas.PointerPosition()
-		bounds := s.inputSurface.Bounds(c)
-		if _, _, inside := s.inputPosition(bounds.W, bounds.H, x, y); over && inside && canvas.Hovered() {
-			s.startMouse()
-		}
+	s.captureUnderPointer()
+}
+
+// A move can precede a press in the same input batch. Delay hover-only
+// capture until it drains, so an acquisition click never fires a shot.
+func (s *Session) captureUnderPointer() {
+	m := &s.mouse
+	if m.captured || !m.over || !m.positioned || !s.inputArmed || !s.acceptsInput() ||
+		!s.inputSurface.Focused() || s.OnCaptureMouse == nil || !m.game() {
+		return
 	}
-	if m.captured {
-		canvas.Cursor(ui.CursorNone)
+	bounds := s.inputSurface.Bounds()
+	if _, _, inside := s.inputPosition(bounds.W, bounds.H, m.x, m.y); inside {
+		s.startMouse()
+		Refresh()
 	}
 }
 
@@ -138,10 +167,11 @@ func (s *Session) RawMouse(dx, dy int32) {
 		s.ResetInput()
 		return
 	}
-	s.OnInput(SessionInput{Event: ui.InputEvent{Kind: ui.InputPointerMove, Pointer: ui.PointerMouse, Button: -1}, Inside: true, Rel: true, DX: dx, DY: dy})
+	s.OnInput(SessionInput{Event: ui.InputEvent{Kind: InputPointerMove, Pointer: ui.PointerMouse, Button: -1}, Inside: true, Rel: true, DX: dx, DY: dy})
 }
 
-func (s *Session) desktopMouseHint(c *ui.Context) {
+func (s *Session) desktopMouseHint() {
+	c := ui.Current()
 	if s.OnCaptureMouse == nil || !s.acceptsInput() {
 		return
 	}
@@ -149,14 +179,14 @@ func (s *Session) desktopMouseHint(c *ui.Context) {
 	text := ""
 	if left := time.Until(m.noticeUntil); left > 0 && m.notice != "" {
 		text = m.notice
-		c.After(left)
+		ui.OnCleanup(c.After(left, func() { m.notice = ""; Refresh() }))
 	} else if !m.captured && m.game() {
 		text = "单击画面进入游戏视角  ·  Shift + Esc 释放鼠标"
 	}
 	if text != "" {
-		ui.Row(c).Absolute().Top(16).Left(0).Right(0).Justify(ui.Center).PassThrough().Children(func() {
-			ui.Row(c).Padding(7, 14).Radius(16).Background(colStatLayer).PassThrough().Children(func() {
-				ui.Text(c, text).FontSize(12).TextColor(colWhite).SingleLine().PassThrough()
+		ui.Row().Style(style.Position(style.Absolute), style.Top(16), style.Left(0), style.Right(0), style.Justify(style.Center)).PassThrough(true).Children(func() {
+			ui.Row().Style(style.Padding(7, 14), style.Radius(16), style.Background(colStatLayer)).PassThrough(true).Children(func() {
+				ui.Text(text).Style(style.FontSize(12), style.TextColor(colWhite), style.SingleLine(true)).PassThrough(true)
 			})
 		})
 	}

@@ -64,13 +64,13 @@ func TestSessionKeyEchoDrawsOverlay(t *testing.T) {
 	s.KeyEcho = true
 	s.echoText, s.echoAt = "Ctrl+Shift+M", time.Now()
 
-	w := ui.NewTester(s.View, 960, 640)
+	w := newTestWindow(t, s.View, 960, 640)
 	if !w.HasText("Ctrl+Shift+M") {
 		t.Fatalf("overlay missing the combination, got %q", w.Texts())
 	}
 
 	s.echoAt = time.Now().Add(-2 * keyEchoHold)
-	w = ui.NewTester(s.View, 960, 640)
+	w = newTestWindow(t, s.View, 960, 640)
 	if w.HasText("Ctrl+Shift+M") {
 		t.Fatalf("expired overlay still drawn, got %q", w.Texts())
 	}
@@ -80,9 +80,9 @@ func TestSessionKeyEchoClearsOnLocalActions(t *testing.T) {
 	s := sampleSession()
 	s.KeyEcho = true
 	var keys []ui.InputEvent
-	w := shortcutInputWindow(s, &keys)
+	w := shortcutInputWindow(t, s, &keys)
 	s.OnInput = func(in SessionInput) bool { return in.Event.Key != ui.KeyB }
-	w.ClickAt(480, 300)
+	w.ClickAt(ui.Point{X: 480, Y: 300})
 	w.Key(0, ui.KeyB)
 	if s.echoText != "" {
 		t.Fatalf("rejected key echoed: %q", s.echoText)

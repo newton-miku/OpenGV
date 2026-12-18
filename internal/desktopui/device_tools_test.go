@@ -19,7 +19,7 @@ func TestMoreToolsPanelAndOrdering(t *testing.T) {
 			t.Error("file action lost endpoint, credential or modal dismissal")
 		}
 	}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	click := func(label string) {
 		t.Helper()
 		if err := w.Click(label); err != nil {
@@ -38,7 +38,7 @@ func TestMoreToolsPanelAndOrdering(t *testing.T) {
 	}
 	// While the overlay is open, a click on the dimmed settings entry closes
 	// the dialog without navigating the window underneath.
-	w.ClickAt(80, 645)
+	w.ClickAt(ui.Point{X: 80, Y: 645})
 	if a.Nav != navDevice || a.moreToolsOpen {
 		t.Fatal("modal click leaked through to settings or did not dismiss")
 	}
@@ -62,17 +62,17 @@ func TestMoreToolsPanelAndOrdering(t *testing.T) {
 		t.Fatal("toolbar did not use saved order")
 	}
 	click("更多功能")
-	w.SetSize(800, 520)
+	w.Resize(800, 520)
 	button, ok := w.Find("关闭更多工具")
 	if !ok || button.H <= 0 || button.Y+button.H > 520 {
 		t.Fatalf("dialog footer clipped: %+v", button)
 	}
 	click("关闭更多工具")
-	w.SetSize(920, 680)
+	w.Resize(920, 680)
 	click("更多功能")
 	// The first two rows swapped. Click the second modal row, not the toolbar behind it.
 	panel, _ = w.Find("更多工具")
-	w.ClickAt(panel.X+80, panel.Y+71+16+60+28)
+	w.ClickAt(ui.Point{X: panel.X + 80, Y: panel.Y + 71 + 16 + 60 + 28})
 	if called != 1 || a.moreToolsOpen || a.Nav != navDevice {
 		t.Fatalf("file action calls=%d nav=%d open=%v", called, a.Nav, a.moreToolsOpen)
 	}
@@ -100,7 +100,7 @@ func TestAccountDetailToolsUseTheAccountSession(t *testing.T) {
 		opened = append(opened, tool)
 		return nil
 	}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	if !w.HasText("文件传输、终端和端口映射会直接打开对应工具窗口。") {
 		t.Fatal("missing the visible toolbar notice")
 	}
@@ -113,7 +113,7 @@ func TestAccountDetailToolsUseTheAccountSession(t *testing.T) {
 		if !ok || b.W <= 0 || b.H <= 0 {
 			t.Fatalf("missing toolbar action %q", tc.label)
 		}
-		w.ClickAt(b.X+b.W/2, b.Y+b.H/2)
+		w.ClickAt(b.Center())
 		if len(opened) == 0 || opened[len(opened)-1] != tc.tool {
 			t.Fatalf("clicking %q opened %v, want %q", tc.label, opened, tc.tool)
 		}
@@ -124,7 +124,7 @@ func TestAccountDetailToolsUseTheAccountSession(t *testing.T) {
 	if !ok {
 		t.Fatal("missing More Tools dialog")
 	}
-	w.ClickAt(panel.X+80, panel.Y+71+16+28)
+	w.ClickAt(ui.Point{X: panel.X + 80, Y: panel.Y + 71 + 16 + 28})
 	if len(opened) != 4 || opened[3] != DeviceToolFiles || a.moreToolsOpen {
 		t.Fatalf("more-tools file action = %v open=%v", opened, a.moreToolsOpen)
 	}
@@ -153,7 +153,7 @@ func TestAccountDeviceToolUnavailableReasons(t *testing.T) {
 					t.Errorf("%s disabled=%v reason=%q, want %q", it.label, it.run == nil, reason, tc.want)
 				}
 			}
-			w := ui.NewTester(a.View, 920, 680)
+			w := newTestWindow(t, a.View, 920, 680)
 			if !w.HasText("工具不可用：" + tc.want) {
 				t.Errorf("detail does not show %q", "工具不可用："+tc.want)
 			}
@@ -176,7 +176,7 @@ func TestOnlineAccountDeviceToolReasons(t *testing.T) {
 	if it, reason := a.availableDeviceTool(toolWatch); it.run != nil || reason != "尚未接入" {
 		t.Errorf("watch disabled=%v reason=%q", it.run == nil, reason)
 	}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	if !w.HasText("文件传输、终端和端口映射会直接打开对应工具窗口。") {
 		t.Error("detail does not explain the direct account tools")
 	}

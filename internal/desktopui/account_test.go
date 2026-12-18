@@ -8,7 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-func accountClick(t *testing.T, w *ui.Tester, label string) {
+func accountClick(t *testing.T, w *testWindow, label string) {
 	t.Helper()
 	if err := w.Click(label); err != nil {
 		t.Fatal(err)
@@ -17,7 +17,7 @@ func accountClick(t *testing.T, w *ui.Tester, label string) {
 
 func TestDeviceInfoViaOptionsAndQuickLaunchStaysOnDevice(t *testing.T) {
 	a := &App{Nav: navDevice, selected: Device{ID: "116307182", Name: "My-Desktop", Addr: "10.0.0.9:47000", Res: "1920x1080"}}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	if w.HasText("设备信息") || !w.HasText("快速启动") {
 		t.Fatal("quick launch should follow the toolbar, not an always-open identity card")
 	}
@@ -25,7 +25,7 @@ func TestDeviceInfoViaOptionsAndQuickLaunchStaysOnDevice(t *testing.T) {
 	if !ok || add.W <= 0 || add.H <= 0 {
 		t.Fatal("missing quick-launch tile")
 	}
-	w.ClickAt(add.X+add.W/2, add.Y+add.H/2)
+	w.ClickAt(add.Center())
 	if a.Nav != navDevice || !w.HasText("暂未支持快速启动") {
 		t.Fatal("unsupported quick launch sent user to another page or hid the reason")
 	}
@@ -44,12 +44,12 @@ func TestSidebarShowsAccountGroupForOnlyThisComputer(t *testing.T) {
 	a := &App{Nav: navRemote}
 	a.Account.Configured = true
 	a.Account.SetDirectory("alice", []AccountDevice{{ID: "116307182", Name: "本机样例", Online: true, Current: true}})
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	if !w.HasText("我的设备") || !w.HasText("暂无其他设备") || w.HasText("本机样例") {
 		t.Fatal("single-device account must have a group without a self-connection row")
 	}
 	a.Account.SetDirectory("", nil)
-	w = ui.NewTester(a.View, 920, 680)
+	w = newTestWindow(t, a.View, 920, 680)
 	if slices.Contains(w.Texts(), "我的设备") || slices.Contains(w.Texts(), "暂无其他设备") {
 		t.Fatal("account group remained visible after logout")
 	}
@@ -65,7 +65,7 @@ func TestSidebarSeparatesLANAndAccountDevices(t *testing.T) {
 	})
 	var target string
 	a.Account.Desktop.OnConnect = func(id string) { target = id }
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	if !w.HasText("局域网设备") || !w.HasText("LAN-PC") {
 		t.Fatal("LAN devices must stay inside the LAN group")
 	}
@@ -102,7 +102,7 @@ func TestAllDevicesShowsSelfOnlyOnceIndependentOfSidebar(t *testing.T) {
 		{ID: "123456789", Name: "Local account name", Current: true, Online: true},
 		{ID: "987654321", Name: "Account peer", Online: true},
 	})
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	if w.HasText("Local account name") || w.HasText("Device with local marker") {
 		t.Fatalf("sidebar displayed the local identity: %q", w.Texts())
 	}
@@ -112,7 +112,7 @@ func TestAllDevicesShowsSelfOnlyOnceIndependentOfSidebar(t *testing.T) {
 	}
 	a.devicesCollapsed = true
 	a.accountDevicesCollapsed = true
-	w.Frame()
+	w.refresh()
 	accountClick(t, w, "全部设备")
 	for _, label := range []string{"Local account name", "本机", "Account peer", "This PC", "局域网设备 1"} {
 		if !w.HasText(label) {
@@ -141,12 +141,12 @@ func TestAllDevicesKeepsSelfAfterSignOutWithoutDiscovery(t *testing.T) {
 	a := &App{Nav: navDevices, Self: Device{Name: "Local hostname"}}
 	a.Account.Configured = true
 	a.Account.SetDirectory("alice", []AccountDevice{{ID: "123456789", Name: "Account name", Current: true}})
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	if !w.HasText("Account name") || !w.HasText("本机") || !w.HasText("暂未发现局域网设备") {
 		t.Fatalf("signed-in local row with empty discovery: %q", w.Texts())
 	}
 	a.Account.SetDirectory("", nil)
-	w.Frame()
+	w.refresh()
 	if w.HasText("Account name") || !w.HasText("Local hostname") || !w.HasText("本机") {
 		t.Fatalf("signed-out local row with empty discovery: %q", w.Texts())
 	}
@@ -168,7 +168,7 @@ func TestAccountDeviceDetailConnectedState(t *testing.T) {
 		shown++
 		return showErr
 	}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	if !w.HasText("等待远端画面…") || !w.HasText("暂无桌面预览") || w.HasText("控制中") || w.HasText("已建立远程连接") {
 		t.Fatal("starting a window must not imply video or a desktop preview")
 	}
@@ -177,7 +177,7 @@ func TestAccountDeviceDetailConnectedState(t *testing.T) {
 		t.Fatal("waiting session accepted a click")
 	}
 	a.Account.Desktop.OutgoingPhase = DesktopStreaming
-	w.Frame()
+	w.refresh()
 	for _, label := range []string{"控制中", "显示远控窗口", "已建立远程连接", "文件传输", "观看模式"} {
 		if !w.HasText(label) {
 			t.Fatalf("connected account detail missing %q", label)
@@ -198,7 +198,7 @@ func TestAccountDeviceDetailConnectedState(t *testing.T) {
 		t.Fatal("account detail disconnect did not cancel the public session")
 	}
 	a.Account.Desktop.OutgoingPhase = DesktopEnded
-	w.Frame()
+	w.refresh()
 	if !w.HasText("会话已结束") || w.HasText("已建立远程连接") || w.HasText("控制中") {
 		t.Fatal("an ended session window must not keep the connection badge")
 	}
@@ -213,7 +213,7 @@ func TestAccountLoginNavigationAndSubmission(t *testing.T) {
 	var user, pw string
 	a.Account.Configured = true
 	a.Account.OnLogin = func(u, p string) { user, pw = u, p }
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	accountClick(t, w, "账户")
 	if a.Nav != navAccount {
 		t.Fatal("account button did not navigate")
@@ -239,7 +239,7 @@ func TestAccountDesktopReceivePolicyAndDeviceLaunch(t *testing.T) {
 	var target string
 	a.Account.Desktop.OnMode = func(m AccountReceiveMode) { mode = m; a.Account.Desktop.Mode = m }
 	a.Account.Desktop.OnConnect = func(id string) { target = id }
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	accountClick(t, w, "开启同账号免密")
 	if mode != AccountReceiveTrusted {
 		t.Fatal("the receiving-device trusted toggle did not reach its handler")
@@ -249,11 +249,13 @@ func TestAccountDesktopReceivePolicyAndDeviceLaunch(t *testing.T) {
 		t.Fatalf("device launch targeted %q", target)
 	}
 	a.Account.Desktop.Applying = true
+	w.refresh()
 	accountClick(t, w, "逐次确认")
 	if mode != AccountReceiveTrusted {
 		t.Fatal("receive policy changed while the update was pending")
 	}
 	a.Account.Busy = true
+	w.refresh()
 	accountClick(t, w, "关闭公网接收")
 	if mode != AccountReceiveOff {
 		t.Fatal("the receiving device could not turn off access")
@@ -261,12 +263,14 @@ func TestAccountDesktopReceivePolicyAndDeviceLaunch(t *testing.T) {
 	a.Account.Busy = false
 	a.Account.Desktop.Applying = false
 	a.Account.Desktop.OnCancel = func() {}
+	w.refresh()
 	accountClick(t, w, "公网远控")
 	if target != "987654321" {
 		t.Fatal("a second window replaced the pending session")
 	}
 	a.Account.Desktop.OnCancel = nil
 	a.assistReceiver.Session = &AssistanceSession{}
+	w.refresh()
 	row, ok := w.AccessByRole(ui.RoleButton, "公网远控")
 	if !ok || !row.Disabled {
 		t.Fatal("inbound desktop ownership did not disable the outgoing device action")
@@ -282,7 +286,7 @@ func TestAccountDeviceSignOutRequiresConfirmation(t *testing.T) {
 	})
 	var revoked string
 	a.Account.OnRemove = func(id string) { revoked = id }
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	accountClick(t, w, "让设备退出登录")
 	if revoked != "" || a.Account.confirmID != "987654321" {
 		t.Fatal("sign-out did not require confirmation for the selected device")

@@ -60,7 +60,7 @@ func TestSessionSwitcherYieldsToIncoming(t *testing.T) {
 	s := &AssistanceSession{Peer: "Fixture", Public: true, WatchOnly: true, Disconnect: func() { stops++ }}
 	a.SetAccountAssistanceStatus(nil, s, 0)
 	a.assistExpanded = false
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	accountClick(t, w, "会话窗口")
 	if a.sessionsOpen || !w.HasText("本机被观看中") || stops != 0 || len(a.switcherRows()) != 0 {
 		t.Fatal("title bar did not return to local session status")
@@ -91,7 +91,7 @@ func TestSessionSwitcherRecallsExistingWindow(t *testing.T) {
 		}
 		v.OnConnect = func(string) { t.Fatal("new control invitation") }
 		v.OnWatch = func(string) { t.Fatal("new view invitation") }
-		w := ui.NewTester(a.View, 920, 680)
+		w := newTestWindow(t, a.View, 920, 680)
 		accountClick(t, w, "会话窗口")
 		if !w.HasText("当前会话") {
 			t.Fatal("title bar did not open the current sessions panel")
@@ -109,7 +109,7 @@ func TestSessionSwitcherRecallsExistingWindow(t *testing.T) {
 
 // Find also returns offscreen rows. Compare the whole button with its clipped
 // accessibility bounds to catch a selection hiding under the header or footer.
-func focusedSwitcherRow(t *testing.T, w *ui.Tester, target string) ui.AccessInfo {
+func focusedSwitcherRow(t *testing.T, w *testWindow, target string) ui.AccessInfo {
 	t.Helper()
 	for _, n := range w.AccessAll() {
 		if n.Role != ui.RoleButton || !n.Focused {
@@ -140,11 +140,11 @@ func TestSessionSwitcherKeyboardAndViewport(t *testing.T) {
 	if !a.SelectDevice(last) {
 		t.Fatal("missing fixture device")
 	}
-	w := ui.NewTester(a.View, 920, 680)
+	w := newTestWindow(t, a.View, 920, 680)
 	accountClick(t, w, "会话窗口")
 	focusedSwitcherRow(t, w, last)
 	head, _ := w.Find("当前会话")
-	w.ClickAt(head.X+10, head.Y+12)
+	w.ClickAt(ui.Point{X: head.X + 10, Y: head.Y + 12})
 	focusedSwitcherRow(t, w, last)
 	w.SetFocused(false)
 	w.SetFocused(true)
@@ -157,7 +157,7 @@ func TestSessionSwitcherKeyboardAndViewport(t *testing.T) {
 	focusedSwitcherRow(t, w, windows[0].Address)
 	w.Key(0, ui.KeyUp)
 	focusedSwitcherRow(t, w, last)
-	w.SetSize(320, 226)
+	w.Resize(320, 226)
 	focusedSwitcherRow(t, w, last)
 	w.Key(0, ui.KeyDown)
 	focusedSwitcherRow(t, w, windows[0].Address)
@@ -179,7 +179,7 @@ func TestSessionSwitcherKeyboardAndViewport(t *testing.T) {
 		t.Fatalf("Escape must return to opener without showing a session: open=%v shown=%v", a.sessionsOpen, shown)
 	}
 
-	w.SetSize(920, 680)
+	w.Resize(920, 680)
 	w.Key(0, ui.KeyEnter) // Reopen from the title button, then keep Enter held.
 	w.KeyRepeat(0, ui.KeyEnter)
 	focusedSwitcherRow(t, w, last)
@@ -201,21 +201,21 @@ func TestSessionSwitcherRosterChangesAndFailure(t *testing.T) {
 	}
 	a := &App{Nav: navSettings, LANSessionWindows: func() []LANSessionWindow { return windows }}
 	a.openSessionSwitcher()
-	w := ui.NewTester(a.sessionSwitcher, 260, 190)
+	w := newTestWindow(t, a.sessionSwitcher, 260, 190)
 	w.Key(0, ui.KeyDown)
 	want := windows[1].Address
 	windows[1], windows[7] = windows[7], windows[1]
-	w.Frame()
+	w.refresh()
 	focusedSwitcherRow(t, w, want)
 	w.Key(0, ui.KeySpace)
 	if !a.sessionsOpen || shows != 1 || !w.HasText("显示窗口失败") {
 		t.Fatal("failed activation must leave the dialog usable")
 	}
 	focusedSwitcherRow(t, w, want)
-	w.KeyDown(ui.KeySpace)
+	w.KeyPress(0, ui.KeySpace)
 	windows = windows[:7]
-	w.Frame()
-	w.KeyUp(ui.KeySpace)
+	w.refresh()
+	w.KeyRelease(0, ui.KeySpace)
 	focusedSwitcherRow(t, w, windows[6].Address)
 	if shows != 1 || a.sessionsError != "" || w.HasText("显示窗口失败") {
 		t.Fatal("removal activated a neighbour or carried over a stale error")
@@ -226,7 +226,7 @@ func TestSessionSwitcherRosterChangesAndFailure(t *testing.T) {
 		t.Fatal("held Enter should not repeatedly retry a failed activation")
 	}
 	windows = nil
-	w.Frame()
+	w.refresh()
 	if !w.HasText("暂无可切换的会话窗口") || !w.Focused("关闭会话列表") || w.HasText("显示窗口失败") {
 		t.Fatal("empty list did not fall back to Close")
 	}
@@ -246,23 +246,23 @@ func TestSessionSwitcherManualScrollAndCancel(t *testing.T) {
 	}
 	a := &App{LANSessionWindows: func() []LANSessionWindow { return windows }}
 	a.openSessionSwitcher()
-	w := ui.NewTester(a.sessionSwitcher, 320, 280)
+	w := newTestWindow(t, a.sessionSwitcher, 320, 280)
 	n := focusedSwitcherRow(t, w, windows[0].Address)
-	w.Scroll(n.Bounds.X+15, n.Bounds.Y+12, 0, 2000)
-	if scrolled, ok := w.Access(n.Name); !ok || !scrolled.Offscreen {
+	w.Scroll(ui.Point{X: n.Bounds.X + 15, Y: n.Bounds.Y + 12}, 0, 2000)
+	if scrolled, ok := w.AccessNamed(n.Name); !ok || !scrolled.Offscreen {
 		t.Fatal("selection pinned the list against manual scrolling")
 	}
 	w.Key(0, ui.KeyEnter) // Reveal before confirming an unseen target.
 	focusedSwitcherRow(t, w, windows[0].Address)
-	w.KeyDown(ui.KeySpace)
+	w.KeyPress(0, ui.KeySpace)
 	w.Key(0, ui.KeyEscape)
-	w.KeyUp(ui.KeySpace)
+	w.KeyRelease(0, ui.KeySpace)
 	if a.sessionsOpen {
 		t.Fatal("Escape did not cancel a pending keyboard press")
 	}
 	a.openSessionSwitcher()
-	w.Frame()
-	w.ClickAt(3, 3)
+	w.refresh()
+	w.ClickAt(ui.Point{X: 3, Y: 3})
 	if a.sessionsOpen {
 		t.Fatal("backdrop click did not dismiss the switcher")
 	}
@@ -282,16 +282,16 @@ func TestSessionSwitcherLongNames(t *testing.T) {
 		return []LANSessionWindow{{addr, func() error { calls++; return nil }}}
 	}
 	a.openSessionSwitcher()
-	w := ui.NewTester(a.sessionSwitcher, 280, 340)
+	w := newTestWindow(t, a.sessionSwitcher, 280, 340)
 	for _, item := range []struct{ name, target, kind string }{
 		{cn, id, "只读观看"}, {en, addr, "局域网远控"},
 	} {
 		for _, scale := range []float32{1, 1.25, 1.5} {
 			w.SetScale(scale)
-			w.SetSize(240, 180)
+			w.Resize(240, 180)
 			focusedSwitcherRow(t, w, item.target)
 		}
-		w.SetSize(280, 340)
+		w.Resize(280, 340)
 		n := focusedSwitcherRow(t, w, item.target)
 		name, ok := w.Find(item.name)
 		endpoint, found := w.Find(item.target)
@@ -303,7 +303,7 @@ func TestSessionSwitcherLongNames(t *testing.T) {
 		w.Key(0, ui.KeyDown)
 	}
 	r, _ := w.Find(en)
-	w.Move(r.X+5, r.Y+5)
+	w.MoveTo(ui.Point{X: r.X + 5, Y: r.Y + 5})
 	w.Advance(time.Second)
 	if tip, ok := w.Find(en + " · " + addr); !ok || tip.X < 0 || tip.X+tip.W > 280 {
 		t.Fatalf("full name and address not available on hover: %+v", tip)
@@ -313,7 +313,7 @@ func TestSessionSwitcherLongNames(t *testing.T) {
 		t.Fatal("Escape only dismissed the tooltip or activated a window")
 	}
 	a.openSessionSwitcher()
-	w.Frame()
+	w.refresh()
 	accountClick(t, w, en)
 	if a.sessionsOpen || calls != 1 {
 		t.Fatal("clicking the name did not recall exactly its original window")
@@ -329,12 +329,12 @@ func TestSessionSwitcherNameKeepsBothEnds(t *testing.T) {
 		return []LANSessionWindow{{addr, func() error { t.Fatal("unexpected show"); return nil }}}
 	}}
 	a.openSessionSwitcher()
-	w := ui.NewTester(a.sessionSwitcher, 280, 220)
+	w := newTestWindow(t, a.sessionSwitcher, 280, 220)
 	for _, part := range []string{"设计中心", "WORKSTATION"} {
 		render := func(left, middle, right string) []byte {
 			side := strings.Repeat(part, 5)
 			a.Devs[0].Name = left + side + middle + side + right
-			w.Frame()
+			w.refresh()
 			return bytes.Clone(w.Image().Pix)
 		}
 		base := render("A", "1", "01")

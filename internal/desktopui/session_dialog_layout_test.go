@@ -14,7 +14,7 @@ import (
 
 // Access reports clipped bounds: a button can still be clickable at its
 // center while part of its 60x36 minimum target is outside the panel.
-func checkSessionDialogButtons(t *testing.T, w *ui.Tester, labels ...string) {
+func checkSessionDialogButtons(t *testing.T, w *testWindow, labels ...string) {
 	t.Helper()
 	dialog, ok := w.AccessByRole(ui.RoleDialog, "")
 	if !ok {
@@ -42,9 +42,9 @@ func TestSessionDialogLayout(t *testing.T) {
 			s, restarts, shutdowns := powerFixture()
 			s.PeerName = peer
 			s.askPower(power.Restart)
-			w := ui.NewTester(s.View, width, height)
-			if r, ok := w.Find(power.AbortHint); !ok || r.H < 12 {
-				t.Fatalf("long device name hid the cancellation hint: %+v", r)
+			w := newTestWindow(t, s.View, width, height)
+			if n, ok := w.AccessNamed(power.AbortHint); !ok || n.Offscreen || n.Bounds.H < 12 {
+				t.Fatalf("long device name hid the cancellation hint: %+v", n.Bounds)
 			}
 			checkSessionDialogButtons(t, w, "取消", "确认重启")
 			if err := w.Click("取消"); err != nil || s.powerOpen || *restarts != 0 || *shutdowns != 0 {
@@ -52,8 +52,8 @@ func TestSessionDialogLayout(t *testing.T) {
 			}
 			s.askPower(power.Shutdown)
 			w.SetScale(1.25)
-			w.Frame()
-			w.Scroll(float32(width)/2, float32(height)/2, 0, 1000)
+			w.refresh()
+			w.Scroll(ui.Point{X: float32(width) / 2, Y: float32(height) / 2}, 0, 1000)
 			checkSessionDialogButtons(t, w, "取消", "确认关机")
 			if err := w.Click("确认关机"); err != nil || s.powerOpen || *restarts != 0 || *shutdowns != 1 {
 				t.Fatalf("confirm: %v, open=%v requests=%d/%d", err, s.powerOpen, *restarts, *shutdowns)
@@ -69,7 +69,7 @@ func TestSessionDialogLayout(t *testing.T) {
 			reason := strings.Repeat("不认识的目标按键「MissingKey」。", 32)
 			*applyErr = errors.New(reason)
 			s.askKeymap()
-			w := ui.NewTester(s.View, width, height)
+			w := newTestWindow(t, s.View, width, height)
 			checkSessionDialogButtons(t, w, "清空", "取消", "应用")
 			reject := func() {
 				t.Helper()
@@ -77,14 +77,14 @@ func TestSessionDialogLayout(t *testing.T) {
 					t.Fatalf("rejected apply: %v, open=%v applied=%v", err, s.keymapOpen, *applied)
 				}
 				checkSessionDialogButtons(t, w, "清空", "取消", "应用")
-				if r, ok := w.Find(reason); !ok || r.H < 12 {
-					t.Fatalf("rejection not visible after apply: %+v", r)
+				if n, ok := w.AccessNamed(reason); !ok || n.Offscreen || n.Bounds.H < 12 {
+					t.Fatalf("rejection not visible after apply: %+v", n.Bounds)
 				}
 			}
 			reject()
-			w.Scroll(float32(width)/2, float32(height)/2, 0, -10000)
-			if r, ok := w.Find(reason); ok && r.H > 0 {
-				t.Fatalf("error prevented scrolling back to presets: %+v", r)
+			w.Scroll(ui.Point{X: float32(width) / 2, Y: float32(height) / 2}, 0, -10000)
+			if n, ok := w.AccessNamed(reason); ok && !n.Offscreen && n.Bounds.H > 0 {
+				t.Fatalf("error prevented scrolling back to presets: %+v", n.Bounds)
 			}
 			reject()
 			if err := w.Click("清空"); err != nil || len(s.keymapDraft) != 0 || s.keymapError != "" {
@@ -97,10 +97,10 @@ func TestSessionDialogLayout(t *testing.T) {
 			*applyErr = nil
 			s.askKeymap()
 			w.SetScale(1.25)
-			w.Frame()
-			w.Scroll(float32(width)/2, float32(height)/2, 0, 10000)
-			if r, ok := w.Find(keymapDraftText(live)); !ok || r.H < 12 {
-				t.Fatalf("cannot scroll to current mappings: %+v", r)
+			w.refresh()
+			w.Scroll(ui.Point{X: float32(width) / 2, Y: float32(height) / 2}, 0, 10000)
+			if n, ok := w.AccessNamed(keymapDraftText(live)); !ok || n.Offscreen || n.Bounds.H < 12 {
+				t.Fatalf("cannot scroll to current mappings: %+v", n.Bounds)
 			}
 			checkSessionDialogButtons(t, w, "清空", "取消", "应用")
 			if err := w.Click("应用"); err != nil || s.keymapOpen || !slices.Equal(live, *applied) {

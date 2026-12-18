@@ -8,10 +8,10 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// Click the actual menu row: ChooseMenuItem doesn't exercise layout or hit testing.
-func openOptionsAt(t *testing.T, s *Session, width, height int, dpi float32) *ui.Tester {
+// Check the menu row geometry before clicking its center.
+func openOptionsAt(t *testing.T, s *Session, width, height int, dpi float32) *testWindow {
 	t.Helper()
-	w := ui.NewTester(s.View, width, height)
+	w := newTestWindow(t, s.View, width, height)
 	w.SetScale(dpi)
 	w.SetWindowActive(true)
 	clickQuality(t, w, "控制中心")
@@ -39,7 +39,7 @@ func TestRemoteOptionsLiveOverview(t *testing.T) {
 	workspacePreview(t, "OGV_OPTIONS_OVERVIEW", w.Image())
 	clickQuality(t, w, "画质")
 	workspacePreview(t, "OGV_OPTIONS_PICTURE", w.Image())
-	w.SetSize(465, 292)
+	w.Resize(465, 292)
 	w.Frame()
 	workspacePreview(t, "OGV_OPTIONS_NARROW", w.Image())
 	clickQuality(t, w, "鼠标")
@@ -73,7 +73,7 @@ func TestRemoteOptionsClientSizes(t *testing.T) {
 			w := openOptionsAt(t, s, tc.width, tc.height, tc.dpi)
 			// Bounds are clipped by MyGo. Merely finding a label doesn't
 			// establish that the button, or even its caption, can be seen.
-			visible := func(role ui.Role, name string, minW, minH float32) ui.Rect {
+			visible := func(role ui.AccessRole, name string, minW, minH float32) ui.Rect {
 				t.Helper()
 				r := qualityNode(t, w, role, name).Bounds
 				if r.W < minW || r.H < minH || r.X < 0 || r.Y < 0 ||
@@ -86,7 +86,7 @@ func TestRemoteOptionsClientSizes(t *testing.T) {
 				t.Helper()
 				before := visible(ui.RoleButton, footer, 70, 31)
 				body := visible(ui.RoleScroll, "", 380, 80)
-				w.Scroll(body.X+body.W/2, body.Y+body.H/2, 0, delta)
+				w.Scroll(body.Center(), 0, delta)
 				if visible(ui.RoleButton, footer, 70, 31) != before || body.Y+body.H >= before.Y {
 					t.Fatal("scrolling obscured the footer")
 				}
@@ -194,7 +194,7 @@ func TestRemoteOptionsClipboardSync(t *testing.T) {
 	clickQuality(t, w, "鼠标")
 	check := func(checked, disabled bool, hint string) {
 		t.Helper()
-		w.Frame()
+		w.refresh()
 		sw := qualityNode(t, w, ui.RoleSwitch, "剪贴板同步")
 		if sw.Offscreen || sw.Checked != checked || sw.Disabled != disabled || !strings.Contains(sw.Description, hint) {
 			t.Fatalf("clipboard switch: %+v, want %q", sw, hint)
@@ -244,10 +244,10 @@ func TestClipboardWarningStaysInTitle(t *testing.T) {
 	s.PeerName, s.Stats.Duration = strings.Repeat("工作站", 10), "100:58:59"
 	s.Displays = []string{s.DisplayName, "副屏", "投影仪"}
 	s.OnSelectDisplay, s.OnAppWindows = func(int) {}, func() {}
-	w := ui.NewTester(s.View, 784, 462)
+	w := newTestWindow(t, s.View, 784, 462)
 	w.SetScale(1.5)
 	for _, width := range []int{280, 320, 465, 568, 640, 641, 680, 720, 784} {
-		w.SetSize(width, 360)
+		w.Resize(float32(width), 360)
 		w.Frame()
 		var warning string
 		for _, text := range w.Texts() {
@@ -268,7 +268,7 @@ func TestClipboardWarningStaysInTitle(t *testing.T) {
 		}
 	}
 	s.controlBarHidden = true
-	w.Frame()
+	w.refresh()
 	if strings.Contains(strings.Join(w.Texts(), " "), "未同步") {
 		t.Fatal("clipboard warning escaped the hidden title")
 	}
@@ -289,7 +289,7 @@ func TestRemoteOptionsManualDraftRefresh(t *testing.T) {
 		s.QualityDesiredKbps, s.QualityDesiredFPS = 4000, 30
 		s.QualityAppliedKbps, s.QualityColor = 3200, 2
 		s.QualityNotice = strings.Repeat("画质调整反馈。", 100)
-		w.Frame()
+		w.refresh()
 		field := qualityNode(t, w, ui.RoleTextField, qualityInputLabel)
 		if !field.Focused || field.Disabled || field.Bounds.H < 29 || field.Value != s.qualityMbps ||
 			!qualityNode(t, w, ui.RoleButton, "手动").Checked || qualityNode(t, w, ui.RoleButton, "应用").Disabled != busy {
@@ -301,7 +301,7 @@ func TestRemoteOptionsManualDraftRefresh(t *testing.T) {
 	}
 	clickQuality(t, w, "鼠标")
 	s.QualityAutomatic = false
-	w.Frame()
+	w.refresh()
 	clickQuality(t, w, "画质")
 	if !qualityNode(t, w, ui.RoleButton, "手动").Checked || len(sent) != 0 {
 		t.Fatal("refresh replaced or sent the manual draft")
@@ -330,7 +330,7 @@ func TestRemoteOptionsAutomaticDraftRefresh(t *testing.T) {
 	clickQuality(t, w, "显示")
 	s.QualityDesiredKbps = 6000
 	s.QualityBusy = true
-	w.Frame()
+	w.refresh()
 	clickQuality(t, w, "画质")
 	if calls != 0 || s.QualityAutomatic || !qualityNode(t, w, ui.RoleButton, "自动").Checked ||
 		!qualityNode(t, w, ui.RoleButton, "应用").Disabled {
@@ -338,17 +338,17 @@ func TestRemoteOptionsAutomaticDraftRefresh(t *testing.T) {
 	}
 	s.QualityBusy = false
 	s.ViewOnly = true
-	w.Frame()
+	w.refresh()
 	if !qualityNode(t, w, ui.RoleButton, "应用").Disabled || !qualityNode(t, w, ui.RoleButton, "自动").Disabled {
 		t.Fatal("watch-only session offered an automatic request")
 	}
 	s.ViewOnly, s.QualitySettings = false, false
-	w.Frame()
+	w.refresh()
 	if !qualityNode(t, w, ui.RoleButton, "应用").Disabled {
 		t.Fatal("legacy session could send the pending automatic choice")
 	}
 	s.QualitySettings = true
-	w.Frame()
+	w.refresh()
 	if qualityNode(t, w, ui.RoleTextField, qualityInputLabel).Invalid || qualityNode(t, w, ui.RoleButton, "应用").Disabled {
 		t.Fatal("invalid manual Mbps interferes with automatic mode")
 	}
@@ -374,7 +374,7 @@ func TestRemoteOptionsSmallContentZoom(t *testing.T) {
 		if closeBtn.H < 31*zoom || closeBtn.Y+closeBtn.H > 292 || body.H < 42*zoom {
 			t.Fatalf("zoom %.2f summary=%+v close=%+v", zoom, body, closeBtn)
 		}
-		w.Scroll(232, 146, 0, 5000)
+		w.Scroll(ui.Point{X: 232, Y: 146}, 0, 5000)
 		if qualityNode(t, w, ui.RoleText, s.QualityNotice).Offscreen {
 			t.Fatal("cannot scroll summary to its last notice")
 		}
@@ -390,8 +390,8 @@ func TestRemoteOptionsSmallContentZoom(t *testing.T) {
 		}
 		clickQuality(t, w, "显示")
 		// Bring the first row to the top even when the group wraps.
-		w.Scroll(232, 146, 0, -5000)
-		w.Scroll(232, 146, 0, 23*zoom)
+		w.Scroll(ui.Point{X: 232, Y: 146}, 0, -5000)
+		w.Scroll(ui.Point{X: 232, Y: 146}, 0, 23*zoom)
 		if r, ok := w.Find("等比填满"); !ok || r.W < 51*zoom || r.H < 16*zoom {
 			t.Fatalf("zoom %.2f abbreviated display caption: %+v", zoom, r)
 		}
@@ -424,7 +424,7 @@ func TestRemoteOptionsAutomaticPreference(t *testing.T) {
 	}
 	clickQuality(t, w, "帧率优先")
 	s.AdaptationPolicy = "FrameRate"
-	w.Frame()
+	w.refresh()
 	if w.HasText("偏好未更新，请重试") || !qualityNode(t, w, ui.RoleRadio, "帧率优先").Checked || !s.qualityOpen || !s.QualityAutomatic || strings.Join(calls, ",") != "FrameRate,FrameRate" {
 		t.Fatal("lost selected policy or dialog", calls)
 	}
