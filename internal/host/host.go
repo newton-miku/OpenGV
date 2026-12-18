@@ -209,25 +209,15 @@ func (k heldKey) id() heldKeyID {
 	return heldKeyID{code: k.vk, ext: k.ext}
 }
 
-// trackKey follows the receiver's physical identity (scan and extended flag).
-// A legacy VK-only release can omit the scan and flag, so release every
-// matching held variant by its recorded identity before forgetting it.
-func (s *session) trackKey(k heldKey, down bool) []heldKey {
+// A legacy VK-only release can omit the scan and flag. Resolve each held
+// variant first so one rejected key-up cannot undo the other releases.
+func (s *session) heldVariants(k heldKey) []heldKey {
 	s.heldMu.Lock()
 	defer s.heldMu.Unlock()
-	if down {
-		s.heldKey[k.id()] = k
-		return nil
-	}
-	if k.scan != 0 {
-		delete(s.heldKey, k.id())
-		return nil
-	}
 	var releases []heldKey
-	for id, pressed := range s.heldKey {
+	for _, pressed := range s.heldKey {
 		if pressed.vk == k.vk && (!k.ext || pressed.ext) {
 			releases = append(releases, pressed)
-			delete(s.heldKey, id)
 		}
 	}
 	return releases
@@ -781,6 +771,7 @@ func (h *Host) handle(c net.Conn, typ uint32) {
 	}
 	if s.allowAppWindows(cliInfo.AppWindowsV1) && winapi.WindowCaptureSupported() {
 		s.apps = newAppWindowHub()
+		s.inputPeerDone = s.apps.done // fence in-flight window input when the control reader exits
 	}
 	defer s.closePipeline()
 	defer s.stopInput()
@@ -857,10 +848,10 @@ func (h *Host) handle(c net.Conn, typ uint32) {
 		workers.Go(s.serveAppWindows)
 	}
 	s.controlLoop()
-	s.stopRepairs()
 	if s.apps != nil {
 		close(s.apps.done)
 	}
+	s.stopRepairs()
 	s.finishStreaming(func() { _ = c.Close() }, workers.Wait)
 	log.Printf("Session closed, waiting for next client...")
 }
@@ -1634,17 +1625,8 @@ func (s *session) controlLoop() {
 				return
 			}
 			q, err := proto.ParseAppWindowRequest(b)
-			if err != nil {
+			if err != nil || !s.apps.enqueue(q) {
 				return
-			}
-			select {
-			case s.apps.requests <- q:
-			default:
-				// Pointer positions are also attached to discrete button and wheel
-				// events. Never disconnect on a burst of redundant hover motion.
-				if q.Op != proto.WindowInput || q.Event.Type != proto.InMouseAbs {
-					return
-				}
 			}
 		case proto.CtrlSetMouseMode:
 			b, err := proto.ReadN(s.c, 4)
@@ -1938,37 +1920,37 @@ func (s *session) applyRequestedBitrate(configure, restart func(videoProfile) bo
 	return true
 }
 
-// inject is called with inputMu held by applyInput.
+// inject is called with inputMu held by the desktop or window input gate.
 func (s *session) inject(e proto.InputEvent) {
-	input := s.inputAPI()
 	switch e.Type {
-	case proto.InMouseAbs:
-		input.absolute(int(e.P1), int(e.P2))
-	case proto.InMouseRel:
-		input.relative(int(e.P1), int(e.P2))
 	case proto.InMouseBtn:
-		s.heldMu.Lock()
-		if e.P2 != 0 {
-			s.heldBtn[int(e.P1)] = true
-		} else {
-			delete(s.heldBtn, int(e.P1))
-		}
-		s.heldMu.Unlock()
-		input.button(int(e.P1), e.P2 != 0)
-	case proto.InMouseWheel:
-		winapi.MouseWheel(int(e.P1))
+		s.sendButton(int(e.P1), e.P2 != 0)
+		return
 	case proto.InKey:
 		if e.P1 < 0 || e.P1 > 0xff || e.P2 < 0 || e.P2 > 0xff || (e.P1 == 0 && e.P2 == 0) {
 			return
 		}
 		k, down := heldKey{vk: int(e.P1), scan: int(e.P2), ext: e.P4 != 0}, e.P3 != 0
-		if releases := s.trackKey(k, down); len(releases) > 0 {
-			for _, pressed := range releases {
-				input.key(pressed.vk, pressed.scan, false, pressed.ext)
+		if !down && k.scan == 0 {
+			if releases := s.heldVariants(k); len(releases) > 0 {
+				for _, pressed := range releases {
+					s.sendKey(pressed, false)
+				}
+				return
 			}
-			return
 		}
-		input.key(k.vk, k.scan, down, k.ext)
+		s.sendKey(k, down)
+		return
+	}
+	input := s.inputAPI()
+	before := input.rejectedCount()
+	switch e.Type {
+	case proto.InMouseAbs:
+		input.absolute(int(e.P1), int(e.P2))
+	case proto.InMouseRel:
+		input.relative(int(e.P1), int(e.P2))
+	case proto.InMouseWheel:
+		input.wheel(int(e.P1))
 	case proto.InTouch:
 		if !winapi.Touch(int(e.P1), int(e.P2), int(e.P4), int(e.P3)) {
 			log.Printf("Touch inject failed")
@@ -1976,11 +1958,46 @@ func (s *session) inject(e proto.InputEvent) {
 			log.Printf("Touch injected: id=%d flags=%d at %d,%d", e.P3, e.P4, e.P1, e.P2)
 		}
 	}
+	s.inputAccepted(before)
+}
+
+// Each physical edge is a separate native write. Commit it only on success:
+// a rejected up must remain eligible for cleanup on blur or disconnect, and
+// a rejected down must never manufacture a release on the local desktop.
+func (s *session) sendKey(k heldKey, down bool) {
+	input := s.inputAPI()
+	before := input.rejectedCount()
+	input.key(k.vk, k.scan, down, k.ext)
+	if !s.inputAccepted(before) {
+		return
+	}
+	s.heldMu.Lock()
+	if down {
+		s.heldKey[k.id()] = k
+	} else {
+		delete(s.heldKey, k.id())
+	}
+	s.heldMu.Unlock()
+}
+
+func (s *session) sendButton(button int, down bool) {
+	input := s.inputAPI()
+	before := input.rejectedCount()
+	input.button(button, down)
+	if !s.inputAccepted(before) {
+		return
+	}
+	s.heldMu.Lock()
+	if down {
+		s.heldBtn[button] = true
+	} else {
+		delete(s.heldBtn, button)
+	}
+	s.heldMu.Unlock()
 }
 
 // releaseAll releases only still-held inputs tracked by this session. inputMu is held.
 func (s *session) releaseAll() int {
-	input := s.inputAPI()
 	s.heldMu.Lock()
 	keys := make([]heldKey, 0, len(s.heldKey))
 	for _, k := range s.heldKey {
@@ -1990,14 +2007,12 @@ func (s *session) releaseAll() int {
 	for b := range s.heldBtn {
 		btns = append(btns, b)
 	}
-	clear(s.heldKey)
-	clear(s.heldBtn)
 	s.heldMu.Unlock()
 	for _, k := range keys {
-		input.key(k.vk, k.scan, false, k.ext)
+		s.sendKey(k, false)
 	}
 	for _, b := range btns {
-		input.button(b, false)
+		s.sendButton(b, false)
 	}
 	return len(keys) + len(btns)
 }

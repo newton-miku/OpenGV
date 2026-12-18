@@ -16,6 +16,7 @@ type sessionInputOps struct {
 	key      func(vk, scan int, down, extended bool)
 	text     func(text string)
 	button   func(button int, down bool)
+	wheel    func(delta int)
 	rejected func() int
 }
 
@@ -28,6 +29,7 @@ var nativeSessionInput = sessionInputOps{
 	key:      winapi.Key,
 	text:     winapi.KeyText,
 	button:   winapi.MouseButton,
+	wheel:    winapi.MouseWheel,
 	rejected: winapi.InputRejected,
 }
 
@@ -41,7 +43,7 @@ func (s *session) inputAPI() *sessionInputOps {
 // Check the terminal signals as well as the gate: queued input or a late
 // display switch must not wait for the watcher goroutine to observe closure.
 func (s *session) inputAllowedLocked() bool {
-	if s.watchOnly || s.inputStopped {
+	if s.watchOnly || s.inputStopped || s.stop.Load() || (s.h != nil && s.h.closing.Load()) {
 		return false
 	}
 	select {
@@ -63,15 +65,16 @@ func (ops *sessionInputOps) rejectedCount() uint32 {
 	return uint32(ops.rejected())
 }
 
-func (s *session) recordInputRejections(before uint32) {
+func (s *session) inputAccepted(before uint32) bool {
 	delta := s.inputAPI().rejectedCount() - before
 	if delta == 0 {
-		return
+		return true
 	}
 	if s.inputRejected == 0 {
 		log.Printf("Windows 未完整接受输入（本次有 %d 批 SendInput 未全部写入）。仅凭返回值无法确定原因，可能与目标窗口权限有关。", delta)
 	}
 	s.inputRejected += uint64(delta)
+	return false
 }
 
 // Pause input while the local user reviews the additional window permission.
@@ -84,16 +87,20 @@ func (s *session) canInjectLocked() bool {
 func (s *session) applyInput(e proto.InputEvent) {
 	s.inputMu.Lock()
 	defer s.inputMu.Unlock()
-	if s.canInjectLocked() {
+	if !s.canInjectLocked() {
+		return
+	}
+	if s.inputOwner != (proto.WindowStream{}) {
 		s.changeInputOwner(proto.WindowStream{})
-		s.videoInput.Store(true) // wake capture before an admitted event changes pixels
-		rejected := s.inputRejected
-		before := s.inputAPI().rejectedCount()
-		s.inject(e)
-		s.recordInputRejections(before)
-		if s.smartMouse && e.Type == proto.InMouseAbs && validDesktopInput(e) && s.inputRejected == rejected {
-			s.mouseTarget = e
+		if !s.canInjectLocked() {
+			return
 		}
+	}
+	s.videoInput.Store(true) // wake capture before an admitted event changes pixels
+	rejected := s.inputRejected
+	s.inject(e)
+	if s.smartMouse && e.Type == proto.InMouseAbs && validDesktopInput(e) && s.inputRejected == rejected {
+		s.mouseTarget = e
 	}
 }
 
@@ -118,14 +125,18 @@ func (s *session) injectTextLocked(text string) {
 	input := s.inputAPI()
 	before := input.rejectedCount()
 	input.text(text)
-	s.recordInputRejections(before)
+	s.inputAccepted(before)
 }
 
-// Release as soon as the local decision or typed peer becomes terminal, even
+// Release as soon as the host, local decision or peer becomes terminal, even
 // if a control write or a native media worker has not finished. Joining the
 // watcher keeps all final input effects within this session's capture lease.
 func (s *session) watchInputStop() func() {
-	if s.watchOnly || (s.inputLocalDone == nil && s.inputPeerDone == nil) {
+	var hostDone <-chan struct{}
+	if s.h != nil {
+		hostDone = s.h.done
+	}
+	if s.watchOnly || (s.inputLocalDone == nil && s.inputPeerDone == nil && hostDone == nil) {
 		return func() {}
 	}
 	quit, done := make(chan struct{}), make(chan struct{})
@@ -134,6 +145,7 @@ func (s *session) watchInputStop() func() {
 		select {
 		case <-s.inputLocalDone:
 		case <-s.inputPeerDone:
+		case <-hostDone:
 		case <-quit:
 			return
 		}
@@ -152,20 +164,28 @@ func (s *session) stopInput() {
 		return
 	}
 	s.inputStopped = true
+	s.inputOwner = proto.WindowStream{}
 	if s.mouseRelative {
 		s.mouseRelative = false
 		s.inputAPI().clip(false, 0, 0, 0, 0)
 	}
-	before := s.inputAPI().rejectedCount()
+	rejected := s.inputRejected
 	if n := s.releaseAll(); n > 0 {
-		s.recordInputRejections(before)
-		log.Printf("input_release_all count=%d", n)
+		// The capture lease ends here. Even a failed final release cannot
+		// be retried by a late blur against a new session or local input.
+		if s.inputRejected != rejected {
+			s.heldMu.Lock()
+			clear(s.heldKey)
+			clear(s.heldBtn)
+			s.heldMu.Unlock()
+		}
+		log.Printf("input_release_all count=%d rejected=%d", n, s.inputRejected-rejected)
 	}
 }
 
 func (s *session) finishStreaming(closeTransport, waitWorkers func()) {
-	s.stopInput()
 	s.stop.Store(true)
+	s.stopInput()
 	closeTransport() // wake pending writes before joining the media workers
 	waitWorkers()
 }

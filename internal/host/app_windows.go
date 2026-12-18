@@ -9,7 +9,9 @@ import (
 	"image/jpeg"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"opengv/internal/proto"
@@ -23,9 +25,11 @@ func (s *session) allowAppWindows(client bool) bool {
 }
 
 type appWindowHub struct {
-	requests chan proto.AppWindowRequest
-	done     chan struct{}
-	prompt   bool // protected by session.inputMu, including desktop input
+	requestMu sync.Mutex
+	requests  []proto.AppWindowRequest
+	ready     chan struct{}
+	done      chan struct{}
+	prompt    bool // protected by session.inputMu, including desktop input
 	// Everything below belongs to the single WGC worker.
 	asked, allowed bool
 	catalog        map[uint64]winapi.ShareableWindow
@@ -47,7 +51,56 @@ type appCapture struct {
 }
 
 func newAppWindowHub() *appWindowHub {
-	return &appWindowHub{requests: make(chan proto.AppWindowRequest, 128), done: make(chan struct{}), open: make(map[uint64]*appCapture)}
+	return &appWindowHub{
+		requests: make([]proto.AppWindowRequest, 0, 128), ready: make(chan struct{}, 1),
+		done: make(chan struct{}), open: make(map[uint64]*appCapture),
+	}
+}
+
+func windowMotion(q proto.AppWindowRequest) bool {
+	return q.Op == proto.WindowInput && q.Event.Type == proto.InMouseAbs
+}
+
+// Keep the control reader independent of slow window capture and consent.
+// Only adjacent moves of the same stream can replace one another. Under
+// pressure, sacrifice motion before a discrete request (buttons and wheel
+// carry their own positions). Never silently drop a key-up or blur.
+func (a *appWindowHub) enqueue(q proto.AppWindowRequest) bool {
+	a.requestMu.Lock()
+	defer a.requestMu.Unlock()
+	n := len(a.requests)
+	if n > 0 && windowMotion(q) {
+		tail := &a.requests[n-1]
+		if windowMotion(*tail) && tail.WindowStream == q.WindowStream {
+			*tail = q
+			return true
+		}
+	}
+	if n == cap(a.requests) {
+		i := slices.IndexFunc(a.requests, windowMotion)
+		if i < 0 {
+			return windowMotion(q)
+		}
+		a.requests = slices.Delete(a.requests, i, i+1)
+	}
+	a.requests = append(a.requests, q)
+	if n == 0 {
+		a.ready <- struct{}{}
+	}
+	return true
+}
+
+// The single window worker consumes one ready token before each dequeue.
+// Pass it on while work remains, without holding requestMu over native calls.
+func (a *appWindowHub) dequeue() proto.AppWindowRequest {
+	a.requestMu.Lock()
+	defer a.requestMu.Unlock()
+	q := a.requests[0]
+	a.requests = slices.Delete(a.requests, 0, 1)
+	if len(a.requests) > 0 {
+		a.ready <- struct{}{}
+	}
+	return q
 }
 
 // Don't read the socket here: the original desktop and its pings keep running
@@ -133,7 +186,8 @@ func (s *session) serveAppWindows() {
 			return
 		case <-s.inputLocalDone:
 			return
-		case q = <-a.requests:
+		case <-a.ready:
+			q = a.dequeue()
 		}
 		if s.stop.Load() || s.h.closing.Load() {
 			return
@@ -408,18 +462,24 @@ func (s *session) appInput(c *appCapture, q proto.AppWindowRequest, prepare func
 		c.blocked = true
 		return
 	}
+	// Native focus/geometry checks can outlive a disconnect. The stop
+	// watcher cannot take inputMu until we return.
 	if s.inputOwner != c.WindowStream {
+		if !s.canInjectLocked() {
+			return
+		}
 		c.hints = proto.WindowHints{} // resend even if a previous owner had the same caret
+		s.changeInputOwner(c.WindowStream)
 	}
-	s.changeInputOwner(c.WindowStream)
+	if !s.canInjectLocked() {
+		return
+	}
 	c.blocked = false
 	rejected := s.inputRejected
 	if text {
 		s.injectTextLocked(q.Text)
 	} else if e.Type != proto.InMouseAbs { // already positioned by PrepareInput
-		before := s.inputAPI().rejectedCount()
 		s.inject(e)
-		s.recordInputRejections(before)
 	}
 	// A failed press cannot authorize subsequent text. Never retry a partial
 	// Unicode write: a prefix may already have reached the application.

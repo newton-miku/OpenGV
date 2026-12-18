@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 	"sync"
@@ -114,16 +115,22 @@ func TestReceiverInputReleasedBeforeMediaJoin(t *testing.T) {
 }
 
 func TestReceiverInputStopSignals(t *testing.T) {
-	for _, origin := range []string{"local-stop", "peer-closed"} {
+	for _, origin := range []string{"local-stop", "peer-closed", "host-close"} {
 		t.Run(origin, func(t *testing.T) {
 			s, effects := newShutdownSession(false)
 			ended := make(chan struct{})
-			if origin == "local-stop" {
+			switch origin {
+			case "local-stop":
 				s.inputLocalDone = ended
-			} else {
+			case "peer-closed":
 				s.inputPeerDone = ended
+			case "host-close":
+				s.h = &Host{done: ended}
 			}
 			pressShutdownInputs(s)
+			if s.h != nil {
+				s.h.closing.Store(true)
+			}
 			close(ended)
 			// A queued event must be ignored even before the stop watcher runs.
 			pressShutdownInputs(s)
@@ -188,7 +195,7 @@ func TestReceiverInputRejections(t *testing.T) {
 				up := key
 				up.P3 = 0
 				if name == "virtual-key-up" {
-					up.P2 = 0 // Legacy release resolves the held key via trackKey.
+					up.P2 = 0 // Legacy release must use the held scan.
 				}
 				s.applyInput(up)
 			case "text":
@@ -204,4 +211,66 @@ func TestReceiverInputRejections(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReceiverInputTerminalRejection(t *testing.T) {
+	s, _ := newShutdownSession(false)
+	pressShutdownInputs(s)
+	owner := proto.WindowStream{ID: 7, Stream: 1}
+	s.inputOwner = owner
+	rejects := 0
+	s.inputOps.rejected = func() int { return rejects }
+	s.inputOps.button = func(int, bool) { rejects++ }
+	s.inputOps.key = func(int, int, bool, bool) { rejects++ }
+	s.stopInput()
+	// A delayed blur must not try those releases on a later desktop.
+	s.releaseApp(owner)
+	s.stopInput()
+	if rejects != 2 || s.inputRejected != 2 || len(s.heldKey)+len(s.heldBtn) != 0 {
+		t.Fatalf("terminal release attempts = %d, failures = %d, held = %d", rejects, s.inputRejected, len(s.heldKey)+len(s.heldBtn))
+	}
+}
+
+func TestReceiverInputDisconnectMidRelease(t *testing.T) {
+	s, effects := newShutdownSession(false)
+	viewer, server := watchTestPipe(t)
+	s.c = server
+	var moves, dx, dy int
+	s.inputOps.relative = func(x, y int) { moves++; dx += x; dy += y }
+	s.inputOps.wheel = func(delta int) { effects.add(fmt.Sprintf("wheel %d", delta)) }
+	var burst bytes.Buffer
+	write := func(e proto.InputEvent) {
+		t.Helper()
+		if err := proto.WriteMsg(&burst, proto.CtrlInputEvent, e.Marshal()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(proto.InputEvent{Type: proto.InKey, P1: 'W', P2: 17, P3: 1})
+	write(proto.InputEvent{Type: proto.InMouseBtn, P1: 2, P2: 1})
+	for range 1024 {
+		write(proto.InputEvent{Type: proto.InMouseRel, P1: 3, P2: -5})
+	}
+	write(proto.InputEvent{Type: proto.InMouseWheel, P1: -120})
+	write(proto.InputEvent{Type: proto.InKey, P1: 'W', P2: 17})
+	write(proto.InputEvent{Type: proto.InMouseBtn, P1: 2})
+	burst.Truncate(burst.Len() - 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.controlLoop()
+		s.finishStreaming(func() { server.Close() }, func() {})
+	}()
+	if _, err := viewer.Write(burst.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	viewer.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("truncated release stalled shutdown")
+	}
+	if moves != 1024 || dx != 3072 || dy != -5120 {
+		t.Fatalf("relative burst = %d moves, (%d,%d)", moves, dx, dy)
+	}
+	blockShutdownInput(t, effects, []string{"key 87 17 true false", "button 2 true", "wheel -120", "key 87 17 false false", "button 2 false"})
 }
