@@ -25,6 +25,7 @@ jobs:
       - run: go test -race ./internal/nat -run '^Test(DirectPeer|SwitchLink|PacedDirectFrame|DesktopControl)'
       - run: go test -count=1 ./internal/nat -run '^TestDesktopAcrossTwoNATs$/weak-input'
       - run: python3 tools/test_hosted_viewer_assets.py
+      - run: node --test tools/hosted-invite-qa/chromium.test.mjs
       - run: node tools/hosted-invite-qa/viewport-check.mjs
       - run: node --test cmd/ogv-webcontroller/web.test.mjs
       - run: node --test tools/hosted-invite-ui/*.test.mjs

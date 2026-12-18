@@ -9,10 +9,19 @@ export async function waitFor(probe, label, timeoutMs = 8000) {
   throw new CheckFailure('timed out: ' + label);
 }
 export async function stopChild(child) {
-  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+  const exited = () => child.exitCode !== null || child.signalCode !== null;
+  if (!child?.pid || exited()) return;
   // Only stop the process spawned by this harness. On Windows, kill() terminates that specific child.
   child.kill();
-  await waitFor(() => child.exitCode !== null || child.signalCode !== null, 'private subprocess exit', 3500);
+  try {
+    await waitFor(exited, 'private subprocess exit', 3500);
+  } catch (error) {
+    if (!(error instanceof CheckFailure)) throw error;
+    if (exited()) return;
+    // On Unix a wedged Chromium can ignore SIGTERM. Do not signal a process group.
+    child.kill('SIGKILL');
+    await waitFor(exited, 'private subprocess exit after SIGKILL', 3500);
+  }
 }
 export async function point(page, selector) {
   const pos = await page.evaluate(sel => {
