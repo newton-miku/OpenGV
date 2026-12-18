@@ -30,6 +30,7 @@ func TestDesktopAcrossTwoNATs(t *testing.T) {
 		onlySilentSTUN bool
 		interruptPath  bool
 		directOnly     bool
+		weakInput      bool
 	}{
 		{name: "direct"},
 		{name: "backup-stun-direct", silentPrimary: true},
@@ -37,6 +38,9 @@ func TestDesktopAcrossTwoNATs(t *testing.T) {
 		{name: "direct-only-blocked", blockDirect: true, directOnly: true},
 		{name: "direct-only-no-stun", blockDirect: true, onlySilentSTUN: true, directOnly: true},
 		{name: "automatic-relay", blockDirect: true},
+		{name: "weak-input-direct", weakInput: true},
+		{name: "weak-input-strict", weakInput: true, directOnly: true},
+		{name: "weak-input-relay", weakInput: true, blockDirect: true},
 		{name: "route-after-interruption", interruptPath: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -44,7 +48,12 @@ func TestDesktopAcrossTwoNATs(t *testing.T) {
 			defer cancel()
 			const edgeA, edgeB, service, silent = "192.0.2.10", "192.0.2.11", "192.0.2.20", "192.0.2.21"
 			logger := logging.NewDefaultLoggerFactory()
-			wan, err := vnet.NewRouter(&vnet.RouterConfig{CIDR: "192.0.2.0/24", LoggerFactory: logger})
+			router := &vnet.RouterConfig{CIDR: "192.0.2.0/24", LoggerFactory: logger}
+			var weak inputWANFault
+			if tc.weakInput {
+				router.MinDelay, router.MaxJitter = 12*time.Millisecond, 5*time.Millisecond
+			}
+			wan, err := vnet.NewRouter(router)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -61,6 +70,9 @@ func TestDesktopAcrossTwoNATs(t *testing.T) {
 					return false
 				} // no private path across the WAN
 				from, to := src.IP.String(), dst.IP.String()
+				if tc.weakInput && (from == edgeA || to == edgeA) && !weak.pass() {
+					return false
+				}
 				if tc.silentPrimary && to == silent && dst.Port == 3478 {
 					switch from {
 					case edgeA:
@@ -343,6 +355,17 @@ func TestDesktopAcrossTwoNATs(t *testing.T) {
 					t.Fatalf("recovered controller route = %+v (%v)", r, e)
 				}
 				t.Logf("same admitted peer: route unavailable during loss, recovered %s/%s", r.LocalCandidate, r.RemoteCandidate)
+			}
+			if tc.weakInput {
+				checkWeakDesktopInput(t, ctx, ctl, host, &weak)
+				if tc.directOnly {
+					for _, peer := range []*DesktopPeer{ctl, host} {
+						path, err := peer.Route()
+						if err != nil || path.Route != "direct" || path.AddressFamily != "IPv4" || relayAuth.Load() != 0 {
+							t.Fatalf("strict route after recovery: %+v, err=%v, TURN auth=%d", path, err, relayAuth.Load())
+						}
+					}
+				}
 			}
 			host.Close()
 			if e := host.WriteVideoFrame(ctx, 2, frame); !errors.Is(e, ErrDesktopClosed) {

@@ -138,6 +138,7 @@ type DesktopPeer struct {
 	grantStarted, grantSeen, granted  atomic.Bool
 	proof                             chan [desktopProofSize]byte
 	messages                          chan DesktopMessage
+	controlDrained                    chan struct{}
 	videoPackets, audioPackets        chan []byte
 	controlMu, videoMu, audioMu       sync.Mutex
 }
@@ -182,7 +183,8 @@ func NewDesktopPeer(key ProbeKey, controller bool, options ProbeOptions) (*Deskt
 		pc: pc, control: control, video: video, audio: audio, key: key, controller: controller, directOnly: options.DirectOnly,
 		controlOpen: make(chan struct{}), videoOpen: make(chan struct{}), audioOpen: make(chan struct{}),
 		done: make(chan struct{}), proof: make(chan [desktopProofSize]byte, 2), messages: make(chan DesktopMessage, 64),
-		videoPackets: make(chan []byte, 256), audioPackets: make(chan []byte, 32),
+		controlDrained: make(chan struct{}, 1),
+		videoPackets:   make(chan []byte, 256), audioPackets: make(chan []byte, 32),
 	}
 	for _, c := range []struct {
 		dc   *webrtc.DataChannel
@@ -205,6 +207,13 @@ func NewDesktopPeer(key ProbeKey, controller bool, options ProbeOptions) (*Deskt
 			}
 		})
 	}
+	control.SetBufferedAmountLowThreshold(desktopControlLimit / 2)
+	control.OnBufferedAmountLow(func() {
+		select {
+		case p.controlDrained <- struct{}{}:
+		default:
+		}
+	})
 	control.OnMessage(p.receiveControl)
 	video.OnMessage(func(m webrtc.DataChannelMessage) { p.receiveMedia(m, true) })
 	audio.OnMessage(func(m webrtc.DataChannelMessage) { p.receiveMedia(m, false) })
@@ -570,11 +579,8 @@ func (p *DesktopPeer) receiveControl(m webrtc.DataChannelMessage) {
 		p.fail()
 		return
 	}
-	select {
-	case p.messages <- DesktopMessage{Type: typ, Payload: append([]byte(nil), body...)}:
-	default:
-		// Losing a reliable discrete input can leave a remote button held.
-		// Shut down instead; the session's teardown releases held input.
+	msg := DesktopMessage{Type: typ, Payload: append([]byte(nil), body...)}
+	if !enqueueDesktopControl(context.Background(), p.done, p.messages, msg) {
 		p.fail()
 	}
 }
@@ -588,9 +594,8 @@ func (p *DesktopPeer) WriteControl(ctx context.Context, typ uint32, body []byte)
 	if err := p.allowed(ctx); err != nil {
 		return err
 	}
-	if p.control.BufferedAmount() > desktopControlLimit {
-		p.fail()
-		return ErrDesktopClosed
+	if err := p.awaitControlSpace(ctx, p.control.BufferedAmount, uint64(5+len(body))); err != nil {
+		return err
 	}
 	b := make([]byte, 5+len(body))
 	b[0] = desktopControl

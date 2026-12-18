@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -59,13 +61,6 @@ func (l *stubLink) DirectOnly() bool      { return false }
 func (l *stubLink) Done() <-chan struct{} { return l.done }
 func (l *stubLink) Close()                { l.once.Do(func() { close(l.done) }) }
 
-type recordSwapper struct{ got chan nat.DesktopLink }
-
-func (s *recordSwapper) Swap(next nat.DesktopLink) error {
-	s.got <- next
-	return nil
-}
-
 // startHostSTUN answers binding requests so both punch sides can learn a mapping.
 func startHostSTUN(t *testing.T) (string, func()) {
 	t.Helper()
@@ -93,96 +88,210 @@ func startHostSTUN(t *testing.T) (string, func()) {
 	}
 }
 
-// TestRunPunchSwapsSessionOntoDirect exercises the receiver half against a real
-// controller half over loopback: offer, STUN mapping, mutual punch, channel,
-// swap, and a control round trip on the punched path.
-func TestRunPunchSwapsSessionOntoDirect(t *testing.T) {
+// A simulated ordered ICE pair. Media is observable independently of control.
+type punchICE struct {
+	*stubLink
+	in, out      chan nat.DesktopMessage
+	video, audio chan []byte
+}
+
+func (l *punchICE) ReadControl(ctx context.Context) (nat.DesktopMessage, error) {
+	select {
+	case m := <-l.in:
+		return m, nil
+	case <-ctx.Done():
+		return nat.DesktopMessage{}, ctx.Err()
+	case <-l.done:
+		return nat.DesktopMessage{}, nat.ErrDesktopClosed
+	}
+}
+
+func (l *punchICE) WriteControl(ctx context.Context, typ uint32, b []byte) error {
+	select {
+	case l.out <- nat.DesktopMessage{Type: typ, Payload: bytes.Clone(b)}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-l.done:
+		return nat.ErrDesktopClosed
+	}
+}
+
+func (l *punchICE) Route() (nat.ProbeResult, error) { return turnPair, nil }
+func (l *punchICE) WriteVideoFrame(_ context.Context, _ uint16, b []byte) error {
+	l.video <- bytes.Clone(b)
+	return nil
+}
+func (l *punchICE) WriteAudioPacket(_ context.Context, b []byte) error {
+	l.audio <- bytes.Clone(b)
+	return nil
+}
+func (l *punchICE) ReadVideoFragment(ctx context.Context) ([]byte, error) {
+	select {
+	case b := <-l.video:
+		return b, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+func (l *punchICE) ReadAudioPacket(ctx context.Context) ([]byte, error) {
+	select {
+	case b := <-l.audio:
+		return b, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestRunPunchMediaOnly(t *testing.T) {
+	wasEnabled := PunchEnabled()
 	EnablePunch(true)
-	t.Cleanup(func() { EnablePunch(false) })
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer EnablePunch(wasEnabled)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	server, stop := startHostSTUN(t)
 	defer stop()
 
-	controller, err := nat.DiscoverMapping(ctx, []string{"stun:" + server}, time.Second)
-	if err != nil {
-		t.Fatalf("控制器映射：%v", err)
-	}
-	defer controller.Close()
+	in, out := make(chan nat.DesktopMessage, 8), make(chan nat.DesktopMessage, 8)
+	video, audio := make(chan []byte, 4), make(chan []byte, 4)
+	clientICE := &punchICE{newStubLink(), in, out, video, audio}
+	hostICE := &punchICE{newStubLink(), out, in, video, audio}
+	client := nat.NewSwitchLink(clientICE, true)
+	defer client.Close()
+	host := nat.NewSwitchLink(hostICE, false)
+	s, _ := remoteProfile(t)
+	s.desktop.peer, s.desktop.ctx = host, ctx
+	stopped := make(chan error, 1)
+	go func() { stopped <- s.desktopControlLoop(ctx) }()
+	defer func() {
+		host.Close()
+		if err := <-stopped; !errors.Is(err, nat.ErrDesktopClosed) {
+			t.Error("unexpected end of control session")
+		}
+	}()
 
-	var token nat.ProbeKey
-	if _, err := rand.Read(token[:]); err != nil {
-		t.Fatalf("令牌：%v", err)
+	receive := func(typ uint32) []byte {
+		t.Helper()
+		m, err := client.ReadControl(ctx)
+		if err != nil || m.Type != typ {
+			t.Fatalf("expected ICE control %d, got %d", typ, m.Type)
+		}
+		return m.Payload
 	}
-	stub := newStubLink()
-	swapper := &recordSwapper{got: make(chan nat.DesktopLink, 1)}
-	s := &session{desktop: &desktopMediaLink{ctx: ctx, peer: stub, switcher: swapper}}
-	offer := FormatPunchOffer(token, []string{"stun:" + server}, controller.Endpoints())
-	if err := s.punchOffer(offer); err != nil {
-		t.Fatalf("接收报价：%v", err)
+	ping := func() {
+		t.Helper()
+		if err := client.WriteControl(ctx, proto.CtrlPing, nil); err != nil {
+			t.Fatal("ICE ping failed")
+		}
+		receive(proto.CtrlPong)
+	}
+	if !bytes.Equal(receive(proto.CtrlPunchAnswer), proto.Blob([]byte(PunchMediaReady))) {
+		t.Fatal("receiver did not advertise media-only support")
+	}
+	var key nat.ProbeKey
+	if _, err := rand.Read(key[:]); err != nil {
+		t.Fatal("failed to prepare test key")
+	}
+	// A v1 or malformed proposal must not take the switch or end control.
+	legacy := "v1 " + FormatPunchOffer(key, nil, []netip.AddrPort{netip.AddrPortFrom(netip.IPv6Loopback(), 1)})[3:]
+	for _, offer := range []string{legacy, "unsupported"} {
+		if client.WriteControl(ctx, proto.CtrlPunchOffer, proto.Blob([]byte(offer))) != nil {
+			t.Fatal("could not send legacy request")
+		}
+		ping()
+	}
+	if host.Swaps() != 0 || s.relayLimit() == 0 {
+		t.Fatal("incompatible offer changed the ICE route")
 	}
 
-	var answer string
-	select {
-	case answer = <-stub.answers:
-	case <-time.After(10 * time.Second):
-		t.Fatal("接收端没有回答打洞报价")
-	}
-	endpoints := ParsePunchAnswer(answer)
-	if len(endpoints) == 0 {
-		t.Fatalf("接收端应答没有地址：%q", answer)
-	}
-
-	ips, ports := nat.PunchTargets(endpoints)
-	result, err := nat.Punch(ctx, nat.PunchOptions{
-		Token: token[:], RemoteIPs: ips, Ports: ports,
-		Conns: []net.PacketConn{controller.Conn}, Interval: 100 * time.Millisecond,
-		Timeout: 5 * time.Second, RequireMutual: true,
+	mediaCtx, cancelMedia := context.WithCancel(ctx)
+	defer cancelMedia()
+	released, err := client.PunchMedia(mediaCtx, []string{server}, key, func(_ context.Context, local []netip.AddrPort) ([]netip.AddrPort, error) {
+		offer := proto.Blob([]byte(FormatPunchOffer(key, []string{server}, local)))
+		for range 2 { // A duplicate must not open a second receiver.
+			if err := client.WriteControl(ctx, proto.CtrlPunchOffer, offer); err != nil {
+				return nil, err
+			}
+		}
+		answer := receive(proto.CtrlPunchAnswer)
+		ping()
+		return ParsePunchAnswer(string(answer[4:])), nil
 	})
 	if err != nil {
-		t.Fatalf("控制器打洞：%v", err)
+		t.Fatal("two-sided loopback punch failed")
 	}
-	channel, err := nat.OpenDirectChannel(nat.DirectOptions{
-		Context: ctx, Result: result, Key: token, Epoch: nat.EpochFromToken(token[:]),
-		Controller: true, Keepalive: 2 * time.Second, Idle: 8 * time.Second,
-	})
-	if err != nil {
-		t.Fatalf("控制器直连通道：%v", err)
+	waitRoute := func(swaps uint64, direct bool) {
+		t.Helper()
+		for host.Swaps() != swaps || client.Swaps() != swaps {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("missing route change. host %d, controller %d", host.Swaps(), client.Swaps())
+			case <-time.After(time.Millisecond):
+			}
+		}
+		for _, link := range []*nat.SwitchLink{host, client} {
+			route, err := link.Route()
+			if err != nil || route.ConfirmedDirect() != direct || link.DirectOnly() || (direct && route.EchoRTT <= 0) {
+				t.Fatal("media path or original ICE consent was reported incorrectly")
+			}
+		}
+		if (s.relayLimit() == 0) != direct {
+			t.Fatal("relay ceiling did not track the media route")
+		}
+		ping()
 	}
-	direct := nat.NewDirectPeer(channel, true, result.Local, result.Remote)
-	defer direct.Close()
+	waitRoute(1, true)
+	for _, ice := range []*punchICE{clientICE, hostICE} {
+		select {
+		case <-ice.Done():
+			t.Fatal("replaced the ICE control link")
+		default:
+		}
+	}
 
-	var swapped nat.DesktopLink
+	frame := []byte("test-video")
+	audioPacket := make([]byte, 7)
+	binary.LittleEndian.PutUint16(audioPacket, proto.AudioMagic)
+	binary.LittleEndian.PutUint16(audioPacket[4:], 1)
+	if !s.desktop.sendVideo(s, frame) {
+		t.Fatal("direct frame failed")
+	}
+	s.desktop.sendAudio(audioPacket)
+	got, err := client.ReadVideoFragment(ctx)
+	if err != nil || len(got) != 10+len(frame) || !bytes.Equal(got[10:], frame) {
+		t.Fatal("expected a direct video fragment")
+	}
+	got, err = client.ReadAudioPacket(ctx)
+	if err != nil || !bytes.Equal(got, audioPacket) {
+		t.Fatal("direct audio did not arrive")
+	}
+
+	// A cancelled UDP context sends no close datagram. The other side must
+	// notice the idle path even without media readers or further writes.
 	select {
-	case swapped = <-swapper.got:
-	case <-time.After(10 * time.Second):
-		t.Fatal("接收端没有切换传输")
+	case <-released:
+		t.Fatal("borrowed socket closed at the end of setup")
+	default:
 	}
-	defer swapped.Close()
-
-	readCtx, readCancel := context.WithTimeout(ctx, 5*time.Second)
-	defer readCancel()
-	payload := proto.Blob([]byte("punch-ok"))
-	if err := direct.WriteControl(readCtx, proto.CtrlClipText, payload); err != nil {
-		t.Fatalf("控制器在打洞路径上发送：%v", err)
+	cancelMedia()
+	select {
+	case <-released:
+	case <-ctx.Done():
+		t.Fatal("controller socket not released")
 	}
-	msg, err := swapped.ReadControl(readCtx)
-	if err != nil {
-		t.Fatalf("接收端读取打洞路径：%v", err)
+	waitRoute(2, false)
+	if s.desktop.sendVideo(s, frame) || !s.requestIDR.Load() {
+		t.Fatal("over-cap frame escaped to relay on fallback")
 	}
-	if msg.Type != proto.CtrlClipText || !bytes.Equal(msg.Payload, payload) {
-		t.Fatalf("打洞路径消息不一致：%d %q", msg.Type, msg.Payload)
+	s.publishProfile(videoProfile{30, 5000})
+	if !s.desktop.sendVideo(s, frame) {
+		t.Fatal("ICE video did not resume at the relay ceiling")
 	}
-
-	reply := proto.Blob([]byte("punch-reply"))
-	if err := swapped.WriteControl(readCtx, proto.CtrlClipText, reply); err != nil {
-		t.Fatalf("接收端在打洞路径上回复：%v", err)
+	s.desktop.sendAudio(audioPacket)
+	if got, err := client.ReadVideoFragment(ctx); err != nil || !bytes.Equal(got, frame) {
+		t.Fatal("ICE video did not arrive")
 	}
-	back, err := direct.ReadControl(readCtx)
-	if err != nil {
-		t.Fatalf("控制器读取回复：%v", err)
-	}
-	if back.Type != proto.CtrlClipText || !bytes.Equal(back.Payload, reply) {
-		t.Fatalf("回复消息不一致：%d %q", back.Type, back.Payload)
+	if got, err := client.ReadAudioPacket(ctx); err != nil || !bytes.Equal(got, audioPacket) {
+		t.Fatal("ICE audio did not arrive")
 	}
 }

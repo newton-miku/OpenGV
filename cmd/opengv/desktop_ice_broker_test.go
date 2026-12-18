@@ -27,12 +27,22 @@ type consentICEBroker struct {
 
 func startConsentICEBroker(t *testing.T, ice account.RuntimeICEConfig, independent bool, onManifest http.HandlerFunc) *consentICEBroker {
 	t.Helper()
+	return setupConsentICEBroker(t, ice, independent, false, onManifest)
+}
+
+func setupConsentICEBroker(t *testing.T, ice account.RuntimeICEConfig, independent, guest bool, onManifest http.HandlerFunc) *consentICEBroker {
+	t.Helper()
 	const admin, adminPassword = "fixture-admin", "local-only-fixture-admin-password"
 	db, err := account.OpenServer(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
+	if guest {
+		if err := db.EnableGuestDesktop(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := db.ConfigureAdmin(admin, adminPassword, []byte(account.NewSecret())); err != nil {
 		t.Fatal(err)
 	}
@@ -91,6 +101,9 @@ func startConsentICEBroker(t *testing.T, ice account.RuntimeICEConfig, independe
 		return result
 	}
 	f.sender = login(user, password, "Fixture controller")
+	if guest {
+		return f
+	}
 	if independent {
 		user, password = "consentreceiver", account.NewSecret()
 		if err := db.AddUser(user, password); err != nil {

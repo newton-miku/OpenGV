@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"opengv/internal/nat"
@@ -17,6 +18,7 @@ func TestDirectSetupReason(t *testing.T) {
 		want   sessionEndReason
 	}{
 		{"host only strict", true, nat.LocalCandidateSet{Host: 2, IPv4: 2}, sessionEndICENoReflexive},
+		{"IPv6 host only strict", true, nat.LocalCandidateSet{Host: 1, IPv6: 1}, sessionEndICENoReflexive},
 		{"reflexive strict", true, nat.LocalCandidateSet{Host: 1, ServerReflexive: 1, IPv4: 2}, sessionEndICESetupFailed},
 		{"peer reflexive strict", true, nat.LocalCandidateSet{Host: 1, PeerReflexive: 1, IPv6: 2}, sessionEndICESetupFailed},
 		{"relay only strict", true, nat.LocalCandidateSet{Relay: 1, IPv4: 1}, sessionEndICESetupFailed},
@@ -32,6 +34,20 @@ func TestDirectSetupReason(t *testing.T) {
 				t.Fatalf("reason %q has no notice", tc.want)
 			}
 		})
+	}
+}
+
+func TestDirectSetupReasonHostOnlyNotice(t *testing.T) {
+	// A host candidate may be globally reachable. Gathering alone says
+	// nothing about whether STUN was blocked or the remote peer responded.
+	msg := directSetupReason(true, nat.LocalCandidateSet{Host: 1, IPv6: 1}).notice()
+	if !strings.Contains(msg, "本机未获得反射地址") || !strings.Contains(msg, "默认模式") {
+		t.Fatalf("missing local observation or recovery step: %q", msg)
+	}
+	for _, verdict := range []string{"内网", "拦截", "不可达"} {
+		if strings.Contains(msg, verdict) {
+			t.Fatalf("unsupported diagnosis %q in %q", verdict, msg)
+		}
 	}
 }
 

@@ -32,8 +32,7 @@ func playAccountDesktop(ctx context.Context, api *account.Client, token string, 
 	}
 	conn.DeviceID = grant.Receiver.ID
 	transport := nat.DesktopLink(peer)
-	// -desktop-punch moves the session onto a punched path after ICE settles;
-	// without the flag this is the plain ICE transport it always was.
+	// Wait for a compatible receiver before offering a media-only path.
 	var punch *desktopPunch
 	if desktopPunchEnabled() {
 		switched := nat.NewSwitchLink(peer, true)
@@ -43,9 +42,6 @@ func playAccountDesktop(ctx context.Context, api *account.Client, token string, 
 	link := &liveLink{desktop: transport, presenter: p, input: input, punch: punch}
 	p.setControl(link.send)
 	p.setToolControl(link.sendTool)
-	if punch != nil {
-		go punch.start(ctx, punchSTUNServers(), link.send)
-	}
 	return link.play(ctx, neg, conn, transport.Close, desktopPresenceObserver(api, token, grant),
 		transport.ReadVideoFragment, transport.ReadAudioPacket)
 }
@@ -220,7 +216,7 @@ func (l *liveLink) readDesktopControl(ctx context.Context) error {
 				return fmt.Errorf("公网会话收到截断的打洞应答")
 			}
 			if l.punch != nil {
-				l.punch.answer(ctx, string(m.Payload[4:]))
+				l.punch.receive(ctx, string(m.Payload[4:]), l.send)
 			}
 		case proto.CtrlTerminalData, proto.CtrlTerminalClose, proto.CtrlPortMapData,
 			proto.CtrlPortMapClose, proto.CtrlPortMapResult, proto.CtrlSvcData:

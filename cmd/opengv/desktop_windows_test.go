@@ -48,6 +48,11 @@ func TestMyGoGuestDesktopLoopback(t *testing.T) {
 	t.Run("consent-direct", func(t *testing.T) {
 		runMyGoDesktopFixture(t, "consent", myGoDesktopFixtureOptions{guest: true})
 	})
+	t.Run("consent-direct-only", func(t *testing.T) {
+		runMyGoDesktopFixture(t, "consent", myGoDesktopFixtureOptions{
+			guest: true, brokerICE: true, directOnly: true, inputDisconnect: true,
+		})
+	})
 	t.Run("temporary-controller-relay", func(t *testing.T) {
 		runMyGoDesktopFixture(t, "temporary", myGoDesktopFixtureOptions{guest: true, loopbackRelay: true})
 	})
@@ -131,7 +136,7 @@ func runMyGoDesktopFixture(t *testing.T, kind string, fixture myGoDesktopFixture
 			service := startMyGoLoopbackTURN(t) // Also answers STUN Binding on this host.
 			manifest.STUN, manifest.TURN, manifest.TURNEnabled = service.TURN, service.TURN, true
 		}
-		broker = startConsentICEBroker(t, manifest, true, nil)
+		broker = setupConsentICEBroker(t, manifest, true, fixture.guest, nil)
 		url, api, sender, receiver = broker.url, broker.api, broker.sender, broker.receiver
 	} else if fixture.guest {
 		url, api, sender = setupGuestDesktopFixture(t, true)
@@ -162,18 +167,17 @@ func runMyGoDesktopFixture(t *testing.T, kind string, fixture myGoDesktopFixture
 	case fixture.loopbackRelay:
 		ice = startMyGoLoopbackTURN(t)
 		receiverICE = ice
-	case fixture.guest:
-		ice = desktopICE{LoopbackOnly: true}
-		receiverICE = ice
 	case fixture.brokerICE:
 		ice.DirectOnly = fixture.directOnly
+	case fixture.guest:
+		ice = desktopICE{LoopbackOnly: true}
 	case os.Getenv("OGV_DESKTOP_TEST_DYNAMIC_ICE") == "1":
 		ice.RelayOnly = os.Getenv("OGV_DESKTOP_TEST_RELAY_ONLY") == "1"
 	default:
 		ice = fixtureDesktopICE(t)
 		receiverICE = ice
 	}
-	if fixture.guest {
+	if fixture.guest && !fixture.brokerICE {
 		receiverICE = desktopICE{LoopbackOnly: true}
 	}
 	options, err := receiverICE.options()

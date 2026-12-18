@@ -24,30 +24,8 @@ type desktopMediaLink struct {
 	ctx          context.Context
 	peer         nat.DesktopLink
 	identity     ident.PeerInfo
-	relayMaxKbps uint32 // immutable server policy delivered to the admitted receiver
-	// switcher replaces peer when a punch succeeds; it is nil on transports
-	// that cannot move, and the punch path then refuses to run.
-	switcher linkSwapper
-	punchMu  sync.Mutex
-	punch    []*nat.Mapping
-}
-
-// holdPunch keeps the punched socket alive for as long as the session runs: the
-// direct channel borrows it instead of owning it.
-func (l *desktopMediaLink) holdPunch(m *nat.Mapping) {
-	l.punchMu.Lock()
-	l.punch = append(l.punch, m)
-	l.punchMu.Unlock()
-}
-
-func (l *desktopMediaLink) closePunch() {
-	l.punchMu.Lock()
-	held := l.punch
-	l.punch = nil
-	l.punchMu.Unlock()
-	for _, m := range held {
-		m.Close()
-	}
+	relayMaxKbps uint32    // immutable server policy delivered to the admitted receiver
+	punchOnce    sync.Once // one negotiated media path per admitted session
 }
 
 // ServerDesktopOptions contains policy from the receiver’s authenticated grant,
@@ -129,13 +107,11 @@ func ServeAccountDesktopWithOptions(ctx context.Context, peer *nat.DesktopPeer, 
 		return err
 	}
 	defer media.StopFoundation()
-	// The punched path replaces the ICE peer inside the session; everything
-	// above the link keeps talking to one stable transport.
+	// A negotiated punch can move media. Control stays on this admitted peer.
 	switchLink := nat.NewSwitchLink(peer, false)
-	link := &desktopMediaLink{ctx: ctx, peer: switchLink, switcher: switchLink, relayMaxKbps: opts.RelayMaxKbps, identity: ident.PeerInfo{
+	link := &desktopMediaLink{ctx: ctx, peer: switchLink, relayMaxKbps: opts.RelayMaxKbps, identity: ident.PeerInfo{
 		DeviceID: id, DeviceName: name, Version: ident.AppVersion, OS: ident.OSVersion(),
 	}}
-	defer link.closePunch()
 	s := &session{h: h, desktop: link, displays: displays, displaySwitchV1: true, smartMouse: true,
 		dispCh: make(chan proto.DisplaySwitchRequest, 4), heldKey: make(map[heldKeyID]heldKey), heldBtn: make(map[int]bool),
 		inputLocalDone: ctx.Done(), inputPeerDone: switchLink.Done()}
@@ -171,6 +147,7 @@ func ServeAccountDesktopWithOptions(ctx context.Context, peer *nat.DesktopPeer, 
 }
 
 func (s *session) desktopControlLoop(ctx context.Context) error {
+	s.announcePunchMedia()
 	for {
 		m, err := s.desktop.peer.ReadControl(ctx)
 		if err != nil {
@@ -276,9 +253,8 @@ func (s *session) desktopControlLoop(ctx context.Context) error {
 			if len(m.Payload) < 4 {
 				return errors.New("公网会话收到截断的打洞报价")
 			}
-			if err := s.punchOffer(string(m.Payload[4:])); err != nil {
-				return err
-			}
+			// A rejected optional proposal must not end the ICE session.
+			_ = s.punchOffer(string(m.Payload[4:]))
 		case proto.CtrlTerminalOpen, proto.CtrlTerminalInput, proto.CtrlTerminalResize,
 			proto.CtrlTerminalClose, proto.CtrlPortMapOpen, proto.CtrlPortMapData, proto.CtrlPortMapClose,
 			proto.CtrlSvcData:
@@ -321,6 +297,12 @@ func validDesktopInput(e proto.InputEvent) bool {
 }
 
 func (l *desktopMediaLink) sendVideo(s *session, nal []byte) bool {
+	// A punch can fall back between the route check and the first fragment.
+	sw, _ := l.peer.(*nat.SwitchLink)
+	var generation uint64
+	if sw != nil {
+		generation = sw.Swaps()
+	}
 	// Capture/encode can block while ICE is reselected. Drop an AU from the
 	// high-rate direct encoder; the next video iteration reopens at the cap.
 	if l.relayMaxKbps > 0 && s.h.bitrate.Load() > int32(l.relayMaxKbps) && s.relayLimit() > 0 {
@@ -333,7 +315,13 @@ func (l *desktopMediaLink) sendVideo(s *session, nal []byte) bool {
 	if s.h != nil {
 		kbps, fps = s.h.bitrate.Load(), s.h.fps.Load()
 	}
-	if err := nat.WriteProfileVideo(l.peer, l.ctx, id, nal, kbps, fps); err != nil {
+	var err error
+	if sw != nil {
+		err = sw.WriteVideoAt(l.ctx, generation, id, nal, kbps, fps)
+	} else {
+		err = nat.WriteProfileVideo(l.peer, l.ctx, id, nal, kbps, fps)
+	}
+	if err != nil {
 		if errors.Is(err, nat.ErrDesktopBackpressure) {
 			s.requestIDR.fromTransport()
 		} else {

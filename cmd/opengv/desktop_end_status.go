@@ -32,7 +32,7 @@ func (r sessionEndReason) notice() string {
 	case sessionEndICENonDirect:
 		return "本次会话要求 UDP 直连，未选中符合要求的网络路径。"
 	case sessionEndICENoReflexive:
-		return "本机只收集到内网地址，未获得公网反射地址，STUN 不可达或被网络拦截。"
+		return "仅直连未成功。本机未获得反射地址，请检查网络或在两端退出后用默认模式重试。"
 	case sessionEndMediaSetupFailed:
 		return "公网链路已建立，但桌面媒体协商未完成，请检查被控端的屏幕采集。"
 	case sessionEndFirstFrameTimeout:
