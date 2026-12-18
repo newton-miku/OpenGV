@@ -5,7 +5,10 @@ const read = path => readFile(new URL("../../" + path, import.meta.url), "utf8")
 const [native, icons, html, css] = await Promise.all([
   "internal/desktopui/app.go", "internal/desktopui/icons.go", "web/hosted-invite/index.html", "web/hosted-invite/style.css",
 ].map(read));
-const palette = Object.fromEntries([...native.matchAll(/(col[A-Za-z0-9]+)[ ]*=[ ]*ui[.]RGB[(]0x([a-f0-9]{2}), 0x([a-f0-9]{2}), 0x([a-f0-9]{2})[)]/gi)].map(m => [m[1], "#" + m.slice(2,5).join("").toLowerCase()]));
+// Match native palette declarations independently of the Go package alias.
+const rgbDeclaration = /^\s*(col\w+)\s*=\s*\w+\.RGB\(\s*0x([\da-f]{2}),\s*0x([\da-f]{2}),\s*0x([\da-f]{2})\s*\)/gim;
+const palette = Object.fromEntries([...native.matchAll(rgbDeclaration)].map(m =>
+  [m[1], "#" + m.slice(2, 5).join("").toLowerCase()]));
 function colour(token) {
   const val = css.match(new RegExp("--ogv-" + token + ":[ ]*(#[a-f0-9]+);", "i"))?.[1]?.toLowerCase();
   assert.ok(val, token); return val.length === 4 ? "#" + [...val.slice(1)].map(x => x+x).join("") : val;
@@ -13,7 +16,10 @@ function colour(token) {
 function lum(value) { const rgb=value.slice(1).match(/../g).map(s=>parseInt(s,16)/255).map(c=>c<=.04045?c/12.92:((c+.055)/1.055)**2.4); return rgb[0]*.2126+rgb[1]*.7152+rgb[2]*.0722; }
 function contrast(a,b) { const v=[lum(a),lum(b)].sort((x,y)=>x-y); return (v[1]+.05)/(v[0]+.05); }
 test("public theme preserves actual native colour tokens and the exact OpenGV mark", () => {
-  for (const [token, name] of Object.entries({bg:"colBG",side:"colSide",page:"colPage",line:"colLine",ink:"colTxt",text2:"colTxt2",text3:"colTxt3",blue:"colBlue","blue-d":"colBlueD","blue-pale":"colBluePale",field:"colField",selected:"colSel",online:"colGreen",panel:"colWhite"})) { assert.equal(colour(token), palette[name], token); }
+  for (const [token, name] of Object.entries({bg:"colBG",side:"colSide",page:"colPage",line:"colLine",ink:"colTxt",text2:"colTxt2",text3:"colTxt3",blue:"colBlue","blue-d":"colBlueD","blue-pale":"colBluePale",field:"colField",selected:"colSel",online:"colGreen",panel:"colWhite"})) {
+    assert.ok(Object.hasOwn(palette, name), "missing native RGB declaration for " + name);
+    assert.equal(colour(token), palette[name], token);
+  }
   const brandLine=icons.split(String.fromCharCode(10)).find(s=>s.includes("iconBrand ")&&s.includes("MustParseSVG"))||""; const brand=brandLine.slice(brandLine.indexOf("<path"),brandLine.indexOf("</svg>"));
   assert.ok(brand?.startsWith("<path")); assert.equal((brand.match(/<path/g)||[]).length,3); assert.ok(html.includes(brand));
   assert.match(css, /button [{][^}]*border-radius: 4px;/);
