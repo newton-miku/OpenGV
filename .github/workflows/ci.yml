@@ -78,6 +78,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Run the client tests once, without launching native window or peer smoke tests.
           $tests = @(
+            'TestAccountReceive.*', 'TestAccountWallpaper.*', 'TestSessionBackdrop.*'
             'TestPresenter.*', 'TestLiveSessionPresenter.*', 'TestLiveDisplayPresenter.*', 'TestSessionFitBounds.*', 'TestSessionInitialBounds.*'
             'TestPresentIntervals.*', 'TestSessionReleaseRegression.*', 'TestSessionLAN.*', 'TestSessionTailProbeExpiry'
             'TestSessionLoopbackMetricsScope', 'TestLoopback(Pipeline|Reference|Sparse).*', 'TestSessionRepair.*', 'TestSessionReadback.*', 'TestUHDRepairFixture.*', 'TestUHDPlayback.*'
@@ -119,7 +120,7 @@ jobs:
       - name: go test (non-CGO packages)
         run: |
           $env:CGO_ENABLED = "0"
-          go test ./internal/account/ ./internal/accountsession/ ./internal/codec/ ./internal/hostedinvite/ ./internal/invitesignal/ ./internal/nat/ ./internal/proto/ ./internal/singlefile/
+          go test ./internal/account/ ./internal/accountsession/ ./internal/wallpaper/ ./internal/codec/ ./internal/hostedinvite/ ./internal/invitesignal/ ./internal/nat/ ./internal/proto/ ./internal/singlefile/
         shell: powershell
 
   test-linux:

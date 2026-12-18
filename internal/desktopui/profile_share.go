@@ -29,6 +29,10 @@ func (p *AccountPage) profileNotice(when string) {
 		ui.Text(when+"，OpenGV 会自动收集并尝试向本服务上报一次本机设备信息，供管理员查看。包括"+profileFields).
 			Style(style.Width(style.Fill), style.MinWidth(0), style.NoShrink(true), style.FontSize(12), style.TextColor(colTxt2))
 	}
+	if p.Configured && strings.Contains(when, profileLogin) {
+		ui.Text("登录后会向支持此功能的服务同步壁纸缩略图，仅供同账号设备预览，不截取桌面。").
+			Style(style.Width(style.Fill), style.MinWidth(0), style.NoShrink(true), style.FontSize(12), style.TextColor(colTxt2))
+	}
 }
 
 func (p *AccountPage) profileSharing() {

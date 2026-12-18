@@ -23,7 +23,8 @@ import (
 )
 
 const desktopChildFlag = "account-desktop-child"
-const desktopChildMax = 8192
+const desktopWallpaperMax = 48 << 10
+const desktopChildMax = 8192 + desktopWallpaperMax/3*4 // base64 of a bounded, local-only thumbnail
 
 // The record travels only over the inherited pipe, never via process arguments,
 // environment, disk or logs. Closing the pipe ends the child's session.
@@ -35,6 +36,7 @@ type desktopChildRequest struct {
 	BrokerICE                  bool `json:",omitempty"` // control child resolves after acceptance
 	Password                   string
 	Tool                       string `json:",omitempty"` // tool window the child opens after connecting
+	Wallpaper                  []byte `json:",omitempty"` // private pipe, never an invitation field
 }
 
 func desktopDeviceID(s string) bool {
@@ -50,6 +52,9 @@ func desktopDeviceID(s string) bool {
 }
 
 func (r desktopChildRequest) validate() error {
+	if len(r.Wallpaper) > desktopWallpaperMax || (len(r.Wallpaper) > 0 && r.Access != account.DesktopDirectory) {
+		return errors.New("设备壁纸参数无效")
+	}
 	if !account.ValidSecret(r.Token) || !desktopDeviceID(r.Self) || !desktopDeviceID(r.Target) || r.Self == r.Target ||
 		len(r.Label) == 0 || len(r.Label) > 160 || !utf8.ValidString(r.Label) || strings.IndexFunc(r.Label, unicode.IsControl) >= 0 {
 		return errors.New("公网会话启动信息无效")
@@ -293,7 +298,13 @@ func runAccountDesktopChild(in *os.File, devHTTP, report bool) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() { _, _ = reader.ReadByte(); cancel() }()
-	return runLiveWindow(ctx, req.Label, req.ViewOnly, report, req.Access == account.DesktopDirectory, req.Tool, nil, func(ctx context.Context, p *livePresenter, input *liveInputQueue) error {
+	// A stale or unreadable wallpaper must not prevent a real connection.
+	var backdrop wallpaperPreview
+	if len(req.Wallpaper) != 0 {
+		backdrop, _ = decodeWallpaper(req.Wallpaper, "")
+		req.Wallpaper = nil
+	}
+	return runLiveWindow(ctx, req.Label, req.ViewOnly, report, req.Access == account.DesktopDirectory && backdrop.source == nil, req.Tool, nil, backdrop.source, func(ctx context.Context, p *livePresenter, input *liveInputQueue) error {
 		if req.ViewOnly {
 			options, err := req.ICE.options()
 			if err != nil {

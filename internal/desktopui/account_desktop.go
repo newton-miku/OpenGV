@@ -11,6 +11,8 @@ const (
 	AccountReceiveOff AccountReceiveMode = iota
 	AccountReceiveAsk
 	AccountReceiveTrusted
+
+	AccountReceiveDefault = AccountReceiveTrusted
 )
 
 type DesktopWindowPhase uint8
@@ -25,6 +27,9 @@ const (
 // policy leases are not held by the view.
 type AccountDesktopControls struct {
 	Mode             AccountReceiveMode
+	ResumeMode       AccountReceiveMode // Last enabled policy, including when the switch is off.
+	ReceiveOnLogin   bool               // Can remain enabled if the current lease failed.
+	ReceiveNotice    string             // Preference errors outlive lease updates.
 	Applying         bool
 	Status, Outgoing string
 	OutgoingID       string // Set only while the child is open.
@@ -66,46 +71,67 @@ type GuestDesktopControls struct {
 	guestNewPermanent           string
 }
 
-func (p *AccountPage) desktopSettings() {
+func (d *AccountDesktopControls) receiveSummary() string {
+	if d.Applying {
+		if d.Mode == AccountReceiveOff {
+			return "正在关闭接收…"
+		}
+		return "正在更新接收设置…"
+	}
+	switch d.Mode {
+	case AccountReceiveAsk:
+		return "同账号远控 · 逐次确认"
+	case AccountReceiveTrusted:
+		return "同账号远控 · 免密"
+	default:
+		return "远程接收已关闭"
+	}
+}
+
+// A press on a previous login or a superseded policy must not authorize
+// receiving. Stopping an active receiver remains possible during transitions.
+func (p *AccountPage) receiveAction(want AccountReceiveMode) func() {
+	d := &p.Desktop
+	allowed := func() bool {
+		if !p.Configured || p.Username == "" || d.OnMode == nil {
+			return false
+		}
+		if want == AccountReceiveOff {
+			return d.Mode != AccountReceiveOff || d.ReceiveOnLogin || d.ReceiveNotice != ""
+		}
+		return !p.Busy && !d.Applying && (want != d.Mode || d.ReceiveNotice != "")
+	}
+	if !allowed() {
+		return nil
+	}
+	login, mode, resume := p.loginGeneration, d.Mode, d.ResumeMode
+	return func() {
+		if p.loginGeneration == login && d.Mode == mode && d.ResumeMode == resume && allowed() {
+			d.OnMode(want)
+		}
+	}
+}
+
+func (p *AccountPage) receiveLoginNotice() {
+	if p.Configured && p.Desktop.OnMode != nil && p.Username == "" {
+		ui.Text("登录或恢复登录后，默认允许同账号设备免密远控。可在「设置 → 安全」改为逐次确认或关闭。").Style(s.Width(s.Fill), s.FontSize(12), s.TextColor(colTxt2))
+	}
+}
+
+func (a *App) desktopSettings() {
+	p := &a.Account
 	d := &p.Desktop
 	appSection(func() {
-		if d.OnMode == nil {
-			if d.Status != "" {
-				ui.Text(d.Status).Style(s.FontSize(12), s.TextColor(colTxt2), s.Width(s.Fill))
-			}
-			return
-		}
-		ui.Column().Style(s.Width(s.Fill), s.Gap(7), s.Padding(8), s.Radius(5), s.Background(colField)).Children(func() {
-			label := "已关闭"
-			switch d.Mode {
-			case AccountReceiveAsk:
-				label = "逐次确认"
-			case AccountReceiveTrusted:
-				label = "同账号免密"
-			}
-			if d.Applying {
-				label = "正在更新"
-			}
-			ui.Text("本机公网接收："+label).Style(s.FontSize(13), s.FontWeight(s.Bold), s.TextColor(colTxt))
-			ui.Text("免密仅用于同账号远控。观看模式每次都需在本机同意，只共享画面，不共享声音、键鼠或文件。关闭接收或切换确认方式会结束当前公网会话。").Style(s.FontSize(12), s.TextColor(colTxt2), s.Width(s.Fill))
-			ui.Row().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-				for _, choice := range []struct {
-					mode  AccountReceiveMode
-					label string
-				}{
-					{AccountReceiveOff, "关闭公网接收"}, {AccountReceiveAsk, "逐次确认"}, {AccountReceiveTrusted, "开启同账号免密"},
-				} {
-					var action func()
-					if d.Mode != choice.mode && (choice.mode == AccountReceiveOff || (!p.Busy && !d.Applying)) {
-						action = func() { d.OnMode(choice.mode) }
-					}
-					accountButton(choice.label, action, false)
-				}
+		if d.OnMode != nil {
+			ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+				ui.Text(d.receiveSummary()).Style(s.Grow(1), s.MinWidth(0), s.FontSize(13), s.TextColor(colTxt))
+				settingsAction("安全设置", func() {
+					a.selectSettingsTab(settingsSecurityTab)
+					a.setNav(navSettings)
+				})
 			})
-			if d.Status != "" {
-				ui.Text(d.Status).Style(s.FontSize(12), s.TextColor(colTxt2), s.Width(s.Fill))
-			}
-		})
+		}
+		d.receiveMessages()
 	})
 
 	ui.Show(func() bool {
@@ -125,5 +151,12 @@ func (p *AccountPage) desktopSettings() {
 			})
 		}
 	})
+}
 
+func (d *AccountDesktopControls) receiveMessages() {
+	for _, text := range []string{d.ReceiveNotice, d.Status} {
+		if text != "" {
+			ui.Text(text).Style(s.FontSize(12), s.TextColor(colTxt2), s.Width(s.Fill))
+		}
+	}
 }

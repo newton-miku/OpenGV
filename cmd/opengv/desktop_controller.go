@@ -47,6 +47,8 @@ type accountDesktopController struct {
 	launch          func(context.Context, desktopChildRequest, bool, func(desktopWindowState)) error
 
 	login           desktopLogin
+	receivePath     string
+	unsavedReceive  map[string]bool // A failed write must not restore stale consent on re-login.
 	receiver        *desktopModeRun
 	previous        <-chan struct{}
 	window          *desktopWindowRun
@@ -106,7 +108,10 @@ func (d *accountDesktopController) signIn(token, id string) {
 	d.login = desktopLogin{token: token, deviceID: id}
 	v := &d.app.Account.Desktop
 	v.IDPasswordBusy = d.passwordBusy
+	v.ResumeMode, v.ReceiveOnLogin, v.ReceiveNotice = desktopui.AccountReceiveDefault, false, ""
+	v.Status = d.readyNotice()
 	configDir, err := os.UserConfigDir()
+	d.receivePath = accountReceivePath(configDir, accountServerURL, d.app.Account.Username, id)
 	if err == nil {
 		service := fmt.Sprintf("%x", sha256.Sum256([]byte(accountServerURL)))
 		dir := filepath.Join(configDir, "OpenGV", "device-passwords", service)
@@ -127,13 +132,16 @@ func (d *accountDesktopController) signIn(token, id string) {
 }
 
 func (d *accountDesktopController) signOut() {
-	d.setMode(desktopui.AccountReceiveOff)
+	// Retire the lease without changing the user's next-login preference.
+	d.applyReceiveMode(desktopui.AccountReceiveOff)
 	d.login = desktopLogin{}
+	d.receivePath = ""
 	if d.window != nil {
 		d.window.cancel()
 		d.window = nil
 	}
 	v := &d.app.Account.Desktop
+	v.ResumeMode, v.ReceiveOnLogin, v.ReceiveNotice = desktopui.AccountReceiveOff, false, ""
 	v.Outgoing, v.OutgoingID, v.OutgoingTargetID, v.OutgoingPhase, v.OnCancel, v.OutgoingWatch = "", "", "", desktopui.DesktopWaiting, nil, false
 	v.OnShow, v.ShowError, v.DirectoryPreview = nil, "", nil
 	v.IDTemporary, v.IDPermanent, v.IDPasswordStatus = "", false, ""
@@ -143,7 +151,25 @@ func (d *accountDesktopController) signOut() {
 
 func (d *accountDesktopController) setMode(want desktopui.AccountReceiveMode) {
 	v := &d.app.Account.Desktop
-	if d.ctx.Err() != nil || want == v.Mode || (want != desktopui.AccountReceiveOff && (d.login.token == "" || v.Applying || d.app.Account.Busy)) {
+	if d.ctx.Err() != nil || d.login.token == "" || want > desktopui.AccountReceiveTrusted {
+		return
+	}
+	if want != desktopui.AccountReceiveOff {
+		if v.Applying || d.app.Account.Busy || d.api == nil || !account.ValidSecret(d.login.token) ||
+			!desktopDeviceID(d.login.deviceID) || d.app.Account.Username == "" ||
+			(want == desktopui.AccountReceiveTrusted && d.app.CurrentDeviceID() != d.login.deviceID) {
+			return
+		}
+		v.ResumeMode = want
+	}
+	// An explicit stop always cancels the local session, even if saving fails.
+	d.applyReceiveMode(want)
+	v.ReceiveOnLogin = want != desktopui.AccountReceiveOff
+	d.rememberReceiving()
+}
+
+func (d *accountDesktopController) applyReceiveMode(want desktopui.AccountReceiveMode) {
+	if d.ctx.Err() != nil || want == d.app.Account.Desktop.Mode {
 		return
 	}
 	mode := account.DesktopOff
@@ -185,6 +211,7 @@ func (d *accountDesktopController) replaceReceiver(want desktopui.AccountReceive
 	ctx, cancel := context.WithCancel(d.ctx)
 	op := &desktopModeRun{cancel: cancel}
 	previous, done, login := d.previous, make(chan struct{}), d.login
+	username := d.app.Account.Username
 	passwords := d.passwords
 	if guest {
 		passwords = d.guestPasswordStore()
@@ -202,7 +229,7 @@ func (d *accountDesktopController) replaceReceiver(want desktopui.AccountReceive
 	case guestChange:
 		g.Status = "正在关闭访客接收…"
 	default:
-		v.Status = "正在更新本机公网接收…"
+		v.Status = "正在更新远程接收设置…"
 	}
 	d.app.SetAccountAssistanceStatus(nil, d.shown, d.elapsed)
 
@@ -272,7 +299,7 @@ func (d *accountDesktopController) replaceReceiver(want desktopui.AccountReceive
 				return
 			}
 		}
-		r := desktopReceiver{api: d.api, login: login, guest: guest, mode: mode, options: d.options, resolve: resolve,
+		r := desktopReceiver{api: d.api, login: login, username: username, guest: guest, mode: mode, options: d.options, resolve: resolve,
 			decisions: make(chan desktopDecision, 1), authorize: d.authorize, serve: d.serve, passwords: passwords, webID: liveWebInvite}
 		if guest && d.guestKey != nil {
 			key, err := d.guestKey()
@@ -482,7 +509,11 @@ func (d *accountDesktopController) openDirectoryWindow(id string, watch bool, to
 	if target.ID == "" {
 		return nil
 	}
-	d.openDesktopWindow(desktopChildRequest{Token: d.login.token, Self: d.login.deviceID, Target: target.ID, Label: target.Name, ICE: d.ice, Access: account.DesktopDirectory, ViewOnly: watch, Tool: tool})
+	req := desktopChildRequest{Token: d.login.token, Self: d.login.deviceID, Target: target.ID, Label: target.Name, ICE: d.ice, Access: account.DesktopDirectory, ViewOnly: watch, Tool: tool}
+	if p.WallpaperJPEG != nil {
+		req.Wallpaper = p.WallpaperJPEG(target.ID)
+	}
+	d.openDesktopWindow(req)
 	return nil
 }
 

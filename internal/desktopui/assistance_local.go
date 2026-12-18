@@ -20,14 +20,14 @@ func (a *App) localAssistSwitch() (bool, func()) {
 	default:
 		d := &p.Desktop
 		on := d.Mode != AccountReceiveOff
-		if d.OnMode == nil || d.Applying || (p.Busy && !on) {
-			return on, nil
+		next := d.ResumeMode
+		if next == AccountReceiveOff {
+			next = AccountReceiveDefault
 		}
-		next := AccountReceiveAsk
 		if on {
 			next = AccountReceiveOff
 		}
-		return on, func() { d.OnMode(next) }
+		return on, p.receiveAction(next)
 	}
 }
 

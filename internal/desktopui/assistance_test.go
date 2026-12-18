@@ -108,7 +108,7 @@ func TestSecurityAccountAccessNavigatesWithoutGranting(t *testing.T) {
 		t.Fatal("configured signed-out receiver lost its Security → login route")
 	}
 	clickQuality(t, w, "前往登录")
-	if a.Nav != navAccount || !w.HasText("登录 OpenGV") {
+	if a.Nav != navAccount || !w.HasText("登录 OpenGV") || !w.HasText("默认允许同账号设备免密远控") {
 		t.Fatal("Security login shortcut did not reach the real account page")
 	}
 	a.Account.SetDirectory("fixture", []AccountDevice{{ID: "483927164", Current: true}})
@@ -117,13 +117,76 @@ func TestSecurityAccountAccessNavigatesWithoutGranting(t *testing.T) {
 	clickQuality(t, w, "设置")
 	clickQuality(t, w, "安全")
 	absentControl(t, w, ui.RoleButton, guestAccessLabel)
-	manage := qualityNode(t, w, ui.RoleButton, "管理账号接收")
+	control := qualityNode(t, w, ui.RoleButton, accountAccessLabel)
+	if control.Disabled || control.Offscreen || !w.HasText("远程接收已关闭") || !w.HasText("手输设备 ID 仍需设备密码或本机确认") {
+		t.Fatal("security must expose the signed-in switch and describe the ID boundary")
+	}
+	manage := qualityNode(t, w, ui.RoleButton, "管理设备密码")
 	if manage.Disabled || manage.Offscreen {
 		t.Fatal("the signed-in account management link must be reachable on a narrow window")
 	}
-	clickQuality(t, w, "管理账号接收")
-	if a.Nav != navAccount || !w.HasText("本机公网接收：已关闭") || !w.HasText("设备 ID 连接验证") {
-		t.Fatal("Security did not reach the existing account policy and signed-in ID credentials")
+	clickQuality(t, w, "管理设备密码")
+	if a.Nav != navAccount || w.HasText("本机公网接收") || !w.HasText("设备 ID 连接验证") {
+		t.Fatal("Security did not reach the signed-in ID credentials")
+	}
+}
+
+func TestSecurityAccountReceivingModes(t *testing.T) {
+	a := &App{Nav: navSettings, SettingsTab: settingsSecurityTab}
+	p := &a.Account
+	p.Configured = true
+	p.SetDirectory("fixture", []AccountDevice{{ID: "483927164", Current: true}})
+	d := &p.Desktop
+	d.Mode, d.ResumeMode = AccountReceiveTrusted, AccountReceiveTrusted
+	var changes []AccountReceiveMode
+	d.OnMode = func(m AccountReceiveMode) {
+		changes = append(changes, m)
+		d.Mode = m
+		if m != AccountReceiveOff {
+			d.ResumeMode = m
+		}
+	}
+	w := newTestWindow(t, a.View, 680, 560)
+	if !w.HasText("同账号远控 · 免密") || !qualityNode(t, w, ui.RoleButton, "同账号免密").Disabled {
+		t.Fatal("Security did not show active trusted policy")
+	}
+	clickQuality(t, w, "逐次确认")
+	if len(changes) != 1 || d.Mode != AccountReceiveAsk || !w.HasText("同账号远控 · 逐次确认") {
+		t.Fatal("explicit confirmation policy did not reach the receiver")
+	}
+	stale := p.receiveAction(AccountReceiveTrusted)
+	d.Applying, p.Busy = true, true
+	w.refresh()
+	if !qualityNode(t, w, ui.RoleButton, "同账号免密").Disabled || qualityNode(t, w, ui.RoleButton, accountAccessLabel).Disabled {
+		t.Fatal("pending update must block authorization but not shutdown")
+	}
+	clickQuality(t, w, accountAccessLabel)
+	if len(changes) != 2 || d.Mode != AccountReceiveOff {
+		t.Fatal("could not cancel reception during an update")
+	}
+	d.Applying, p.Busy = false, false
+	w.refresh()
+	clickQuality(t, w, "开启逐次确认")
+	p.SetDirectory("", nil)
+	p.SetDirectory("fixture", []AccountDevice{{ID: "483927164", Current: true}})
+	stale()
+	if len(changes) != 3 || d.Mode != AccountReceiveAsk {
+		t.Fatal("a previous login's press authorized this one")
+	}
+	w.refresh()
+	clickQuality(t, w, "同账号免密")
+	if len(changes) != 4 || d.Mode != AccountReceiveTrusted {
+		t.Fatal("could not explicitly restore the trusted directory policy")
+	}
+	d.Mode, d.ReceiveOnLogin = AccountReceiveOff, true
+	d.Status = "测试接收失败"
+	w.refresh()
+	if !w.HasText(d.Status) || !w.HasText("下次登录仍会尝试开启") {
+		t.Fatal("lease failure hid the effective status or the next-login policy")
+	}
+	clickQuality(t, w, "保持关闭")
+	if len(changes) != 5 || changes[4] != AccountReceiveOff {
+		t.Fatal("could not explicitly disable future receiving after a lease failure")
 	}
 }
 

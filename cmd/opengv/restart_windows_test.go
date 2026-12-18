@@ -153,25 +153,65 @@ func TestRememberedAccountAndGuestAfterBrokerRestart(t *testing.T) {
 		t.Fatal("displayed authenticated state before verification")
 	}
 	resumed.restoreAccount()
-	until("remembered login after restart", func() bool { return resumed.page.Username == user })
+	until("remembered login after restart", func() bool {
+		return resumed.page.Username == user && !resumed.page.Desktop.Applying
+	})
 	if resumed.deviceID != id || resumed.token != token || !resumed.expiresAt.Equal(c.expiresAt) ||
-		resumed.page.Desktop.Mode != desktopui.AccountReceiveOff || resumed.page.Desktop.Guest.Enabled || writes.Load() != beforeRestore {
-		t.Fatal("restoration changed identity or reopened receiving permissions")
+		resumed.page.Desktop.Mode != desktopui.AccountReceiveTrusted || resumed.page.Desktop.Guest.Enabled || writes.Load() <= beforeRestore {
+		t.Fatal("verified restore did not bind the default account receiver to the saved identity")
 	}
 	if len(resumed.page.Devices) != 1 || !resumed.page.Devices[0].Current {
 		t.Fatal("restored directory should contain only the current device")
 	}
-	// Logout is verified without intentionally starting a new guest receiver.
-	resumed.desktop = nil
-	resumed.logout()
-	until("confirmed logout", func() bool { return !resumed.page.Busy })
-	if _, err := resumed.vault.Load(); !errors.Is(err, os.ErrNotExist) || resumed.page.Username != "" {
+	resumed.page.Desktop.OnMode(desktopui.AccountReceiveAsk)
+	until("manual confirmation lease", func() bool { return !resumed.page.Desktop.Applying })
+	stopResumed()
+
+	// The old default Ask was never saved. An explicit Ask must survive a
+	// fresh controller, and closing must survive both a restart and login.
+	asking, until, stopAsking := newClient(true)
+	defer stopAsking()
+	asking.restoreAccount()
+	until("restore explicit ask", func() bool {
+		return asking.page.Username == user && !asking.page.Desktop.Applying
+	})
+	if asking.page.Desktop.Mode != desktopui.AccountReceiveAsk || asking.page.Desktop.Guest.Enabled {
+		t.Fatal("explicit ask was promoted to unattended access")
+	}
+	asking.page.Desktop.OnMode(desktopui.AccountReceiveOff)
+	until("stop receiving", func() bool { return asking.desktop.receiver == nil })
+	stopAsking()
+	restart()
+
+	disabled, until, stopDisabled := newClient(true)
+	defer stopDisabled()
+	beforeRestore = writes.Load()
+	disabled.restoreAccount()
+	until("restore explicit off", func() bool { return disabled.page.Username == user })
+	v := &disabled.page.Desktop
+	if v.Mode != desktopui.AccountReceiveOff || v.ResumeMode != desktopui.AccountReceiveAsk || v.Guest.Enabled ||
+		disabled.desktop.receiver != nil || writes.Load() != beforeRestore {
+		t.Fatal("explicit shutdown was lost or enabled a receiver during restore")
+	}
+	disabled.logout()
+	until("confirmed logout", func() bool { return !disabled.page.Busy })
+	if _, err := disabled.vault.Load(); !errors.Is(err, os.ErrNotExist) || disabled.page.Username != "" {
 		t.Fatalf("logout left locally recoverable login state: %v", err)
 	}
-	stopResumed()
+	stopDisabled()
 	restart()
 	if _, err := api.Devices(t.Context(), token); !errors.Is(err, account.ErrSession) {
 		t.Fatalf("revoked login restored after a second accountd restart: %v", err)
+	}
+	// A new token for the same enrollment must keep the explicit shutdown.
+	next, until, stopNext := newClient(true)
+	defer stopNext()
+	next.login(user, password)
+	until("login with fresh credentials", func() bool { return !next.page.Busy })
+	v = &next.page.Desktop
+	if next.deviceID != id || next.token == "" || next.token == token || next.desktop.receiver != nil ||
+		v.Mode != desktopui.AccountReceiveOff || v.ReceiveOnLogin || v.ResumeMode != desktopui.AccountReceiveAsk {
+		t.Fatal("new interactive login lost the saved account receiving policy")
 	}
 }
 

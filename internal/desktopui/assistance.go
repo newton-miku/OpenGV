@@ -53,6 +53,7 @@ func (a *App) assistancePage() {
 				when = "每次成功开启访客接收、登录或恢复登录后"
 			}
 			a.Account.profileNotice(when)
+			a.Account.receiveLoginNotice()
 		}
 		a.assistLocalCard(&previous)
 		if a.Account.Configured && !a.AssistDemo {
@@ -60,6 +61,8 @@ func (a *App) assistancePage() {
 			status := d.Status
 			if a.Account.Username == "" && d.Guest.OnSet != nil {
 				status = d.Guest.Status
+			} else if d.ReceiveNotice != "" {
+				ui.Text(d.ReceiveNotice).Style(style.Width(style.Fill), style.FontSize(12), style.TextColor(colTxt2))
 			}
 			if status != "" {
 				ui.Text(status).Key("receiver-status").Style(style.Width(style.Fill), style.Padding(4, 8), style.FontSize(12), style.TextColor(colTxt2))
@@ -127,6 +130,9 @@ func (a *App) assistLocalCard(previous *homeAssistReceiver) {
 		// ── Header row: title + toggle ───────────────────────────────────────
 		ui.Row().Key("local-header").Style(style.Width(style.Fill), style.Height(52), style.NoShrink(true), style.Padding(0, inset, 0, inset), style.Gap(12), style.Align(style.Center), style.Background(colBluePale)).Children(func() {
 			ui.Text("本设备").Style(style.FontSize(15), style.FontWeight(style.Bold), style.TextColor(colTxt), style.Grow(1))
+			if !a.AssistDemo && a.Account.Username != "" && a.Account.Desktop.OnMode != nil {
+				ui.Text(a.Account.Desktop.receiveSummary()).Style(style.FontSize(12), style.TextColor(colTxt2))
+			}
 			switchControl("允许他人远程协助", on, toggle)
 		})
 		settingsDivider()

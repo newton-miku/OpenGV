@@ -61,6 +61,7 @@ func (s *Server) dropDeviceLoginLocked(en enrollment) {
 	if old, has := s.byDevice[en]; has {
 		delete(s.byDevice, en)
 		delete(s.sessions, old)
+		delete(s.wallpapers, old)
 		s.dropViewInvites(old)
 	}
 }

@@ -51,6 +51,9 @@ type activeSession struct {
 	viewAttempts *rate.Limiter
 	idAttempts   *rate.Limiter
 	limiter      *rate.Limiter
+	wallpaperPut *rate.Limiter
+	wallpaperGet *rate.Limiter
+	wallpaperRev uint64
 }
 
 // loginBucket rate-limits credential attempts per account and network peer.
@@ -77,6 +80,10 @@ type Server struct {
 	adminPasswordGate         sync.Mutex
 	sessions                  map[tokenHash]activeSession
 	byDevice                  map[enrollment]tokenHash
+	wallpapers                wallpaperCache
+	wallpaperTimer            *time.Timer
+	wallpaperUploads          chan struct{}
+	wallpaperDownloads        chan struct{}
 	loginLimits               map[string]loginBucket
 	registerPeers             map[string]loginBucket // POST /v1/register per client IP
 	reset                     passwordReset          // e-mailed codes for forgotten passwords
@@ -132,6 +139,9 @@ func OpenServerWithRelayBandwidth(path string, limit RelayBandwidth) (*Server, e
 		lock:                lock,
 		sessions:            make(map[tokenHash]activeSession),
 		byDevice:            make(map[enrollment]tokenHash),
+		wallpapers:          make(wallpaperCache),
+		wallpaperUploads:    make(chan struct{}, 4),
+		wallpaperDownloads:  make(chan struct{}, 64),
 		loginLimits:         make(map[string]loginBucket),
 		viewInvites:         make(map[string]*viewExchange),
 		invitations:         make(map[uint64]any),
@@ -151,6 +161,8 @@ func OpenServerWithRelayBandwidth(path string, limit RelayBandwidth) (*Server, e
 	s.mux.HandleFunc("POST /v1/login", s.handleLogin)
 	s.mux.HandleFunc("GET /v1/devices", s.handleDevices)
 	s.mux.HandleFunc("PUT "+deviceProfilePath, s.handleDeviceProfile)
+	s.mux.HandleFunc("PUT "+wallpaperPath, s.handlePutWallpaper)
+	s.mux.HandleFunc("GET "+deviceWallpaperPath("{id}"), s.handleGetWallpaper)
 	s.mux.HandleFunc("POST "+guestProfileKeyPath, s.handleGuestProfileKey)
 	s.mux.HandleFunc("DELETE /v1/devices/{id}", s.handleRemoveDevice)
 	s.mux.HandleFunc("POST /v1/logout", s.handleLogout)
@@ -194,6 +206,13 @@ func OpenServerWithRelayBandwidth(path string, limit RelayBandwidth) (*Server, e
 
 // Close releases the directory lock. The server must not be used afterwards.
 func (s *Server) Close() error {
+	s.mu.Lock()
+	if s.wallpaperTimer != nil {
+		s.wallpaperTimer.Stop()
+		s.wallpaperTimer = nil
+	}
+	s.wallpapers = nil
+	s.mu.Unlock()
 	if s.lock != nil {
 		return s.lock.Close()
 	}
@@ -282,6 +301,7 @@ func (s *Server) authorize(r *http.Request, now time.Time) (tokenHash, activeSes
 	if !live || !now.Before(a.expires) {
 		if live {
 			delete(s.sessions, key)
+			delete(s.wallpapers, key)
 		}
 		return key, activeSession{}, false
 	}
@@ -430,10 +450,11 @@ func (s *Server) snapshot(username, selfID string, now time.Time) Snapshot {
 			Online:         now.Sub(a.seen) < onlineFor,
 			ViewAvailable:  now.Before(a.viewUntil),
 			FilesAvailable: now.Before(a.filesUntil),
+			WallpaperHash:  s.wallpaperLocked(now, key, a).hash,
 		})
 	}
 	slices.SortFunc(out, func(a, b Device) int { return strings.Compare(a.ID, b.ID) })
-	return Snapshot{Username: username, DeviceID: selfID, Devices: out}
+	return Snapshot{Username: username, DeviceID: selfID, Devices: out, Wallpapers: true}
 }
 
 func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {

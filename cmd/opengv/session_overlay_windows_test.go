@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"image"
+	"image/color"
 	"image/png"
 	"os"
 	"os/exec"
@@ -13,6 +15,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"opengv/internal/desktopui"
+	"opengv/internal/mygowindow"
 	"opengv/internal/nativevideo"
 )
 
@@ -88,6 +91,11 @@ func checkOverlayWindow(name string) error {
 		view = v.View
 	}
 	s.PeerName, s.Status = "Synthetic", "Opening"
+	if name == "desktop" {
+		img := image.NewRGBA(image.Rect(0, 0, 32, 18))
+		img.Pix = bytes.Repeat([]byte{0, 0, 255, 255}, 32*18)
+		s.Wallpaper = ui.NewBitmap(img)
+	}
 	layout := bindVideoLayout(s)
 	w := mygo.NewWindow(mygo.WindowOptions{
 		Title: "OpenGV overlay test " + name, Width: 480, Height: 300,
@@ -95,12 +103,23 @@ func checkOverlayWindow(name string) error {
 		HideWindowButtons: true, Transparent: true, Content: ui.View(view),
 	})
 	defer w.Destroy()
-	r := nativevideo.New(w.NativeHandle())
+	r := mygowindow.NewVideo(w.NativeHandle())
 	defer r.Close()
 	w.Update(func() { layout.attach(r.SetLayout) })
 	w.ShowInactive()
+	w.SetAlwaysOnTop(true)
 	if err := checkOverlayAlpha(w, name, "opening"); err != nil {
 		return err
+	}
+	if name == "desktop" {
+		err := checkSyntheticPixels(w.NativeHandle(), os.Getpid(), func(sample func(float64, float64) color.RGBA) bool {
+			c := sample(.2, .5)
+			return c.R >= 205 && c.R <= 235 && c.G >= 205 && c.G <= 235 && c.B >= 249
+		})
+		if err != nil {
+			return fmt.Errorf("loading backdrop: %w", err)
+		}
+		fmt.Println("desktop veiled wallpaper visible in DWM")
 	}
 
 	const width, height = 160, 90
@@ -124,6 +143,14 @@ func checkOverlayWindow(name string) error {
 	if err := checkOverlayAlpha(w, name, "live"); err != nil {
 		return err
 	}
+	err := checkSyntheticPixels(w.NativeHandle(), os.Getpid(), func(sample func(float64, float64) color.RGBA) bool {
+		c := sample(.5, .5)
+		return c.A == 255 && c.R >= 27 && c.R <= 43 && c.G >= 142 && c.G <= 158 && c.B >= 82 && c.B <= 98
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%s synthetic color visible in DWM\n", name)
 	// Keep the last native frame and dimensions so Ended alone must cover it.
 	desktopui.Update(w, func() { s.Ended, s.Status = true, "Disconnected" })
 	return checkOverlayAlpha(w, name, "ended")

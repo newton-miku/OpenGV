@@ -68,7 +68,10 @@ func testViewer(t *testing.T) (*viewer, *testRenderer) {
 // A minimized renderer never opens its backend. Exercise real mailbox
 // replacement, ownership transfer and rejection without creating a window.
 func TestWatchNativeOwnership(t *testing.T) {
-	r := nativevideo.New(0)
+	r := nativevideo.New(func() (uintptr, error) {
+		t.Error("minimized renderer requested a window")
+		return 0, nil
+	})
 	defer r.Close()
 	r.SetMinimized(true)
 	ready, failed := 0, 0

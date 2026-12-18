@@ -46,6 +46,22 @@ func (m *modelMailbox) publish(model liveSessionModel, w, h int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.model, m.width, m.height = model, w, h
+	m.notifyLocked()
+}
+
+// A replacement video-only frame can be the first successful presentation.
+// Preserve the latest status and never revive a disconnected session.
+func (m *modelMailbox) presented(w, h int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.model.ended || w <= 0 || h <= 0 {
+		return
+	}
+	m.width, m.height = w, h
+	m.notifyLocked()
+}
+
+func (m *modelMailbox) notifyLocked() {
 	if !m.waiting {
 		m.waiting = true
 		m.wake <- struct{}{}

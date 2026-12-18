@@ -239,7 +239,7 @@ struct ogv_video_backend {
     Result resize(UINT inset) {
         RECT rect{};
         if (!GetClientRect(hwnd, &rect)) return failure(HRESULT_FROM_WIN32(GetLastError()), "GetClientRect");
-        if (rect.right <= 0 || rect.bottom <= 0 || IsIconic(hwnd))
+        if (rect.right <= 0 || rect.bottom <= 0 || IsIconic(GetAncestor(hwnd, GA_ROOT)))
             return {OGV_VIDEO_OCCLUDED, 0, nullptr};
         if (inset != top) {
             CHECK(visual->SetOffsetY(float(inset)));

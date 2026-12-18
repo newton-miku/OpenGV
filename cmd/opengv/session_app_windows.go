@@ -14,6 +14,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"opengv/internal/desktopui"
+	"opengv/internal/mygowindow"
 	"opengv/internal/nativevideo"
 	"opengv/internal/proto"
 	"opengv/internal/winapi"
@@ -343,7 +344,7 @@ func (a *appWorkspace) open(item proto.AppWindow) {
 	p.window = mygo.NewWindow(mygo.WindowOptions{Title: a.title(item.Title), UseContentSize: true, Hidden: true,
 		Width: b.Width, Height: b.Height, MinWidth: 260, MinHeight: 150,
 		TitleBarStyle: mygo.TitleBarHidden, HideWindowButtons: true, Transparent: true, Content: ui.View(v.View)})
-	p.renderer = nativevideo.New(p.window.NativeHandle())
+	p.renderer = mygowindow.NewVideo(p.window.NativeHandle())
 	layout.attach(p.renderer.SetLayout)
 	video := &appVideo{submit: p.renderer.Submit}
 	video.presented = func() {

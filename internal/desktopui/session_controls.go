@@ -56,8 +56,18 @@ var (
 
 type sessionControlLayout struct {
 	width, maxHeight               float32
+	branchWidth, choiceWidth       float32
 	rowHeight, gap, padY           float32
 	displaySeparator, actionsFirst bool
+}
+
+// On a compact title bar the icon alone keeps the menu anchor close
+// enough to the right edge to fit three columns below it.
+func sessionControlButtonWidth(w float32) float32 {
+	if w <= 640 {
+		return 24
+	}
+	return 84
 }
 
 func (s *Session) controlLayout(w, h float32) sessionControlLayout {
@@ -66,12 +76,30 @@ func (s *Session) controlLayout(w, h float32) sessionControlLayout {
 	const edge = 4
 	width := min(sessionControlWidth, max(1, w/2-edge))
 	layout := sessionControlLayout{
-		width:     width,
-		maxHeight: max(1, h-2*edge),
-		gap:       10,
-		padY:      sessionControlPad,
+		width:       width,
+		branchWidth: width,
+		choiceWidth: width,
+		maxHeight:   max(1, h-2*edge),
+		gap:         10,
+		padY:        sessionControlPad,
 	}
-	if width < sessionControlWidth {
+	// MyGo prefers the right if the submenu fits. Fill the space from
+	// the trigger to the right margin, then make the third panel just
+	// wider than that space so it opens on the left. This moves both
+	// the visible panel and its hit bounds. If all three can't fit a
+	// marked label and its detail, fold back over the first column.
+	const extra, minColumn = 2, 136
+	usable := w - 2*edge - extra
+	right := sessionControlButtonWidth(w) + 8 + 3*sessionWindowButtonWidth(w) - edge
+	first := min(sessionControlWidth, max(usable/3, right))
+	if middle := min(sessionControlWidth, usable-2*first); middle >= minColumn {
+		layout.width, layout.branchWidth, layout.choiceWidth = first, middle, first+extra
+	}
+	switch narrowest := min(layout.width, layout.branchWidth); {
+	case narrowest < 150:
+		// Keep a radio mark and both four-character policy labels visible.
+		layout.gap = 2
+	case narrowest < sessionControlWidth:
 		layout.gap = 5
 	}
 
@@ -106,16 +134,8 @@ func (s *Session) controlLayout(w, h float32) sessionControlLayout {
 
 func (s *Session) controlCenterButton() {
 	c := ui.Current()
-	compact := func() bool {
-		revision()
-		w := c.Size().Get().Width
-		return w < 480 || w <= 640 && s.canChooseDisplay()
-	}
 	buttonWidth := func() float32 {
-		if compact() {
-			return 24
-		}
-		return 84
+		return sessionControlButtonWidth(c.Size().Get().Width)
 	}
 	layout := func() sessionControlLayout {
 		revision()
@@ -143,7 +163,10 @@ func (s *Session) controlCenterButton() {
 			m.Style(style.Width(l.width), style.MinWidth(0), style.MaxHeight(l.maxHeight),
 				style.Padding(l.padY, sessionControlPad), style.Radius(8),
 				style.Shadow(style.BoxShadow{Y: 12, Blur: 30, Spread: -8, Color: colMenuShade}))
-			m.ItemStyle(style.Height(l.rowHeight), style.MinHeight(l.rowHeight), style.Padding(pad, l.gap), style.Gap(l.gap), style.Radius(4))
+			// The hovered row's aim region needs precedence over siblings,
+			// while the child popup always stays above the entire panel.
+			m.ItemStyle(style.Height(l.rowHeight), style.MinHeight(l.rowHeight), style.Padding(pad, l.gap),
+				style.Gap(l.gap), style.Radius(4), style.Hover(style.ZIndex(1)))
 			s.controlCenterMenu(m, l)
 		}, ui.PopoverMenuButtonOptions{Placement: ui.Placement{Align: style.Start, Offset: 5}, Open: open})
 		reopen := false
@@ -167,7 +190,7 @@ func (s *Session) controlCenterButton() {
 		btn.Children(func() {
 			ui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
 				chromeIcon(iconControl, 18, colSessTitle)
-				ui.Show(func() bool { return !compact() }, func() {
+				ui.Show(func() bool { return buttonWidth() > 24 }, func() {
 					ui.Text("控制中心").Style(style.FontSize(12), style.TextColor(colSessTitle), style.SingleLine(true))
 				})
 			})
@@ -226,7 +249,9 @@ func (s *Session) controlCenterMenu(m *ui.Menu, layout sessionControlLayout) {
 		sub.Separator()
 		s.scaleChoices(sub)
 	}).Icon(menuResolution).Tooltip("仅调整本机画面缩放，不改被控端显示设置")
-	m.Submenu("画质", s.qualityMenu).Icon(menuQuality)
+	layout.branch(m, "画质", func(sub *ui.Menu) {
+		s.qualityMenu(sub, layout)
+	}).Icon(menuQuality)
 	m.Submenu("窗口", func(sub *ui.Menu) {
 		canFit := func() bool {
 			return s.OnFitWindow != nil && s.hasFrame() && s.FrameWidth > 0 && s.FrameHeight > 0 && !s.Ended &&
@@ -276,7 +301,7 @@ func (s *Session) controlCenterMenu(m *ui.Menu, layout sessionControlLayout) {
 			c.WriteClipboard(strings.Join(lines, "\n"))
 		})
 	}).Icon(menuShield)
-	m.Submenu("外设", func(sub *ui.Menu) {
+	layout.branch(m, "外设", func(sub *ui.Menu) {
 		status := "等待会话就绪"
 		if s.Ended {
 			status = "会话已结束"
@@ -290,7 +315,7 @@ func (s *Session) controlCenterMenu(m *ui.Menu, layout sessionControlLayout) {
 		}
 		sub.Item("键盘").Trailing(status).Disabled(true)
 		if s.OnCaptureMouse != nil && s.inputAvailable() {
-			sub.Submenu("鼠标", func(m *ui.Menu) {
+			layout.choices(sub, "鼠标", len(mousePolicies), false, func(m *ui.Menu) {
 				for i, label := range mousePolicies {
 					mode := mousePolicy(i)
 					m.Item(label).Radio(s.mouse.policy == mode).OnClick(action(func() {

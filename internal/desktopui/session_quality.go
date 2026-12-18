@@ -109,9 +109,9 @@ func (s *Session) qualitySummary() (mode, current, note string) {
 
 // The menu is for one-click actions. Keep the full requested/confirmed/
 // measured breakdown in the options dialog, not in a second nested editor.
-func (s *Session) qualityMenu(sub *ui.Menu) {
+func (s *Session) qualityMenu(sub *ui.Menu, layout sessionControlLayout) {
 	mode, current, note := s.qualitySummary()
-	sub.Item("当前画质").Trailing(mode).Tooltip(current + " · " + note).Disabled(true)
+	sub.Item("当前画质").Trailing(mode).Disabled(true)
 	enabled := s.canEditQuality()
 	kbps, fps := s.qualityRequestBase()
 	if s.hasExtendedQuality() && s.OnAutomaticQuality != nil && !s.ViewOnly && !s.Ended {
@@ -121,7 +121,7 @@ func (s *Session) qualityMenu(sub *ui.Menu) {
 				s.OnAutomaticQuality("Balanced")
 			}
 		}))
-		sub.Submenu("适应策略", func(pol *ui.Menu) {
+		layout.choices(sub, "适应策略", len(sessionAdaptationPolicies), true, func(pol *ui.Menu) {
 			for _, p := range sessionAdaptationPolicies {
 				active := s.QualityAutomatic && (s.AdaptationPolicy == p.policy || s.AdaptationPolicy == "" && p.policy == "Balanced")
 				pol.Item(p.label).Trailing(p.detail).Radio(active).Disabled(!enabled).OnClick(action(func() {
@@ -144,7 +144,7 @@ func (s *Session) qualityMenu(sub *ui.Menu) {
 	if s.hasExtendedQuality() {
 		change := enabled && proto.ValidQualityKbps(uint32(kbps))
 		sub.Separator()
-		sub.Submenu("帧率", func(f *ui.Menu) {
+		layout.choices(sub, "帧率", len(sessionFrameRates), true, func(f *ui.Menu) {
 			for _, rate := range sessionFrameRates {
 				selected := !s.QualityAutomatic && fps == rate.fps
 				selectable := change && s.fpsSupported(rate.fps) && (!selected || s.QualityNotice != "")
@@ -160,7 +160,7 @@ func (s *Session) qualityMenu(sub *ui.Menu) {
 				}))
 			}
 		})
-		sub.Submenu("色彩", func(col *ui.Menu) {
+		layout.choices(sub, "色彩", len(sessionColors), true, func(col *ui.Menu) {
 			for _, item := range sessionColors {
 				selectable := change && s.QualityColor != item.color
 				col.Item(item.label).Trailing(item.detail).Radio(s.QualityColor == item.color).
@@ -182,5 +182,7 @@ func (s *Session) qualityMenu(sub *ui.Menu) {
 		sub.Item(s.QualityNotice).Disabled(true)
 	}
 	sub.Separator()
-	sub.Item("查看实时画质").OnClick(action(s.openConnectionInfo))
+	// MyGo rebuilds from the first changed row, closing its later
+	// submenus. Keep changing readings after all the choice openers.
+	sub.Item("查看实时画质").Tooltip(current + " · " + note).OnClick(action(s.openConnectionInfo))
 }

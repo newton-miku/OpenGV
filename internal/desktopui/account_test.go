@@ -235,35 +235,26 @@ func TestAccountDesktopReceivePolicyAndDeviceLaunch(t *testing.T) {
 		{ID: "123456789", Name: "This PC", Current: true, Online: true},
 		{ID: "987654321", Name: "Other PC", Online: true},
 	})
-	var mode AccountReceiveMode
 	var target string
-	a.Account.Desktop.OnMode = func(m AccountReceiveMode) { mode = m; a.Account.Desktop.Mode = m }
+	a.Account.Desktop.Mode = AccountReceiveTrusted
+	a.Account.Desktop.OnMode = func(AccountReceiveMode) { t.Fatal("account navigation changed receiving policy") }
 	a.Account.Desktop.OnConnect = func(id string) { target = id }
 	w := newTestWindow(t, a.View, 920, 680)
-	accountClick(t, w, "开启同账号免密")
-	if mode != AccountReceiveTrusted {
-		t.Fatal("the receiving-device trusted toggle did not reach its handler")
+	if w.HasText("本机公网接收") || w.HasText("开启同账号免密") || !w.HasText("同账号远控 · 免密") {
+		t.Fatal("the account page must show status without the old receiving card")
 	}
+	absentControl(t, w, ui.RoleButton, "关闭公网接收")
+	absentControl(t, w, ui.RoleButton, "逐次确认")
 	accountClick(t, w, "公网远控")
 	if target != "987654321" {
 		t.Fatalf("device launch targeted %q", target)
 	}
-	a.Account.Desktop.Applying = true
-	w.refresh()
-	accountClick(t, w, "逐次确认")
-	if mode != AccountReceiveTrusted {
-		t.Fatal("receive policy changed while the update was pending")
-	}
-	a.Account.Busy = true
-	w.refresh()
-	accountClick(t, w, "关闭公网接收")
-	if mode != AccountReceiveOff {
-		t.Fatal("the receiving device could not turn off access")
-	}
-	a.Account.Busy = false
-	a.Account.Desktop.Applying = false
+	a.Account.Desktop.Outgoing = "fixture public window"
 	a.Account.Desktop.OnCancel = func() {}
 	w.refresh()
+	if !w.HasText("fixture public window") || !w.HasText("关闭公网会话窗口") {
+		t.Fatal("removing the receiver card also removed the outbound status or cancel action")
+	}
 	accountClick(t, w, "公网远控")
 	if target != "987654321" {
 		t.Fatal("a second window replaced the pending session")
@@ -274,6 +265,12 @@ func TestAccountDesktopReceivePolicyAndDeviceLaunch(t *testing.T) {
 	row, ok := w.AccessByRole(ui.RoleButton, "公网远控")
 	if !ok || !row.Disabled {
 		t.Fatal("inbound desktop ownership did not disable the outgoing device action")
+	}
+	a.assistReceiver.Session = nil
+	w.refresh()
+	accountClick(t, w, "安全设置")
+	if a.Nav != navSettings || a.SettingsTab != settingsSecurityTab || !w.HasText(accountAccessLabel) {
+		t.Fatal("the account shortcut did not open the receiving settings")
 	}
 }
 

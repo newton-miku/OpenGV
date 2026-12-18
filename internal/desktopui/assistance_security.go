@@ -9,6 +9,7 @@ const (
 	settingsSecurityTab = 1
 	lanAccessLabel      = "允许局域网协助"
 	guestAccessLabel    = "允许设备 ID 连接"
+	accountAccessLabel  = "允许账号和设备 ID 连接"
 )
 
 // Leaving the security settings hides anything revealed and discards unsaved guest secrets.
@@ -75,42 +76,60 @@ func (a *App) settingsLANAssistance() {
 	}
 }
 
-// Same-account policy and signed-in ID passwords already belong to the account screen.
-// Show a navigation button, not a switch that looks as though it grants access.
+// The home switch and Security control the same signed-in receiver. Password
+// editors remain on the account page and keep their own visibility lifecycle.
 func (a *App) settingsAccountAccess() {
-	title, note, label := "允许同账号控制本设备", "当前客户端未配置账号远程接收。", "管理账号接收"
-	var open func()
 	p := &a.Account
-	switch {
-	case !a.AssistDemo && p.Configured && p.Desktop.OnMode != nil:
-		if p.Username == "" {
-			note = "登录后可管理同账号远控的接收方式。"
-			if p.OnLogin != nil {
-				label, open = "前往登录", func() { a.setNav(navAccount) }
+	d := &p.Desktop
+	configured := !a.AssistDemo && p.Configured && d.OnMode != nil
+	if configured && p.Username != "" {
+		on, toggle := a.localAssistSwitch()
+		note := d.receiveSummary()
+		if !on && !d.Applying {
+			if d.ReceiveOnLogin {
+				note += "。下次登录仍会尝试开启。"
+			} else if d.ResumeMode == AccountReceiveAsk {
+				note += "。重新开启后逐次确认。"
+			} else {
+				note += "。重新开启后同账号免密。"
 			}
-		} else {
-			switch p.Desktop.Mode {
-			case AccountReceiveAsk:
-				note = "同账号远控须本机逐次确认。"
-			case AccountReceiveTrusted:
-				note = "同账号远控已允许免密。"
-			default:
-				note = "账号接收已关闭。"
-			}
-			if p.Desktop.OnRotateIDPassword != nil {
-				note += "可在账户页管理设备 ID 验证。"
-			}
-			open = func() { a.setNav(navAccount) }
 		}
+		settingsRow(iconAccount, accountAccessLabel, note, on, toggle)
+		ui.Column().Style(style.Width(style.Fill), style.Padding(0, 8, 12, 8), style.Gap(8), style.Align(style.Stretch)).Children(func() {
+			ask, trusted := "逐次确认", "同账号免密"
+			if !on {
+				ask, trusted = "开启逐次确认", "开启同账号免密"
+			}
+			ui.Row().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+				settingsAction(ask, p.receiveAction(AccountReceiveAsk))
+				settingsAction(trusted, p.receiveAction(AccountReceiveTrusted))
+			})
+			if !on && (d.ReceiveOnLogin || d.ReceiveNotice != "") {
+				settingsAction("保持关闭", p.receiveAction(AccountReceiveOff))
+			}
+			ui.Text("仅同账号设备目录中的远控请求可免密。手输设备 ID 仍需设备密码或本机确认，观看和文件请求每次都需同意。").Style(style.FontSize(12), style.TextColor(colTxt2))
+			ui.Text("关闭接收或切换确认方式会结束当前接入的公网会话。").Style(style.FontSize(12), style.TextColor(colTxt2))
+			d.receiveMessages()
+			if d.OnRotateIDPassword != nil {
+				settingsAction("管理设备密码", func() { a.setNav(navAccount) })
+			}
+		})
+		return
+	}
+	note := "当前客户端未配置账号远程接收。"
+	if configured {
+		note = "登录后默认允许同账号免密远控，可在此改为逐次确认或关闭。"
+	} else if d.Status != "" {
+		note = d.Status
 	}
 	ui.Row().Style(style.Width(style.Fill), style.MinHeight(64), style.Padding(8), style.Gap(12), style.Align(style.Center)).Children(func() {
 		chromeIcon(iconAccount, 24, colTxt)
 		ui.Column().Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Gap(3), style.Align(style.Stretch)).Children(func() {
-			ui.Text(title).Style(style.FontSize(12), style.TextColor(colTxt))
+			ui.Text("允许同账号控制本设备").Style(style.FontSize(12), style.TextColor(colTxt))
 			ui.Text(note).Style(style.FontSize(10), style.TextColor(colTxt2))
 		})
-		if open != nil {
-			settingsAction(label, open)
+		if configured && p.OnLogin != nil {
+			settingsAction("前往登录", func() { a.setNav(navAccount) })
 		}
 	})
 }

@@ -49,6 +49,7 @@ type desktopReceiverState struct {
 type desktopReceiver struct {
 	api           *account.Client
 	login         desktopLogin
+	username      string // Controller's authenticated account at lease creation.
 	guest         bool
 	mode          account.DesktopMode
 	options       nat.ProbeOptions
@@ -71,6 +72,33 @@ func desktopPeerLabel(p account.ViewDevice) string {
 	return fmt.Sprintf("%s（%s）", p.Name, p.ID)
 }
 
+// Recheck membership with this receiver's live login before skipping consent.
+// Neither a displayed ID nor the UI's possibly stale device list is authority.
+func (r *desktopReceiver) trustedDirectoryInvite(ctx context.Context, v account.DesktopInvitation) bool {
+	if r.guest || r.api == nil || r.mode != account.DesktopTrusted || v.Access != account.DesktopDirectory || v.Mode != r.mode ||
+		v.ID == "" || v.State != account.ViewPending || v.Admitted || v.Receiver.ID != r.login.deviceID || v.Viewer.ID == v.Receiver.ID ||
+		!account.ValidSecret(r.login.token) || !desktopDeviceID(v.Viewer.ID) || !desktopDeviceID(v.Receiver.ID) {
+		return false
+	}
+	req, cancel := context.WithTimeout(ctx, desktopRequestLimit)
+	defer cancel()
+	snapshot, err := r.api.Devices(req, r.login.token)
+	if err != nil || snapshot.Username == "" || snapshot.DeviceID != r.login.deviceID ||
+		(r.username != "" && snapshot.Username != r.username) {
+		return false
+	}
+	var viewer, receiver bool
+	for _, device := range snapshot.Devices {
+		switch device.ID {
+		case v.Viewer.ID:
+			viewer = device.Online
+		case v.Receiver.ID:
+			receiver = device.Online
+		}
+	}
+	return viewer && receiver && req.Err() == nil && time.Now().Before(v.ExpiresAt)
+}
+
 // One runner owns the local policy for one login and one mode. The controller
 // joins it before starting a different mode for the same token. Stop cancels
 // the local transport first; the broker lease is then revoked best-effort.
@@ -80,6 +108,9 @@ func (r *desktopReceiver) run(ctx context.Context, publish func(desktopReceiverS
 	}
 	token, self := r.login.token, r.login.deviceID
 	if r.guest && (token != "" || self != "" || r.mode != account.DesktopAsk) {
+		return account.ErrDesktopConflict
+	}
+	if !r.guest && (!account.ValidSecret(token) || !desktopDeviceID(self) || (r.mode != account.DesktopAsk && r.mode != account.DesktopTrusted)) {
 		return account.ErrDesktopConflict
 	}
 	var err error
@@ -216,10 +247,21 @@ func (r *desktopReceiver) run(ctx context.Context, publish func(desktopReceiverS
 				return
 			}
 			v := offer.desktop
-			if allow && v.Access == account.DesktopIDPassword {
-				password, err := r.idKey.OpenIDPassword(v)
-				allow = err == nil && r.passwords != nil && r.passwords.Verify(password)
-				password = ""
+			if allow {
+				switch v.Access {
+				case account.DesktopDirectory:
+					if r.mode == account.DesktopTrusted {
+						allow = r.trustedDirectoryInvite(attempt, v)
+					}
+				case account.DesktopIDAsk:
+					// Already approved by the local prompt for this exact invitation.
+				case account.DesktopIDPassword:
+					password, err := r.idKey.OpenIDPassword(v)
+					allow = err == nil && r.passwords != nil && r.passwords.Verify(password)
+					password = ""
+				default:
+					allow = false
+				}
 			}
 			if !allow {
 				req, stop := context.WithTimeout(attempt, desktopRequestLimit)

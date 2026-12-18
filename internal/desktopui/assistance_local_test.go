@@ -52,7 +52,24 @@ func TestHomeSwitchDrivesDeviceIDReceiving(t *testing.T) {
 	w.refresh()
 	clickQuality(t, w, "允许他人远程协助")
 	clickQuality(t, w, "允许他人远程协助")
-	if len(modes) != 2 || modes[0] != AccountReceiveAsk || modes[1] != AccountReceiveOff || len(guest) != 2 {
+	if len(modes) != 2 || modes[0] != AccountReceiveTrusted || modes[1] != AccountReceiveOff || len(guest) != 2 {
 		t.Fatal("signed in, the home switch must drive the account receiver")
+	}
+	_, staleEnable := a.localAssistSwitch()
+	d.ResumeMode = AccountReceiveAsk
+	staleEnable()
+	if len(modes) != 2 || d.Mode != AccountReceiveOff {
+		t.Fatal("an old switch press must not override a newer confirmation preference")
+	}
+	w.refresh()
+	clickQuality(t, w, "允许他人远程协助")
+	if d.Mode != AccountReceiveAsk || !w.HasText("同账号远控 · 逐次确认") {
+		t.Fatal("re-enabling must preserve a deliberate ask policy")
+	}
+	d.Applying, a.Account.Busy = true, true
+	w.refresh()
+	clickQuality(t, w, "允许他人远程协助")
+	if d.Mode != AccountReceiveOff || !qualityNode(t, w, ui.RoleButton, "允许他人远程协助").Disabled {
+		t.Fatal("turning off must remain possible while busy, and must not immediately turn back on")
 	}
 }

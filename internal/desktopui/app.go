@@ -816,7 +816,10 @@ func (a *App) deviceDetailPage() {
 	if accountSelected {
 		link := a.renderedAccountLink(account)
 		connected, watching = link == deviceLinkControl, link == deviceLinkWatch
-		if preview := a.Account.Desktop.DirectoryPreview; link != deviceLinkNone && preview != nil {
+		if wallpaper := a.Account.Wallpaper; wallpaper != nil {
+			d.Preview = wallpaper(account.ID)
+		}
+		if preview := a.Account.Desktop.DirectoryPreview; d.Preview == nil && link != deviceLinkNone && preview != nil {
 			d.Preview = preview(account.ID)
 		}
 		badge = "离线"
@@ -947,8 +950,8 @@ func (a *App) desktopCard(d Device, primary appMenuAction, sessionStatus string)
 	card := ui.ButtonBase().Style(s.Width(s.Fill), s.Height(240), s.NoShrink(true), s.Overflow(s.Clip), s.Background(colHero1), s.Radius(6, 6, 0, 0)).Label(label).Disabled(primary.run == nil).OnClick(action(primary.run))
 	if d.Preview == nil {
 		card.Description("暂无桌面预览")
-	} else if a.selectedAccountID != "" && a.selectedAccountID == d.ID && connected {
-		card.Description("当前会话首帧预览")
+	} else if a.selectedAccountID != "" && a.selectedAccountID == d.ID {
+		card.Description("设备桌面预览")
 	}
 	if a.outboundBlocked() {
 		card.Tooltip(outboundLockMessage)

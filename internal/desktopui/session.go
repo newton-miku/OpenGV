@@ -69,6 +69,7 @@ type Session struct {
 	Status                  string
 	Ended                   bool
 	Frame                   ui.ImageSource                                // Static previews only.
+	Wallpaper               ui.ImageSource                                // Loading decoration only. Never arms input.
 	NativeVideo             bool                                          // The presenter draws behind the transparent window.
 	OnVideoLayout           func(topDIP float32, fit ui.Fit, dpi float32) // dpi is pixels per content DIP.
 	FrameWidth, FrameHeight int
@@ -659,18 +660,33 @@ func (s *Session) videoLayer() {
 					Style(style.Width(style.Fill), style.Height(style.Fill)).PassThrough(true)
 			})
 		})
-	}, func() {
-		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Align(style.Center), style.Justify(style.Center), style.Gap(8)).Children(func() {
-			chromeIcon(iconMonitor, 32, colSessFaint)
-			ui.Text(func() string { revision(); return s.statusLabel() }).Style(style.FontSize(11), style.TextColor(colSessInk), style.NoWrap(true))
-			ui.Text(func() string {
-				revision()
-				if s.Ended {
-					return "请关闭会话窗口后，从首页重试"
-				}
-				return "等待远端画面"
-			}).Style(style.FontSize(9), style.TextColor(colSessFaint), style.NoWrap(true))
+	}, s.loadingCanvas)
+}
+
+func (s *Session) loadingCanvas() {
+	// Keep an opaque base even when DWM has nothing behind this surface.
+	// A white veil preserves just the shapes of the wallpaper, without blur.
+	ui.Column().Key("session-backdrop").Style(style.Width(style.Fill), style.Height(style.Fill),
+		style.Align(style.Center), style.Justify(style.Center), style.Gap(9),
+		style.Background(style.RGB(0xf6, 0xf9, 0xfc))).PassThrough(true).Children(func() {
+		ui.Show(func() bool { revision(); return s.Wallpaper != nil && !s.Ended }, func() {
+			ui.Image(func() ui.ImageSource { revision(); return s.Wallpaper }).Fit(ui.Cover).
+				Style(style.Position(style.Absolute), style.Top(0), style.Left(0),
+					style.Width(style.Fill), style.Height(style.Fill)).PassThrough(true)
+			ui.Box().Style(style.Position(style.Absolute), style.Top(0), style.Left(0),
+				style.Width(style.Fill), style.Height(style.Fill),
+				style.Background(style.RGBA(255, 255, 255, .85))).PassThrough(true)
 		})
+		chromeIcon(iconMonitor, 32, colBlueD)
+		ui.Text(func() string { revision(); return s.statusLabel() }).Style(style.FontSize(14),
+			style.TextColor(colSessTitle), style.MaxWidth(style.Percent(90)), style.TextAlign(style.Center))
+		ui.Text(func() string {
+			revision()
+			if s.Ended {
+				return "请关闭会话窗口后，从首页重试"
+			}
+			return "等待远端画面"
+		}).Style(style.FontSize(11), style.TextColor(colSessFaint), style.NoWrap(true))
 	})
 }
 

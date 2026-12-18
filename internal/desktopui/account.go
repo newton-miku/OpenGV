@@ -16,10 +16,14 @@ type AccountDevice struct {
 // AccountPage contains presentation state only. Session tokens and device
 // enrollment secrets are owned by the account controller outside this package.
 type AccountPage struct {
-	Configured          bool
-	Busy                bool
-	Username, Message   string
-	Devices             []AccountDevice
+	Configured        bool
+	Busy              bool
+	Username, Message string
+	Devices           []AccountDevice
+	// Same-account thumbnails only. JPEG bytes are immutable and may be
+	// handed to the selected session via its private launch pipe.
+	Wallpaper           func(deviceID string) ui.ImageSource
+	WallpaperJPEG       func(deviceID string) []byte
 	OnLogin             func(user, password string)
 	OnRegister          func(user, password string)
 	OnForgot            func(user string)
@@ -38,6 +42,7 @@ type AccountPage struct {
 // SetDirectory replaces the visible account list on the UI thread.
 func (p *AccountPage) SetDirectory(username string, devices []AccountDevice) {
 	if p.Username != username {
+		p.Wallpaper, p.WallpaperJPEG = nil, nil
 		p.loginGeneration++
 		p.confirmID = ""
 		p.password = ""
@@ -94,6 +99,7 @@ func (p *AccountPage) submitReset() {
 func (p *AccountPage) resetForm() {
 	ui.Text("找回密码").Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(colTxt))
 	appSection(func() { p.profileNotice("重置密码后会自动登录。" + profileLogin) })
+	appSection(p.receiveLoginNotice)
 	user := accountInput(&p.loginName, "注册邮箱", false, p.sendReset)
 	appSection(func() {
 		var send func()
@@ -212,6 +218,7 @@ func (p *AccountPage) loginForm() {
 		})
 	})
 	appSection(func() { p.profileNotice("注册成功后会自动登录。" + profileLogin) })
+	appSection(p.receiveLoginNotice)
 	user := accountInput(&p.loginName, "邮箱", false, p.submit)
 	password := accountInput(&p.password, "账户密码", true, p.submit)
 	ready := ui.NewMemo(func() bool { return strings.TrimSpace(user.Get()) != "" && password.Get() != "" })
@@ -262,7 +269,7 @@ func (a *App) signedInAccount() {
 		})
 		p.profileSharing()
 	})
-	p.desktopSettings()
+	a.desktopSettings()
 	ui.Text("此账户的设备").Style(s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(colTxt))
 	appSection(func() {
 		for _, d := range p.Devices {

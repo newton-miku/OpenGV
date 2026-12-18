@@ -249,7 +249,7 @@ func TestDeviceProfileLifecycleLoopback(t *testing.T) {
 			}
 			c.login(user, pw)
 			until("account ready", func() bool {
-				return p.Username == user && !p.Busy && !p.Desktop.Applying && p.Desktop.Mode == desktopui.AccountReceiveAsk
+				return p.Username == user && !p.Busy && !p.Desktop.Applying && p.Desktop.Mode == desktopui.AccountReceiveTrusted
 			})
 			oldGuest()
 			s.workers.Wait()
@@ -259,7 +259,7 @@ func TestDeviceProfileLifecycleLoopback(t *testing.T) {
 			activeAccount := p.Profile.OnShare
 			click(button)
 			until("account share status", func() bool { return !p.Profile.Busy })
-			if !strings.Contains(p.Profile.Status, expected) || samples.Load() != 2 || reports.Load() != guestPuts+1 || challenges.Load() != 1 || p.Username != user || p.Desktop.Mode != desktopui.AccountReceiveAsk {
+			if !strings.Contains(p.Profile.Status, expected) || samples.Load() != 2 || reports.Load() != guestPuts+1 || challenges.Load() != 1 || p.Username != user || p.Desktop.Mode != desktopui.AccountReceiveTrusted {
 				t.Fatal("unexpected account report outcome or receiver mode change")
 			}
 			c.refresh()
@@ -339,7 +339,7 @@ func TestDeviceProfileAutoShareOnBind(t *testing.T) {
 			t.Fatalf("want %d completed reports, collected %d, sent %d", want, collects.Load(), sends.Load())
 		}
 	}
-	c.useAccount(account.NewSecret(), future, account.Snapshot{Username: "fixture", DeviceID: "123456789"}, true)
+	c.useAccount(account.NewSecret(), future, account.Snapshot{Username: "fixture", DeviceID: "123456789"})
 	awaitDesktopFixture(t, ctx, done, "automatic report on restore")()
 	check(1)
 	if err := w.Click("账户"); err != nil {

@@ -57,7 +57,7 @@
 
 用 `go list -mod=readonly -deps ./internal/nativevideo ./internal/media` 查看解码和渲染依赖。Windows CI 会拦截两者对 MyGo 或桌面 UI 包的直接或间接依赖。
 
-在交互式桌面上，以下命令分别验证渲染器像素、真实 MyGo 窗口的界面透明度。后者使用测试进程自己的界面缓冲区，检查连接中和结束后遮罩不透明、播放时画面区域透明、桌面标题栏仍不透明。这两项检查各自验证一层。系统允许 Windows Graphics Capture 时，可用 `OGV_TEST_VIDEO_PIXELS=1` 配合 `TestMyGoVideoLoopback` 检查测试子窗口最终合成的双色图。
+在交互式桌面上，以下命令分别验证渲染器像素和真实窗口的合成效果。[窗口适配层](../internal/mygowindow/video_windows.go)查找当前进程拥有的 MyGoSurface 子窗口，使原生视频和透明界面使用同一个合成目标。顶层窗口仍负责最小化、恢复和输入。即使 DXGI 已接受视频帧，错误绑定到顶层窗口也可能出现整片透明。回归测试同时检查加载时的浅色壁纸、播放时的透明 UI 与最终合成颜色，以及断开后遮挡视频的状态页。
 
 ```powershell
 $env:OGV_TEST_NATIVE_VIDEO = '1'
@@ -122,7 +122,7 @@ go test -count=1 -v -run '^TestMyGoSessionIsolationMainLoopback$' ./cmd/opengv
 ```
 
 - [视频回环](../cmd/opengv/session_video_windows_test.go)中，设置 `OGV_TEST_SHARED=1` 后，`Video` 和 `RetainedWatch` 都要求共享纹理与 DXGI 成功呈现日志。另开终端用 `OGV_DISABLE_SHARED_VIDEO=1` 测 NV12，避免同时设置两者。
-- 要检查界面是否遮住画面，可在支持 Windows Graphics Capture 的系统上设置 `$env:OGV_TEST_VIDEO_PIXELS = '1'`，单独运行 `go test -count=1 -v -run '^TestMyGoVideoLoopback$' ./cmd/opengv`。[合成检查](../cmd/opengv/session_composition_windows_test.go)只捕获已核对进程归属的回环测试窗口，检查标题栏、黑边和双色画面。它不测显示器扫描输出。
+- 检查最终画面时设置 `$env:OGV_TEST_VIDEO_PIXELS = '1'`，单独运行 `go test -count=1 -v -run '^TestMyGoVideoLoopback$' ./cmd/opengv`。[合成检查](../cmd/opengv/session_composition_windows_test.go)核对回环窗口的进程归属，并验证标题栏、黑边和双色画面。Windows Graphics Capture 不可用时会短暂置顶测试窗口，只检查未被遮挡的指定像素，不保存桌面图像。此测试不能测量显示器扫描输出。
 - [最小化回环](../cmd/opengv/session_minimize_windows_test.go)检查最小化时继续解码、不再提交普通帧；还原后动态画面继续播放，停发时也能呈现一次暂存帧。
 - [只读查看器最小化回环](../cmd/opengv/session_retained_minimize_windows_test.go)使用只读握手和合成视频。验证动态播放、最小化期间不提交或呈现新帧、还原时恢复播放，并检查停发后还原所呈现的序列号等于最后解码帧。仅在显式设置 `OGV_LOOPBACK_METRICS=1` 且连接回环地址时，查看器才将测试指标写入本地标准输出管道。这些指标不会随控制消息发送到网络。另测强制读回时取消 `OGV_TEST_SHARED` 并设 `OGV_DISABLE_SHARED_VIDEO=1`。
 - [4K 回环](../cmd/opengv/session_uhd_windows_test.go)分别统计接收、解码、提交、绘制和 DXGI 呈现。[呈现间隔](../cmd/opengv/session_present_gaps_windows.go)的 P95 和最大值只统计新帧之间的间隔，最小化、还原、切屏或视频尺寸变化时重置。这些读数不代表屏幕刷新率或端到端延迟。

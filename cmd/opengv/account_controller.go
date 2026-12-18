@@ -38,6 +38,7 @@ func attachAccount(ctx context.Context, w *mygo.Window, a *desktopui.App, devHTT
 	// 用户要求默认共享设备信息：登录（含恢复）或访客注册成功后自动上报一次，
 	// 之后仍可手动重新共享（见 profile_share.go 的按钮文案）。
 	c.profile = &deviceProfileShare{page: c.page, post: c.publish, api: client, collect: deviceprofilecollector.Collect, autoShare: true}
+	c.wallpapers.configure(client, devHTTP)
 	c.bind()
 	c.vault = openAccountVault(accountServerURL)
 	key := reuseGuestDeviceKey(loadGuestDeviceKey)
@@ -114,6 +115,7 @@ type accountController struct {
 	desktop         *accountDesktopController
 	guestDisplay    *guestDisplayIdentity
 	profile         *deviceProfileShare
+	wallpapers      accountWallpapers
 }
 
 func (c *accountController) bind() {
@@ -178,7 +180,7 @@ func (c *accountController) login(username, password string) {
 				c.guestDisplay.retryIfUnknown()
 				return
 			}
-			c.useAccount(res.Token, res.ExpiresAt, res.Snapshot, false)
+			c.useAccount(res.Token, res.ExpiresAt, res.Snapshot)
 			if saveErr != nil {
 				c.page.Message = "已登录，但本机未能保存凭据；重开客户端需要重新登录。"
 			}
@@ -298,6 +300,7 @@ func (c *accountController) remove(id string) {
 		c.publish(func() {
 			c.page.Busy = false
 			if removed {
+				c.wallpapers.remove(id)
 				rows := make([]desktopui.AccountDevice, 0, len(c.page.Devices))
 				for _, row := range c.page.Devices {
 					if row.ID != id {
@@ -316,6 +319,7 @@ func (c *accountController) logout() {
 	if c.token == "" || !c.begin() {
 		return
 	}
+	c.stopWallpapers()
 	token := c.token
 	localErr := c.forgetAccount()
 	if localErr == nil {
@@ -344,6 +348,7 @@ func (c *accountController) logout() {
 }
 
 func (c *accountController) clearSession(message string) {
+	c.stopWallpapers()
 	c.profile.setTarget(nil)
 	c.pausePoll()
 	if c.desktop != nil {
@@ -371,10 +376,14 @@ func (c *accountController) acceptSnapshot(snapshot account.Snapshot, err error)
 		return
 	}
 	if err != nil {
+		if errors.Is(err, account.ErrPolicyBlocked) {
+			c.stopWallpapers()
+		}
 		c.page.Message = err.Error() + "，设备状态可能已过期。"
 		return
 	}
 	if snapshot.DeviceID != c.deviceID || snapshot.Username != c.page.Username {
+		c.stopWallpapers()
 		c.page.Message = "账户服务返回的设备身份不一致，已保留上次列表。"
 		return
 	}
@@ -388,6 +397,7 @@ func (c *accountController) showSnapshot(snapshot account.Snapshot) {
 		rows = append(rows, desktopui.AccountDevice{ID: d.ID, Name: d.Name, Online: d.Online, Current: d.ID == snapshot.DeviceID, ViewAvailable: d.ViewAvailable})
 	}
 	c.page.SetDirectory(snapshot.Username, rows)
+	c.syncWallpapers(snapshot)
 	if c.identityChanged != nil {
 		c.identityChanged()
 	}

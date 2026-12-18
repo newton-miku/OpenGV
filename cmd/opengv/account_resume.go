@@ -9,7 +9,6 @@ import (
 
 	"opengv/internal/account"
 	"opengv/internal/accountsession"
-	"opengv/internal/desktopui"
 )
 
 type accountVault interface {
@@ -57,17 +56,16 @@ func (c *accountController) stopRestore() {
 	}
 }
 
-func (c *accountController) useAccount(token string, expires time.Time, snapshot account.Snapshot, restored bool) {
+// Both paths arrive here only after the broker has authenticated the login.
+// Loading a saved token alone must never open an incoming lease.
+func (c *accountController) useAccount(token string, expires time.Time, snapshot account.Snapshot) {
 	c.guestDisplay.stop()
 	c.token, c.deviceID, c.expiresAt = token, snapshot.DeviceID, expires
 	c.profile.setTarget(&profileTarget{ctx: c.ctx, token: token, expires: expires})
 	c.showSnapshot(snapshot)
 	if c.desktop != nil {
 		c.desktop.signIn(token, snapshot.DeviceID)
-		if !restored {
-			// An interactive login retains the existing default (ask every time).
-			c.desktop.setMode(desktopui.AccountReceiveAsk)
-		}
+		c.desktop.applyLoginReceiving(expires)
 	}
 	c.startPoll()
 }
@@ -123,7 +121,7 @@ func (c *accountController) restoreAccount() {
 						return
 					}
 					c.page.Message = ""
-					c.useAccount(record.Token, record.ExpiresAt, snapshot, true)
+					c.useAccount(record.Token, record.ExpiresAt, snapshot)
 				})
 				return
 			}

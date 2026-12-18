@@ -16,6 +16,7 @@ import (
 	"opengv/internal/keymap"
 	"opengv/internal/media"
 	"opengv/internal/mediapref"
+	"opengv/internal/mygowindow"
 	"opengv/internal/nativevideo"
 	"opengv/internal/power"
 	"opengv/internal/proto"
@@ -37,14 +38,14 @@ func runReportedSessionWindow(addr, password string, viewOnly, report bool, tool
 		probe = newSessionDecoderProbe(media.DesktopDecoderMask)
 	}
 
-	return runLiveWindow(context.Background(), addr, viewOnly, report && !viewOnly, false, tool, probe, func(ctx context.Context, p *livePresenter, input *liveInputQueue) error {
+	return runLiveWindow(context.Background(), addr, viewOnly, report && !viewOnly, false, tool, probe, nil, func(ctx context.Context, p *livePresenter, input *liveInputQueue) error {
 		return probe.connect(ctx, func(mask byte) error {
 			return runLiveSession(ctx, addr, password, viewOnly, p, input, mask)
 		})
 	})
 }
 
-func runLiveWindow(parent context.Context, label string, viewOnly, report, directoryPreview bool, tool string, probe *sessionDecoderProbe, run func(context.Context, *livePresenter, *liveInputQueue) error) error {
+func runLiveWindow(parent context.Context, label string, viewOnly, report, directoryPreview bool, tool string, probe *sessionDecoderProbe, wallpaper ui.ImageSource, run func(context.Context, *livePresenter, *liveInputQueue) error) error {
 	if err := parent.Err(); err != nil {
 		return err
 	}
@@ -69,7 +70,7 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		probe.start(ctx)
 	}
 	mygo.App.WhenReady(func() {
-		s := &desktopui.Session{PeerName: label, Status: "正在连接…", ShowStats: mediapref.SessionStatsVisible(), ViewOnly: viewOnly}
+		s := &desktopui.Session{PeerName: label, Status: "正在连接…", ShowStats: mediapref.SessionStatsVisible(), ViewOnly: viewOnly, Wallpaper: wallpaper}
 		s.OnStatsChanged = func(visible bool) {
 			if err := mediapref.SaveSessionStatsVisible(visible); err != nil {
 				log.Printf("网络状态显示偏好未能保存，仅本次会话生效：%v", err)
@@ -104,7 +105,7 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		if w.IsVisible() {
 			markShown()
 		}
-		renderer := nativevideo.New(hwnd)
+		renderer := mygowindow.NewVideo(hwnd)
 		layout.attach(renderer.SetLayout)
 		w.OnResize(renderer.Redraw)
 		presentClock := frameclock.New()
@@ -142,6 +143,9 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 				s.ResetInput()
 			}
 			s.FrameWidth, s.FrameHeight = frameW, frameH
+			if frameW > 0 || m.ended {
+				s.Wallpaper = nil
+			}
 			if m.ended {
 				s.FrameWidth, s.FrameHeight = 0, 0
 			}
@@ -218,7 +222,6 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 				if width != next.w || height != next.h || displayedIndex != index {
 					p.presentGaps.reset()
 				}
-				width, height = next.w, next.h
 				shared := next.handle != 0
 				renderer.Submit(nativevideo.Frame{
 					Width: next.w, Height: next.h, NV12: next.pix, Handle: next.handle, TextureID: next.textureID,
@@ -242,6 +245,13 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 						cancel()
 					},
 					OnPresented: next.mark.hook(func() {
+						// The renderer serializes flush and presentation. Keep
+						// the backdrop (and input gate) until a real flip, even
+						// when the submitted frame is replaced or needs recovery.
+						if width != next.w || height != next.h || displayedIndex != index {
+							width, height = next.w, next.h
+							updates.presented(width, height)
+						}
 						p.presentGaps.record(presentClock.Now())
 						if shared {
 							logShared()

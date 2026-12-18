@@ -20,7 +20,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"opengv/internal/lanlink"
-	"opengv/internal/nativevideo"
+	"opengv/internal/mygowindow"
 	"opengv/internal/proto"
 	"opengv/internal/streamhud"
 )
@@ -125,7 +125,7 @@ func main() {
 			Title: title, Width: 960, Height: 540, UseContentSize: true, MinWidth: 360, MinHeight: 240,
 			Transparent: true, Content: ui.View(v.view),
 		})
-		v.attach(nativevideo.New(w.NativeHandle()))
+		v.attach(mygowindow.NewVideo(w.NativeHandle()))
 		v.fullscreen = w.ToggleFullScreen
 		v.leaveFullscreen = func() {
 			if w.IsFullScreen() {

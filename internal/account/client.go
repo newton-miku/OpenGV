@@ -134,6 +134,9 @@ func validSnapshot(s Snapshot) bool {
 		if !ok || name != d.Name || !validDeviceID(d.ID) {
 			return false
 		}
+		if d.WallpaperHash != "" && !validWallpaperHash(d.WallpaperHash) {
+			return false
+		}
 		if _, dup := seen[d.ID]; dup {
 			return false
 		}

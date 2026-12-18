@@ -348,6 +348,11 @@ func runMyGoDesktopFixture(t *testing.T, kind string, fixture myGoDesktopFixture
 		Target: target, Label: "Account receiver",
 		ICE: ice, Access: access, Password: password, BrokerICE: brokerICE,
 	}
+	// Exercise both the wallpaper handoff and the older broker's no-image
+	// path. With a wallpaper, the child should never send desktop pixels back.
+	if kind == "directory" && fixture.loopbackRelay && !fixture.guest {
+		req.Wallpaper = syntheticWallpaper(t, 64)
+	}
 	if err := json.NewEncoder(stdin).Encode(req); err != nil {
 		t.Fatalf("send desktop child request: %s", myGoDesktopReason(err))
 	}
@@ -421,13 +426,16 @@ func runMyGoDesktopFixture(t *testing.T, kind string, fixture myGoDesktopFixture
 	if win == nil || sessionWindowPID(win.hwnd) != cmd.Process.Pid {
 		t.Fatal("session ended without an owned first-frame window")
 	}
-	if kind == "directory" && !fixture.guest {
+	if kind == "directory" && !fixture.guest && len(req.Wallpaper) == 0 {
 		assertFixturePreview(t, win.preview)
 	} else if win.preview != nil {
-		t.Fatal("assistance child sent a directory preview")
+		t.Fatal("child sent an unexpected desktop preview")
 	}
 	if kind == "directory" && !fixture.loopbackRelay {
 		assertMyGoWindowRecall(t, win, cmd.Process.Pid)
+	}
+	if os.Getenv("OGV_TEST_VIDEO_PIXELS") == "1" && width == fixtureWidth && height == fixtureHeight {
+		verifyComposedFixture(t, cmd.Process.Pid, win.hwnd)
 	}
 	route := awaitDesktopFixture(t, ctx, routes, "selected account desktop route")
 	t.Logf("Selected ICE route: %s %s/%s (%s)", route.Route, route.LocalCandidate, route.RemoteCandidate, route.AddressFamily)

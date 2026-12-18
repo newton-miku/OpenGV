@@ -32,8 +32,14 @@ type Renderer struct {
 	drain                            func() bool
 }
 
-func New(hwnd uintptr) *Renderer {
+// New resolves the composition HWND on the render thread when first drawing
+// and after device loss. The caller owns the window and its hierarchy.
+func New(target func() (uintptr, error)) *Renderer {
 	return startRenderer(func() (surface, error) {
+		hwnd, err := target()
+		if err != nil {
+			return nil, err
+		}
 		b, err := openBackend(hwnd)
 		if err != nil {
 			return nil, err

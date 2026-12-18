@@ -39,12 +39,16 @@ type Device struct {
 	ViewAvailable bool `json:"viewAvailable,omitempty"`
 	// FilesAvailable advertises a live file-invitation inbox, not file access.
 	FilesAvailable bool `json:"filesAvailable,omitempty"`
+	// WallpaperHash is the lowercase SHA-256 of a private JPEG preview.
+	WallpaperHash string `json:"wallpaperHash,omitempty"`
 }
 
 type Snapshot struct {
 	Username string   `json:"username"`
 	DeviceID string   `json:"deviceId"`
 	Devices  []Device `json:"devices"`
+	// Wallpapers advertises authenticated preview transfers. Older servers omit it.
+	Wallpapers bool `json:"wallpapers,omitempty"`
 }
 
 // RegisterRequest is the body of POST /v1/register.
