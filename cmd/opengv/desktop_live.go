@@ -14,7 +14,7 @@ import (
 
 // The typed route is separate from LAN negotiation. The authenticated
 // invitation, rather than self-reported metadata, supplies the displayed ID.
-func playAccountDesktop(ctx context.Context, api *account.Client, token string, grant account.DesktopInvitation, peer *nat.DesktopPeer, p *livePresenter, input *liveInputQueue) error {
+func playAccountDesktop(ctx context.Context, api *account.Client, token string, grant account.DesktopInvitation, peer *nat.DesktopPeer, p *livePresenter, input *liveInputQueue, probe *sessionDecoderProbe) error {
 	setup, cancel := context.WithTimeout(ctx, 18*time.Second)
 	defer cancel()
 	neg, err := negotiateAccountDesktop(setup, peer)
@@ -39,9 +39,7 @@ func playAccountDesktop(ctx context.Context, api *account.Client, token string, 
 		transport = switched
 		punch = newDesktopPunch(switched)
 	}
-	link := &liveLink{desktop: transport, presenter: p, input: input, punch: punch}
-	p.setControl(link.send)
-	p.setToolControl(link.sendTool)
+	link := &liveLink{desktop: transport, presenter: p, input: input, punch: punch, publicProbe: probe}
 	return link.play(ctx, neg, conn, transport.Close, desktopPresenceObserver(api, token, grant),
 		transport.ReadVideoFragment, transport.ReadAudioPacket)
 }
@@ -166,7 +164,58 @@ func negotiateAccountDesktop(ctx context.Context, peer *nat.DesktopPeer) (out se
 	return out, err
 }
 
+// The host only accepts the first reply. Do not fix an entire public session
+// to AVC because ICE connected faster than the local driver could start.
+// Both the control reader and AVC playback continue while we wait.
+func (l *liveLink) answerPublicOffer(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-l.publicOffer:
+	}
+	return l.publicProbe.connect(ctx, l.replyPublicVideo)
+}
+
+func (l *liveLink) applyDesktopPeerInfo(b []byte) error {
+	if !l.applyPeerInfo(b) || l.publicVideo.Load() != 0 {
+		return nil
+	}
+	if l.publicOffer != nil {
+		select {
+		case l.publicOffer <- struct{}{}:
+		default: // duplicate report while probing
+		}
+		return nil
+	}
+	return l.replyPublicVideo(l.codecMask)
+}
+
+func (l *liveLink) replyPublicVideo(mask byte) error {
+	mask &= proto.HEVC | proto.AV1
+	// Publish opt-in under the writer lock so an immediate decoder failure
+	// cannot put CtrlVideoAVC ahead of our reply. No presenter lock during IO.
+	return l.sendWhen(proto.CtrlClientInfo, proto.PublicVideoReply(mask), func() bool {
+		p := l.presenter
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return !p.closed && !p.model.ended && p.model.quality.authorized &&
+			l.desktopCtx != nil && l.desktopCtx.Err() == nil &&
+			l.publicVideo.CompareAndSwap(0, 1+uint32(mask))
+	})
+}
+
+func (l *liveLink) negotiatedCodecs() byte {
+	if l.desktop == nil {
+		return l.codecMask
+	}
+	if reply := l.publicVideo.Load(); reply != 0 {
+		return byte(reply - 1)
+	}
+	return 0
+}
+
 func (l *liveLink) readDesktopControl(ctx context.Context) error {
+	var apps proto.AppWindowAssembler
 	for {
 		m, err := l.desktop.ReadControl(ctx)
 		if err != nil {
@@ -176,7 +225,9 @@ func (l *liveLink) readDesktopControl(ctx context.Context) error {
 		case proto.CtrlPong:
 			l.pong(time.Now())
 		case proto.CtrlPeerInfo:
-			l.applyPeerInfo(m.Payload[4:]) // validated by the typed peer
+			if err := l.applyDesktopPeerInfo(m.Payload[4:]); err != nil { // validated by the typed peer
+				return err
+			}
 		case proto.CtrlQualityResult:
 			if err := l.applyQualityResult(m.Payload); err != nil {
 				return err
@@ -184,6 +235,19 @@ func (l *liveLink) readDesktopControl(ctx context.Context) error {
 		case proto.CtrlQualityApplied:
 			if err := l.applySettingsResult(m.Payload); err != nil {
 				return err
+			}
+		case proto.CtrlAppWindowPart:
+			if l.presenter.apps == nil || l.watchOnly || l.videoOnly {
+				return fmt.Errorf("当前会话不支持独立窗口")
+			}
+			typ, data, err := apps.Push(m.Payload)
+			if err != nil {
+				return err
+			}
+			if data != nil {
+				if err := l.presenter.apps.deliverReply(typ, data); err != nil {
+					return err
+				}
 			}
 		case proto.CtrlDisplaySwitched:
 			if err := l.applyDisplayResult(m.Payload); err != nil {
@@ -218,7 +282,7 @@ func (l *liveLink) readDesktopControl(ctx context.Context) error {
 			if l.punch != nil {
 				l.punch.receive(ctx, string(m.Payload[4:]), l.send)
 			}
-		case proto.CtrlTerminalData, proto.CtrlTerminalClose, proto.CtrlPortMapData,
+		case proto.CtrlTerminalMux, proto.CtrlTerminalData, proto.CtrlTerminalClose, proto.CtrlPortMapData,
 			proto.CtrlPortMapClose, proto.CtrlPortMapResult, proto.CtrlSvcData:
 			if len(m.Payload) < 4 {
 				return fmt.Errorf("公网会话收到截断的工具消息 %d", m.Type)

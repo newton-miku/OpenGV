@@ -54,6 +54,62 @@ func TestPublicOriginRequiresHTTPS(t *testing.T) {
 	c.Close() // construction does not contact the origin
 }
 
+func TestAccountDirectorySharedProfileLifetime(t *testing.T) {
+	api, _ := localAccount(t, nil)
+	phone := makeClient(api, productDial)
+	defer phone.Close()
+	if _, err := phone.Login("alice", fixturePass, account.NewSecret(), "Phone"); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	pc, err := api.Login(ctx, account.LoginRequest{
+		Username: "alice", Password: fixturePass, Installation: account.NewSecret(), DeviceName: "Desktop",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := account.DeviceProfile{
+		CPU: "Example CPU", GPU: "Example GPU", OS: "Windows", MemoryMiB: 16384,
+		UUID: "12345678-1234-4567-8123-123456789abc", NICMAC: "02:11:22:33:44:55",
+	}
+	if err := api.ReportDeviceProfile(ctx, pc.Token, p); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want bool) {
+		t.Helper()
+		raw, err := phone.Devices()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, secret := range []string{p.UUID, p.NICMAC, pc.Token, "lastActiveIP", "nicMAC", "uuid"} {
+			if strings.Contains(raw, secret) {
+				t.Fatal("private field in mobile directory")
+			}
+		}
+		var s account.Snapshot
+		if json.Unmarshal([]byte(raw), &s) != nil || len(s.Devices) != 2 {
+			t.Fatal("invalid mobile directory")
+		}
+		for _, row := range s.Devices {
+			shared := want && row.ID == pc.Snapshot.DeviceID
+			if (row.Profile != nil) != shared || shared && (row.Profile.CPU != p.CPU ||
+				row.Profile.GPU != p.GPU || row.Profile.MemoryMiB != p.MemoryMiB) {
+				t.Fatal("wrong mobile device profile visibility")
+			}
+		}
+	}
+	check(false)
+	on, err := api.SetDeviceProfileSharing(ctx, pc.Token, account.ProfileSharing{Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	if _, err := api.SetDeviceProfileSharing(ctx, pc.Token, account.ProfileSharing{Revision: on.Revision}); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}
+
 func TestAccountLifecycleAgainstRealBroker(t *testing.T) {
 	api, _ := localAccount(t, nil)
 	c := makeClient(api, productDial)

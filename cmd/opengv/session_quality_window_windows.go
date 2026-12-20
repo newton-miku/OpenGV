@@ -37,6 +37,9 @@ func (p *livePresenter) invalidateQualityWindowLocked() {
 	if p.closed || p.model.ended {
 		return
 	}
+	// Resize, DPI/monitor changes and even a minimize/restore between
+	// heartbeats invalidate any partially collected size recommendation.
+	p.model.stream.resetSamples()
 	if !q.probeReady && !q.probeStarted && q.window.due.IsZero() {
 		return // no cached or in-flight reading to invalidate
 	}
@@ -151,7 +154,7 @@ func (p *livePresenter) applyWindowTarget(now time.Time, route initialQualityRou
 	q := &p.model.quality
 	a, w := &q.adaptive, &q.window
 	if !w.retarget || !w.due.IsZero() || p.minimized || q.displaySwitched || !q.probeReady ||
-		route == qualityRelay || route == qualityUnknown ||
+		route == qualityRelay && !w.newSource || route == qualityUnknown ||
 		q.peerHz == 0 || p.frameW != q.negWidth || p.frameH != q.negHeight {
 		return false
 	}
@@ -164,10 +167,11 @@ func (p *livePresenter) applyWindowTarget(now time.Time, route initialQualityRou
 	prior := recommendInitialQuality(e)
 	w.retarget = false
 	if w.newSource {
-		// Both the pixels and the selected refresh mode belong to a
-		// different stream. The old monitor is no longer a ceiling.
+		// A new capture needs its own pixel budget even on TURN.
+		// Recompute the uncapped target when the path becomes direct.
 		w.managed = true
 		a.good, a.topFPS, a.topRate = 0, c.fps, c.kbps
+		a.initialRelay = route == qualityRelay
 		q.autoReason = c.reason
 		sent := p.lowerWindowTarget(now)
 		w.newSource = w.retarget

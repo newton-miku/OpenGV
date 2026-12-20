@@ -6,6 +6,17 @@
 #include "native.cc"
 #include <cassert>
 
+// Exact scales and the two possible even-rounded fits (wide and portrait).
+static_assert(ogv_media::captureOutputSize(3840, 2160, 1920, 1080));
+static_assert(ogv_media::captureOutputSize(3440, 1440, 1920, 802));
+static_assert(ogv_media::captureOutputSize(1440, 3440, 802, 1920));
+static_assert(!ogv_media::captureOutputSize(3840, 2160, 1920, 1078));
+static_assert(!ogv_media::captureOutputSize(3840, 2160, 1920, 1079));
+static_assert(!ogv_media::captureOutputSize(1920, 1080, 3840, 2160));
+static_assert(!ogv_media::captureOutputSize(1920, 1080, 0, 0));
+static_assert(!ogv_media::captureOutputSize(1920, 1080, -1280, 720));
+static_assert(!ogv_media::captureOutputSize(1920, 1080, (1LL << 32) + 1280, 720));
+
 struct FakeRects {
     std::vector<DXGI_OUTDUPL_MOVE_RECT> moves; std::vector<RECT> dirty;
     HRESULT moveHR = S_OK, dirtyHR = S_OK; unsigned extra = 0;
@@ -408,6 +419,7 @@ static constexpr UINT W = 320, H = 192, Fps = 30;
 // Map and the production cache are real D3D11, independent of a desktop.
 struct TextureSource : FakeRects {
     Cm<ID3D11Texture2D> tex; ID3D11DeviceContext* ctx = nullptr;
+    UINT pitch = 0;
     std::vector<BYTE> poison; int acquisitions = 0, releases = 0; bool held = false;
     HRESULT nextHR = S_OK, releaseHR = S_OK;
     HRESULT AcquireNextFrame(UINT, DXGI_OUTDUPL_FRAME_INFO* fi, IDXGIResource** res) {
@@ -418,26 +430,31 @@ struct TextureSource : FakeRects {
     HRESULT ReleaseFrame() {
         assert(held); ++releases; held=false;
         // Changing the SOURCE immediately on release exposes a late copy.
-        ctx->UpdateSubresource(tex.get(), 0, nullptr, poison.data(), W*4, 0);
+        ctx->UpdateSubresource(tex.get(), 0, nullptr, poison.data(), pitch, 0);
         return releaseHR;
     }
 };
-static int captureFallback() {
-    gDup.w=W; gDup.h=H;
+static int captureFallback(bool scaled, bool nvenc = false) {
+    const UINT w = scaled ? W*2 : W, h = scaled ? H*2 : H;
+    gDup.w=w; gDup.h=h;
+    // Exercise the same device flags as Dup::open for downsampling.
+    const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | (scaled ? 0 : D3D11_CREATE_DEVICE_VIDEO_SUPPORT);
     if (FAILED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,nullptr,0,
+            flags,nullptr,0,
             D3D11_SDK_VERSION,&gDup.dev,nullptr,&gDup.ctx))) { puts("D3D11 device unavailable"); return 77; }
-    TextureSource src; src.ctx=gDup.ctx.get(); src.dirty={{160,96,168,102}}; src.poison.assign(W*H*4,0xd7);
-    D3D11_TEXTURE2D_DESC d{}; d.Width=W; d.Height=H; d.MipLevels=1; d.ArraySize=1;
+    TextureSource src; src.ctx=gDup.ctx.get(); src.pitch=w*4; src.poison.assign(w*h*4,0xd7);
+    const LONG x = LONG(w/2), y = LONG(h/2);
+    src.dirty={{x,y,x+8,y+6}}; // outside the scaled output but valid DXGI damage
+    D3D11_TEXTURE2D_DESC d{}; d.Width=w; d.Height=h; d.MipLevels=1; d.ArraySize=1;
     d.Format=DXGI_FORMAT_B8G8R8A8_UNORM; d.SampleDesc.Count=1; d.Usage=D3D11_USAGE_DEFAULT;
     d.BindFlags=D3D11_BIND_RENDER_TARGET;
     if (FAILED(gDup.dev->CreateTexture2D(&d,nullptr,&src.tex))) return 1;
     d.Usage=D3D11_USAGE_STAGING; d.BindFlags=0; d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
     if (FAILED(gDup.dev->CreateTexture2D(&d,nullptr,&gDup.staging))) return 1;
-    std::vector<BYTE> pixels(W*H*4);
+    std::vector<BYTE> pixels(w*h*4);
     auto upload = [&](BYTE shade) {
         for (size_t i=0; i<pixels.size(); ++i) pixels[i]=(BYTE)(shade + i % 37);
-        src.ctx->UpdateSubresource(src.tex.get(),0,nullptr,pixels.data(),W*4,0);
+        src.ctx->UpdateSubresource(src.tex.get(),0,nullptr,pixels.data(),src.pitch,0);
     };
     unsigned char* p=nullptr; int n=0, fmt=0; OgvActivity a{};
     auto next = [&] { return gDup.nextFrom(&src,1,true,&p,&n,&fmt,&a); };
@@ -445,28 +462,88 @@ static int captureFallback() {
         unsigned char* saved=nullptr; int bytes=0,format=0; ogv_cap_last_frame(&saved,&bytes,&format);
         assert(saved && bytes==(int)pixels.size() && !format && !memcmp(saved,pixels.data(),bytes));
     };
-    const bool realBlt=gDup.conv.init(gDup.dev.get(),src.ctx,W,H);
+    gDup.outputPending=true;
+    if (scaled) {
+        assert(!ogv_cap_set_output_size(W, H-2) && gDup.outputPending);
+        if (!ogv_cap_set_output_size(W, H)) {
+            upload(10); assert(next()==1 && !fmt && !gDup.useConv); requireCached();
+            ogv_cap_close();
+            puts("D3D11 downsampling unavailable; original BGRA verified");
+            return nvenc ? 1 : 77;
+        }
+    } else {
+        // No SetOutputSize: even a first timeout locks in the original size.
+        src.nextHR=DXGI_ERROR_WAIT_TIMEOUT;
+        assert(next()==0 && !gDup.outputPending && !ogv_cap_set_output_size(W/2,H/2));
+        src.nextHR=S_OK;
+    }
+    const bool realBlt=gDup.useConv;
     if (realBlt) {
-        gDup.useConv=true; upload(10);
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
+        gDup.conv.vp->GetContentDesc(&content);
+        assert(content.InputWidth==w && content.InputHeight==h && content.OutputWidth==W && content.OutputHeight==H);
+        for (auto* tex : {gDup.conv.nv12Tex.get(), gDup.conv.nv12Stage.get()}) {
+            D3D11_TEXTURE2D_DESC desc{}; tex->GetDesc(&desc);
+            assert(desc.Width==W && desc.Height==H && desc.Format==DXGI_FORMAT_NV12);
+        }
+        ogv_cap_last_frame(&p,&n,&fmt); assert(!p && !n && !fmt);
+        // Four different gray quadrants distinguish scaling from a top-left crop.
+        for (UINT row=0; row<h; ++row) for (UINT col=0; col<w; ++col) {
+            BYTE* b = pixels.data() + (row*w+col)*4;
+            b[0]=b[1]=b[2]=BYTE(12 + (col>=w/2)*75 + (row>=h/2)*150); b[3]=255;
+        }
+        src.ctx->UpdateSubresource(src.tex.get(),0,nullptr,pixels.data(),src.pitch,0);
         assert(next()==1 && p && fmt==1 && n==(int)(W*H*3/2) && a.known);
+        assert(a.width==w && a.height==h && a.bounds[0]==x && a.bounds[1]==y && a.bounds[2]==x+8 && a.bounds[3]==y+6);
+        assert(!ogv_cap_set_output_size(w,h));
+        const BYTE* top=p+W*(H/4), *bottom=p+W*(3*H/4);
+        assert(top[W/4]+30 < top[3*W/4] && top[3*W/4]+30 < bottom[W/4] && bottom[W/4]+30 < bottom[3*W/4]);
+        // The neutral chroma plane starts just after the packed output Y.
+        for (UINT i : {W*H, W*H*3/2-2})
+            assert(p[i]>=120 && p[i]<=136 && p[i+1]>=120 && p[i+1]<=136);
+        if (nvenc) {
+            if (!ogv_nvenc_open(Fps, 900)) { puts(ogv_nvenc_err()); return 1; }
+            assert(gNvenc.w==W && gNvenc.h==H && gNvenc.reg);
+        }
+        BYTE* cached=p;
+        src.nextHR=DXGI_ERROR_WAIT_TIMEOUT; assert(next()==0 && !p && !n);
+        ogv_cap_last_frame(&p,&n,&fmt); assert(p==cached && fmt==1 && n==(int)(W*H*3/2));
+        src.nextHR=S_OK;
+        if (nvenc) {
+            BYTE* au=nullptr; int bytes=0; uint64_t tag=0;
+            for (int i=0; i<8 && !tag; ++i) {
+                if (ogv_nvenc_encode_tracked(1,42,&au,&bytes,&tag)<0) { puts(ogv_nvenc_err()); return 1; }
+            }
+            assert(au && bytes>0 && tag==42);
+        }
         // Give readback a copy-compatible GPU-only destination: Blt succeeds,
         // but D3D11 READ Map fails, so only the private ORIGINAL BGRA can win.
         D3D11_TEXTURE2D_DESC gpuOnly{}; gDup.conv.nv12Tex->GetDesc(&gpuOnly);
         if (FAILED(gDup.dev->CreateTexture2D(&gpuOnly,nullptr,&gDup.conv.nv12Stage))) return 1;
         upload(71); const BYTE* notMapped=nullptr; int noBytes=0;
         assert(gDup.conv.blt(src.ctx,src.tex.get()) && !gDup.conv.readback(src.ctx,&notMapped,&noBytes));
-        int before=src.acquisitions; assert(next()==1 && src.acquisitions==before+1 && src.releases==src.acquisitions);
+        int before=src.acquisitions, released=src.releases;
+        assert(next()==1 && src.acquisitions==before+1 && src.releases==released+1);
         assert(p && n==(int)pixels.size() && !fmt && !a.known && !gDup.useConv); requireCached();
+        assert(a.width==w && a.height==h && !a.identical);
+        if (nvenc) {
+            BYTE* au=nullptr; int bytes=0;
+            assert(ogv_nvenc_encode(0,&au,&bytes)==-1 && !au && !bytes);
+            ogv_nvenc_close();
+        }
     }
     gDup.conv.ok=false; gDup.useConv=true; upload(117);
-    int before=src.acquisitions; assert(next()==1 && src.acquisitions==before+1 && src.releases==src.acquisitions);
+    int before=src.acquisitions, released=src.releases;
+    assert(next()==1 && src.acquisitions==before+1 && src.releases==released+1);
     assert(p && !fmt && !a.known && !memcmp(p,pixels.data(),pixels.size())); requireCached();
     src.nextHR=DXGI_ERROR_WAIT_TIMEOUT; assert(next()==0 && !p && !n && !a.known); requireCached();
     src.nextHR=E_FAIL; assert(next()==-2 && !p && !n && !a.known && gDup.last==Dup::Empty);
     src.nextHR=S_OK; src.releaseHR=E_FAIL; upload(80); assert(next()==-1 && !p && !n && gDup.last==Dup::Empty);
-    src.releaseHR=S_OK; gDup.w=W+2; upload(30); assert(next()==-1 && !p && !n && gDup.last==Dup::Empty);
-    gDup.w=W; src.nextHR=DXGI_ERROR_ACCESS_LOST; assert(next()==-1 && !p && !n && gDup.last==Dup::Empty);
+    src.releaseHR=S_OK; gDup.w=w+2; upload(30); assert(next()==-1 && !p && !n && gDup.last==Dup::Empty);
+    gDup.w=w; src.nextHR=DXGI_ERROR_ACCESS_LOST; assert(next()==-1 && !p && !n && gDup.last==Dup::Empty);
     ogv_cap_close(); ogv_cap_last_frame(&p,&n,&fmt); assert(!p && !n && !fmt);
+    assert(!ogv_cap_set_output_size(W,H));
+    if (scaled) printf("SCALED_CAPTURE=PASS %ux%u -> %ux%u original_damage=1 nvenc=%d\n",w,h,W,H,int(nvenc));
     printf("SAME_DXGI_SURFACE=PASS private_D3D11=1 blt_failure=1 real_NV12_map_failure=%d source_poisoned_after_release=1 timeout_cached=1 errors_and_resize_clear=1\n",int(realBlt));
     return 0;
 }
@@ -708,7 +785,14 @@ int main(int argc, char** argv) {
     ogv_nvenc_close(); ogv_cap_close(); return status;
 #endif
     if (!strcmp(argv[1], "metadata")) return evidence();
-    if (!strcmp(argv[1], "capture")) return captureFallback();
+    if (!strcmp(argv[1], "capture")) return captureFallback(false);
+    if (!strcmp(argv[1], "capture-scale")) return captureFallback(true);
+    if (!strcmp(argv[1], "capture-scale-nvenc")) {
+        // Only skip when the same target size is unavailable without scaling.
+        if (!openSyntheticNV()) return 77;
+        ogv_cap_close();
+        return captureFallback(true, true);
+    }
     bool nv = !strcmp(argv[1], "nvenc");
     bool profiles=!strcmp(argv[1], "mf-profiles") || !strcmp(argv[1], "nvenc-profiles");
     bool faults=!strcmp(argv[1], "mf-output-faults");

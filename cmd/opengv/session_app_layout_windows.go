@@ -114,10 +114,11 @@ func (a *appWorkspace) toggleLayout() {
 		return
 	}
 	a.placements = make(map[proto.WindowStream]appPlacement, len(panes))
+	a.view.Tiled = true // restore callbacks must not auto-fit a pane mid-layout
 	for i, item := range a.view.Opened {
 		p := a.windows[item.ID]
 		w := p.window
-		p.view.Surface.ResetInput()
+		p.cancelResize()
 		// Restore first: Bounds() on an iconic window points off-screen.
 		saved := appPlacement{minimized: w.IsMinimized()}
 		if saved.minimized {
@@ -132,7 +133,7 @@ func (a *appWorkspace) toggleLayout() {
 		a.placements[p.WindowStream] = saved
 		w.SetBounds(panes[i])
 	}
-	a.view.Tiled, a.view.Notice = true, ""
+	a.view.Notice = ""
 	a.invalidatePicker()
 	a.picker.Minimize()
 	// SetBounds alone doesn't raise a previously occluded window.
@@ -145,7 +146,6 @@ func (a *appWorkspace) restoreLayout() {
 	if !a.view.Tiled {
 		return
 	}
-	a.view.Tiled = false
 	displays := mygo.Screen.Displays()
 	var fallback mygo.Display
 	if a.picker != nil && !a.picker.IsDestroyed() {
@@ -159,7 +159,7 @@ func (a *appWorkspace) restoreLayout() {
 			continue
 		}
 		p := a.windows[item.ID]
-		p.view.Surface.ResetInput()
+		p.cancelResize()
 		w := p.window
 		if w.IsMinimized() {
 			w.Restore()
@@ -176,6 +176,10 @@ func (a *appWorkspace) restoreLayout() {
 		}
 	}
 	a.placements = nil
+	a.view.Tiled = false
+	for _, p := range a.windows {
+		a.applyNativeSize(p)
+	}
 	a.invalidatePicker()
 }
 

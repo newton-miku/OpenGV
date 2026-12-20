@@ -39,7 +39,7 @@ func tailPicture(codec byte, au []byte) bool {
 }
 
 // Called after draining a non-key submission. A held GPU picture never
-// enters here. On an admitted LAN or an attempted pair, an ordinary P
+// enters here. On a negotiated control link or an attempted pair, an ordinary P
 // with no output can leave the last picture hidden even when subsequent
 // calls return one each. A second output catches up one such picture.
 // A restored predecessor is ambiguous until the next keyframe.
@@ -81,7 +81,7 @@ func (t *liveDecodeTail) drain(result media.ReadbackResult, outputs uint64, trac
 	}
 }
 
-// A successful local write is not proof of delivery. The optional LAN
+// A successful local write is not proof of delivery. The optional
 // control report names an existing 16-bit access unit, not a new stream.
 type liveHostTail struct {
 	at time.Time

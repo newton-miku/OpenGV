@@ -213,6 +213,7 @@ func (a *App) ShowSettings() { a.setNav(navSettings) }
 // and their actual passwords alone so the user can reveal them again.
 func (a *App) HideSensitiveDisplays() {
 	a.hideAssistanceSecrets()
+	a.Account.CancelQRLogin()
 	a.Account.Desktop.idShowTemporary = false
 }
 
@@ -230,6 +231,8 @@ func (a *App) setNav(n int) {
 	a.assistExpanded = false
 	a.deviceMenuOpen = false
 	a.deviceInfoOpen = false
+	a.Account.removal = nil
+	a.Account.onDirectoryChange = nil
 	a.openStatus = detailSessionKey{}
 	a.wakeRequest = nil
 	a.closeMoreTools()
@@ -302,7 +305,19 @@ func (a *App) SelectAccountDevice(id string) bool {
 	a.selectedAccountID = d.ID
 	a.selected = Device{ID: d.ID, Name: d.Name}
 	a.setConnectAddress("")
+	// Follow this login and ID, not an index or the last name. A successful
+	// removal drops the row even when the subsequent directory refresh fails.
+	login, current := a.Account.loginGeneration, d.Current
 	a.setNav(navDevice)
+	a.Account.onDirectoryChange = func() {
+		if a.Nav != navDevice || a.selectedAccountID != id {
+			return
+		}
+		if row, found := a.accountDevice(id); !found || row.Current != current || login != a.Account.loginGeneration {
+			a.selectedAccountID, a.selected = "", Device{}
+			a.setNav(navDevices)
+		}
+	}
 	return true
 }
 
@@ -384,6 +399,7 @@ func (a *App) View() {
 	})
 	a.sessionSwitcher()
 	a.deviceInformationDialog()
+	a.deviceRemovalDialog()
 	a.moreToolsDialog()
 	a.deviceWakeDialog()
 	a.keyboardEditDialog()
@@ -420,9 +436,7 @@ func (a *App) sidebar() {
 								continue
 							}
 							link := a.renderedAccountLink(d)
-							sidebarItem(d.Name, a.Nav == navDevice && a.selectedAccountID == d.ID, func() {
-								a.SelectAccountDevice(d.ID)
-							}, func() {
+							sidebarItem(d.Name, a.Nav == navDevice && a.selectedAccountID == d.ID, a.selectAccountAction(d), func() {
 								dot := colTxt3
 								if d.Online || link != deviceLinkNone {
 									dot = colGreen
@@ -841,6 +855,9 @@ func (a *App) deviceDetailPage() {
 		info = iconButton("设备选项", iconDots, 26, 28, 19, a.deviceMenuOpen, a.toggleDeviceMenu)
 	})
 	space(16)
+	if accountSelected {
+		a.Account.deviceNotice()
+	}
 	if connected || watching {
 		link := deviceLinkControl
 		if watching {
@@ -876,20 +893,26 @@ func (a *App) deviceDetailPage() {
 		space(8)
 		_, _, why := a.accountWatchAction(account.ID)
 		note := "文件传输、终端和端口映射会直接打开对应工具窗口。"
-		if why != "" {
+		if reason := a.accountToolBlockReason(account.ID); reason != "" {
+			note = "远控工具：" + reason + "。"
+		} else if why != "" && a.Account.Desktop.OutgoingID == "" {
 			note = "观看模式：" + why + "。" + note
 		}
 		ui.Text(note).Key("account-tools-note").Style(s.Width(s.Fill), s.MinWidth(0), s.FontSize(12), s.TextColor(colTxt2))
 	}
 	if a.deviceMenuOpen {
-		actions := []appMenuAction{primary}
-		if d.ID != "" || d.Addr != "" || d.Res != "" {
-			actions = append(actions, appMenuAction{"设备信息", iconInfo, func() { a.deviceInfoOpen = true }})
+		var actions []appMenuAction
+		if a.selectedAccountID != "" {
+			actions = a.accountDeviceMenu(account)
+		} else {
+			actions = []appMenuAction{primary}
+			if d.ID != "" || d.Addr != "" || d.Res != "" {
+				actions = append(actions, appMenuAction{"设备信息", iconInfo, func() { a.deviceInfoOpen = true }})
+			}
+			actions = append(actions,
+				appMenuAction{"连接选项", iconAssist, func() { a.setNav(navManual) }},
+				appMenuAction{"全部设备", iconDeviceGroup, func() { a.setNav(navDevices) }})
 		}
-		if !accountSelected {
-			actions = append(actions, appMenuAction{"连接选项", iconAssist, func() { a.setNav(navManual) }})
-		}
-		actions = append(actions, appMenuAction{"全部设备", iconDeviceGroup, func() { a.setNav(navDevices) }})
 		appPopup(info, &a.deviceMenuOpen, 164, actions)
 	}
 	space(16)
@@ -908,12 +931,16 @@ func (a *App) deviceDetailPage() {
 // deviceInformationDialog reads the currently selected identity, never a previously viewed address.
 func (a *App) deviceInformationDialog() {
 	c := ui.Current()
+	selectedPeer := func() (AccountDevice, bool) {
+		d, found := a.accountDevice(a.selectedAccountID)
+		return d, found && !d.Current && a.Account.Configured && a.Account.Username != ""
+	}
 	ui.Watch(func() bool {
 		revision()
 		if !a.deviceInfoOpen {
 			return false
 		}
-		_, found := a.accountDevice(a.selectedAccountID)
+		_, found := selectedPeer()
 		return a.Nav != navDevice || (a.selectedAccountID != "" && !found)
 	}, func(stale, _ bool) {
 		if stale {
@@ -923,16 +950,20 @@ func (a *App) deviceInformationDialog() {
 	})
 	ui.DialogBase(boolSignal(&a.deviceInfoOpen), func(back, panel ui.Element) {
 		back.Style(s.Background(s.RGBA(0, 0, 0, .32)))
-		panel.Label("设备信息").Style(s.Width(func() float32 { return min(392, max(1, c.Size().Get().Width-32)) }),
-			s.Height(func() float32 { return min(260, max(1, c.Size().Get().Height-32)) }),
+		width, height := float32(392), float32(260)
+		if a.selectedAccountID != "" {
+			width, height = 500, 456
+		}
+		panel.Label("设备信息").Style(s.Width(func() float32 { return min(width, max(1, c.Size().Get().Width-32)) }),
+			s.Height(func() float32 { return min(height, max(1, c.Size().Get().Height-32)) }),
 			s.Radius(8), s.Overflow(s.Clip), s.Background(colWhite))
 		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(16), s.Gap(10), s.Align(s.Stretch)).Children(func() {
 			ui.ScrollView().Key("device-info-values").Style(s.Width(s.Fill), s.MinHeight(0), s.Grow(1)).Children(func() {
 				appSection(func() {
 					if a.selectedAccountID == "" {
 						a.deviceInfoCard(a.selected)
-					} else if d, ok := a.accountDevice(a.selectedAccountID); ok {
-						a.deviceInfoCard(Device{ID: d.ID, Name: d.Name})
+					} else if d, ok := selectedPeer(); ok {
+						accountDeviceInfoCard(d)
 					}
 				})
 			})
@@ -1221,6 +1252,10 @@ func (a *App) openTool(tool string) {
 // openAccountTool starts an account device's desktop with tool attached. That
 // child process belongs to the account controller, not the LAN registry.
 func (a *App) openAccountTool(id, tool, label string) {
+	if reason := a.accountToolBlockReason(id); reason != "" {
+		a.ConnectStatus = reason
+		return
+	}
 	if a.OnAccountTool == nil {
 		a.ConnectStatus = label + "尚未接入 OpenGV"
 		return
@@ -1235,7 +1270,7 @@ func (a *App) openAccountTool(id, tool, label string) {
 		a.ConnectStatus = "打开" + label + "失败：" + err.Error()
 		return
 	}
-	a.ConnectStatus = "已进入桌面并打开" + label
+	a.ConnectStatus = "正在打开" + label
 }
 
 func (a *App) connect() {
@@ -1300,6 +1335,7 @@ func deviceListHeading(label string) {
 
 func (a *App) devicesPage() {
 	ui.Text("全部设备").Style(s.FontSize(24), s.FontWeight(s.Bold), s.TextColor(colTxt))
+	appSection(a.Account.deviceNotice)
 	appSection(func() { a.Account.profileNotice(profileLogin) })
 	space(20)
 	assistCard(func() {
@@ -1365,7 +1401,7 @@ func (a *App) deviceList() {
 			if d.Current {
 				continue
 			}
-			deviceListRow(Device{Name: d.Name}, false, func() { a.SelectAccountDevice(d.ID) })
+			deviceListRow(Device{Name: d.Name}, false, a.selectAccountAction(d))
 			space(8)
 		}
 	}

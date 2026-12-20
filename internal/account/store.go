@@ -41,6 +41,8 @@ type storedDevice struct {
 	LastLogin int64            `json:"lastLogin,omitempty"` // Unix seconds; zero means a legacy registration
 	Inventory *deviceInventory `json:"inventory,omitempty"`
 	Login     *storedLogin     `json:"login,omitempty"`
+	// An account-only preference. Existing diagnostic records start private.
+	ProfileSharing ProfileSharing `json:"profileSharing,omitzero"`
 }
 
 func passwordKey(password string, salt []byte) []byte {

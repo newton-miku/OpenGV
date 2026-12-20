@@ -5,22 +5,33 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// terminalVisibleLines bounds the scrollback the terminal window paints. The
-// session keeps more history than this; only the tail is on screen.
-const terminalVisibleLines = 30
-
-// Terminal renders the remote shell window. The caller owns the state and only
-// hands the view a snapshot, so the window can repaint from any goroutine that
-// can reach its Update.
+// Terminal is the client area of a native, titled terminal window. Only
+// remote output belongs in Lines and Partial; the host owns the window
+// title, close action and connection status.
 type Terminal struct {
 	Snapshot func()
 	Title    string
-	Status   string
+	Status   string   // empty or "已连接" while ready; otherwise shown read-only
 	Lines    []string // scrollback, oldest first
-	Partial  string   // the line the host has not terminated yet
-	Input    string
+	Partial  string   // uncompleted remote line (including an idle prompt)
+	Input    string   // OnSubmit reads and clears this on the UI thread
 	OnSubmit func()
 	OnClose  func()
+
+	OnInterrupt func() // Ctrl+C with no selection
+	OnResize    func(cols, rows int)
+	History     []string             // oldest first; window-local unless OnHistory is set
+	OnHistory   func(command string) // persist and supply via Snapshot
+
+	// A non-nil OnInput replaces the line editor. It accepts committed
+	// UTF-8 text and VT keys on the UI thread. A false result drops the
+	// input without retry or fallback. Only the remote side echoes text.
+	OnInput func(text string) bool
+	// Zero-based cells in the same snapshot as Lines and Partial, including
+	// scrollback. Partial is row len(Lines). Used only with OnInput.
+	CursorColumn  int
+	CursorRow     int
+	CursorVisible bool
 }
 
 func (t *Terminal) View() {
@@ -28,50 +39,7 @@ func (t *Terminal) View() {
 	if t.Snapshot != nil {
 		ui.Watch(revision, func(_, _ uint64) { t.Snapshot() })
 	}
-	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(colPage)).Children(func() {
-		ui.Row().Style(s.Width(s.Fill), s.Height(46), s.NoShrink(true), s.Padding(0, 14), s.Gap(10), s.Align(s.Center), s.Background(colWhite), s.BorderColor(colLine), s.BorderWidth(0, 0, 1, 0)).Children(func() {
-			ui.Text(t.Title).Style(s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(colTxt))
-			ui.Spacer()
-			ui.Dynamic(func() {
-				revision()
-				if t.Status != "" {
-					ui.Text(t.Status).Style(s.FontSize(12), s.TextColor(colTxt2), s.SingleLine(true))
-				}
-			})
-			if t.OnClose != nil {
-				ui.ButtonBase().Key("terminal-close").Style(s.Width(72), s.Height(28), s.Radius(4), s.Align(s.Center), s.Justify(s.Center)).Label("关闭").OnClick(t.OnClose).Children(func() {
-					ui.Text("关闭").Style(s.FontSize(12), s.TextColor(colTxt)).PassThrough(true)
-				})
-			}
-		})
-		ui.Dynamic(func() {
-			revision()
-			lines := t.Lines
-			if len(lines) > terminalVisibleLines {
-				lines = lines[len(lines)-terminalVisibleLines:]
-			}
-			ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Padding(12, 14), s.Gap(2), s.Background(s.RGB(0x14, 0x18, 0x1D))).Children(func() {
-				if len(lines) == 0 && t.Partial == "" {
-					ui.Text("正在等待被控端输出…").Style(s.FontSize(12), s.TextColor(s.RGB(0x8A, 0x93, 0x9E)))
-				}
-				for i, line := range lines {
-					ui.Text(line).Key(i).Style(s.FontSize(12), s.TextColor(s.RGB(0xE6, 0xE9, 0xEC)), s.Width(s.Fill), s.SingleLine(true))
-				}
-				if t.Partial != "" {
-					ui.Text(t.Partial).Key("partial").Style(s.FontSize(12), s.TextColor(s.RGB(0xE6, 0xE9, 0xEC)), s.Width(s.Fill), s.SingleLine(true))
-				}
-			})
-		})
-		ui.Row().Style(s.Width(s.Fill), s.Height(52), s.NoShrink(true), s.Padding(10, 14), s.Gap(8), s.Align(s.Center), s.Background(colWhite), s.BorderColor(colLine), s.BorderWidth(1, 0, 0, 0)).Children(func() {
-			ui.TextInputBase(editSignal(&t.Input)).
-				Placeholder("输入命令后回车发送，Ctrl+C 发送中断").
-				OnSubmit(action(t.OnSubmit)).Key("terminal-input").Style(s.Grow(1), s.Height(32), s.Padding(0, 10, 0, 10), s.Radius(4), s.Background(colWhite), s.BorderWidth(1), s.BorderColor(colLine), s.FontSize(13), s.TextColor(colTxt))
-			ui.ButtonBase().Key("terminal-send").Style(s.Width(84), s.Height(32), s.Radius(4), s.Background(colBlueD), s.Align(s.Center), s.Justify(s.Center)).Label("发送").
-				Disabled(t.OnSubmit == nil).OnClick(action(t.OnSubmit)).Children(func() {
-				ui.Text("发送").Style(s.FontSize(13), s.TextColor(colWhite)).PassThrough(true)
-			})
-		})
-	})
+	t.terminalView()
 }
 
 // PortMapEntry is one forwarded TCP channel as the window lists it.

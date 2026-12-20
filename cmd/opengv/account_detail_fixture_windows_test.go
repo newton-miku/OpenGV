@@ -29,7 +29,7 @@ func startDetailFixture(t *testing.T, parent context.Context, api *account.Clien
 	r := desktopReceiver{api: api, login: desktopLogin{seed.Token, seed.Snapshot.DeviceID}, mode: account.DesktopAsk,
 		decisions: make(chan desktopDecision, 1), options: nat.ProbeOptions{LoopbackOnly: true},
 		authorize: func(c context.Context) (func(), error) { return func() {}, c.Err() },
-		serve: func(c context.Context, p *nat.DesktopPeer, id, name string, _ uint32) error {
+		serve: func(c context.Context, p *nat.DesktopPeer, id, name string, _ uint32, _ desktopExtraConsent) error {
 			if id != seed.Snapshot.DeviceID {
 				return errors.New("detail fixture: unexpected receiver")
 			}

@@ -175,8 +175,11 @@ func (v *viewExchange) receiverEnabled(a activeSession, now time.Time) bool {
 }
 
 // The caller holds s.mu. Mode changes revoke only this scope; a logout or
-// enrollment removal revokes both roles and both scopes.
+// enrollment removal revokes both roles across all scopes.
 func (s *Server) dropReceiverInvites(key tokenHash, scope pairScope) {
+	if scope == scopeDesktop {
+		s.webID.revoke(key)
+	}
 	for id, v := range s.viewInvites {
 		if v.receiver == key && v.scope() == scope {
 			delete(s.viewInvites, id)
@@ -185,6 +188,7 @@ func (s *Server) dropReceiverInvites(key tokenHash, scope pairScope) {
 }
 
 func (s *Server) dropViewInvites(key tokenHash) {
+	s.webID.revoke(key)
 	for id, v := range s.viewInvites {
 		if v.receiver == key || v.viewer == key {
 			delete(s.viewInvites, id)

@@ -72,6 +72,7 @@ type Session struct {
 	Wallpaper               ui.ImageSource                                // Loading decoration only. Never arms input.
 	NativeVideo             bool                                          // The presenter draws behind the transparent window.
 	OnVideoLayout           func(topDIP float32, fit ui.Fit, dpi float32) // dpi is pixels per content DIP.
+	OnVideoViewport         func(ui.Size)                                 // content DIPs, after OnVideoLayout
 	FrameWidth, FrameHeight int
 	Conn                    SessionConnection
 	Stats                   SessionStats
@@ -83,27 +84,31 @@ type Session struct {
 	OnFitWindow             func()
 	OnAppWindows            func()
 
-	Displays           []string
-	DisplayIndex       int
-	DisplayBusy        bool
-	DisplayNotice      string
-	OnSurfaceClick     func()
-	OnInput            func(SessionInput) bool
-	OnInputReset       func()
-	OnSwitchDisplay    func()
-	OnSelectDisplay    func(int)
-	QualityControl     bool
-	QualityAutomatic   bool   // Runtime mode, never inferred from target or received bitrate.
-	QualityAutoReason  string // Runtime explanation, not a measurement.
-	QualityKbps        int32  // Confirmed UI selection, not measured bandwidth.
-	QualityAppliedKbps int32  // Confirmed encoder target.
-	QualityAppliedFPS  int32  // Confirmed encoder target, including when following the host.
-	QualityDesiredKbps int32  // Requested bitrate (automatic or manual); not an acknowledged target.
-	QualityDesiredFPS  int32  // Requested FPS, or zero to follow the host.
-	RelayMaxKbps       int32  // Server policy, only when positively identified on the active relay route.
-	QualityBusy        bool
-	QualityNotice      string
-	OnQuality          func(int32)
+	Displays                              []string
+	DisplayIndex                          int
+	DisplayBusy                           bool
+	OnStreamSize                          func(uint32)
+	StreamTier                            uint32
+	StreamChanging                        bool
+	StreamSourceWidth, StreamSourceHeight int
+	DisplayNotice                         string
+	OnSurfaceClick                        func()
+	OnInput                               func(SessionInput) bool
+	OnInputReset                          func()
+	OnSwitchDisplay                       func()
+	OnSelectDisplay                       func(int)
+	QualityControl                        bool
+	QualityAutomatic                      bool   // Runtime mode, never inferred from target or received bitrate.
+	QualityAutoReason                     string // Runtime explanation, not a measurement.
+	QualityKbps                           int32  // Confirmed UI selection, not measured bandwidth.
+	QualityAppliedKbps                    int32  // Confirmed encoder target.
+	QualityAppliedFPS                     int32  // Confirmed encoder target, including when following the host.
+	QualityDesiredKbps                    int32  // Requested bitrate (automatic or manual); not an acknowledged target.
+	QualityDesiredFPS                     int32  // Requested FPS, or zero to follow the host.
+	RelayMaxKbps                          int32  // Server policy, only when positively identified on the active relay route.
+	QualityBusy                           bool
+	QualityNotice                         string
+	OnQuality                             func(int32)
 	// V2 adds FPS and color; V1 still supports custom bitrate through OnQuality.
 	QualitySettings    bool
 	QualityFPS         int32
@@ -274,6 +279,9 @@ func (s *Session) watchVideoLayout() {
 				top = SessionTitleBarHeight
 			}
 			s.OnVideoLayout(top, v.fit, v.scale)
+			if s.OnVideoViewport != nil {
+				s.OnVideoViewport(v.size)
+			}
 		}
 	})
 }
@@ -364,7 +372,7 @@ func (s *Session) titleDisplays() {
 	ui.Show(func() bool { revision(); return s.canChooseDisplay() }, func() {
 		ui.DynamicOn(func() tabs {
 			revision()
-			return tabs{strings.Join(s.Displays, "\x00"), s.DisplayIndex, s.DisplayBusy, size.Get().Width}
+			return tabs{strings.Join(s.Displays, "\x00"), s.DisplayIndex, s.displaySwitchBusy(), size.Get().Width}
 		}, func(t tabs) { s.displayTabs(t.width) })
 	}, func() {
 		ui.Show(func() bool { return size.Get().Width >= 400 }, func() {

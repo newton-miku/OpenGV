@@ -84,8 +84,6 @@ func runLiveSession(parent context.Context, addr, password string, watchOnly boo
 	// A new LAN receiver advertises its permission scope just after codec
 	// negotiation. Never forward a local copy before that first peer report.
 	link.blockClipboard.Store(true)
-	p.setControl(link.send)
-	p.setToolControl(link.sendTool)
 	return link.play(ctx, neg, conn,
 		func() { _ = ctrl.Close(); _ = video.Close(); _ = audio.Close() },
 		func(ctx context.Context, first <-chan struct{}) error {
@@ -116,6 +114,7 @@ func (l *liveLink) play(parent context.Context, neg sessionNegotiated, conn desk
 			m.peerName = name
 		}
 		m.displays = liveDisplayNames(neg.displays)
+		m.stream.sources = neg.displays
 		m.displayIndex, m.displayName = neg.displayIndex, m.displays[neg.displayIndex]
 		m.quality.authorized = !l.watchOnly && !l.videoOnly // play is entered only after admission
 		if l.desktop != nil {
@@ -147,6 +146,10 @@ func (l *liveLink) play(parent context.Context, neg sessionNegotiated, conn desk
 	// One preference snapshot for registration, startup, and all display
 	// changes. A forced software decoder never waits for D3D11 startup.
 	preferD3D11 := mediapref.PreferHardwareDecode()
+	if l.desktop != nil && !preferD3D11 {
+		l.codecMask = 0 // no forced-software public offer, even after a preference change
+		l.publicProbe = nil
+	}
 	units := make(chan sessionAccessUnit, l.prepareVideoQueue(neg.server, preferD3D11))
 	first := make(chan struct{})
 	failed := make(chan error, 1)
@@ -165,15 +168,27 @@ func (l *liveLink) play(parent context.Context, neg sessionNegotiated, conn desk
 	defer func() { cancel(); closeTransport(); workers.Wait() }()
 	if l.desktop != nil {
 		l.desktopCtx = ctx
+		if l.publicProbe != nil && !l.watchOnly && !l.videoOnly {
+			l.publicOffer = make(chan struct{}, 1)
+			start(func() error { return l.answerPublicOffer(ctx) })
+		}
+	}
+	// Publishing the tool sender can immediately open a requested tool.
+	// Its first write needs the same initialized context as the other senders.
+	if !l.videoOnly {
+		l.presenter.setControl(l.send)
+		l.presenter.setToolControl(l.sendTool)
+	}
+	if l.desktop != nil {
 		start(func() error { return l.readDesktopControl(ctx) })
 	} else {
 		start(l.readControl)
 		if l.gapTimer != nil && l.repair != nil {
 			start(func() error { return l.sendRepairs(ctx) })
 		}
-		if !l.watchOnly && !l.videoOnly && l.presenter.apps != nil {
-			start(func() error { return l.runAppWindows(ctx) })
-		}
+	}
+	if !l.watchOnly && !l.videoOnly && l.presenter.apps != nil {
+		start(func() error { return l.runAppWindows(ctx) })
 	}
 	if !l.watchOnly && !l.videoOnly && l.presenter.qualityRequests != nil {
 		start(func() error { return l.sendQualityRequests(ctx) })
@@ -307,6 +322,9 @@ type liveLink struct {
 	decodeStats                  liveDecodeStats
 	openModern                   func(int, int, int, bool, byte) (liveVideoDecoder, error)
 	codecMask                    byte
+	publicProbe                  *sessionDecoderProbe
+	publicOffer                  chan struct{}
+	publicVideo                  atomic.Uint32 // 0 pending; 1 + negotiated mask, including AVC-only
 	ctrl                         net.Conn
 	desktop                      nat.DesktopLink
 	desktopCtx                   context.Context
@@ -493,7 +511,7 @@ func (m *liveSessionModel) copyHostReadings(stats *desktopui.SessionStats, now t
 	}
 }
 
-func (l *liveLink) applyPeerInfo(b []byte) {
+func (l *liveLink) applyPeerInfo(b []byte) (offerPublicVideo bool) {
 	// Legacy {} is valid, but invalid UTF-8, null and a malformed
 	// restriction must not admit clipboard polling on the first report.
 	var report *struct {
@@ -502,7 +520,7 @@ func (l *liveLink) applyPeerInfo(b []byte) {
 	}
 	err := json.Unmarshal(b, &report)
 	if report == nil {
-		return
+		return false
 	}
 	if err != nil || report.Scope.Invalid || !utf8.Valid(b) {
 		if l.desktop == nil && report.Scope.Denied {
@@ -511,7 +529,7 @@ func (l *liveLink) applyPeerInfo(b []byte) {
 				l.allowClipboard(m, false)
 			})
 		}
-		return
+		return false
 	}
 	pi := report.PeerInfo
 	pi.LimitedAssist = report.Scope.Denied
@@ -525,7 +543,9 @@ func (l *liveLink) applyPeerInfo(b []byte) {
 				l.repair.epoch.Add(1)
 			}
 		}
-		if l.gapTimer != nil && m.quality.authorized && !l.videoOnly && !l.watchOnly && l.desktop == nil {
+		controlling := m.quality.authorized && !l.watchOnly && !l.videoOnly
+		offerPublicVideo = l.desktop != nil && pi.PublicVideoV1 && controlling && !m.ended
+		if controlling && !m.ended && (l.desktop == nil && l.gapTimer != nil || l.desktop != nil && l.publicVideo.Load() != 0) {
 			// This optional write watermark is advisory. Only the decoder
 			// may turn it into a budgeted request, never the control reader.
 			if n := pi.VideoTailV1; n > 0 && n <= 1<<16 {
@@ -536,18 +556,20 @@ func (l *liveLink) applyPeerInfo(b []byte) {
 		}
 		m.displaySwitchV1 = m.displaySwitchV1 || pi.DisplaySwitchV1
 		q := &m.quality
-		controlling := q.authorized && !l.watchOnly && !l.videoOnly
 		if l.desktop == nil {
 			m.limitedAssist = m.limitedAssist || pi.LimitedAssist
 			l.allowClipboard(m, controlling && !m.limitedAssist && !m.ended)
 		}
+		m.terminalMode = negotiateTerminal(controlling && !m.limitedAssist && !m.ended, l.desktop != nil, pi.TerminalMuxV1)
+		m.stream.enabled = controlling && !m.stream.timedOut && m.displaySwitchV1 && (m.stream.enabled || pi.StreamSizeV1)
 		m.smartMouse = controlling && pi.SmartMouseV1
 		m.relativeDisplay, m.relativeUntil = 0, time.Time{}
 		if m.smartMouse && pi.RelativeDisplay > 0 && int64(pi.RelativeDisplay) <= int64(len(m.displays)) {
 			m.relativeDisplay = int(pi.RelativeDisplay)
 			m.relativeUntil = time.Now().Add(3 * time.Second)
 		}
-		m.appWindowsV1 = controlling && l.desktop == nil && l.presenter.apps != nil && pi.AppWindowsV1
+		m.appWindowsV1 = controlling && !m.ended && l.presenter.apps != nil &&
+			((l.desktop == nil && pi.AppWindowsV1) || (l.desktop != nil && pi.AppWindowPartsV1))
 		q.supported = controlling && (q.supported || pi.QualityControlV1)
 		q.settings = controlling && (q.settings || pi.QualitySettingsV1)
 		// Only the admitted public desktop peer receives a broker policy.
@@ -578,6 +600,7 @@ func (l *liveLink) applyPeerInfo(b []byte) {
 		}
 		l.presenter.tryInitialQualityLocked()
 	})
+	return offerPublicVideo
 }
 
 const liveRTTFreshness = 3 * time.Second
@@ -964,6 +987,7 @@ func (l *liveLink) sample(ctx context.Context, units <-chan sessionAccessUnit) e
 			}
 			m.quality.expire(now)
 			l.presenter.adaptLocked(now, sample)
+			l.presenter.autoStreamSizeLocked(now, sample)
 			if routeChanged || m.quality.deferredManual != nil {
 				l.presenter.tryInitialQualityLocked()
 			}

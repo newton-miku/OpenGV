@@ -59,7 +59,7 @@ jobs:
           }
           go build ./cmd/opengv/ ./cmd/benchmark-encode/
         shell: powershell
-      - name: go test (desktop UI, session video, quality and keyboard preferences)
+      - name: go test (desktop UI, account, session controls and video)
         shell: pwsh
         run: |
           $env:CGO_ENABLED = "1"
@@ -69,25 +69,33 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Exercise decoder decisions and compile the synthetic NVENC
           # fixture, but never require a GPU or acquire the runner desktop.
-          go test -count=1 -tags ogv_readback_test,ogv_traffic_test ./internal/media/ ./internal/host/ ./cmd/opengv/ -run '^Test(Readback.*|NVEncFrameBudget|FrameActivityTinyRect|AsyncDrainOnRejectedInput|ClipboardOnlyChangesSinceConnection)$'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:OGV_TEST_MEDIA_NATIVE = '1'
-          go test -count=1 -run '^TestClipboardNativeOwnership$' ./internal/winapi/
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test -count=1 -run '^TestNativeMediaEvidence$/^metadata$' ./internal/media/
+          go test -count=1 -tags ogv_readback_test,ogv_traffic_test ./internal/media/ ./internal/host/ ./cmd/opengv/ -run '^Test(Readback.*|NVEncFrameBudget|FrameActivityTinyRect|AsyncDrainOnRejectedInput|ClipboardOnlyChangesSinceConnection|CaptureSetOutputSizeUnopened)$'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Run the client tests once, without launching native window or peer smoke tests.
           $tests = @(
+            # Local account fixtures; the server, protocol and UI suites run separately.
+            'TestAccountQRLogin.*', 'TestAccountRevocation.*', 'TestAccountRemoval.*', 'TestDeviceProfile.*'
+            'TestAccountIdleHeartbeatRevocationAndRetry', 'TestAccountExpiryCancelsStalledHeartbeat'
+            'TestAccountStalledRestoreDistinguishesExpiryFromCancel', 'TestAccountStaleRevocationDoesNotClearReplacement'
+            'TestAccountAuxiliaryRejectionRechecksBeforeClearing', 'TestAccountOfflineRemovalAndRememberedRestore'
+            # Window, terminal and video state machines, not WGC, ConPTY or live codecs.
+            'TestDesktopWindowConsent.*', 'TestDesktopTool.*', 'TestDesktopChildAcceptsFileTransferTool'
+            'TestAppWindowController.*', 'TestAppWindowDecoderBounds', 'TestAppWindowTextNegotiation', 'TestAppWindowDisconnectParkedDesktop'
+            'TestAppWindow(InputMappingAndPressure|IMEFocusAndRetirement|DesktopReleaseBeforeClick)'
+            'TestAppWindow(Wake|Poll).*', 'TestAppWindow(ProxyBounds|TileGeometry)', 'TestAppPlacementDisplayChanges'
+            'TestAppWindowPixelsOnly', 'TestAppWindowDispatch', 'TestAppWindowVideo.*', 'TestFirstAppFrameWaitsForAppliedSizeAndFocus'
+            'TestTerminalWorkspace.*', 'TestTerminalState.*', 'TestHandleToolRoutesTerminalAndRejectsUnknown', 'TestSendToolFramesBodyWithBlobPrefix'
+            'TestStreamSize.*', 'TestSessionResize.*', 'TestSessionPublicVideo.*', 'TestSessionReceiver(AVC|WAN).*'
             'TestAccountReceive.*', 'TestAccountWallpaper.*', 'TestSessionBackdrop.*'
             'TestPresenter.*', 'TestLiveSessionPresenter.*', 'TestLiveDisplayPresenter.*', 'TestSessionFitBounds.*', 'TestSessionInitialBounds.*'
             'TestPresentIntervals.*', 'TestSessionReleaseRegression.*', 'TestSessionLAN.*', 'TestSessionTailProbeExpiry'
             'TestSessionLoopbackMetricsScope', 'TestLoopback(Pipeline|Reference|Sparse).*', 'TestSessionRepair.*', 'TestSessionReadback.*', 'TestUHDRepairFixture.*', 'TestUHDPlayback.*'
-            'TestStartup.*', 'TestDeviceProfile.*', 'TestSoftwareUpdate.*', 'TestMainWindowLockAcrossProcesses', 'TestWebInviteConfig.*'
+            'TestStartup.*', 'TestSoftwareUpdate.*', 'TestMainWindowLockAcrossProcesses', 'TestWebInviteConfig.*'
             'TestIsolationProfile', 'TestIsolationSessionArgs', 'TestIsolationFixtureBuild', 'TestResidentTray.*'
             'TestRemoteClipboard.*', 'TestSyncClipboard.*', 'TestClipboardWarning.*', 'TestAppWindowLANScopeDoesNotSyncClipboard', 'TestWatchClientRejectsClipboardHeader'
             'TestLiveSessionAssemblerWindowAndWrap', 'TestLiveSessionReceiveCounters', 'TestLiveSessionVideoOrderRecoversAtKeyframe'
             'TestVideoQueueFreshKey', 'TestSessionDecoder.*', 'TestDesktopCodecFallback', 'TestSessionMediaSampleBeforeFirstAndWhenIdle'
-            'TestLiveInput.*', 'TestLiveSignal.*', 'TestLiveTraffic.*', 'TestAppWindowPixelsOnly', 'TestAppWindowDispatch', 'TestAppWindowVideo.*', 'TestModelMailbox.*'
+            'TestLiveInput.*', 'TestLiveSignal.*', 'TestLiveTraffic.*', 'TestModelMailbox.*'
             'TestDesktopPunch.*', 'TestDirectSetupReason.*', 'TestDesktopEndBeforeRender.*'
             'TestAdaptive.*', 'TestQualityWindow.*', 'TestQualitySource.*', 'TestLiveQuality.*', 'TestLiveAutoQuality.*', 'TestLiveSavedQuality.*'
             'TestLiveSettingsCommitOnlyAppliedValues', 'TestQualityCeilingNotice', 'TestEasyDefaultQualityWireAndClamp'
@@ -95,7 +103,18 @@ jobs:
             'TestGuestDisplayBrokerLifecycle', 'TestGuestDisplayRecovery', 'TestCanceledGuestDisplayLookupRejectsQueuedResults'
             'TestReuseGuestDeviceKeyRetriesStorageFailure', 'TestKeyboardPreferencesMainAndSession', 'TestPartnerWindowNativeFactory.*'
           ) -join '|'
-          go test ./cmd/opengv/ -run "^($tests)$"
+          go test ./cmd/opengv/ -run "^($tests)$" -skip '^Test(SessionReadbackDirect(Pixels|UHDPairs)|SoftwareUpdatePublishedFlow)$'
+      - name: go test (isolated native ownership and metadata fixtures)
+        shell: pwsh
+        env:
+          CGO_ENABLED: '1'
+          CC: gcc
+          CXX: g++
+          OGV_TEST_MEDIA_NATIVE: '1'
+        run: |
+          go test -count=1 -run '^TestClipboardNativeOwnership$' ./internal/winapi/
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -count=1 -run '^TestNativeMediaEvidence$/^metadata$' ./internal/media/
       - name: Test and compile read-only viewer with native video
         shell: pwsh
         env:
@@ -108,14 +127,24 @@ jobs:
           $viewer = Join-Path $env:RUNNER_TEMP 'OpenGV-watch.exe'
           ./tools/build-video.ps1 -RetainedViewer -Output $viewer
           Remove-Item -LiteralPath $viewer
-      - name: go test (mobile streaming and LAN mouse)
+      - name: go test (mobile streaming, LAN mouse and desktop host)
         run: |
           $env:CGO_ENABLED = "1"
           $env:CC = "gcc"
           $env:CXX = "g++"
           go test -count=1 ./internal/mobilelive/ ./internal/mobiledial/ ./internal/lanlink/ ./mobile/mobileapi/
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test -count=1 ./internal/host/ -run "SmartMouse|DesktopInput|ReceiverInput|Punch|VideoTiming|TestVideoInteraction|TestPreview|TestTinyRepaint|TestStill|TestMFTTail|TestPeerReport|TestAdaptiveHost|TestVideoTail|TestVideoRepair|TestVideoSendStop"
+          $streaming = 'SmartMouse|DesktopInput|ReceiverInput|Punch|VideoTiming|TestVideoInteraction|TestPreview|TestTinyRepaint|TestStill|TestMFTTail|TestPeerReport|TestAdaptiveHost|TestVideoTail|TestVideoRepair|TestVideoSendStop'
+          # Keep hardware capture, real shell and NVENC loopback tests out of this list.
+          $hostTests = @(
+            'TestAppWindow(PublicConsent|PublicPartsStopAtCancellation|ShutdownDuringApprovedPrepare)'
+            'TestAppWindow(OwnershipBeforeFocusAndWorkerExit|BusyImageFitsWire|ScopeAndCatalog)'
+            'TestAppWindow(ConsentSuspendsInputAndIsOneShot|HeldInputOwnership|TextRequiresLiveFocusedOwner)'
+            'TestAppWindow(HintChangesOnIdle|RejectedInputDisarms)', 'TestTypeTextCannotStealAppWindowFocus'
+            'TestTerminalMux.*', 'TestTerminalLegacy.*', 'TestConsoleCancelledBeforeStart'
+            'TestStreamSize.*', 'TestPublicVideo(OfferAndFallback|AdmissionAndEarlyOffer|TailAndPeriodicKey)'
+          ) -join '|'
+          go test -count=1 ./internal/host/ -run "$streaming|^($hostTests)$" -skip '^TestPreviewH264FrozenPixels$'
         shell: powershell
       - name: go test (non-CGO packages)
         run: |

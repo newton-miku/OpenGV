@@ -11,6 +11,7 @@ type AccountDevice struct {
 	ID, Name        string
 	Online, Current bool
 	ViewAvailable   bool
+	Profile         DeviceProfile
 }
 
 // AccountPage contains presentation state only. Session tokens and device
@@ -25,6 +26,8 @@ type AccountPage struct {
 	Wallpaper           func(deviceID string) ui.ImageSource
 	WallpaperJPEG       func(deviceID string) []byte
 	OnLogin             func(user, password string)
+	OnQRLogin           func()
+	QRLogin             *QRLogin
 	OnRegister          func(user, password string)
 	OnForgot            func(user string)
 	OnReset             func(user, code, password string)
@@ -34,7 +37,8 @@ type AccountPage struct {
 	Profile             ProfileShareControls
 	loginGeneration     uint64 // Invalidates open partner prompts on identity changes.
 	loginName, password string
-	confirmID           string
+	removal             *deviceRemoval
+	onDirectoryChange   func() // Active account detail only; unbound on navigation.
 	resetMode           bool
 	resetCode           string
 }
@@ -42,19 +46,21 @@ type AccountPage struct {
 // SetDirectory replaces the visible account list on the UI thread.
 func (p *AccountPage) SetDirectory(username string, devices []AccountDevice) {
 	if p.Username != username {
+		p.CancelQRLogin()
 		p.Wallpaper, p.WallpaperJPEG = nil, nil
 		p.loginGeneration++
-		p.confirmID = ""
+		p.removal = nil
+		p.Message = ""
 		p.password = ""
 		p.Desktop.idNewPermanent, p.Desktop.idShowTemporary = "", false
 	}
 	p.Username, p.Devices = username, devices
-	for _, d := range devices {
-		if p.confirmID == d.ID {
-			return
-		}
+	if r := p.removal; r != nil && !p.matchesPeer(r.peer) {
+		p.removal = nil
 	}
-	p.confirmID = ""
+	if p.onDirectoryChange != nil {
+		p.onDirectoryChange()
+	}
 }
 
 func (p *AccountPage) submitRegister() {
@@ -170,6 +176,7 @@ func (a *App) DisplayDeviceID() string {
 
 func (a *App) accountPage() {
 	p := &a.Account
+	ui.OnCleanup(p.CancelQRLogin)
 	ui.Text("账户").Style(s.FontSize(24), s.FontWeight(s.Bold), s.TextColor(colTxt))
 	space(16)
 	ui.ScrollView().Key("account-scroll").Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
@@ -178,16 +185,19 @@ func (a *App) accountPage() {
 			type page struct {
 				configured, reset bool
 				user              string
+				qr                *QRLogin
 			}
 			ui.DynamicOn(func() page {
 				revision()
-				return page{p.Configured, p.resetMode, p.Username}
+				return page{p.Configured, p.resetMode, p.Username, p.QRLogin}
 			}, func(state page) {
 				switch {
 				case !state.configured:
 					ui.Text("此版本未配置账户服务器。仍可使用局域网与地址连接。").Style(s.FontSize(13), s.TextColor(colTxt2), s.Width(s.Fill))
 				case state.user == "" && state.reset:
 					p.resetForm()
+				case state.user == "" && state.qr != nil:
+					p.qrLoginForm(state.qr)
 				case state.user == "":
 					p.loginForm()
 				default:
@@ -212,10 +222,11 @@ func (p *AccountPage) loginForm() {
 		ui.Box().Style(s.Width(48), s.Height(48), s.Radius(24), s.Background(s.RGBA(255, 255, 255, 0.18)), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 			chromeIcon(iconAccount, 26, colWhite)
 		})
-		ui.Column().Style(s.Gap(4)).Children(func() {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
 			ui.Text("登录 OpenGV").Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(colWhite))
 			ui.Text("登录账户以使用设备 ID 远控").Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.72)))
 		})
+		appSection(p.qrLoginSwitch)
 	})
 	appSection(func() { p.profileNotice("注册成功后会自动登录。" + profileLogin) })
 	appSection(p.receiveLoginNotice)
@@ -273,13 +284,14 @@ func (a *App) signedInAccount() {
 	ui.Text("此账户的设备").Style(s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(colTxt))
 	appSection(func() {
 		for _, d := range p.Devices {
-			p.deviceRow(d, a.outboundBlocked())
+			a.deviceRow(d)
 		}
 	})
 	ui.Text("设备退出后会从账号列表消失，但仍保留设备 ID，可重新登录。离线仅表示暂时未连接账户服务。").Style(s.FontSize(12), s.TextColor(colTxt2), s.Width(s.Fill))
 }
 
-func (p *AccountPage) deviceRow(d AccountDevice, outboundBlocked bool) {
+func (a *App) deviceRow(d AccountDevice) {
+	p := &a.Account
 	ui.Row().Key(d.ID).Style(s.Width(s.Fill), s.MinHeight(53), s.Padding(6, 8), s.Gap(8), s.Align(s.Center), s.BorderWidth(1), s.BorderColor(colLine), s.Radius(4)).Children(func() {
 		state := "离线"
 		if d.Online {
@@ -292,9 +304,9 @@ func (p *AccountPage) deviceRow(d AccountDevice, outboundBlocked bool) {
 			ui.Text(d.Name).Style(s.FontSize(13), s.FontWeight(s.Bold), s.TextColor(colTxt), s.SingleLine(true))
 			ui.Text(formatAssistID(d.ID)+" · "+state).Style(s.FontSize(11), s.TextColor(colTxt2), s.SingleLine(true))
 		})
-		if !d.Current && p.Desktop.OnConnect != nil && p.confirmID != d.ID {
+		if !d.Current && p.Desktop.OnConnect != nil {
 			var connect func()
-			if d.Online && !outboundBlocked && !p.Busy && p.Desktop.OnCancel == nil {
+			if d.Online && !a.outboundBlocked() && !p.Busy && p.Desktop.OnCancel == nil {
 				connect = func() { p.Desktop.OnConnect(d.ID) }
 			}
 			accountButton("公网远控", connect, true)
@@ -302,20 +314,7 @@ func (p *AccountPage) deviceRow(d AccountDevice, outboundBlocked bool) {
 		if d.Current || p.OnRemove == nil {
 			return
 		}
-		if p.confirmID == d.ID {
-			accountButton("取消", func() { p.confirmID = "" }, false)
-			var remove func()
-			if !p.Busy {
-				remove = func() { p.confirmID = ""; p.OnRemove(d.ID) }
-			}
-			accountButton("确认退出", remove, true)
-		} else {
-			var selectRemove func()
-			if !p.Busy {
-				selectRemove = func() { p.confirmID = d.ID }
-			}
-			accountButton("让设备退出登录", selectRemove, false)
-		}
+		accountButton("让设备退出登录", a.removeDeviceAction(d, navAccount), false)
 	})
 }
 

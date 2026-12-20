@@ -230,12 +230,14 @@ func (s *Session) controlCenterMenu(m *ui.Menu, layout sessionControlLayout) {
 	}
 	if !s.Ended && s.OnSwitchDisplay != nil {
 		const label = "切换下一个屏幕"
-		next := m.Item(label).Icon(menuSwitch).Trailing(hint(label, shortcut.NextDisplay)).Disabled(s.DisplayBusy)
-		if s.DisplayBusy {
+		next := m.Item(label).Icon(menuSwitch).Trailing(hint(label, shortcut.NextDisplay)).Disabled(s.displaySwitchBusy())
+		if s.StreamChanging {
+			next.Tooltip("正在调整传输分辨率")
+		} else if s.DisplayBusy {
 			next.Tooltip("正在等待新显示屏的首帧")
 		}
 		next.OnClick(action(func() {
-			if !s.DisplayBusy && !s.Ended && s.OnSwitchDisplay != nil {
+			if !s.displaySwitchBusy() && !s.Ended && s.OnSwitchDisplay != nil {
 				s.menuOpen = false
 				s.OnSwitchDisplay()
 			}
@@ -246,9 +248,12 @@ func (s *Session) controlCenterMenu(m *ui.Menu, layout sessionControlLayout) {
 	}
 	m.Submenu("分辨率", func(sub *ui.Menu) {
 		sub.Item("接收分辨率").Trailing(sessDash(s.currentStats().Resolution)).Disabled(true)
+		if s.OnStreamSize != nil && !s.ViewOnly && !s.Ended {
+			s.streamChoices(sub)
+		}
 		sub.Separator()
 		s.scaleChoices(sub)
-	}).Icon(menuResolution).Tooltip("仅调整本机画面缩放，不改被控端显示设置")
+	}).Icon(menuResolution).Tooltip("传输分辨率与本机缩放分开调整，不改被控端屏幕设置")
 	layout.branch(m, "画质", func(sub *ui.Menu) {
 		s.qualityMenu(sub, layout)
 	}).Icon(menuQuality)
@@ -395,7 +400,7 @@ func (s *Session) controlCommand(cmd shortcut.Action) func() {
 	case shortcut.Fullscreen:
 		return s.fullscreenAction()
 	case shortcut.NextDisplay:
-		if !s.Ended && !s.DisplayBusy {
+		if !s.Ended && !s.displaySwitchBusy() {
 			return s.OnSwitchDisplay
 		}
 	case shortcut.ControlBar:

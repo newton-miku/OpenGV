@@ -39,6 +39,16 @@ type portSession struct {
 // and public desktop transports. The caller passes the message body without any
 // transport framing. handled reports whether typ belongs to the tool channel.
 func (s *session) toolControl(typ uint32, body []byte) (handled bool, err error) {
+	if typ == proto.CtrlTerminalMux {
+		msg, err := proto.ParseTerminalPacket(body, true)
+		if err != nil {
+			return true, err
+		}
+		return true, s.dispatchTerminal(msg)
+	}
+	if s.desktop != nil && typ >= proto.CtrlTerminalOpen && typ <= proto.CtrlTerminalClose {
+		return true, s.legacyDesktopTerminal(typ, body)
+	}
 	switch typ {
 	case proto.CtrlTerminalOpen:
 		if len(body) != 8 {
@@ -93,7 +103,7 @@ func (s *session) toolControl(typ uint32, body []byte) (handled bool, err error)
 func (s *session) openTerminal() error {
 	s.toolMu.Lock()
 	defer s.toolMu.Unlock()
-	if s.term != nil {
+	if s.toolsClosed || s.term != nil {
 		return errors.New("终端已打开")
 	}
 	cmd := exec.Command("cmd.exe")
@@ -283,7 +293,11 @@ func (s *session) closePortMap(ch uint32) {
 func (s *session) closeTools() {
 	s.toolMu.Lock()
 	s.toolsClosed = true
+	mux := s.mux
 	s.toolMu.Unlock()
+	if mux != nil {
+		mux.stop()
+	}
 	s.closeTerminal()
 	s.closeSvcBridge()
 	s.toolMu.Lock()

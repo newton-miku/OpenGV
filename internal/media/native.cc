@@ -94,18 +94,18 @@ struct Conv {
     Cm<ID3D11Texture2D> bgraTex;   // 自有的输入纹理：DXGI 帧先拷进来，view 只需建一次
     Cm<ID3D11VideoProcessorOutputView> ov;
     Cm<ID3D11VideoProcessorInputView> iv;
-    UINT w = 0, h = 0;
+    UINT w = 0, h = 0; // NV12 output only; Dup owns the unscaled surface size.
     std::vector<BYTE> out;
     bool ok = false;
 
-    bool init(ID3D11Device* dev, ID3D11DeviceContext* ctx, UINT W, UINT H) {
-        w = W; h = H;
+    bool init(ID3D11Device* dev, ID3D11DeviceContext* ctx, UINT inW, UINT inH, UINT outW, UINT outH) {
+        w = outW; h = outH;
         if (FAILED(dev->QueryInterface(IID_ID3D11VideoDevice, (void**)&vd))) return false;
         if (FAILED(ctx->QueryInterface(IID_ID3D11VideoContext, (void**)&vc))) return false;
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd{};
         cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-        cd.InputWidth = W; cd.InputHeight = H;
-        cd.OutputWidth = W; cd.OutputHeight = H;
+        cd.InputWidth = inW; cd.InputHeight = inH;
+        cd.OutputWidth = w; cd.OutputHeight = h;
         cd.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
         cd.InputFrameRate.Numerator = 60; cd.InputFrameRate.Denominator = 1;
         cd.OutputFrameRate.Numerator = 60; cd.OutputFrameRate.Denominator = 1;
@@ -113,7 +113,7 @@ struct Conv {
         if (FAILED(vd->CreateVideoProcessor(ve.get(), 0, &vp))) return false;
 
         D3D11_TEXTURE2D_DESC td{};
-        td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
+        td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
         td.Format = DXGI_FORMAT_NV12; td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET;
         if (FAILED(dev->CreateTexture2D(&td, nullptr, &nv12Tex))) return false;
@@ -121,7 +121,7 @@ struct Conv {
         if (FAILED(dev->CreateTexture2D(&td, nullptr, &nv12Stage))) return false;
 
         D3D11_TEXTURE2D_DESC bd{};
-        bd.Width = W; bd.Height = H; bd.MipLevels = 1; bd.ArraySize = 1;
+        bd.Width = inW; bd.Height = inH; bd.MipLevels = 1; bd.ArraySize = 1;
         bd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; bd.SampleDesc.Count = 1;
         bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = D3D11_BIND_RENDER_TARGET;
         if (FAILED(dev->CreateTexture2D(&bd, nullptr, &bgraTex))) return false;
@@ -141,6 +141,12 @@ struct Conv {
         vc->VideoProcessorSetStreamColorSpace(vp.get(), 0, &cs);
         vc->VideoProcessorSetOutputColorSpace(vp.get(), &cs);
         vc->VideoProcessorSetStreamFrameFormat(vp.get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+        if (w != inW || h != inH) {
+            const RECT src{0, 0, LONG(inW), LONG(inH)}, dst{0, 0, LONG(w), LONG(h)};
+            vc->VideoProcessorSetStreamSourceRect(vp.get(), 0, TRUE, &src);
+            vc->VideoProcessorSetStreamDestRect(vp.get(), 0, TRUE, &dst);
+            vc->VideoProcessorSetOutputTargetRect(vp.get(), TRUE, &dst);
+        }
         ok = true;
         return true;
     }
@@ -178,10 +184,9 @@ struct Conv {
     }
 
     void close() {
-        iv.reset(); ov.reset(); nv12Tex.reset(); nv12Stage.reset();
-        iv.reset(); bgraTex.reset();
+        iv.reset(); ov.reset(); nv12Tex.reset(); nv12Stage.reset(); bgraTex.reset();
         vp.reset(); ve.reset(); vc.reset(); vd.reset();
-        out.clear(); ok = false;
+        out.clear(); w = h = 0; ok = false;
     }
 };
 
@@ -576,6 +581,7 @@ struct Dup {
     int index = 0;
     std::vector<BYTE> frame;
     Conv conv;
+    bool outputPending = false;
     bool useConv = false;
     HRESULT lastAcquire = S_OK;
     enum Layout { Empty, BGRA, NV12 } last = Empty;
@@ -631,7 +637,9 @@ struct Dup {
                     snprintf(err, errLen, "CreateTexture2D failed");
                     return false;
                 }
-                useConv = !(w % 2 || h % 2) && conv.init(dev.get(), ctx.get(), w, h);
+                // Choose the output once, before acquisition or registration.
+                // Don't allocate a native-size NV12 pair just to replace it.
+                outputPending = true;
                 return true;
             }
             if (!device && order > idx) break;
@@ -639,6 +647,17 @@ struct Dup {
         if (device) snprintf(err, errLen, "display device no longer available");
         else snprintf(err, errLen, "no duplicatable output at %d", idx);
         return false;
+    }
+
+    bool initOutput(UINT outW, UINT outH) {
+        outputPending = false;
+        useConv = !(outW % 2 || outH % 2) && conv.init(dev.get(), ctx.get(), w, h, outW, outH);
+        if (!useConv) conv.close(); // same-size BGRA staging remains available
+        return useConv;
+    }
+
+    void ensureOutput() {
+        if (outputPending) initOutput(w, h);
     }
 
     static bool inputPriority(bool available, DWORD last, DWORD now) {
@@ -711,6 +730,7 @@ struct Dup {
         *data = nullptr; *len = 0; *nv12 = 0; legacyBGRA = false;
         if (activity) *activity = {};
         if (!source) { last = Empty; return -1; }
+        ensureOutput();
         DXGI_OUTDUPL_FRAME_INFO fi{}; Cm<IDXGIResource> res;
         const HRESULT hr = source->AcquireNextFrame(timeoutMs, &fi, &res);
         lastAcquire = hr;
@@ -758,7 +778,7 @@ struct Dup {
     }
 
     void close() {
-        dupl.reset(); staging.reset(); conv.close(); useConv = false;
+        dupl.reset(); staging.reset(); conv.close(); outputPending = useConv = false;
         last = Empty; legacyBGRA = false; w = h = 0;
         ctx.reset(); dev.reset(); frame.clear();
     }
@@ -1790,7 +1810,11 @@ struct Dec {
         if (FAILED(hr)) {
             if (localDelimiter) return S_FALSE; // optional boundary rejected; leave the watchdog armed
             if (inCount <= 3) logf("decoder ProcessInput 0x%lx", (unsigned long)hr);
-            if (!onDevice) drainSystemMemory(); // preserve legacy delayed output
+            if (!onDevice) {
+                // Only the device path counts a failed submission in checkProgress.
+                ++errCount;
+                drainSystemMemory(); // preserve legacy delayed output
+            }
             return hr;
         }
         if (onDevice && !localDelimiter && !inputsWithoutSurface++) waitingSince = GetTickCount64();
@@ -2598,6 +2622,11 @@ __declspec(dllexport) int ogv_cap_open_device(const char* device, unsigned int* 
     return 1;
 }
 
+__declspec(dllexport) int ogv_cap_set_output_size(int64_t w, int64_t h) {
+    if (!gDup.outputPending || !ogv_media::captureOutputSize(gDup.w, gDup.h, w, h)) return 0;
+    return gDup.initOutput(UINT(w), UINT(h));
+}
+
 // 1=frame, 0=true DXGI timeout, -1=rebuild. All Go capture APIs share one acquisition.
 __declspec(dllexport) int ogv_cap_next_activity(unsigned char** data, int timeoutMs, int* len, int* nv12, OgvActivity* a) {
     return gDup.next(timeoutMs, true, data, len, nv12, a);
@@ -2613,6 +2642,7 @@ __declspec(dllexport) int ogv_cap_next(unsigned char** bgra, int timeoutMs, int*
 // Raw NV12 ABI keeps its -3 signal; the following BGRA call can borrow
 // this acquisition rather than waiting for a second desktop change.
 __declspec(dllexport) int ogv_cap_next_nv12(unsigned char** nv12, int timeoutMs, int* len, int* gpu) {
+    gDup.ensureOutput();
     *nv12 = nullptr; *len = 0; if (gpu) *gpu = gDup.useConv;
     if (!gDup.useConv) return -3;
     int format = 0; int r = gDup.next(timeoutMs, true, nv12, len, &format, nullptr);
@@ -2650,21 +2680,24 @@ __declspec(dllexport) void ogv_cap_close(void) { releaseCapturePipeline(); }
 // ---- NVENC：采集纹理直送编码器（零拷贝，4K120 的关键路径） ----
 __declspec(dllexport) int ogv_nvenc_open_format(unsigned int fps, unsigned int kbps, int codec) {
     gNvenc.destroy();
+    gDup.ensureOutput();
     if (!gDup.useConv || !gDup.conv.nv12Tex.get()) {
         snprintf(gNvenc.err, sizeof(gNvenc.err), "gpu nv12 texture not ready");
         return 0;
     }
-    return gNvenc.init(gDup.dev.get(), gDup.conv.nv12Tex.get(), gDup.w, gDup.h, fps, kbps, codec == 2 ? VideoFormat::AV1 : codec == 1 ? VideoFormat::HEVC : VideoFormat::AVC) ? 1 : 0;
+    return gNvenc.init(gDup.dev.get(), gDup.conv.nv12Tex.get(), gDup.conv.w, gDup.conv.h, fps, kbps,
+                       codec == 2 ? VideoFormat::AV1 : codec == 1 ? VideoFormat::HEVC : VideoFormat::AVC) ? 1 : 0;
 }
 __declspec(dllexport) int ogv_nvenc_open(unsigned int fps, unsigned int kbps) {
     return ogv_nvenc_open_format(fps,kbps,0);
 }
 // Probe a private transform, never reset the process-wide live decoder.
-__declspec(dllexport) int ogv_decoder_mask() {
+__declspec(dllexport) int ogv_decoder_mask(int requireDevice) {
     int mask = 0;
     for (auto format : {VideoFormat::HEVC, VideoFormat::AV1}) {
         Dec probe;
-        if (probe.open(1920,1080,60,true,format)) mask |= format == VideoFormat::AV1 ? 2 : 1;
+        if (probe.open(1920,1080,60,true,format) && (!requireDevice || probe.onDevice))
+            mask |= format == VideoFormat::AV1 ? 2 : 1;
         probe.close();
     }
     return mask;

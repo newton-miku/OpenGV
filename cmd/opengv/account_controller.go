@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,8 +36,8 @@ func attachAccount(ctx context.Context, w *mygo.Window, a *desktopui.App, devHTT
 		ctx: ctx, api: client, page: &a.Account, update: desktopui.Updater(w),
 		installation: loadAccountInstallation, deviceName: a.Self.Name, identityChanged: identityChanged,
 	}
-	// 用户要求默认共享设备信息：登录（含恢复）或访客注册成功后自动上报一次，
-	// 之后仍可手动重新共享（见 profile_share.go 的按钮文案）。
+	// Automatic reports go to the administrator. Only an explicit per-device
+	// switch on a supporting broker makes a summary visible to this account.
 	c.profile = &deviceProfileShare{page: c.page, post: c.publish, api: client, collect: deviceprofilecollector.Collect, autoShare: true}
 	c.wallpapers.configure(client, devHTTP)
 	c.bind()
@@ -61,8 +62,8 @@ func attachAccount(ctx context.Context, w *mygo.Window, a *desktopui.App, devHTT
 				return nil, err
 			}
 			return acquireSessionRole(true)
-		}, serve: func(c context.Context, p *nat.DesktopPeer, id, name string, relayMaxKbps uint32) error {
-			return host.ServeAccountDesktopWithOptions(c, p, id, name, host.ServerDesktopOptions{RelayMaxKbps: relayMaxKbps})
+		}, serve: func(c context.Context, p *nat.DesktopPeer, id, name string, relayMaxKbps uint32, consent desktopExtraConsent) error {
+			return host.ServeAccountDesktopWithOptions(c, p, id, name, host.ServerDesktopOptions{RelayMaxKbps: relayMaxKbps, ApproveAppWindows: consent.windows, ApproveTerminal: consent.terminal})
 		}, view: newAccountViewSource(), launch: launchAccountDesktopWindow}
 	d.profile = c.profile
 	d.guestKey, d.guestDisplay = key, c.guestDisplay
@@ -122,6 +123,9 @@ func (c *accountController) bind() {
 	c.page.Configured = true
 	c.page.Profile.Automatic = c.profile != nil && c.profile.autoShare
 	c.page.OnLogin = c.login
+	if api, ok := c.api.(qrLoginAPI); ok {
+		c.page.OnQRLogin = func() { c.startQRLogin(api) }
+	}
 	c.page.OnRegister = c.register
 	c.page.OnForgot = c.forgot
 	c.page.OnReset = c.resetPassword
@@ -142,7 +146,7 @@ func (c *accountController) publish(f func()) {
 }
 
 func (c *accountController) begin() bool {
-	if c.ctx.Err() != nil || c.page.Busy {
+	if c.ctx.Err() != nil || c.page.Busy || c.page.QRLogin != nil {
 		return false
 	}
 	c.pausePoll()
@@ -180,12 +184,16 @@ func (c *accountController) login(username, password string) {
 				c.guestDisplay.retryIfUnknown()
 				return
 			}
-			c.useAccount(res.Token, res.ExpiresAt, res.Snapshot)
-			if saveErr != nil {
-				c.page.Message = "已登录，但本机未能保存凭据；重开客户端需要重新登录。"
-			}
+			c.finishLogin(res, saveErr)
 		})
 	})
+}
+
+func (c *accountController) finishLogin(res account.LoginResult, saveErr error) {
+	c.useAccount(res.Token, res.ExpiresAt, res.Snapshot)
+	if saveErr != nil && c.token == res.Token {
+		c.page.Message = "已登录，但本机未能保存凭据；重开客户端需要重新登录。"
+	}
 }
 
 // register creates a new account and auto-logs in on success.
@@ -271,26 +279,47 @@ func (c *accountController) resetPassword(username, code, password string) {
 }
 
 func (c *accountController) refresh() {
-	if c.token == "" || !c.begin() {
+	if c.api == nil || c.token == "" || !c.begin() {
 		return
 	}
-	token := c.token
-	go func() {
+	token, user, self := c.token, c.page.Username, c.deviceID
+	c.page.Message = "正在刷新设备列表…"
+	c.authWorkers.Go(func() {
 		snapshot, err := c.api.Devices(c.ctx, token)
 		c.publish(func() {
+			if c.token != token || c.page.Username != user || c.deviceID != self {
+				return
+			}
 			c.page.Busy = false
 			c.acceptSnapshot(snapshot, err)
 			c.startPoll()
 		})
-	}()
+	})
 }
 
 func (c *accountController) remove(id string) {
-	if c.token == "" || id == c.deviceID || !c.begin() {
+	// Check both the login's own ID and the current directory, independently
+	// of the UI confirmation. Online presence is not required for revocation.
+	token, user, self := c.token, c.page.Username, c.deviceID
+	if c.api == nil || token == "" || user == "" || !desktopDeviceID(self) || id == self || !desktopDeviceID(id) {
 		return
 	}
-	token := c.token
-	go func() {
+	var hasSelf, hasPeer bool
+	for _, d := range c.page.Devices {
+		if d.Current {
+			if d.ID != self {
+				return
+			}
+			hasSelf = true
+		} else if d.ID == id {
+			hasPeer = true
+		}
+	}
+	if !hasSelf || !hasPeer || !c.begin() {
+		return
+	}
+	c.page.Message = "正在删除设备 " + id + "…"
+	c.authWorkers.Go(func() {
 		err := c.api.RemoveDevice(c.ctx, token, id)
 		var snapshot account.Snapshot
 		removed := err == nil
@@ -298,6 +327,9 @@ func (c *accountController) remove(id string) {
 			snapshot, err = c.api.Devices(c.ctx, token)
 		}
 		c.publish(func() {
+			if c.token != token || c.page.Username != user || c.deviceID != self {
+				return
+			}
 			c.page.Busy = false
 			if removed {
 				c.wallpapers.remove(id)
@@ -310,9 +342,25 @@ func (c *accountController) remove(id string) {
 				c.page.SetDirectory(c.page.Username, rows)
 			}
 			c.acceptSnapshot(snapshot, err)
+			if c.token == token {
+				switch {
+				case !removed && (errors.Is(err, account.ErrService) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)):
+					// DELETE may already have committed. Never replay it on an
+					// ambiguous reply: the same ID could have signed in again.
+					c.page.Message = "未能确认设备 " + id + " 的退出结果，请刷新列表核对。" + c.page.Message
+				case !removed:
+					c.page.Message = "删除设备 " + id + " 失败，请刷新列表后重试。" + c.page.Message
+				case c.page.Message != "":
+					c.page.Message = "已删除设备 " + id + "，但列表刷新失败。" + c.page.Message
+				case slices.ContainsFunc(snapshot.Devices, func(d account.Device) bool { return d.ID == id }):
+					c.page.Message = "已撤销设备 " + id + " 的原登录，但设备仍在列表中，可能已重新登录。请核对设备信息。"
+				default:
+					c.page.Message = "已删除设备 " + id + "，远端登录已撤销。"
+				}
+			}
 			c.startPoll()
 		})
-	}()
+	})
 }
 
 func (c *accountController) logout() {
@@ -348,6 +396,7 @@ func (c *accountController) logout() {
 }
 
 func (c *accountController) clearSession(message string) {
+	c.stopRestore()
 	c.stopWallpapers()
 	c.profile.setTarget(nil)
 	c.pausePoll()
@@ -369,22 +418,21 @@ func (c *accountController) showGuestIdentity() {
 }
 
 func (c *accountController) acceptSnapshot(snapshot account.Snapshot, err error) {
-	if errors.Is(err, account.ErrSession) || (!c.expiresAt.IsZero() && !time.Now().Before(c.expiresAt)) {
-		_ = c.forgetAccount() // already expired or revoked; a stale disk copy cannot authorize
-		c.clearSession(account.ErrSession.Error())
-		c.showGuestIdentity()
+	// A successful directory response must match the original login, just
+	// as on restore. Transport and policy errors do not prove revocation.
+	wrongIdentity := err == nil && (snapshot.DeviceID != c.deviceID || snapshot.Username != c.page.Username)
+	if wrongIdentity || errors.Is(err, account.ErrSession) || (!c.expiresAt.IsZero() && !time.Now().Before(c.expiresAt)) {
+		c.expireLogin(c.token)
 		return
 	}
 	if err != nil {
 		if errors.Is(err, account.ErrPolicyBlocked) {
 			c.stopWallpapers()
+			for i := range c.page.Devices {
+				c.page.Devices[i].Profile = desktopui.DeviceProfile{}
+			}
 		}
 		c.page.Message = err.Error() + "，设备状态可能已过期。"
-		return
-	}
-	if snapshot.DeviceID != c.deviceID || snapshot.Username != c.page.Username {
-		c.stopWallpapers()
-		c.page.Message = "账户服务返回的设备身份不一致，已保留上次列表。"
 		return
 	}
 	c.page.Message = ""
@@ -392,9 +440,22 @@ func (c *accountController) acceptSnapshot(snapshot account.Snapshot, err error)
 }
 
 func (c *accountController) showSnapshot(snapshot account.Snapshot) {
+	showProfiles := c.token != "" && c.deviceID != "" && c.deviceID == snapshot.DeviceID &&
+		snapshot.Username != "" && (c.page.Username == "" || c.page.Username == snapshot.Username) &&
+		time.Now().Before(c.expiresAt)
+	if showProfiles {
+		c.profile.syncSharing(c.token, snapshot.ProfileSharing)
+	}
 	rows := make([]desktopui.AccountDevice, 0, len(snapshot.Devices))
 	for _, d := range snapshot.Devices {
-		rows = append(rows, desktopui.AccountDevice{ID: d.ID, Name: d.Name, Online: d.Online, Current: d.ID == snapshot.DeviceID, ViewAvailable: d.ViewAvailable})
+		row := desktopui.AccountDevice{
+			ID: d.ID, Name: d.Name, Online: d.Online,
+			Current: d.ID == snapshot.DeviceID, ViewAvailable: d.ViewAvailable,
+		}
+		if showProfiles && snapshot.ProfileSharing != nil && !row.Current {
+			row.Profile = directoryProfile(d)
+		}
+		rows = append(rows, row)
 	}
 	c.page.SetDirectory(snapshot.Username, rows)
 	c.syncWallpapers(snapshot)
@@ -411,28 +472,15 @@ func (c *accountController) pausePoll() {
 }
 
 func (c *accountController) startPoll() {
-	if c.token == "" || c.ctx.Err() != nil {
+	if c.token == "" || c.api == nil || c.ctx.Err() != nil {
 		return
 	}
 	c.pausePoll()
 	ctx, cancel := context.WithCancel(c.ctx)
 	c.pollCancel = cancel
-	token := c.token
-	go func() {
-		ticker := time.NewTicker(account.HeartbeatPeriod)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				snapshot, err := c.api.Devices(ctx, token)
-				c.publish(func() {
-					if ctx.Err() == nil {
-						c.acceptSnapshot(snapshot, err)
-					}
-				})
-			}
-		}
-	}()
+	var recheck <-chan struct{}
+	if api, ok := c.api.(*account.Client); ok {
+		recheck = api.WatchLoginRejections(ctx, c.token)
+	}
+	go c.pollLogin(ctx, c.token, c.expiresAt, recheck)
 }

@@ -26,7 +26,7 @@ type appReply struct {
 }
 
 type appWorkspace struct {
-	requests chan proto.AppWindowRequest
+	requests chan appRequest
 	replies  chan appReply
 	overflow chan struct{}
 	videos   sync.Map // proto.WindowStream -> *appVideo, shared with the decoder
@@ -40,6 +40,7 @@ type appWorkspace struct {
 	generation            uint32
 	closed, desktopParked bool
 	native, textInput     bool
+	captureDeniedV1       bool
 }
 
 type appProxy struct {
@@ -53,11 +54,13 @@ type appProxy struct {
 	timer             *time.Timer
 	native, presented bool
 	size              proxySize
+	focus             chan struct{}
+	keys              *liveInputQueue // only the per-proxy held-key mapping is used
 }
 
 func newAppWorkspace(parent *mygo.Window, s *desktopui.Session, input *liveInputQueue) *appWorkspace {
 	a := &appWorkspace{parent: parent, desktop: s, input: input, windows: make(map[uint64]*appProxy),
-		requests: make(chan proto.AppWindowRequest, 128), replies: make(chan appReply, proto.MaxAppWindows+1), overflow: make(chan struct{}, 1)}
+		requests: make(chan appRequest, 128), replies: make(chan appReply, 2*proto.MaxAppWindows+1), overflow: make(chan struct{}, 1)}
 	a.view = desktopui.AppWindowPicker{Refresh: a.refresh, Open: a.open, Desktop: a.showDesktop,
 		Activate: a.activatePreview, Close: a.closePreview, ToggleLayout: a.toggleLayout}
 	return a
@@ -81,19 +84,42 @@ func (l *liveLink) runAppWindows(ctx context.Context) error {
 	a := l.presenter.apps
 	pending := map[proto.WindowStream]byte{}
 	for {
+		// Retired streams still owe one reply. Bound those too: rapidly
+		// reopening a window must not flood the shared control reader.
+		requests := a.requests
+		if len(pending) == cap(a.replies) {
+			requests = nil
+		}
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-a.overflow:
 			return errors.New("窗口输入积压，会话已断开")
-		case req := <-a.requests:
-			if req.Op == proto.WindowPull || req.Op == proto.WindowPullNative || req.Op == proto.WindowList {
-				if pending[req.WindowStream] != 0 {
-					continue
-				}
-				pending[req.WindowStream] = req.Op
+		case req := <-requests:
+			poll := req.Op == proto.WindowPull || req.Op == proto.WindowPullNative || req.Op == proto.WindowList
+			if poll && pending[req.WindowStream] != 0 {
+				continue
 			}
-			if err := l.send(proto.CtrlAppWindowRequest, proto.Blob(req.Marshal())); err != nil {
+			if req.reset != nil && l.input != nil {
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-req.focus:
+					continue
+				case <-l.input.done:
+					return nil
+				case <-req.reset:
+				}
+			}
+			if err := l.sendWhen(proto.CtrlAppWindowRequest, proto.Blob(req.Marshal()), func() bool {
+				if ctx.Err() != nil || !a.currentAppRequest(req) {
+					return false
+				}
+				if poll {
+					pending[req.WindowStream] = req.Op
+				}
+				return true
+			}); err != nil {
 				return err
 			}
 		case reply := <-a.replies:
@@ -121,12 +147,15 @@ func (l *liveLink) runAppWindows(ctx context.Context) error {
 				return errors.New("收到未请求的独立窗口画面")
 			}
 			delete(pending, f.WindowStream)
+			if _, live := a.videos.Load(f.WindowStream); !live {
+				continue // matched late reply, no JPEG decode or UI work
+			}
 			var pic *image.RGBA
 			if f.Status == proto.WindowImage {
 				pic = decodeAppImage(f.JPEG)
 				f.JPEG = nil
 				if pic == nil {
-					f.Status = proto.WindowUnavailable
+					f.Status, f.InputBlocked = proto.WindowUnavailable, false
 				}
 			}
 			a.deliverApp(f, pic, l.presenter.dispatchApp)
@@ -161,6 +190,10 @@ func (l *liveLink) readAppReply(typ uint32) error {
 	if err != nil {
 		return err
 	}
+	return a.deliverReply(typ, b)
+}
+
+func (a *appWorkspace) deliverReply(typ uint32, b []byte) error {
 	select {
 	case a.replies <- appReply{typ, b}:
 		return nil
@@ -178,9 +211,10 @@ func (a *appWorkspace) send(q proto.AppWindowRequest) {
 
 // No window state here: the video worker can repeat a plain pull.
 func (a *appWorkspace) enqueue(q proto.AppWindowRequest) {
-	if q.Op == proto.WindowInput && q.Event.Type == proto.InMouseAbs && len(a.requests) > 8 {
-		return
-	}
+	a.queueApp(appRequest{AppWindowRequest: q})
+}
+
+func (a *appWorkspace) queueApp(q appRequest) {
 	select {
 	case a.requests <- q:
 	default:
@@ -203,7 +237,7 @@ func showAppWindow(w *mygo.Window) {
 
 func (a *appWorkspace) showDesktop() {
 	if !a.closed {
-		a.desktopParked = false
+		a.releaseDesktopPark()
 		showAppWindow(a.parent)
 	}
 }
@@ -231,13 +265,26 @@ func (a *appWorkspace) refreshAppPolls() {
 	}
 }
 
+func (a *appWorkspace) catalogItem(id uint64) *proto.AppWindow {
+	for i := range a.view.Windows {
+		if a.view.Windows[i].ID == id {
+			return &a.view.Windows[i]
+		}
+	}
+	return nil
+}
+
 func (a *appWorkspace) showPicker() {
 	if a.closed || a.desktop.Ended {
 		return
 	}
 	a.desktop.ResetInput()
 	if a.picker != nil {
+		hidden := !a.picker.IsVisible()
 		showAppWindow(a.picker)
+		if hidden {
+			a.refresh()
+		}
 		a.refreshAppPolls()
 		a.invalidatePicker()
 		return
@@ -255,6 +302,22 @@ func (a *appWorkspace) receiveList(list proto.AppWindowList) {
 		return
 	}
 	a.view.Loading, a.view.Denied = false, list.Denied
+	a.captureDeniedV1 = !list.Denied && list.CaptureDeniedV1
+	if list.Denied {
+		a.native, a.textInput = false, false
+		a.view.Windows, a.view.Opened, a.view.Notice = nil, nil, ""
+		a.view.Tiled, a.placements = false, nil
+		for _, p := range a.windows {
+			a.endApp(p, "对方未允许共享应用窗口")
+			if p.window != nil {
+				p.window.Close()
+			} else {
+				delete(a.windows, p.ID)
+			}
+		}
+		a.invalidatePicker()
+		return
+	}
 	a.view.Windows = list.Windows
 	a.native = list.Native
 	if a.textInput != list.TextInput {
@@ -267,7 +330,7 @@ func (a *appWorkspace) receiveList(list proto.AppWindowList) {
 		}
 	}
 	for _, item := range list.Windows {
-		if p := a.windows[item.ID]; p != nil {
+		if p := a.windows[item.ID]; p != nil && p.window != nil && !p.view.Surface.Ended {
 			p.window.SetTitle(a.title(item.Title))
 			if preview := a.preview(p.WindowStream); preview != nil {
 				preview.Title = item.Title
@@ -282,11 +345,12 @@ func (a *appWorkspace) receiveList(list proto.AppWindowList) {
 func (a *appWorkspace) configureAppText(p *appProxy) {
 	v := &p.view
 	v.Surface.ResetInput()
+	a.blurApp(p)
 	v.OnText = nil
-	if a.textInput {
+	if a.textInput && !v.Surface.Ended {
 		v.OnText = func(text string) {
-			if a.textInput && a.windows[p.ID] == p && proto.ValidAppWindowText(text) {
-				a.send(proto.AppWindowRequest{WindowStream: p.WindowStream, Op: proto.WindowText, Text: text})
+			if a.textInput && a.acceptsAppInput(p) && p.focus != nil && !v.InputBlocked && proto.ValidAppWindowText(text) {
+				a.queueApp(appRequest{AppWindowRequest: proto.AppWindowRequest{WindowStream: p.WindowStream, Op: proto.WindowText, Text: text}, focus: p.focus})
 			}
 		}
 	}
@@ -321,15 +385,8 @@ func (a *appWorkspace) open(item proto.AppWindow) {
 	layout := bindVideoLayout(s)
 	s.Status = "正在连接应用窗口…"
 	s.PeerName = a.desktop.PeerName
-	s.OnInput = func(in desktopui.SessionInput) bool {
-		it, ok := liveInputFromUI(in, a.input.wheelDIPs)
-		if !ok {
-			return false
-		}
-		a.send(proto.AppWindowRequest{WindowStream: p.WindowStream, Op: proto.WindowInput, X: uint16(in.X), Y: uint16(in.Y), Event: a.input.mapKey(it.event)})
-		return true
-	}
-	s.OnInputReset = func() { a.send(proto.AppWindowRequest{WindowStream: p.WindowStream, Op: proto.WindowBlur}) }
+	s.OnInput = func(in desktopui.SessionInput) bool { return a.appInput(p, in) }
+	s.OnInputReset = func() { a.blurApp(p) }
 	a.configureAppText(p)
 	v.Picker, v.Desktop = a.showPicker, a.showDesktop
 	v.TogglePin = func() { v.Pinned = !v.Pinned; p.window.SetAlwaysOnTop(v.Pinned) }
@@ -342,7 +399,7 @@ func (a *appWorkspace) open(item proto.AppWindow) {
 	offset := (len(a.windows) - 1) * 24
 	b := proxyBounds(area, center.Add(image.Pt(offset, offset)), image.Pt(item.Width, item.Height))
 	p.window = mygo.NewWindow(mygo.WindowOptions{Title: a.title(item.Title), UseContentSize: true, Hidden: true,
-		Width: b.Width, Height: b.Height, MinWidth: 260, MinHeight: 150,
+		Width: b.Width, Height: b.Height, MinWidth: min(260, b.Width), MinHeight: min(150, b.Height),
 		TitleBarStyle: mygo.TitleBarHidden, HideWindowButtons: true, Transparent: true, Content: ui.View(v.View)})
 	p.renderer = mygowindow.NewVideo(p.window.NativeHandle())
 	layout.attach(p.renderer.SetLayout)
@@ -360,17 +417,22 @@ func (a *appWorkspace) open(item proto.AppWindow) {
 	p.video = video
 	a.videos.Store(p.WindowStream, video)
 	p.window.OnResize(p.renderer.Redraw)
-	p.window.OnMinimize(func() { p.renderer.SetMinimized(true) })
+	p.window.OnMinimize(func() { p.cancelResize(); p.renderer.SetMinimized(true) })
 	p.window.OnRestore(func() { p.renderer.SetMinimized(false) })
 	p.window.SetContentBounds(b)
 	s.Window = desktopui.WindowControls{Minimize: p.window.Minimize, ToggleMaximize: p.window.ToggleMaximize, IsMaximized: p.window.IsMaximized, Close: p.window.Close}
-	p.window.OnMaximize(func() { desktopui.Invalidate(p.window) })
-	p.window.OnUnmaximize(func() { desktopui.Invalidate(p.window) })
+	p.window.OnMaximize(func() { p.cancelResize(); desktopui.Invalidate(p.window) })
+	p.window.OnUnmaximize(func() { a.applyNativeSize(p); desktopui.Invalidate(p.window) })
+	p.size.source = image.Pt(item.Width, item.Height)
+	p.updateAspect()
 	if p.native {
 		p.trackResize()
 	}
 	winapi.SetProxyTaskbarGroup(p.window.NativeHandle(), p.Stream)
-	p.window.OnClose(func(*mygo.CloseEvent) { winapi.SetProxyTaskbarGroup(p.window.NativeHandle(), 0) })
+	p.window.OnClose(func(*mygo.CloseEvent) {
+		a.endApp(p, "")
+		winapi.SetProxyTaskbarGroup(p.window.NativeHandle(), 0)
+	})
 	deactivate := func() {
 		p.video.interrupt()
 		s.Deactivate()
@@ -382,24 +444,17 @@ func (a *appWorkspace) open(item proto.AppWindow) {
 	p.window.OnRestore(wake)
 	p.window.OnFocus(wake)
 	p.window.OnClosed(func() {
-		a.retireAppVideo(p)
-		p.renderer.Close()
+		a.endApp(p, "")
 		if a.windows[p.ID] != p {
 			return
 		}
-		s.ResetInput()
 		delete(a.windows, p.ID)
-		p.thumbnail = nil
-		s.FrameWidth, s.FrameHeight = 0, 0
 		a.view.Opened = slices.DeleteFunc(a.view.Opened, func(v desktopui.AppWindowPreview) bool { return v.WindowStream == p.WindowStream })
 		if !a.closed && a.view.Tiled {
 			a.restoreLayout()
 		}
-		if !s.Ended {
-			a.send(proto.AppWindowRequest{WindowStream: p.WindowStream, Op: proto.WindowClose})
-		}
 		a.invalidatePicker()
-		if !a.closed && len(a.windows) == 0 && a.desktopParked && !a.parent.IsDestroyed() {
+		if len(a.windows) == 0 && a.stillParked(a.parent) {
 			a.showDesktop()
 		}
 	})
@@ -429,10 +484,59 @@ func (a *appWorkspace) firstAppFrame(p *appProxy) {
 	if a.picker != nil {
 		a.picker.Hide()
 	}
-	if a.parent.IsVisible() && !a.parent.IsMinimized() {
-		a.desktopParked = true
-		a.parent.Minimize()
+	a.parkDesktop(a.parent)
+}
+
+// Automatic recovery has no Focus or activating Restore operation. Only an
+// explicit "完整桌面" action or normal last-proxy close uses showDesktop.
+type appDesktopWindow interface {
+	IsDestroyed() bool
+	IsVisible() bool
+	IsMinimized() bool
+	Minimize()
+	ShowInactive()
+	FlashFrame(bool)
+}
+
+func (a *appWorkspace) parkDesktop(w appDesktopWindow) {
+	if !a.closed && !w.IsDestroyed() && w.IsVisible() && !w.IsMinimized() {
+		w.Minimize()
+		a.desktopParked = w.IsMinimized()
 	}
+}
+
+// A restore via the taskbar also ends our claim. A later manual minimize
+// belongs to the user, even while the same proxies are still open.
+func (a *appWorkspace) releaseDesktopPark() { a.desktopParked = false }
+
+func (a *appWorkspace) stillParked(w appDesktopWindow) bool {
+	return !a.closed && a.desktopParked && !w.IsDestroyed() && w.IsVisible() && w.IsMinimized()
+}
+
+func (a *appWorkspace) appFocused() bool {
+	if a.picker != nil && a.picker.IsFocused() {
+		return true
+	}
+	for _, p := range a.windows {
+		if p.window != nil && p.window.IsFocused() {
+			return true
+		}
+	}
+	return false
+}
+
+// Sample focus before destroying the proxies. If the user has switched
+// away, don't put the disconnected desktop over their current application.
+func (a *appWorkspace) closeAfterDisconnect(w appDesktopWindow, focused bool) {
+	if a.stillParked(w) {
+		if focused {
+			w.ShowInactive()
+		}
+		if a.stillParked(w) {
+			w.FlashFrame(true)
+		}
+	}
+	a.close()
 }
 
 func (a *appWorkspace) failAppVideo(p *appProxy) {
@@ -440,17 +544,39 @@ func (a *appWorkspace) failAppVideo(p *appProxy) {
 	if a.closed || a.windows[p.ID] != p || s.Ended || !p.video.active() {
 		return
 	}
+	a.endApp(p, "无法呈现应用窗口，请检查显卡驱动后重试")
+}
+
+// Stop accepting input and timers before the HWND disappears. Native close,
+// capture failure and a later OnClosed can all refer to the same proxy.
+func (a *appWorkspace) endApp(p *appProxy, status string) {
+	s := &p.view.Surface
+	if s.Ended {
+		return
+	}
+	s.Ended, s.Status, s.DisplayBusy = true, status, false
 	a.retireAppVideo(p)
-	s.ResetInput()
-	s.Ended, s.Status = true, "无法呈现应用窗口，请检查显卡驱动后重试"
-	s.FrameWidth, s.FrameHeight = 0, 0
-	p.renderer.Clear()
-	p.thumbnail = nil
+	s.Deactivate()
+	a.blurApp(p)
+	s.OnInput, s.OnInputReset, p.view.OnText = nil, nil, nil
+	s.Frame, s.FrameWidth, s.FrameHeight = nil, 0, 0
+	p.view.CanResize, p.view.InputBlocked = false, false
+	p.size, p.thumbnail, p.keys = proxySize{}, nil, nil
 	if preview := a.preview(p.WindowStream); preview != nil {
 		preview.Frame, preview.Status = nil, "不可用"
 		a.invalidatePicker()
 	}
-	a.send(proto.AppWindowRequest{WindowStream: p.WindowStream, Op: proto.WindowClose})
+	if p.video != nil {
+		a.send(proto.AppWindowRequest{WindowStream: p.WindowStream, Op: proto.WindowClose})
+	}
+	if p.renderer != nil {
+		// Terminal capture errors can leave the status window open. Detach
+		// the visual and stop accepting late submissions even in that case.
+		p.renderer.Close()
+	}
+	if status != "" && p.window != nil {
+		desktopui.Invalidate(p.window)
+	}
 }
 
 func appPollDelay(w appWindowActivity) time.Duration {
@@ -473,11 +599,26 @@ func (a *appWorkspace) applyAppFrame(video *appVideo, f proto.AppWindowFrame, si
 		return
 	}
 	p.cancelPoll()
+	if f.Status == proto.WindowUnavailable || f.Status == proto.WindowBusy {
+		status := "远端无法采集此窗口，请检查窗口状态或改用完整桌面"
+		if f.Status == proto.WindowBusy {
+			status = "独立窗口数量已达上限"
+		} else if a.captureDeniedV1 && f.InputBlocked {
+			status = "远端 Windows 已拒绝窗口采集，请在被控端检查截屏权限和应用保护设置"
+		}
+		a.endApp(p, status)
+		return
+	}
 	paintOnly := p.pixelsOnly(f, size)
+	if p.size.awaiting {
+		// A declined/no-op resize may return only Idle. A real Resizing
+		// below stays busy until a replacement image actually arrives.
+		p.size.awaiting, s.DisplayBusy = false, false
+	}
 	if f.InputBlocked && !p.view.InputBlocked {
 		s.ResetInput()
 	}
-	p.view.InputBlocked = f.InputBlocked
+	p.view.InputBlocked = f.InputBlocked && (f.Status == proto.WindowIdle || f.Status == proto.WindowImage)
 	if f.Status == proto.WindowImage || f.Status == proto.WindowIdle {
 		a.updateNative(p, f.Native)
 	}
@@ -490,18 +631,24 @@ func (a *appWorkspace) applyAppFrame(video *appVideo, f proto.AppWindowFrame, si
 		if !s.DisplayBusy {
 			p.renderer.Clear()
 			p.thumbnail = nil
-			p.size.changed = false
+			p.cancelResize()
+			p.size.pending = false
 			s.FrameWidth, s.FrameHeight = 0, 0
 		}
 	}
 	switch f.Status {
 	case proto.WindowImage:
-		s.DisplayBusy = false
+		s.DisplayBusy, s.Status = false, ""
 		w, h := size.X, size.Y
 		if w != s.FrameWidth || h != s.FrameHeight {
 			s.ResetInput()
+			if !p.native {
+				p.size.source = size
+				p.updateAspect()
+			}
 		}
 		s.FrameWidth, s.FrameHeight = w, h
+		a.applyNativeSize(p)
 		a.firstAppFrame(p)
 		if thumb != nil && (p.thumbnail == nil || a.picker != nil && a.picker.IsVisible() && !a.picker.IsMinimized() && time.Since(p.previewed) >= time.Second) {
 			p.thumbnail = ui.NewBitmap(thumb)
@@ -519,12 +666,12 @@ func (a *appWorkspace) applyAppFrame(video *appVideo, f proto.AppWindowFrame, si
 		a.view.Notice = "远端窗口已关闭或隐藏，可刷新列表查看其他应用。"
 		p.window.Close()
 		return
-	case proto.WindowUnavailable:
-		s.Status = "无法采集该窗口，请关闭此窗口后重试"
-		s.Ended = true
-	case proto.WindowBusy:
-		s.Status = "独立窗口数量已达上限"
-		s.Ended = true
+	}
+	if f.Status == proto.WindowImage || f.Status == proto.WindowMinimized {
+		if item := a.catalogItem(p.ID); item != nil && item.Minimized != (f.Status == proto.WindowMinimized) {
+			item.Minimized = f.Status == proto.WindowMinimized
+			a.invalidatePicker()
+		}
 	}
 	if f.Status != proto.WindowIdle {
 		if preview := a.preview(p.WindowStream); preview != nil {
@@ -538,8 +685,8 @@ func (a *appWorkspace) applyAppFrame(video *appVideo, f proto.AppWindowFrame, si
 				preview.Status = "远端已最小化"
 			case proto.WindowResizing:
 				preview.Status = "调整中…"
-			case proto.WindowBusy, proto.WindowUnavailable:
-				preview.Status = "不可用"
+			case proto.WindowImage:
+				preview.Status = ""
 			}
 			if preview.Frame != previous.Frame || preview.Status != previous.Status {
 				a.invalidatePicker()
@@ -548,11 +695,6 @@ func (a *appWorkspace) applyAppFrame(video *appVideo, f proto.AppWindowFrame, si
 	}
 	if !paintOnly {
 		desktopui.Invalidate(p.window)
-	}
-	if s.Ended {
-		a.retireAppVideo(p)
-		a.send(proto.AppWindowRequest{WindowStream: p.WindowStream, Op: proto.WindowClose})
-		return
 	}
 	if p.window.IsMinimized() {
 		delay = time.Second
@@ -619,6 +761,10 @@ func (a *appWorkspace) pollAppNow(p *appProxy) {
 // Show. Only a pending timer can be expedited. A completed Present may
 // still need to park the desktop even when a request is already in flight.
 func (a *appWorkspace) wakeAppNow(p *appProxy) {
+	if a.closed || a.windows[p.ID] != p || p.view.Surface.Ended {
+		return
+	}
+	a.applyNativeSize(p)
 	a.pollAppNow(p)
 	a.firstAppFrame(p)
 }
@@ -628,16 +774,22 @@ func (a *appWorkspace) close() {
 		return
 	}
 	a.closed = true
+	a.releaseDesktopPark()
 	// Stop all decoder timers before closing even the first native window.
 	for _, p := range a.windows {
-		a.retireAppVideo(p)
+		a.endApp(p, "")
 	}
 	if a.picker != nil {
 		a.picker.Close()
 	}
 	for _, p := range a.windows {
-		p.window.Close()
+		if p.window != nil {
+			p.window.Close()
+		} else {
+			delete(a.windows, p.ID)
+		}
 	}
+	a.native, a.textInput, a.view.Tiled = false, false, false
 	a.view.Windows, a.view.Opened, a.placements = nil, nil, nil
 }
 

@@ -54,7 +54,7 @@ try {
         $hook='shared := next.handle != 0'
         $anchor='var p *livePresenter'
         if (!$source.Contains($hook) -or !$source.Contains($anchor)) { throw 'Stall fixture no longer matches session code' }
-        $source=$source.Replace('"sync"',('"sync"'+[Environment]::NewLine+'"time"')).Replace($anchor,($anchor+'; var stallOnce sync.Once'))
+        $source=$source.Replace($anchor,($anchor+'; var stallOnce sync.Once'))
         $stall='log.Print("OpenGV test render stall 420 ms"); time.Sleep(420*time.Millisecond)'
         if ($TestUIStall) {
             $stall='w.Update(func(){ before:=p.presented.Load(); time.Sleep(420*time.Millisecond); log.Printf("OpenGV test UI stall 420 ms: %d new DXGI frames",p.presented.Load()-before) })'

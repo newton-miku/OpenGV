@@ -238,7 +238,7 @@ func TestDesktopReceiverConsentLoopback(t *testing.T) {
 					authCalls.Add(1)
 					return func() { released <- struct{}{} }, ctx.Err()
 				},
-				serve: func(ctx context.Context, peer *nat.DesktopPeer, id, name string, relayMax uint32) error {
+				serve: func(ctx context.Context, peer *nat.DesktopPeer, id, name string, relayMax uint32, _ desktopExtraConsent) error {
 					serveCalls.Add(1)
 					if local && relayMax != 12000 {
 						return fmt.Errorf("granted receiver cap = %d kbit/s, want 12000", relayMax)

@@ -13,12 +13,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"opengv/internal/account"
 	"opengv/internal/desktopui"
+	"opengv/internal/media"
+	"opengv/internal/mediapref"
 	"opengv/internal/nat"
 )
 
@@ -62,7 +65,7 @@ func (r desktopChildRequest) validate() error {
 	if r.ViewOnly && (r.Access != account.DesktopDirectory || r.Password != "" || r.Tool != "") {
 		return errors.New("仅观看只接受同账号设备邀请")
 	}
-	if r.Tool != "" && !desktopui.ValidDeviceTool(r.Tool) {
+	if r.Tool != "" && (!r.allowToolWindow() || !desktopui.ValidDeviceTool(r.Tool)) {
 		return errors.New("公网会话工具参数无效")
 	}
 	switch r.Access {
@@ -129,10 +132,11 @@ func readDesktopChildRequest(in *bufio.Reader) (desktopChildRequest, error) {
 // renderedDesktopWindow is a local reference to the specific child that rendered a frame.
 // It is never sent on the wire or supplied by a remote peer.
 type renderedDesktopWindow struct {
-	hwnd    uintptr
-	show    func() error
-	preview *image.RGBA
-	live    context.Context
+	hwnd     uintptr
+	show     func() error
+	openTool func(string) error
+	preview  *image.RGBA
+	live     context.Context
 }
 
 // A terminal update carries no window, thumbnail, or peer-supplied text.
@@ -253,7 +257,14 @@ func launchAccountDesktopWindow(ctx context.Context, req desktopChildRequest, de
 	drained := make(chan struct{})
 	go func() {
 		defer close(drained)
-		readChildDesktopWindow(ctx, statusIn, cmd.Process, req.Access == account.DesktopDirectory, videoState)
+		readChildDesktopWindow(ctx, statusIn, cmd.Process, req.Access == account.DesktopDirectory, func(s desktopWindowState) {
+			if win := s.window; win != nil && req.allowToolWindow() {
+				win.openTool = desktopToolLauncher(win.live, w)
+			}
+			if videoState != nil {
+				videoState(s)
+			}
+		})
 	}()
 	// Let already-written terminal records reach the parent even when the
 	// child exited first. Bound the wait if another writer kept the pipe open.
@@ -297,14 +308,27 @@ func runAccountDesktopChild(in *os.File, devHTTP, report bool) error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go func() { _, _ = reader.ReadByte(); cancel() }()
+	var current atomic.Pointer[livePresenter]
+	allowed := req.allowToolWindow()
+	go func() {
+		defer cancel() // pipe closure, malformed command, or cancellation
+		readDesktopToolRequests(reader, allowed, func(tool string) {
+			if p := current.Load(); p != nil {
+				p.scheduleDirectoryTool(ctx, tool)
+			}
+		})
+	}()
 	// A stale or unreadable wallpaper must not prevent a real connection.
 	var backdrop wallpaperPreview
 	if len(req.Wallpaper) != 0 {
 		backdrop, _ = decodeWallpaper(req.Wallpaper, "")
 		req.Wallpaper = nil
 	}
-	return runLiveWindow(ctx, req.Label, req.ViewOnly, report, req.Access == account.DesktopDirectory && backdrop.source == nil, req.Tool, nil, backdrop.source, func(ctx context.Context, p *livePresenter, input *liveInputQueue) error {
+	var probe *sessionDecoderProbe
+	if !req.ViewOnly && mediapref.PreferHardwareDecode() {
+		probe = newSessionDecoderProbe(media.PublicDecoderMask)
+	}
+	return runLiveWindow(ctx, req.Label, req.ViewOnly, report, req.Access == account.DesktopDirectory && backdrop.source == nil, req.Tool, probe, backdrop.source, func(ctx context.Context, p *livePresenter, input *liveInputQueue) error {
 		if req.ViewOnly {
 			options, err := req.ICE.options()
 			if err != nil {
@@ -318,12 +342,14 @@ func runAccountDesktopChild(in *os.File, devHTTP, report bool) error {
 		}
 		password := req.Password
 		req.Password = ""
+		current.Store(p)
+		defer current.Store(nil)
 		return connectDesktopWithICE(ctx, api, req.Token, req.Self, req.Target, func(ctx context.Context) (nat.ProbeOptions, error) {
 			return req.controlICE(ctx, api)
 		}, req.Access, password, func(phase string) {
 			p.update(func(m *liveSessionModel) { m.status = phase })
 		}, func(ctx context.Context, v account.DesktopInvitation, peer *nat.DesktopPeer) error {
-			return playAccountDesktop(ctx, api, req.Token, v, peer, p, input)
+			return playAccountDesktop(ctx, api, req.Token, v, peer, p, input, probe)
 		})
 	})
 }

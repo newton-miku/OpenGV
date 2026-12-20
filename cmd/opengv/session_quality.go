@@ -39,7 +39,7 @@ type liveQualityState struct {
 	peerMaxFPS               int32  // declared cadence ceiling; zero keeps the legacy 144 limit
 	negWidth, negHeight      int    // selected source at handshake or a matching display commit
 	lastDisplay              int    // one-based; zero before first pixels
-	displaySwitched          bool   // switched, but no matching tagged capture report yet
+	displaySwitched          bool   // different physical display, mode not yet confirmed
 	sourceID                 uint32 // committed V1 request; old reports cannot describe its mode
 	pendingSource            qualitySourceReport
 	autoReason               string
@@ -97,7 +97,7 @@ func (p *livePresenter) prepareSessionQuality(viewOnly bool, read func() (mediap
 
 func (p *livePresenter) automaticQualityAllowedLocked() bool {
 	m, q := &p.model, &p.model.quality
-	return !p.closed && !m.ended && m.videoReady && !m.displayBusy &&
+	return !p.closed && !m.ended && m.videoReady && !m.displayBusy && m.stream.pending == 0 &&
 		q.authorized && q.supported && q.settings && p.settingsRequests != nil &&
 		!q.busy() && !q.savedPending && q.deferredManual == nil
 }
@@ -115,6 +115,9 @@ func (p *livePresenter) requestAutomaticQuality(policy string) bool {
 		return false
 	}
 	q := &p.model.quality
+	if !q.automatic || q.policy != policy {
+		p.model.stream.resetSamples()
+	}
 	q.policy = policy
 	resume := !q.automatic
 	if resume {
@@ -139,7 +142,7 @@ func (p *livePresenter) requestAutomaticQuality(policy string) bool {
 // have identical dimensions. Guard before any manual or automatic request.
 func (q *liveQualityState) observeDisplay(index, w, h int) {
 	if q.lastDisplay != 0 && q.lastDisplay != index+1 {
-		q.beginSource(0, index, w, h)
+		q.beginSource(0, index, w, h, false)
 	}
 	q.lastDisplay = index + 1
 	if q.displaySwitched || w != q.negWidth || h != q.negHeight {
@@ -161,7 +164,7 @@ func (p *livePresenter) tryInitialQualityLocked() {
 		return
 	}
 	q.observeDisplay(m.displayIndex, p.frameW, p.frameH)
-	if q.busy() {
+	if q.busy() || m.displayBusy || m.stream.pending != 0 {
 		return
 	}
 	if d := q.deferredManual; d != nil {
@@ -176,7 +179,7 @@ func (p *livePresenter) tryInitialQualityLocked() {
 		}
 		return
 	}
-	if !q.automatic || q.autoDone || m.displayBusy || p.minimized {
+	if !q.automatic || q.autoDone || p.minimized {
 		return
 	}
 	if !q.supported || !q.settings {
@@ -239,8 +242,8 @@ func (p *livePresenter) requestQuality(kbps int32) bool {
 // transactions or mistake an old response for the user’s new selection.
 func (p *livePresenter) manualQualityLocked(kbps, fps int32, color uint32, combined bool) bool {
 	m, q := &p.model, &p.model.quality
-	if m.displayBusy {
-		return false // the visible frame and limits still belong to the old screen
+	if m.displayBusy || m.stream.pending != 0 {
+		return false // the visible frame and limits still belong to the old stream
 	}
 	if q.initialInFlight && q.busy() {
 		if p.closed || m.ended || !q.authorized || !m.videoReady || !q.supported ||
@@ -262,7 +265,7 @@ func (p *livePresenter) manualQualityLocked(kbps, fps int32, color uint32, combi
 func (p *livePresenter) queueQualityLocked(kbps, fps int32, color uint32, combined bool) bool {
 	m := &p.model
 	q := &m.quality
-	if p.closed || m.ended || !q.authorized || !m.videoReady || !q.supported || q.busy() ||
+	if p.closed || m.ended || m.displayBusy || m.stream.pending != 0 || !q.authorized || !m.videoReady || !q.supported || q.busy() ||
 		!proto.ValidQualityKbps(uint32(kbps)) || !proto.ValidQualityFPS(uint32(fps)) || !proto.ValidQualityColor(color) {
 		return false
 	}
@@ -302,6 +305,9 @@ func (p *livePresenter) queueQualityLocked(kbps, fps int32, color uint32, combin
 	}
 	q.nextID, q.notice, q.savedPending = id, "", false
 	q.desiredKbps, q.desiredFPS = kbps, fps
+	// The reply can arrive before the next heartbeat. Do not count
+	// evidence gathered under the old target toward a size change.
+	m.stream.resetSamples()
 	return true
 }
 
@@ -499,7 +505,7 @@ func (m *liveSessionModel) projectQuality(s *desktopui.Session, viewOnly bool) {
 	}
 	s.QualityControl = q.authorized && q.supported && m.videoReady && !m.ended && !viewOnly
 	s.QualitySettings = s.QualityControl && q.settings
-	s.QualityBusy, s.QualityNotice = q.busy() && !m.ended, q.notice
+	s.QualityBusy, s.QualityNotice = (q.busy() || m.stream.pending != 0) && !m.ended, q.notice
 	s.QualityKbps, s.QualityFPS, s.QualityColor = q.selected, q.fps, q.color
 	s.QualityDesiredKbps, s.QualityDesiredFPS = q.desiredKbps, q.desiredFPS
 	s.QualityAppliedKbps, s.QualityAppliedFPS = q.applied, q.appliedFPS

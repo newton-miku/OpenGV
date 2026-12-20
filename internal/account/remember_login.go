@@ -53,6 +53,7 @@ func (s *Server) revokeDeviceLoginLocked(en enrollment) error {
 			return err
 		}
 	}
+	s.revokeDeviceQRLocked(en)
 	s.dropDeviceLoginLocked(en)
 	return nil
 }
@@ -60,8 +61,31 @@ func (s *Server) revokeDeviceLoginLocked(en enrollment) error {
 func (s *Server) dropDeviceLoginLocked(en enrollment) {
 	if old, has := s.byDevice[en]; has {
 		delete(s.byDevice, en)
-		delete(s.sessions, old)
-		delete(s.wallpapers, old)
-		s.dropViewInvites(old)
+		s.dropLoginStateLocked(old)
 	}
+}
+
+func (s *Server) dropLoginStateLocked(key tokenHash) {
+	delete(s.sessions, key)
+	delete(s.wallpapers, key)
+	s.dropViewInvites(key)
+}
+
+// Both indexes must identify this login. In particular an old request must
+// never be allowed to log out a replacement for the same enrollment.
+func (s *Server) currentLoginLocked(key tokenHash, now time.Time) (activeSession, bool) {
+	a, live := s.sessions[key]
+	if !live {
+		return activeSession{}, false
+	}
+	current, bound := s.byDevice[a.device]
+	if !bound || current != key {
+		s.dropLoginStateLocked(key)
+		return activeSession{}, false
+	}
+	if _, exists := s.data.Users[a.device.username].Devices[a.device.installation]; !exists || !now.Before(a.expires) {
+		s.dropDeviceLoginLocked(a.device)
+		return activeSession{}, false
+	}
+	return a, true
 }

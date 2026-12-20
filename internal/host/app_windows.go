@@ -2,9 +2,11 @@ package host
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/jpeg"
 	"os"
@@ -12,16 +14,38 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"golang.org/x/image/draw"
 	"opengv/internal/proto"
 	"opengv/internal/winapi"
 )
 
-// Only the built-in LAN receiver has the local UI for the additional consent.
-// The web adapter shares that receiver implementation, but not this scope.
+// An existing control grant is necessary but never sufficient for window
+// enumeration. Both transports must have a separate local consent surface.
 func (s *session) allowAppWindows(client bool) bool {
-	return client && !s.watchOnly && s.limitedAssist && s.h != nil && s.h.localAssistance && !s.h.webInvite && s.desktop == nil
+	if !client || s.watchOnly || s.h == nil || s.h.webInvite {
+		return false
+	}
+	if s.desktop != nil {
+		return !s.limitedAssist && s.desktop.approveApps != nil && s.desktop.ctx != nil && s.desktop.ctx.Err() == nil
+	}
+	return s.limitedAssist && s.h.localAssistance
+}
+
+func (s *session) appWindowsStopped() bool {
+	if s.videoStopped() || s.desktop != nil && (s.desktop.ctx == nil || s.desktop.ctx.Err() != nil) {
+		return true
+	}
+	if s.apps != nil {
+		select {
+		case <-s.apps.done:
+			return true
+		default:
+		}
+	}
+	return false
 }
 
 type appWindowHub struct {
@@ -29,7 +53,10 @@ type appWindowHub struct {
 	requests  []proto.AppWindowRequest
 	ready     chan struct{}
 	done      chan struct{}
-	prompt    bool // protected by session.inputMu, including desktop input
+	// One local dialog per desktop. The window worker can wait for the
+	// terminal; terminal requests can instead report TerminalBusy.
+	promptSlot chan struct{}
+	prompt     bool // protected by session.inputMu, including desktop input
 	// Everything below belongs to the single WGC worker.
 	asked, allowed bool
 	catalog        map[uint64]winapi.ShareableWindow
@@ -53,7 +80,7 @@ type appCapture struct {
 func newAppWindowHub() *appWindowHub {
 	return &appWindowHub{
 		requests: make([]proto.AppWindowRequest, 0, 128), ready: make(chan struct{}, 1),
-		done: make(chan struct{}), open: make(map[uint64]*appCapture),
+		done: make(chan struct{}), promptSlot: make(chan struct{}, 1), open: make(map[uint64]*appCapture),
 	}
 }
 
@@ -106,17 +133,64 @@ func (a *appWindowHub) dequeue() proto.AppWindowRequest {
 // Don't read the socket here: the original desktop and its pings keep running
 // during the prompt. The request is tied to this connection and expires once.
 func (s *session) approveAppWindows() bool {
+	if s.apps == nil || !s.allowAppWindows(true) || s.appWindowsStopped() {
+		return false
+	}
+	// WindowList has no retryable "busy" reply. Keep the request pending
+	// until the terminal dialog has been withdrawn, without holding inputMu
+	// or consuming any of this permission's own decision time.
+	if d := s.desktop; d != nil {
+		select {
+		case s.apps.promptSlot <- struct{}{}:
+			defer func() { <-s.apps.promptSlot }()
+		case <-d.ctx.Done():
+			return false
+		case <-s.apps.done:
+			return false
+		case <-s.inputLocalDone:
+			return false
+		case <-s.inputPeerDone:
+			return false
+		}
+	}
 	// Suspend the ordinary desktop controls before publishing the prompt. The
 	// requesting viewer must not be able to click its own approval button.
 	s.inputMu.Lock()
-	if !s.inputAllowedLocked() {
+	if !s.canInjectLocked() || s.appWindowsStopped() {
 		s.inputMu.Unlock()
 		return false
 	}
 	s.apps.prompt = true
 	s.releaseAll()
+	s.inputOwner, s.mouseTarget = proto.WindowStream{}, proto.InputEvent{}
 	s.inputMu.Unlock()
 	defer func() { s.inputMu.Lock(); s.apps.prompt = false; s.inputMu.Unlock() }()
+	if d := s.desktop; d != nil {
+		ctx, cancel := context.WithTimeout(d.ctx, controlConsentTimeout)
+		defer cancel()
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			select {
+			case <-ctx.Done():
+			case <-s.apps.done:
+				cancel()
+			case <-s.inputLocalDone:
+				cancel()
+			case <-s.inputPeerDone:
+				cancel()
+			}
+		}()
+		approved := d.approveApps(ctx) && ctx.Err() == nil
+		cancel()
+		<-finished
+		s.inputMu.Lock()
+		defer s.inputMu.Unlock()
+		return approved && !s.appWindowsStopped() && s.inputAllowedLocked()
+	}
+	if s.c == nil {
+		return false
+	}
 	h := s.h
 	r := &ConsentRequest{host: h, peer: s.c.RemoteAddr().String(), appWindows: true, decision: make(chan bool, 1), expires: time.Now().Add(controlConsentTimeout)}
 	h.confirmMu.Lock()
@@ -131,20 +205,25 @@ func (s *session) approveAppWindows() bool {
 	case allow = <-r.decision:
 	case <-s.apps.done:
 	case <-s.inputLocalDone:
+	case <-s.inputPeerDone:
 	case <-time.After(time.Until(r.expires)):
 	}
 	h.confirmMu.Lock()
 	defer h.confirmMu.Unlock()
+	if h.confirmReq != r {
+		return false
+	}
 	h.confirmReq = nil
-	return allow && !r.revoked && !s.stop.Load() && h.enabled.Load() && !h.closing.Load() && time.Now().Before(r.expires)
+	return allow && !r.revoked && !s.appWindowsStopped() && h.enabled.Load() && time.Now().Before(r.expires)
 }
 
 func (a *appWindowHub) refresh(rows []winapi.ShareableWindow) proto.AppWindowList {
-	list := proto.AppWindowList{Native: true, TextInput: true}
+	list := proto.AppWindowList{Native: true, TextInput: true, CaptureDeniedV1: true}
 	next := make(map[uint64]winapi.ShareableWindow)
 	for _, w := range rows {
 		w.Title = strings.TrimSpace(w.Title)
-		if w.Title == "" || w.ProcessID == uint32(os.Getpid()) {
+		if w.Title == "" || len(w.Title) > 1024 || w.ProcessID == uint32(os.Getpid()) ||
+			w.Bounds.Width() < 1 || w.Bounds.Width() > 32768 || w.Bounds.Height() < 1 || w.Bounds.Height() > 32768 {
 			continue
 		}
 		var id uint64
@@ -170,14 +249,32 @@ func (a *appWindowHub) refresh(rows []winapi.ShareableWindow) proto.AppWindowLis
 	return list
 }
 
+// The one window worker owns the ordered reply stream. Free the control
+// writer between fragments so small messages can make progress on a WAN.
+func (s *session) sendAppReply(typ uint32, b []byte) error {
+	if s.appWindowsStopped() {
+		return context.Canceled
+	}
+	if s.desktop == nil {
+		return s.send(typ, proto.Blob(b))
+	}
+	return proto.WriteAppWindowParts(typ, b, func(chunk []byte) error {
+		if s.appWindowsStopped() {
+			return context.Canceled
+		}
+		return s.send(proto.CtrlAppWindowPart, chunk)
+	})
+}
+
 func (s *session) serveAppWindows() {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	a := s.apps
 	defer func() {
 		for _, c := range a.open {
-			c.source.Close()
+			s.retireApp(c)
 		}
+		a.allowed, a.catalog = false, nil
 	}()
 	for !s.stop.Load() {
 		var q proto.AppWindowRequest
@@ -186,23 +283,28 @@ func (s *session) serveAppWindows() {
 			return
 		case <-s.inputLocalDone:
 			return
+		case <-s.inputPeerDone:
+			return
 		case <-a.ready:
 			q = a.dequeue()
 		}
-		if s.stop.Load() || s.h.closing.Load() {
+		if s.appWindowsStopped() {
 			return
 		}
 		if q.Op == proto.WindowList {
 			if !a.asked {
-				a.asked = true
 				a.allowed = s.approveAppWindows()
+				if s.appWindowsStopped() {
+					return
+				}
+				a.asked = true
 			}
 			list := proto.AppWindowList{Denied: !a.allowed}
-			if a.allowed && !s.stop.Load() {
+			if a.allowed && !s.appWindowsStopped() {
 				list = a.refresh(winapi.ShareableWindows())
 			}
 			b, err := json.Marshal(list)
-			if err != nil || len(b) > proto.MaxAppWindowList || s.send(proto.CtrlAppWindowList, proto.Blob(b)) != nil {
+			if err != nil || len(b) > proto.MaxAppWindowList || s.sendAppReply(proto.CtrlAppWindowList, b) != nil {
 				return
 			}
 			continue
@@ -213,7 +315,7 @@ func (s *session) serveAppWindows() {
 		c := a.open[q.ID]
 		if q.Op == proto.WindowPull || q.Op == proto.WindowPullNative {
 			frame := s.pullAppRequest(q, time.Now())
-			if s.stop.Load() || s.send(proto.CtrlAppWindowFrame, proto.Blob(frame.Marshal())) != nil {
+			if s.stop.Load() || s.sendAppReply(proto.CtrlAppWindowFrame, frame.Marshal()) != nil {
 				return
 			}
 		} else if c != nil && c.WindowStream == q.WindowStream {
@@ -232,7 +334,10 @@ func (s *session) serveAppWindows() {
 func (s *session) retireApp(c *appCapture) {
 	s.releaseApp(c.WindowStream)
 	c.source.Close()
-	delete(s.apps.open, c.ID)
+	c.source, c.size = nil, image.Point{}
+	if s.apps.open[c.ID] == c {
+		delete(s.apps.open, c.ID)
+	}
 }
 
 // The extension is requested only after the host advertised it in an approved
@@ -268,7 +373,7 @@ func (s *session) pullAppRequest(q proto.AppWindowRequest, now time.Time) proto.
 func (s *session) windowHints(c *appCapture) (h proto.WindowHints) {
 	s.inputMu.Lock()
 	defer s.inputMu.Unlock()
-	if s.canInjectLocked() && !s.mouseRelative && s.inputOwner == c.WindowStream && s.apps.allowed && !c.blocked {
+	if s.canInjectLocked() && !s.mouseRelative && s.inputOwner == c.WindowStream && s.apps.allowed && s.apps.open[c.ID] == c && !c.blocked {
 		h.Cursor, h.CaretX, h.CaretY, h.CaretH = c.target.InputHints(c.size)
 	}
 	return h
@@ -321,20 +426,28 @@ func (s *session) pullWindow(key proto.WindowStream, now time.Time) proto.AppWin
 	} else if c.WindowStream != key {
 		return f
 	}
-	f.InputBlocked = c.blocked
 	if now.Sub(c.lastPull) < 32*time.Millisecond {
-		f.Status = proto.WindowIdle
+		f.Status, f.InputBlocked = proto.WindowIdle, c.blocked
 		return f
 	}
 	c.lastPull = now
 	if status := s.appVisibility(c); status != 0 {
-		f.Status = status
+		f.Status, f.InputBlocked = status, false
 		return f
 	}
 	f.Status = proto.WindowUnavailable
 	if c.source == nil {
-		c.source = winapi.OpenWindowCapture(c.target)
-		if c.source == nil {
+		var err error
+		c.source, err = winapi.TryWindowCapture(c.target)
+		if err != nil {
+			if status := s.appVisibility(c); status != 0 {
+				f.Status, f.InputBlocked = status, false
+				return f
+			}
+			log.Printf("Independent window capture unavailable: %v", err)
+			// Never send the raw error, title or HWND. On terminal errors
+			// the bit is reserved for an actual capture permission denial.
+			f.InputBlocked = errors.Is(err, syscall.ERROR_ACCESS_DENIED)
 			s.retireApp(c)
 			return f
 		}
@@ -345,14 +458,14 @@ func (s *session) pullWindow(key proto.WindowStream, now time.Time) proto.AppWin
 	pic, size, ok := c.source.Next(proto.MaxAppWindowEdge)
 	if !ok {
 		if status := s.appVisibility(c); status != 0 {
-			f.Status = status
+			f.Status, f.InputBlocked = status, false
 		} else {
 			s.retireApp(c)
 		}
 		return f
 	}
 	if pic == nil {
-		f.Status = proto.WindowIdle
+		f.Status, f.InputBlocked = proto.WindowIdle, c.blocked
 		if c.size != size {
 			s.releaseApp(key)
 			c.size = image.Point{}
@@ -362,7 +475,7 @@ func (s *session) pullWindow(key proto.WindowStream, now time.Time) proto.AppWin
 			}
 			elapsed := now.Sub(c.waitingSince)
 			if elapsed > 5*time.Second {
-				f.Status = proto.WindowUnavailable
+				f.Status, f.InputBlocked = proto.WindowUnavailable, false
 				s.retireApp(c)
 			} else if elapsed > 700*time.Millisecond && !c.reopened {
 				// A static window may have painted its last frame into the old,
@@ -376,22 +489,46 @@ func (s *session) pullWindow(key proto.WindowStream, now time.Time) proto.AppWin
 		}
 		return f
 	}
-	var buf bytes.Buffer
-	if jpeg.Encode(&buf, pic, &jpeg.Options{Quality: 82}) != nil || buf.Len() > proto.MaxAppWindowJPEG {
-		buf.Reset()
-		if jpeg.Encode(&buf, pic, &jpeg.Options{Quality: 48}) != nil || buf.Len() > proto.MaxAppWindowJPEG {
-			s.retireApp(c)
-			return f
-		}
+	data := encodeAppWindow(pic)
+	if data == nil {
+		s.retireApp(c)
+		return f
 	}
 	if status := s.appVisibility(c); status != 0 {
-		f.Status = status
+		f.Status, f.InputBlocked = status, false
 		return f
+	}
+	if c.size != size {
+		// WGC can deliver the new dimensions without an intermediate idle
+		// frame, including when both images scale to the same JPEG size.
+		s.releaseApp(key)
+		c.blocked, f.InputBlocked = false, false
 	}
 	c.size = size
 	c.waitingSince, c.reopened = time.Time{}, false
-	f.Status, f.JPEG = proto.WindowImage, buf.Bytes()
+	f.Status, f.JPEG, f.InputBlocked = proto.WindowImage, data, c.blocked
 	return f
+}
+
+// A single high-detail frame must not permanently retire a live app. Only
+// scale the encoded preview; hit-testing and native metadata use c.size.
+func encodeAppWindow(pic *image.RGBA) []byte {
+	var buf bytes.Buffer
+	for quality := 82; ; quality = 48 {
+		buf.Reset()
+		if jpeg.Encode(&buf, pic, &jpeg.Options{Quality: quality}) != nil {
+			return nil
+		}
+		if buf.Len() <= proto.MaxAppWindowJPEG {
+			return buf.Bytes()
+		}
+		if quality == 48 {
+			r := pic.Bounds()
+			next := image.NewRGBA(image.Rect(0, 0, max(1, r.Dx()*3/4), max(1, r.Dy()*3/4)))
+			draw.ApproxBiLinear.Scale(next, next.Bounds(), pic, r, draw.Src, nil)
+			pic = next
+		}
+	}
 }
 
 // Recheck after GPU readback/encoding as well: minimizing during a pull is
@@ -431,22 +568,26 @@ func (s *session) changeInputOwner(key proto.WindowStream) {
 		return
 	}
 	s.releaseAll()
+	s.mouseTarget = proto.InputEvent{}
 	s.inputOwner = key
 }
 
 func (s *session) appInput(c *appCapture, q proto.AppWindowRequest, prepare func(image.Point, int32, int32, bool, bool) bool) {
 	s.inputMu.Lock()
 	defer s.inputMu.Unlock()
-	if !s.canInjectLocked() || c.size.X <= 0 || c.size.Y <= 0 || s.mouseRelative || c.WindowStream != q.WindowStream {
+	// The transport only calls this from the hub worker. Check its grant
+	// and capture identity here as well as at dispatch, for every edge.
+	if !s.canInjectLocked() || s.appWindowsStopped() || s.apps != nil && (!s.apps.allowed || s.apps.open[q.ID] != c) ||
+		c.size.X <= 0 || c.size.Y <= 0 || s.mouseRelative || c.WindowStream != q.WindowStream {
 		return
 	}
 	e := q.Event
 	text := q.Op == proto.WindowText
 	if text {
-		if s.apps == nil || !s.apps.allowed || s.apps.open[q.ID] != c || !proto.ValidAppWindowText(q.Text) {
+		if s.apps == nil || !proto.ValidAppWindowText(q.Text) {
 			return
 		}
-	} else if q.Op != proto.WindowInput || !validDesktopInput(e) {
+	} else if q.Op != proto.WindowInput || e.Type == proto.InMouseRel || !validDesktopInput(e) {
 		return
 	}
 	// Only a deliberate left press can acquire ownership. A queued commit or
@@ -454,6 +595,17 @@ func (s *session) appInput(c *appCapture, q proto.AppWindowRequest, prepare func
 	click := !text && e.Type == proto.InMouseBtn && e.P1 == 1 && e.P2 == 1
 	if !click && s.inputOwner != c.WindowStream {
 		return
+	}
+	if s.inputOwner != c.WindowStream {
+		// Release the previous source *before* activation moves the pointer
+		// or changes the foreground window, not over the new target.
+		before := s.inputRejected
+		s.releaseAll()
+		s.inputOwner, s.mouseTarget = proto.WindowStream{}, proto.InputEvent{}
+		if s.inputRejected != before || !s.canInjectLocked() || s.appWindowsStopped() {
+			c.blocked = true
+			return
+		}
 	}
 	if !prepare(c.size, int32(q.X), int32(q.Y), click, text || e.Type == proto.InKey) {
 		if s.inputOwner == c.WindowStream {
@@ -464,15 +616,12 @@ func (s *session) appInput(c *appCapture, q proto.AppWindowRequest, prepare func
 	}
 	// Native focus/geometry checks can outlive a disconnect. The stop
 	// watcher cannot take inputMu until we return.
-	if s.inputOwner != c.WindowStream {
-		if !s.canInjectLocked() {
-			return
-		}
-		c.hints = proto.WindowHints{} // resend even if a previous owner had the same caret
-		s.changeInputOwner(c.WindowStream)
-	}
-	if !s.canInjectLocked() {
+	if !s.canInjectLocked() || s.appWindowsStopped() {
 		return
+	}
+	if s.inputOwner != c.WindowStream {
+		c.hints = proto.WindowHints{} // resend even if a previous owner had the same caret
+		s.inputOwner = c.WindowStream
 	}
 	c.blocked = false
 	rejected := s.inputRejected

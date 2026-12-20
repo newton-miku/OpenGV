@@ -43,7 +43,8 @@ fun ProfileScreen(
 ) {
     var helpOpen by remember { mutableStateOf(false) }
     val account = AccountDirectoryRuntime.state.collectAsState().value
-    val accountName = account.snapshot?.username
+    val snapshot = account.snapshot
+    val signedOut = account.phase == DirectoryPhase.SIGNED_OUT
     Column(Modifier.fillMaxSize().background(Bg)) {
         Row(
             Modifier.fillMaxWidth().padding(start = 20.dp, top = 18.dp, bottom = 6.dp),
@@ -69,7 +70,7 @@ fun ProfileScreen(
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
-                        accountName ?: "登录账号",
+                        snapshot?.username ?: if (signedOut) "登录账号" else "账号设备",
                         color = Ink,
                         fontSize = 15.sp,
                         lineHeight = 20.sp,
@@ -78,9 +79,12 @@ fun ProfileScreen(
                     Spacer(Modifier.height(3.dp))
                     Text(
                         when {
-                            accountName != null -> "我的账号 · " + (account.snapshot?.devices?.size ?: 0) + " 台同账号电脑"
+                            snapshot != null -> "我的账号 · ${snapshot.devices.size - 1} 台其他设备"
                             account.phase == DirectoryPhase.SIGNING_IN -> "正在登录…"
                             account.phase == DirectoryPhase.SIGNING_OUT -> "正在退出登录…"
+                            account.phase == DirectoryPhase.REFRESHING -> "正在刷新设备…"
+                            account.phase == DirectoryPhase.REMOVING -> "正在让设备退出登录…"
+                            !signedOut -> "打开账号设备，刷新后查看"
                             else -> "登录后可查看同账号电脑并直接进入桌面"
                         },
                         color = InkDim,
@@ -88,7 +92,7 @@ fun ProfileScreen(
                         lineHeight = 18.sp,
                     )
                 }
-                if (accountName == null) {
+                if (signedOut) {
                     Pill("登录", Brand)
                 } else {
                     OgvIcon(OgvIcons.icArrowRight16, size = 16.dp, tint = null)

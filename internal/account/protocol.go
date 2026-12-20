@@ -41,6 +41,8 @@ type Device struct {
 	FilesAvailable bool `json:"filesAvailable,omitempty"`
 	// WallpaperHash is the lowercase SHA-256 of a private JPEG preview.
 	WallpaperHash string `json:"wallpaperHash,omitempty"`
+	// Only a different, opted-in device in this account can supply a summary.
+	Profile *SharedDeviceProfile `json:"sharedProfile,omitempty"`
 }
 
 type Snapshot struct {
@@ -49,6 +51,9 @@ type Snapshot struct {
 	Devices  []Device `json:"devices"`
 	// Wallpapers advertises authenticated preview transfers. Older servers omit it.
 	Wallpapers bool `json:"wallpapers,omitempty"`
+	// ProfileSharing describes *this* enrollment, not permission to see peers.
+	// A nil value means the broker does not support the sharing switch.
+	ProfileSharing *ProfileSharing `json:"profileSharing,omitempty"`
 }
 
 // RegisterRequest is the body of POST /v1/register.

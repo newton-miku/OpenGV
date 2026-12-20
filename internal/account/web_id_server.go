@@ -82,7 +82,8 @@ const (
 // listed only to the addressed host and polled only with its access token.
 type webIDPending struct {
 	request  WebIDRequest
-	token    [32]byte // SHA-256 of the access token
+	target   tokenHash // receiving login/lease, not just the reusable device ID
+	token    [32]byte  // SHA-256 of the access token
 	created  time.Time
 	polls    *rate.Limiter
 	envelope *WebIDEnvelope
@@ -127,6 +128,16 @@ func (q *webIDQueue) openFor(deviceID string) int {
 		}
 	}
 	return n
+}
+
+// A sealed invite that the browser has not picked up yet is still revocable.
+// Preserve the same single-use "unavailable" response as an offline device.
+func (q *webIDQueue) revoke(target tokenHash) {
+	for _, p := range q.requests {
+		if p.target == target {
+			p.envelope, p.declined = nil, true
+		}
+	}
 }
 
 // ticketLocked returns the request only to the holder of its access token.
@@ -228,6 +239,7 @@ func (s *Server) webIDCreate(w http.ResponseWriter, r *http.Request) {
 		target, _ := s.deviceIDReceiverLocked(p.DeviceID, now)
 		q.requests[ticket.RequestID] = &webIDPending{
 			request:  WebIDRequest{RequestID: ticket.RequestID, ViewerKey: p.ViewerKey, DeviceID: p.DeviceID},
+			target:   target,
 			token:    sha256.Sum256([]byte(ticket.AccessToken)),
 			created:  now,
 			polls:    rate.NewLimiter(rate.Every(time.Second), 5),
@@ -262,12 +274,12 @@ func (s *Server) webIDStatus(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusNotFound
 	case !pend.polls.AllowN(now, 1):
 		status = http.StatusTooManyRequests
+	case pend.declined || !s.webIDHostLiveLocked(pend.target, now):
+		out = webIDStatusWire{State: WebIDUnavailable}
+		delete(q.requests, p.RequestID)
 	case pend.envelope != nil:
 		e := pend.envelope
 		out = webIDStatusWire{State: WebIDReady, HostKey: e.HostKey, IV: e.IV, Box: e.Box}
-		delete(q.requests, p.RequestID)
-	case pend.declined:
-		out = webIDStatusWire{State: WebIDUnavailable}
 		delete(q.requests, p.RequestID)
 	}
 	s.mu.Unlock()
@@ -292,25 +304,14 @@ func (s *Server) webIDCancel(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// webIDHostLocked resolves the authenticated host to its own device ID. Both
-// enrolled logins and guest receivers qualify while their ID lease is live.
-func (s *Server) webIDHostLocked(r *http.Request, now time.Time) (string, bool) {
-	key, a, ok := s.authorize(r, now)
-	if ok {
-		if !a.desktopMode.receiving() || a.desktopIDKey == "" || !now.Before(a.desktopUntil) {
-			return "", false
-		}
-		u, found := s.data.Users[a.device.username]
-		if !found {
-			return "", false
-		}
-		d, found := u.Devices[a.device.installation]
-		return d.ID, found && validDeviceID(d.ID)
+// The public ID was resolved once, at creation. Never retarget a request
+// to a new login or guest lease that happens to own the same number.
+func (s *Server) webIDHostLiveLocked(key tokenHash, now time.Time) bool {
+	if a, ok := s.currentLoginLocked(key, now); ok {
+		return a.desktopMode.receiving() && a.desktopIDKey != "" && now.Before(a.desktopUntil)
 	}
-	if g := s.guestReceiver(key, now); g != nil {
-		return g.id, true
-	}
-	return "", false
+	g := s.guestReceiver(key, now)
+	return g != nil && s.guests.byID[g.id] == key
 }
 
 // WebIDHostEntry is one pending browser request as listed to its host.
@@ -323,14 +324,15 @@ type WebIDHostEntry struct {
 func (s *Server) webIDHostPoll(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	now := s.now()
-	self, ok := s.webIDHostLocked(r, now)
+	self, ok := bearer(r)
+	ok = ok && s.webIDHostLiveLocked(self, now)
 	out := make([]WebIDHostEntry, 0, 2)
 	if ok {
 		q := &s.webID
 		q.init()
 		q.reap(now)
 		for id, p := range q.requests {
-			if p.request.DeviceID == self && p.open() {
+			if p.target == self && p.open() {
 				out = append(out, WebIDHostEntry{RequestID: id, ViewerKey: p.request.ViewerKey})
 			}
 		}
@@ -383,14 +385,14 @@ func (s *Server) answerWebID(r *http.Request, id string, apply func(*webIDPendin
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	self, ok := s.webIDHostLocked(r, now)
-	if !ok {
+	self, ok := bearer(r)
+	if !ok || !s.webIDHostLiveLocked(self, now) {
 		return http.StatusUnauthorized
 	}
 	s.webID.init()
 	s.webID.reap(now)
 	pend := s.webID.requests[id]
-	if pend == nil || pend.request.DeviceID != self {
+	if pend == nil || pend.target != self {
 		return http.StatusNotFound
 	}
 	if !pend.open() {

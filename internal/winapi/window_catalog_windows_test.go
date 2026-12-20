@@ -128,24 +128,20 @@ func TestWindowCaptureOwnSurface(t *testing.T) {
 		return handle
 	}
 	white := makeWindow(6) // SS_WHITERECT
-	var target ShareableWindow
-	for _, w := range ShareableWindows() {
-		if w.WindowID == white {
-			target = w
-			break
-		}
+	var pid uint32
+	tid, err := windows.GetWindowThreadProcessId(windows.HWND(white), &pid)
+	if err != nil || tid == 0 || pid != uint32(os.Getpid()) {
+		t.Fatal("missing own test window", err)
 	}
-	if target.WindowID == 0 {
-		t.Fatal("fixture not in catalog")
-	}
+	target := ShareableWindow{WindowID: white, ProcessID: pid, ThreadID: tid}
 	invalid := target
 	invalid.ThreadID++
 	if ok, _ := invalid.State(); ok {
 		t.Fatal("accepted a stale identity")
 	}
-	capture := OpenWindowCapture(target)
-	if capture == nil {
-		t.Fatal("WGC open failed")
+	capture, openErr := TryWindowCapture(target)
+	if openErr != nil {
+		t.Fatal(openErr)
 	}
 	defer capture.Close()
 	makeWindow(4) // SS_BLACKRECT

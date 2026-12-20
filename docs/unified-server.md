@@ -2,6 +2,10 @@
 
 新部署只需一个常驻进程 **opengv-server**。它与 ogv-accountd 使用同一入口：账号、设备 ID、管理后台和桌面协商照常运行，邀请 WebSocket 和内置 IPv4 UDP TURN 分别显式开启。没有内置 TURN 参数时，不额外绑定 UDP，原有外部 coturn 部署不变。需要 TCP/TLS 中继、IPv6 中继或独立扩容时，继续使用外部 coturn。
 
+**账号功能升级**：要支持[扫码登录、设备登录撤销和同账号资料共享](simple-experience.md)，先升级账号服务，再升级客户端。扫码默认关闭，需要时给 `opengv-server serve` 或 `ogv-accountd serve` 增加 `--enable-qr-login`。此开关不启用设备资料共享。
+
+**升级前检查邮件配置**：以前用 `--smtp-host` 开启密码找回的部署，需要在部署配置中显式指定 `--mail-from=noreply@example.com`（替换为已验证的发件地址）。新版本不再内置任何部署的发件域名，也不会把 SMTP 登录名当成公开发件人。漏配时服务会在打开数据库前提示并退出。不使用 SMTP 则无需增加该参数。
+
 ## 部署
 
 1. 取和 CPU 匹配的 Linux amd64 或 arm64 产物，在下载目录按 SHA256SUMS.txt 核对。也可运行 `make unified-server SERVER_ARCH=amd64`（或 arm64）。安装为 `/opt/opengv/opengv-server`，用 `opengv-server version` 查看构建版本。

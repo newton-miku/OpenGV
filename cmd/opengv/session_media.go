@@ -142,6 +142,7 @@ type liveVideoDecoder interface {
 	Pop()
 	Close()
 	Path() string
+	ErrCount() uint32
 	TakeRecoveryRequest() bool
 	RecoveryError() error
 }
@@ -329,6 +330,8 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		l.clearReadbackRoom()
 		waiting = time.Time{}
 		order.Lost()
+		waitingForPicture = true // the fallback IDR can itself be lost on a quiet desktop
+		refresh = desktopcore.IdleRefresh{}
 		requests.pictures = 0
 		if err := l.send(proto.CtrlVideoAVC, nil); err != nil {
 			return err
@@ -380,16 +383,13 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		if ctx.Err() != nil {
 			return nil // Close releases a private copy if cancellation split a pair.
 		}
-		key := false
-		var codec byte
-		if l.codecMask != 0 {
-			codec, key, u.data = proto.UnpackVideo(u.data)
-			if len(u.data) == 0 || codec != 0 && (failed || codec&l.codecMask == 0) {
-				return nil
-			}
-		} else {
-			key = sessionHasIDR(u.data)
+		// Match the assembler even on AVC-only links: bytes inside a
+		// foreign or malformed wrapper cannot establish an AVC reference.
+		codec, key, body := proto.UnpackVideo(u.data)
+		if len(body) == 0 || codec != 0 && (failed || codec&l.negotiatedCodecs() == 0) {
+			return nil
 		}
+		u.data = body
 		if transition != nil && !transition.started {
 			// Do not advance sequence on a P-frame before the first IDR;
 			// completed access units may arrive out of order.
@@ -463,6 +463,14 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		readbackOnly := l.pressureReadback.Load()
 		if gpu != nil && l.presenter.allowGPU {
 			gpu.ShareFrames(shown && !readbackOnly && !l.presenter.fallbackGPU.Load())
+		}
+		// System-memory AVC reports output failures without rebuilding.
+		// Scope the counter to this Feed; a reopen or device fallback may
+		// reset or advance it independently of the new reference chain.
+		checkAVCErrors := current == 0 && lastPath != "d3d11"
+		var beforeErrors uint32
+		if checkAVCErrors {
+			beforeErrors = dec.ErrCount()
 		}
 		startDecode := l.frameClock.Now()
 		if trace != nil {
@@ -579,11 +587,6 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 		if result == media.ReadbackHeld {
 			return nil // no borrowed output; the successor is already in hand
 		}
-		// An accepted keyframe can be buffered without yielding pixels.
-		// Do not mistake that for a successful refresh on a still desktop.
-		if key {
-			waitingForPicture = true
-		}
 		for ctx.Err() == nil {
 			var texture liveFrame
 			if direct {
@@ -616,6 +619,9 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				committed = &liveDisplayCommit{index: active, id: r.ID}
 				if r.Status == proto.DisplaySwitchRestored {
 					committed.notice = "切换失败，已恢复原显示屏"
+					if transition.request.Tier != 0 {
+						committed.notice = "传输分辨率调整失败，已恢复原画质"
+					}
 				}
 				settle()
 			}
@@ -625,8 +631,6 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			waiting = time.Time{}
 			outputs++
 			tail = liveTailProbe{}
-			waitingForPicture = false
-			refresh = desktopcore.IdleRefresh{}
 			if texture.handle == 0 && l.presenter.fallbackGPU.Load() {
 				fallbackSeen = true
 			}
@@ -657,12 +661,29 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				close(first)
 			}
 		}
+		if checkAVCErrors && dec.ErrCount() != beforeErrors {
+			// A delayed picture drained above may predate the failure.
+			// Keep it, but don't trust the reference or renew idle retries.
+			order.Lost()
+			requests.pictures = 0
+			buffered = liveDecodeTail{}
+			if waitingForPicture {
+				return nil // Failed replacement: the existing idle budget owns retries.
+			}
+			waitingForPicture = true
+			return requestKeyframe(false)
+		}
 		if outputs != 0 {
+			waitingForPicture = false
+			refresh = desktopcore.IdleRefresh{}
 			// A single drain can produce buffered pictures. Count distinct
 			// submissions yielding validated output, not the number of pops.
 			if requests.pictures < fastRecoveryPictures {
 				requests.pictures++
 			}
+		} else if key {
+			// An accepted but buffered IDR is not a successful refresh.
+			waitingForPicture = true
 		}
 		if !l.videoOnly && (!waitingForPicture || key || buffered.unmatched != 0) {
 			// A pending first key can emerge on a later P submission.
@@ -670,7 +691,8 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			// never infer a delayed picture from a sparse software transform.
 			track := outputs == 0 && (part == readHead ||
 				(lastPath == "d3d11" || lastPath == "pending" && preferD3D11) &&
-					l.repair != nil && l.repair.enabled.Load() && !l.watchOnly && l.desktop == nil)
+					!l.watchOnly && (l.desktop == nil && l.repair != nil && l.repair.enabled.Load() ||
+					l.desktop != nil && l.publicVideo.Load() != 0))
 			if key {
 				if track && result == media.ReadbackPlain {
 					buffered.unmatched = priorDebt + 1 // waitingForPicture owns the initial retry
@@ -693,8 +715,19 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			if transition != nil {
 				continue // one request may be in flight
 			}
-			if !shown || idx == active || idx < 0 || idx >= l.displayCount {
-				l.presenter.update(func(m *liveSessionModel) { m.displaySettled("") })
+			var tier uint32
+			if idx == active {
+				l.presenter.mu.Lock()
+				tier = l.presenter.model.stream.pending
+				l.presenter.mu.Unlock()
+			}
+			if !shown || idx == active && tier == 0 || idx < 0 || idx >= l.displayCount {
+				l.presenter.update(func(m *liveSessionModel) {
+					if m.stream.pending != 0 {
+						m.stream.finish(false, time.Now())
+					}
+					m.displaySettled("")
+				})
 				continue
 			}
 			shared.clear(l)
@@ -708,13 +741,20 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				requestID++
 			}
 			// Send releases on the old display before ordering a switch on the same control stream.
-			if l.input != nil {
+			if tier == 0 && l.input != nil {
 				if err := l.input.beforeDisplay(ctx); err != nil {
 					return err
 				}
 			}
-			req := proto.DisplaySwitchRequest{ID: requestID, Index: uint32(idx)}
-			if err := l.send(proto.CtrlDisplaySwitch, req.Marshal()); err != nil {
+			req := proto.DisplaySwitchRequest{ID: requestID, Index: uint32(idx), Tier: tier}
+			typ, wire := uint32(proto.CtrlDisplaySwitch), req.Marshal()
+			if tier != 0 {
+				typ, wire = proto.CtrlStreamSize, req.MarshalStreamSize()
+			}
+			if err := l.send(typ, wire); err != nil {
+				if tier != 0 {
+					return fmt.Errorf("发送传输分辨率请求：%w", err)
+				}
 				return fmt.Errorf("发送切屏请求：%w", err)
 			}
 			requests.pictures = 0
@@ -738,7 +778,14 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			from := order.Last() + 1
 			if r.Status == proto.DisplaySwitchRejected {
 				settle()
-				l.presenter.update(func(m *liveSessionModel) { m.displaySettled("被控端未切换显示屏，已保留原画面") })
+				l.presenter.update(func(m *liveSessionModel) {
+					if prior.request.Tier != 0 {
+						m.stream.finish(false, time.Now())
+						m.displaySettled("被控端未调整传输分辨率，已保留原画面")
+					} else {
+						m.displaySettled("被控端未切换显示屏，已保留原画面")
+					}
+				})
 			} else {
 				// An applied or restored display opens a new decoder. Its
 				// dimensions and cadence need not match the original offer.
@@ -769,8 +816,33 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 				}
 			}
 		case <-wait:
+			if transition.request.Tier != 0 && transition.reply.ID == 0 {
+				// A resize cannot change the physical input target. Drop the
+				// unbound tail, keep the displayed frame, and require a fresh
+				// IDR. Never infer success from a changed size or late reply.
+				// Physical switches retain their stricter timeout below.
+				for _, u := range transition.tail {
+					if int16(u.id-order.Last()) > 0 {
+						order.BeginAt(u.id + 1)
+					}
+				}
+				settle()
+				l.presenter.update(func(m *liveSessionModel) { m.streamSizeTimedOut() })
+				order.Lost()
+				waiting = time.Time{}
+				waitingForPicture = true
+				buffered, refresh, tail = liveDecodeTail{}, desktopcore.IdleRefresh{}, liveTailProbe{}
+				l.hostTail.Store(nil)
+				if err := requestKeyframe(false); err != nil {
+					return err
+				}
+				continue
+			}
 			if transition.reply.ID == 0 {
 				return fmt.Errorf("未收到切屏结果，会话已结束，请重新连接")
+			}
+			if transition.request.Tier != 0 {
+				return fmt.Errorf("调整传输分辨率后未收到有效画面，请重新连接")
 			}
 			return fmt.Errorf("等待切屏后的首帧超时，会话已结束，请重新连接")
 		case <-gapDeadline:
@@ -819,7 +891,7 @@ func (l *liveLink) decodeOnWorker(ctx context.Context, server proto.ServerInfo, 
 			// unconfirmed size or a decoder with an outstanding picture.
 			if plan.minAge > 0 && len(units) >= liveQueueDepth-1 && shown && !failed &&
 				(current == 0 || (current == proto.AV1 || current == proto.HEVC && plan.pressurePairs) &&
-					l.codecMask&current != 0 && requests.pictures >= 2 && buffered.unmatched == 0 &&
+					l.negotiatedCodecs()&current != 0 && requests.pictures >= 2 && buffered.unmatched == 0 &&
 					lastW == int(server.Width) && lastH == int(server.Height)) &&
 				lastPath == "d3d11" && transition == nil && len(displayRequests) == 0 &&
 				!waitingForPicture && !recoveryIDRPending && !buffered.pending() &&

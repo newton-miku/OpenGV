@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/jpeg"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +15,31 @@ import (
 	"opengv/internal/nativevideo"
 	"opengv/internal/proto"
 )
+
+func TestAppWindowControllerCaptureDenial(t *testing.T) {
+	for _, tc := range []struct {
+		hint, blocked bool
+		status        byte
+		want          string
+	}{
+		{true, true, proto.WindowUnavailable, "Windows 已拒绝窗口采集"},
+		{false, true, proto.WindowUnavailable, "无法采集此窗口"},
+		{true, false, proto.WindowUnavailable, "无法采集此窗口"},
+		{true, true, proto.WindowBusy, "数量已达上限"},
+	} {
+		a := newAppWorkspace(nil, &desktopui.Session{}, nil)
+		a.receiveList(proto.AppWindowList{Native: true, CaptureDeniedV1: tc.hint})
+		key := proto.WindowStream{ID: 1, Stream: 2}
+		p := &appProxy{WindowStream: key, video: &appVideo{}, focus: make(chan struct{})}
+		a.windows[key.ID] = p
+		a.videos.Store(key, p.video)
+		f := proto.AppWindowFrame{WindowStream: key, Status: tc.status, InputBlocked: tc.blocked}
+		a.applyAppFrame(p.video, f, image.Point{}, nil)
+		if !p.view.Surface.Ended || p.video.active() || p.focus != nil || !strings.Contains(p.view.Surface.Status, tc.want) || a.desktop.Ended {
+			t.Fatalf("capture failure did not retire just its proxy: %q", p.view.Surface.Status)
+		}
+	}
+}
 
 func TestAppWindowControllerCapability(t *testing.T) {
 	p := &livePresenter{apps: newAppWorkspace(nil, &desktopui.Session{}, nil), schedule: func(func()) {}}
@@ -142,6 +168,9 @@ func TestAppWindowTextNegotiation(t *testing.T) {
 	if send == nil {
 		t.Fatal("text was not enabled")
 	}
+	send("not armed")
+	p.view.Surface.FrameWidth, p.view.Surface.FrameHeight = 800, 600
+	p.focus = make(chan struct{})
 	send("text\n")
 	send("编辑🙂")
 	if len(a.requests) != 1 {
@@ -160,6 +189,69 @@ func TestAppWindowTextNegotiation(t *testing.T) {
 	send("stale")
 	if len(a.requests) != 0 {
 		t.Fatal("commit reached a replacement proxy")
+	}
+}
+
+type appDesktopStub struct {
+	minimized, hidden, destroyed bool
+	refuseMinimize, refuseShow   bool
+	shows, flashes               int
+}
+
+func (w *appDesktopStub) IsDestroyed() bool { return w.destroyed }
+func (w *appDesktopStub) IsVisible() bool   { return !w.hidden }
+func (w *appDesktopStub) IsMinimized() bool { return w.minimized }
+func (w *appDesktopStub) Minimize()         { w.minimized = !w.refuseMinimize }
+func (w *appDesktopStub) ShowInactive() {
+	w.shows++
+	w.minimized = w.refuseShow
+}
+func (w *appDesktopStub) FlashFrame(on bool) {
+	if on {
+		w.flashes++
+	}
+}
+
+func TestAppWindowDisconnectParkedDesktop(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		shows, flashes int
+	}{
+		{"foreground", 1, 0}, {"background", 0, 1}, {"restore failed", 1, 1},
+		{"manual minimize", 0, 0}, {"restore then minimize", 0, 0}, {"already restored", 0, 0},
+		{"minimize failed", 0, 0}, {"hidden", 0, 0}, {"destroyed", 0, 0}, {"local close", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, p := appInputFixture()
+			w := &appDesktopStub{minimized: tc.name == "manual minimize", refuseMinimize: tc.name == "minimize failed", refuseShow: tc.name == "restore failed"}
+			a.parkDesktop(w)
+			a.parkDesktop(w) // another proxy gets its first frame
+			switch tc.name {
+			case "restore then minimize":
+				w.minimized = false
+				a.releaseDesktopPark() // taskbar restore, not the proxy's desktop button
+				w.Minimize()
+			case "already restored":
+				w.minimized = false // even before OnRestore, recheck actual state
+			case "minimize failed":
+				w.minimized = true // subsequently minimized by the user
+			case "hidden":
+				w.hidden = true
+			case "destroyed":
+				w.destroyed = true
+			case "local close":
+				a.close() // parent closed before a queued disconnect update
+			}
+			a.desktop.Ended = true
+			a.closeAfterDisconnect(w, tc.name != "background")
+			a.closeAfterDisconnect(w, true)
+			if w.shows != tc.shows || w.flashes != tc.flashes {
+				t.Fatalf("inactive shows=%d, taskbar alerts=%d", w.shows, w.flashes)
+			}
+			if !a.closed || a.desktopParked || p.video.active() || len(a.windows) != 0 {
+				t.Fatal("disconnect retained a proxy or the automatic minimize claim")
+			}
+		})
 	}
 }
 

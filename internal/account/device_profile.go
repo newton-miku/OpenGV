@@ -75,7 +75,8 @@ func (p DeviceProfile) normalized() (DeviceProfile, bool) {
 }
 
 // Stored by value or by immutable pointer owned by one existing enrollment
-// or guest binding. Never projected in peer snapshots, activity or history.
+// or guest binding. Never serialize this record into the directory. Only the
+// opted-in account device's separate, allowlisted projection may appear there.
 type deviceInventory struct {
 	Profile      *DeviceProfile `json:"profile,omitempty"`
 	ReportedAt   int64          `json:"reportedAt,omitempty"`   // Unix seconds of last accepted changed snapshot

@@ -39,6 +39,14 @@ func (t *profileTarget) valid() bool {
 	return t != nil && t.ctx != nil && t.ctx.Err() == nil && t.token != "" && time.Now().Before(t.until())
 }
 
+func (t *profileTarget) requestContext() (context.Context, context.CancelFunc) {
+	deadline := time.Now().Add(8 * time.Second)
+	if validUntil := t.until(); validUntil.Before(deadline) {
+		deadline = validUntil
+	}
+	return context.WithDeadline(t.ctx, deadline)
+}
+
 // Only successful existing registration/renewal calls the setter. A window of
 // two heartbeat periods is deliberately shorter than the broker's three. Time
 // starts before the request, not at response arrival. Reporting never renews it.
@@ -50,6 +58,7 @@ func (t *profileTarget) renewed(start time.Time) {
 type profileReporter interface {
 	ReportDeviceProfile(context.Context, string, account.DeviceProfile) error
 	ReportGuestDeviceProfile(context.Context, string, *account.ViewKey, account.DeviceProfile) error
+	SetDeviceProfileSharing(context.Context, string, account.ProfileSharing) (account.ProfileSharing, error)
 }
 
 type deviceProfileShare struct {
@@ -57,11 +66,13 @@ type deviceProfileShare struct {
 	post      func(func()) // schedules on the UI thread
 	api       profileReporter
 	collect   func(context.Context) account.DeviceProfile
-	autoShare bool // share automatically after setTarget; set by the controller
+	autoShare bool // automatically report diagnostics, never opt in to peer visibility
 
-	target  *profileTarget // UI thread only
-	cancel  context.CancelFunc
-	workers sync.WaitGroup
+	target        *profileTarget // UI thread only
+	cancel        context.CancelFunc
+	sharing       *account.ProfileSharing // last confirmed setting for target; nil on old brokers
+	cancelSharing context.CancelFunc
+	workers       sync.WaitGroup
 }
 
 func (s *deviceProfileShare) setTarget(t *profileTarget) {
@@ -72,6 +83,11 @@ func (s *deviceProfileShare) setTarget(t *profileTarget) {
 		s.cancel()
 		s.cancel = nil
 	}
+	if s.cancelSharing != nil {
+		s.cancelSharing()
+		s.cancelSharing = nil
+	}
+	s.sharing = nil
 	s.target = t
 	s.page.Profile = desktopui.ProfileShareControls{Automatic: s.autoShare}
 	if t != nil {
@@ -80,7 +96,7 @@ func (s *deviceProfileShare) setTarget(t *profileTarget) {
 		s.page.Profile.Active = t.valid
 		s.page.Profile.OnShare = func() { s.share(t) }
 		if s.autoShare && t.valid() {
-			s.share(t) // auto-share on first bind for this identity
+			s.share(t) // report once on first bind for this identity
 		}
 	}
 }
@@ -100,13 +116,9 @@ func (s *deviceProfileShare) share(t *profileTarget) {
 	}
 	// Isolate both the collector budget and HTTP deadlines from all account,
 	// guest renewal and remote desktop operations. No periodic sends or retries.
-	deadline := time.Now().Add(8 * time.Second)
-	if validUntil := t.until(); validUntil.Before(deadline) {
-		deadline = validUntil
-	}
-	ctx, cancel := context.WithDeadline(t.ctx, deadline)
+	ctx, cancel := t.requestContext()
 	s.cancel = cancel
-	s.page.Profile.Busy, s.page.Profile.Status = true, "正在收集并共享本机设备信息…"
+	s.page.Profile.Busy, s.page.Profile.Status = true, "正在向服务管理员上报本机设备信息…"
 	s.workers.Go(func() {
 		defer cancel()
 		err := ctx.Err()
@@ -132,15 +144,15 @@ func (s *deviceProfileShare) share(t *profileTarget) {
 			s.page.Profile.Busy = false
 			switch {
 			case err == nil:
-				s.page.Profile.Status = "已共享本机设备信息。"
+				s.page.Profile.Status = "已共享给服务管理员。"
 			case errors.Is(err, account.ErrProfileUnavailable):
-				s.page.Profile.Status = "此服务器暂不支持共享设备信息。"
+				s.page.Profile.Status = "此服务器暂不支持上报设备信息。"
 			case errors.Is(err, account.ErrSession):
-				s.page.Profile.Status = "本次共享未完成：登录或访客租约已失效。"
+				s.page.Profile.Status = "本次上报未完成：登录或访客租约已失效。"
 			case errors.Is(err, account.ErrBusy):
 				s.page.Profile.Status = "本次未更新，请稍后手动重试。"
 			default:
-				s.page.Profile.Status = "本次共享未确认，请检查网络后手动重试。"
+				s.page.Profile.Status = "本次上报未确认，请检查网络后手动重试。"
 			}
 		})
 	})

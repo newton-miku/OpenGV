@@ -623,14 +623,30 @@ func (p *DesktopPeer) ReadControl(ctx context.Context) (DesktopMessage, error) {
 }
 
 func validDesktopMessage(fromController bool, typ uint32, b []byte) bool {
+	if typ == proto.CtrlTerminalMux {
+		if !desktopBlob(b, proto.MaxTerminalPacket) {
+			return false
+		}
+		_, err := proto.ParseTerminalPacket(b[4:], fromController)
+		return err == nil
+	}
 	if fromController {
 		switch typ {
-		case proto.CtrlPing, proto.CtrlKeyframe:
+		case proto.CtrlPing, proto.CtrlKeyframe, proto.CtrlVideoAVC:
 			return len(b) == 0
+		case proto.CtrlAppWindowRequest:
+			if !desktopBlob(b, proto.MaxAppWindowRequest) {
+				return false
+			}
+			_, err := proto.ParseAppWindowRequest(b[4:])
+			return err == nil
 		case proto.CtrlSelectDisplay:
 			return len(b) == 4
 		case proto.CtrlClientInfo:
 			return desktopBlob(b, 8192)
+		case proto.CtrlStreamSize:
+			_, err := proto.ParseStreamSizeRequest(b)
+			return err == nil
 		case proto.CtrlDisplaySwitch:
 			return len(b) == 8
 		case proto.CtrlQualityRequest:
@@ -673,6 +689,8 @@ func validDesktopMessage(fromController bool, typ uint32, b []byte) bool {
 	switch typ {
 	case proto.CtrlPong:
 		return len(b) == 0
+	case proto.CtrlAppWindowPart:
+		return proto.ValidAppWindowPart(b)
 	case proto.CtrlHostInfo:
 		return desktopBlob(b, 256)
 	case proto.CtrlPeerInfo, proto.CtrlVideoCodecData:

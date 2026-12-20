@@ -2,6 +2,7 @@ package com.opengv.controller.account
 
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 
 // Only state transitions and mobileapi's local Connect admission hold this monitor.
@@ -47,8 +48,11 @@ internal class AccountDirectoryPolicy<C : DirectoryConnection>(
         ticket = null
         when (view.phase) {
             DirectoryPhase.SIGNING_IN -> retire("已取消登录。")
-            DirectoryPhase.REFRESHING -> update(view.copy(phase = DirectoryPhase.READY, snapshot = null,
-                validUntil = 0, entered = false, message = "已取消刷新。请手动重新获取设备目录。"))
+            // A dispatched DELETE can finish after navigation. Never restore its rows or replay it.
+            DirectoryPhase.REMOVING -> update(view.copy(phase = DirectoryPhase.READY,
+                message = DirectoryMessage.REMOVE_UNKNOWN))
+            DirectoryPhase.REFRESHING -> update(view.copy(phase = DirectoryPhase.READY,
+                message = view.message + "已取消刷新，请手动刷新设备。"))
             DirectoryPhase.READY -> update(view.copy(entered = false))
             else -> Unit
         }
@@ -72,7 +76,7 @@ internal class AccountDirectoryPolicy<C : DirectoryConnection>(
                     if (matches(page, operation)) { client = fresh; true } else false
                 }
                 if (!installed) { fresh.close(); return@background }
-                fresh.login(name, password) // native API owns the bearer; not returned to the UI
+                fresh.login(name, password) // directory connection owns the bearer; never returned to the UI
                 if (!synchronized(this) { matches(page, operation) }) return@background
                 val snapshot = fresh.devices()
                 synchronized(this) {
@@ -94,39 +98,108 @@ internal class AccountDirectoryPolicy<C : DirectoryConnection>(
         if (matches(page, operation)) retire(message)
     }
 
-    private fun verified(snapshot: DirectorySnapshot) {
+    private fun verified(snapshot: DirectorySnapshot, message: String = "") {
         ticket = null
         update(view.copy(phase = DirectoryPhase.READY, snapshot = snapshot, validUntil = now() + SNAPSHOT_MS,
-            entered = false, message = ""))
+            entered = false, message = message))
     }
 
     @Synchronized fun refresh(page: Any, version: Long) {
-        if (owner !== page || view.version != version || view.phase != DirectoryPhase.READY) return
+        if (!matches(page, version) || view.phase != DirectoryPhase.READY) return
+        startRefresh(page, client ?: return)
+    }
+
+    // Called only by the final confirmation, against the exact list that rendered it.
+    // Offline rows still represent active logins. No local bookmark or arbitrary ID is accepted.
+    @Synchronized fun removeDevice(page: Any, version: Long, id: String) {
+        if (!matches(page, version) || view.phase != DirectoryPhase.READY || view.entered) return
         val active = client ?: return
+        val shown = view.snapshot ?: return
+        val until = view.validUntil
+        if (identity != (shown.username to shown.self) || !shown.canRemove(id) || now() >= until) return
         ticket = null
-        update(view.copy(phase = DirectoryPhase.REFRESHING, snapshot = null, validUntil = 0, entered = false, message = ""))
+        update(view.copy(phase = DirectoryPhase.REMOVING, snapshot = null, validUntil = 0,
+            message = DirectoryMessage.REMOVING))
         val operation = view.version
-        background {
+        enqueue({ failRemoval(page, operation, DirectoryActionProblem.BUSY) }) {
+            synchronized(this) {
+                if (!matches(page, operation) || client !== active) return@enqueue
+                if (now() >= until) {
+                    failRemoval(page, operation, DirectoryActionProblem.STALE)
+                    return@enqueue
+                }
+            }
             try {
-                if (!synchronized(this) { matches(page, operation) }) return@background
+                active.removeDevice(id)
+            } catch (e: Exception) {
+                failRemoval(page, operation, (e as? DirectoryActionFailure)?.problem ?: DirectoryActionProblem.UNKNOWN)
+                return@enqueue
+            } catch (_: LinkageError) {
+                failRemoval(page, operation, DirectoryActionProblem.UNKNOWN)
+                return@enqueue
+            }
+            synchronized(this) {
+                // Only an acknowledged removal gets one read. Even the same ID may have logged in again.
+                if (matches(page, operation) && client === active) startRefresh(page, active, id)
+            }
+        }
+    }
+
+    @Synchronized private fun failRemoval(page: Any, operation: Long, problem: DirectoryActionProblem) {
+        if (!matches(page, operation)) return
+        if (problem == DirectoryActionProblem.SESSION) retire(problem.hint)
+        else update(view.copy(phase = DirectoryPhase.READY, message = problem.hint))
+    }
+
+    private fun enqueue(rejected: () -> Unit, task: () -> Unit) {
+        try { background(task) } catch (_: RejectedExecutionException) { rejected() }
+    }
+
+    private fun startRefresh(page: Any, active: C, removed: String? = null) {
+        ticket = null
+        update(view.copy(phase = DirectoryPhase.REFRESHING, snapshot = null, validUntil = 0, entered = false,
+            message = if (removed == null) "" else DirectoryMessage.REMOVED))
+        val operation = view.version
+        enqueue({ failRefresh(page, operation, DirectoryMessage.REMOVE_BUSY, removed) }) {
+            try {
+                if (!synchronized(this) { matches(page, operation) && client === active }) return@enqueue
                 val snapshot = active.devices()
                 synchronized(this) {
                     if (matches(page, operation)) {
                         require(identity == (snapshot.username to snapshot.self)) { DirectoryMessage.INVALID_SNAPSHOT }
-                        verified(snapshot)
+                        verified(snapshot, when {
+                            removed == null -> ""
+                            snapshot.canRemove(removed) -> DirectoryMessage.REMOVED_PRESENT
+                            else -> DirectoryMessage.REMOVED
+                        })
                     }
                 }
             } catch (e: Exception) {
-                failRefresh(page, operation, DirectoryMessage.safe(e, DirectoryMessage.REFRESH))
-            } catch (_: LinkageError) { failRefresh(page, operation, DirectoryMessage.REFRESH) }
+                val message = (e as? DirectoryActionFailure)?.problem?.hint ?: DirectoryMessage.safe(e, DirectoryMessage.REFRESH)
+                failRefresh(page, operation, message, removed)
+            } catch (_: LinkageError) { failRefresh(page, operation, DirectoryMessage.REFRESH, removed) }
         }
     }
 
-    @Synchronized private fun failRefresh(page: Any, operation: Long, message: String) {
+    @Synchronized private fun failRefresh(page: Any, operation: Long, message: String, removed: String?) {
         if (!matches(page, operation)) return
         if (message in listOf(DirectoryMessage.EXPIRED, DirectoryMessage.BLOCKED, DirectoryMessage.INVALID_SNAPSHOT)) {
-            retire(message)
-        } else update(view.copy(phase = DirectoryPhase.READY, message = message))
+            retire(if (removed == null) message else DirectoryMessage.REMOVED + message)
+        } else update(view.copy(phase = DirectoryPhase.READY,
+            message = if (removed == null) message else DirectoryMessage.REMOVED_REFRESH_FAILED))
+    }
+
+    // Only start a review from the currently displayed, verified directory. Later requests
+    // are authenticated independently and stay bound to this exact version and connection.
+    @Synchronized fun qrClient(page: Any, version: Long): C? =
+        if (qrCurrent(page, version) && now() < view.validUntil) client else null
+
+    @Synchronized fun qrCurrent(page: Any, version: Long): Boolean =
+        matches(page, version) && view.phase == DirectoryPhase.READY && !view.entered &&
+            view.snapshot != null && client != null
+
+    @Synchronized fun qrSessionExpired(page: Any, version: Long) {
+        if (qrCurrent(page, version)) retire(DirectoryMessage.EXPIRED)
     }
 
     @Synchronized fun logout(page: Any, version: Long) {

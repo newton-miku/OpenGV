@@ -24,7 +24,8 @@ type desktopModeRun struct {
 type desktopWindowRun struct {
 	cancel        context.CancelFunc
 	closing       bool
-	failureNotice string // UI thread only, retained after closing the diagnosis
+	openTool      func(string) error // inherited pipe of the current rendered directory child
+	failureNotice string             // UI thread only, retained after closing the diagnosis
 }
 
 // UI state is owned by the MyGo thread. Workers get immutable copies of the
@@ -42,7 +43,7 @@ type accountDesktopController struct {
 	options         nat.ProbeOptions
 	devHTTP         bool
 	authorize       func(context.Context) (func(), error)
-	serve           func(context.Context, *nat.DesktopPeer, string, string, uint32) error
+	serve           desktopServeFunc
 	view            *incomingViewSource
 	launch          func(context.Context, desktopChildRequest, bool, func(desktopWindowState)) error
 
@@ -489,14 +490,16 @@ func (d *accountDesktopController) connectTool(id, tool string) error {
 
 func (d *accountDesktopController) openDirectoryWindow(id string, watch bool, tool string) error {
 	p := &d.app.Account
-	if d.window != nil {
-		if tool != "" {
-			// The session already exists; its control bar owns the tool windows.
-			return desktopui.ErrSessionActive
-		}
+	if tool != "" && (!desktopui.ValidDeviceTool(tool) || watch) {
+		return errors.New("此会话不能打开该工具")
+	}
+	if tool == "" && d.window != nil {
 		return nil
 	}
 	if d.ctx.Err() != nil || d.login.token == "" || p.Busy || id == d.login.deviceID || d.app.HasInboundSession() {
+		if tool != "" {
+			return errors.New("当前无法发起远控，请稍后重试")
+		}
 		return nil
 	}
 	var target desktopui.AccountDevice
@@ -507,7 +510,24 @@ func (d *accountDesktopController) openDirectoryWindow(id string, watch bool, to
 		}
 	}
 	if target.ID == "" {
+		if tool != "" {
+			return errors.New("设备已离线或已从账号移除")
+		}
 		return nil
+	}
+	if tool != "" {
+		if why := p.Desktop.ToolBlockReason(id); why != "" {
+			return errors.New(why)
+		}
+		if op := d.window; op != nil {
+			if op.closing || p.Desktop.OutgoingID != id || op.openTool == nil {
+				return errors.New("请先关闭当前公网会话窗口")
+			}
+			return op.openTool(tool)
+		}
+		if p.Desktop.OutgoingID != "" {
+			return errors.New("会话正在结束，请稍后重试")
+		}
 	}
 	req := desktopChildRequest{Token: d.login.token, Self: d.login.deviceID, Target: target.ID, Label: target.Name, ICE: d.ice, Access: account.DesktopDirectory, ViewOnly: watch, Tool: tool}
 	if p.WallpaperJPEG != nil {
@@ -555,6 +575,7 @@ func (d *accountDesktopController) openDesktopWindow(req desktopChildRequest) {
 	v.OnCancel = func() {
 		if d.window == op {
 			op.closing = true
+			op.openTool = nil
 			v.OnShow, v.ShowError, v.DirectoryPreview = nil, "", nil
 			if op.failureNotice == "" {
 				v.Outgoing, v.OutgoingPhase = "正在关闭公网会话窗口…", desktopui.DesktopEnded
@@ -587,7 +608,11 @@ func (d *accountDesktopController) openDesktopWindow(req desktopChildRequest) {
 				d.post(func() {
 					if d.window == op && ctx.Err() == nil {
 						v.OnShow, v.ShowError, v.DirectoryPreview = nil, "", nil
+						op.openTool = nil
 						if win != nil && (win.live == nil || win.live.Err() == nil) {
+							if req.Access == account.DesktopDirectory && !req.ViewOnly && win.live != nil {
+								op.openTool = win.openTool
+							}
 							if req.Access == account.DesktopDirectory && win.preview != nil && win.live != nil {
 								bitmap := ui.NewBitmap(win.preview)
 								v.DirectoryPreview = func(id string) ui.ImageSource {

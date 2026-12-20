@@ -26,7 +26,11 @@ func TestNativeMediaEvidence(t *testing.T) {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("building native fixture: %v\n%s", err, out)
 	}
-	for _, mode := range []string{"metadata", "capture", "mf-output-faults", "software", "nvenc", "mf-profiles", "nvenc-profiles", "decoder-modes", "decoder-d3d11", "decoder-faults"} {
+	for _, mode := range []string{
+		"metadata", "capture", "capture-scale", "capture-scale-nvenc",
+		"mf-output-faults", "software", "nvenc", "mf-profiles", "nvenc-profiles",
+		"decoder-modes", "decoder-d3d11", "decoder-faults",
+	} {
 		t.Run(mode, func(t *testing.T) {
 			cmd := exec.Command(exe, mode)
 			cmd.Dir = dir

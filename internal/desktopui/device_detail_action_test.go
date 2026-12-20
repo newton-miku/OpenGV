@@ -1,13 +1,14 @@
 package desktopui
 
 import (
-	"github.com/egoist/mygo/ui"
 	"testing"
+
+	"github.com/egoist/mygo/ui"
 )
 
-// The options menu is a second surface for the same selected session, not
-// another opportunity to dial. A watch window never becomes remote control.
-func TestDetailOptionsFollowSession(t *testing.T) {
+// Directory management must not turn into a session action. The primary
+// preview remains the only control/show button, even for a watched device.
+func TestDetailOptionsAndSessionCard(t *testing.T) {
 	const id = "204958173"
 	for _, tc := range []struct {
 		name                string
@@ -38,7 +39,9 @@ func TestDetailOptionsFollowSession(t *testing.T) {
 				v.OutgoingPhase = tc.phase
 				v.OutgoingWatch = tc.watch
 			}
-			var starts, shows int
+			var starts, shows, refreshes int
+			a.Account.OnRefresh = func() { refreshes++ }
+			a.Account.OnRemove = func(string) { t.Fatal("refresh removed device") }
 			v.OnConnect = func(got string) {
 				if got != id {
 					t.Fatalf("wrong start target %s", got)
@@ -54,17 +57,31 @@ func TestDetailOptionsFollowSession(t *testing.T) {
 			}
 			a.OnConnect = func(string, string) error { t.Fatal("directory action called LAN"); return nil }
 			w := newTestWindow(t, a.View, 920, 680)
-			// Same label in the preview and options: locate the row by its position
-			// relative to Device Information (also inside the popup).
 			accountClick(t, w, "设备选项")
 			if w.HasText("进入桌面") || !w.HasText(tc.label) {
 				t.Fatalf("wrong menu for %s: %v", tc.name, w.Texts())
 			}
-			info, ok := w.Find("设备信息")
-			if !ok {
-				t.Fatal("missing popup anchor row")
+			actions := a.accountDeviceMenu(a.Account.Devices[0])
+			if len(actions) != 3 || actions[0].label != "刷新" || actions[1].label != "设备信息" || actions[2].label != "删除设备" {
+				t.Fatalf("unexpected directory menu: %+v", actions)
 			}
-			w.ClickAt(ui.Point{X: info.X + info.W/2, Y: info.Y + info.H/2 - 34})
+			var lastY float32
+			for _, item := range actions {
+				b, ok := w.AccessByRole(ui.RoleButton, item.label)
+				if !ok || b.Disabled || b.Offscreen || b.Bounds.Y <= lastY {
+					t.Fatalf("missing or misplaced %q: %+v", item.label, b)
+				}
+				lastY = b.Bounds.Y
+			}
+			accountClick(t, w, "刷新")
+			if starts != 0 || shows != 0 || refreshes != 1 || a.deviceMenuOpen {
+				t.Fatalf("menu dispatch: starts=%d shows=%d refresh=%d open=%t", starts, shows, refreshes, a.deviceMenuOpen)
+			}
+			card, ok := w.AccessByRole(ui.RoleButton, tc.label)
+			if !ok || card.Disabled == tc.active {
+				t.Fatalf("unexpected session card: %+v", card)
+			}
+			w.ClickAt(card.Bounds.Center())
 			wantStart, wantShow := 0, 0
 			if tc.active {
 				if tc.live {
@@ -73,8 +90,8 @@ func TestDetailOptionsFollowSession(t *testing.T) {
 					wantStart = 1
 				}
 			}
-			if starts != wantStart || shows != wantShow || a.deviceMenuOpen == tc.active {
-				t.Fatalf("menu dispatch: starts=%d shows=%d open=%t", starts, shows, a.deviceMenuOpen)
+			if starts != wantStart || shows != wantShow {
+				t.Fatalf("card dispatch: starts=%d shows=%d", starts, shows)
 			}
 		})
 	}

@@ -48,6 +48,38 @@ const SessionToolHint = "已在会话中，可从控制中心打开"
 // reused it instead of starting another child.
 var ErrSessionActive = errors.New(SessionToolHint)
 
+// ToolBlockReason only permits starting a new session or reusing this
+// device's live control window. Watching is never upgraded to control.
+func (v *AccountDesktopControls) ToolBlockReason(id string) string {
+	switch {
+	case v.OutgoingID == "":
+		return ""
+	case v.OutgoingPhase == DesktopEnded:
+		return "会话已结束，请先关闭原窗口"
+	case v.OutgoingID != id:
+		return "请先关闭其他设备的公网会话窗口"
+	case v.OutgoingWatch:
+		return "观看模式不能使用远控工具，请先关闭观看窗口"
+	case v.OutgoingPhase != DesktopStreaming:
+		return "正在连接，请等待远端画面"
+	default:
+		return ""
+	}
+}
+
+func (a *App) accountToolBlockReason(id string) string {
+	if id == "" || a.Nav != navDevice || a.selectedAccountID != id {
+		return "设备已不在当前详情中"
+	}
+	if reason := a.deviceToolsBlockReason(); reason != "" {
+		return reason
+	}
+	if a.Account.Busy {
+		return "设备目录正在更新"
+	}
+	return a.Account.Desktop.ToolBlockReason(id)
+}
+
 // deviceToolLabel is the human-readable name used in status messages.
 func deviceToolLabel(tool string) string {
 	switch tool {
@@ -155,7 +187,15 @@ func (a *App) availableDeviceTool(id deviceToolID) (deviceTool, string) {
 		switch id {
 		case toolFiles, toolTerminal, toolPorts:
 			target, label := a.selectedAccountID, it.label
-			it.run = func() { a.openAccountTool(target, deviceToolName(id), label) }
+			reason = a.accountToolBlockReason(target)
+			login, session, watch := a.Account.loginGeneration, a.Account.Desktop.OutgoingID, a.Account.Desktop.OutgoingWatch
+			it.run = func() {
+				// A stale click must not open a new session after logout,
+				// disconnection, or a change to the selected device.
+				if login == a.Account.loginGeneration && session == a.Account.Desktop.OutgoingID && watch == a.Account.Desktop.OutgoingWatch {
+					a.openAccountTool(target, deviceToolName(id), label)
+				}
+			}
 		case toolRestart, toolShutdown:
 			// Restart and shutdown only run inside an authenticated session, behind a
 			// confirmation box; this page can only say where that control lives.

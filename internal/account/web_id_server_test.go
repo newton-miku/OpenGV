@@ -110,11 +110,96 @@ func TestWebIDDeclineCancelAndLimits(t *testing.T) {
 	expectViewError(t, ErrSession, err)
 }
 
+func TestWebIDRemovalRetiresWaitingAndUndeliveredInvites(t *testing.T) {
+	_, c, _ := setupViewDirectory(t)
+	ctx := t.Context()
+	install := NewSecret()
+	host := testLogin(t, c, "alice", install, "Host")
+	owner := testLogin(t, c, "alice", NewSecret(), "Owner")
+	other := testLogin(t, c, "bob", install, "Other")
+	enable := func(login LoginResult) {
+		t.Helper()
+		expectViewError(t, nil, c.SetDesktopIDReceiver(ctx, login.Token, DesktopAsk, newTestViewKey(t)))
+	}
+	request := func(id string) WebIDTicket {
+		t.Helper()
+		ticket, err := c.RequestWebID(ctx, id, testWebIDViewer(t).PublicKey())
+		expectViewError(t, nil, err)
+		return ticket
+	}
+	enable(host)
+	enable(other)
+	id := host.Snapshot.DeviceID
+	ready := request(id)
+	rows, err := c.PendingWebIDs(ctx, host.Token)
+	if err != nil || len(rows) != 1 || rows[0].RequestID != ready.RequestID {
+		t.Fatal("missing request before removal", err)
+	}
+	expectViewError(t, nil, c.DeliverWebID(ctx, host.Token, id, rows[0], testWebIDFragment(t)))
+	waiting := request(id)
+	survivor := request(other.Snapshot.DeviceID)
+	expectViewError(t, nil, c.RemoveDevice(ctx, owner.Token, id))
+	_, err = c.PendingWebIDs(ctx, host.Token)
+	expectViewError(t, ErrSession, err)
+	fresh := testLogin(t, c, "alice", install, "Host")
+	enable(fresh)
+	if rows, err := c.PendingWebIDs(ctx, fresh.Token); err != nil || len(rows) != 0 {
+		t.Fatal("re-login inherited a browser request", err)
+	}
+	expectViewError(t, ErrDesktopUnavailable, c.DeclineWebID(ctx, fresh.Token, waiting.RequestID))
+	for _, ticket := range []WebIDTicket{waiting, ready} {
+		if st, err := c.WebIDStatus(ctx, ticket); err != nil || st.State != WebIDUnavailable || st.Envelope != nil {
+			t.Fatal("removed login still delivered an invitation", st.State, err)
+		}
+	}
+	if st, err := c.WebIDStatus(ctx, survivor); err != nil || st.State != WebIDWaiting {
+		t.Fatal("another account's request was revoked", st.State, err)
+	}
+	next := request(id)
+	if st, err := c.WebIDStatus(ctx, next); err != nil || st.State != WebIDWaiting {
+		t.Fatal("fresh login cannot receive new requests", st.State, err)
+	}
+	enable(fresh) // replace only the receiver key, keeping the login
+	if st, err := c.WebIDStatus(ctx, next); err != nil || st.State != WebIDUnavailable {
+		t.Fatal("a replaced receiver inherited the old request", st.State, err)
+	}
+}
+
+func TestWebIDExpiredLeaseCannotResumeDelivery(t *testing.T) {
+	_, c, advance := setupViewDirectory(t)
+	ctx := t.Context()
+	host := testLogin(t, c, "alice", NewSecret(), "Host")
+	key := newTestViewKey(t)
+	renew := func() {
+		t.Helper()
+		expectViewError(t, nil, c.SetDesktopIDReceiver(ctx, host.Token, DesktopAsk, key))
+	}
+	renew()
+	id := host.Snapshot.DeviceID
+	ticket, err := c.RequestWebID(ctx, id, testWebIDViewer(t).PublicKey())
+	expectViewError(t, nil, err)
+	advance(ViewReceiverHeartbeat)
+	renew()
+	rows, err := c.PendingWebIDs(ctx, host.Token)
+	if err != nil || len(rows) != 1 || rows[0].RequestID != ticket.RequestID {
+		t.Fatal("normal renewal lost the request", err)
+	}
+	expectViewError(t, nil, c.DeliverWebID(ctx, host.Token, id, rows[0], testWebIDFragment(t)))
+	// No browser polls during the interruption. Reopening with the very
+	// same key cannot extend consent past the old receiving lease.
+	advance(viewReceiverTTL)
+	renew()
+	if st, err := c.WebIDStatus(ctx, ticket); err != nil || st.State != WebIDUnavailable || st.Envelope != nil {
+		t.Fatal("late renewal revived an undelivered invitation", st.State, err)
+	}
+}
+
 func TestWebIDGuestReceiver(t *testing.T) {
 	server, c, _ := setupViewDirectory(t)
 	ctx := t.Context()
 	expectViewError(t, nil, server.EnableGuestDesktop())
-	guest, err := c.OpenGuestDesktopReceiver(ctx, newTestViewKey(t))
+	key := newTestViewKey(t)
+	guest, err := c.OpenGuestDesktopReceiver(ctx, key)
 	expectViewError(t, nil, err)
 	viewer := testWebIDViewer(t)
 	id, err := c.RequestWebID(ctx, guest.DeviceID, viewer.PublicKey())
@@ -129,5 +214,19 @@ func TestWebIDGuestReceiver(t *testing.T) {
 	expectViewError(t, nil, err)
 	if got, err := OpenWebIDEnvelope(viewer, guest.DeviceID, id.RequestID, *st.Envelope); err != nil || got != fragment {
 		t.Fatal("guest delivery failed", err)
+	}
+	ticket, err := c.RequestWebID(ctx, guest.DeviceID, viewer.PublicKey())
+	expectViewError(t, nil, err)
+	next, err := c.OpenGuestDesktopReceiver(ctx, key)
+	if err != nil || next.DeviceID != guest.DeviceID || next.Token == guest.Token {
+		t.Fatal("expected a fresh lease with the same public ID", err)
+	}
+	_, err = c.PendingWebIDs(ctx, guest.Token)
+	expectViewError(t, ErrSession, err)
+	if rows, err := c.PendingWebIDs(ctx, next.Token); err != nil || len(rows) != 0 {
+		t.Fatal("a replacement guest lease inherited a request", err)
+	}
+	if st, err := c.WebIDStatus(ctx, ticket); err != nil || st.State != WebIDUnavailable {
+		t.Fatal("old guest request survived replacement", st.State, err)
 	}
 }

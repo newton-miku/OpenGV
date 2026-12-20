@@ -19,8 +19,10 @@ public final class AccountDirectoryCheck {
                 new DirectoryDevice(ONLINE, "PC", true), new DirectoryDevice(OFFLINE, "Away", false)));
     }
     static final class Fake implements DirectoryConnection {
-        int logins, reads, dials, signouts, closes; String user, target;
-        String loginError, readError, logoutError, snapshotUser; Runnable duringLogin, duringRead;
+        int logins, reads, dials, signouts, closes, removals; String user, target, removed;
+        String loginError, readError, logoutError, snapshotUser; Runnable duringLogin, duringRead, duringRemoval;
+        RuntimeException removalError;
+        boolean reappears;
         public void login(String name, String pw) {
             logins++; user = name; check(pw.equals(SECRET), "credential handed only to login");
             if (duringLogin != null) duringLogin.run();
@@ -29,7 +31,16 @@ public final class AccountDirectoryCheck {
         public DirectorySnapshot devices() {
             reads++; if (duringRead != null) duringRead.run();
             if (readError != null) throw new IllegalStateException(readError);
-            return snapshot(snapshotUser != null ? snapshotUser : user);
+            DirectorySnapshot s = snapshot(snapshotUser != null ? snapshotUser : user);
+            if (removed == null || reappears) return s;
+            return new DirectorySnapshot(s.getUsername(), SELF,
+                    s.getDevices().stream().filter(d -> !d.getId().equals(removed)).toList());
+        }
+        public void removeDevice(String id) {
+            removals++;
+            if (duringRemoval != null) duringRemoval.run();
+            if (removalError != null) throw removalError;
+            removed = id;
         }
         public long connectDirectory(String id) { target = id; return ++dials; }
         public void logout() { signouts++; if (logoutError != null) throw new IllegalStateException(logoutError); }
@@ -111,8 +122,104 @@ public final class AccountDirectoryCheck {
         check(r.p.state().getMessage().contains(DirectoryMessage.REMOTE_LOGOUT) && !r.p.state().getMessage().contains(SECRET), "remote revocation failure stated locally");
         Rig restart = new Rig(); restart.denied(ONLINE, exit); check(restart.opens == 0 && restart.api.logins == 0, "process restart inert");
     }
+
+    static void removeOtherLogin() {
+        Rig r = new Rig(); r.signIn("alpha"); long shown = r.v();
+        for (String id : List.of(SELF, "999999999", "not-a-device")) r.p.removeDevice(r.page, shown, id);
+        r.p.removeDevice(new Object(), shown, ONLINE);
+        r.p.removeDevice(r.page, shown - 1, ONLINE);
+        check(r.jobs.isEmpty() && r.v() == shown, "only listed other logins on this page");
+        r.p.removeDevice(r.page, shown, OFFLINE);
+        r.p.removeDevice(r.page, shown, OFFLINE);
+        r.p.removeDevice(r.page, r.v(), ONLINE);
+        r.p.refresh(r.page, r.v());
+        check(r.jobs.size() == 1 && r.p.state().getPhase() == DirectoryPhase.REMOVING &&
+                r.p.state().getSnapshot() == null && r.p.qrClient(r.page, r.v()) == null &&
+                r.p.issue(r.page, r.v(), ONLINE) == null, "one exclusive action; no QR or desktop");
+        r.jobs.remove().invoke();
+        check(OFFLINE.equals(r.api.removed) && r.p.state().getPhase() == DirectoryPhase.REFRESHING &&
+                r.jobs.size() == 1 && r.api.reads == 1, "acknowledgement queues only a read");
+        r.drain();
+        check(!r.p.state().getSnapshot().canRemove(OFFLINE) && r.api.reads == 2 &&
+                DirectoryMessage.REMOVED.equals(r.p.state().getMessage()) && r.api.signouts == 0 &&
+                r.api.dials == 0 && r.api.removals == 1, "offline removed without signing out locally");
+        r.p.removeDevice(r.page, shown, ONLINE);
+        r.ticket();
+        r.p.removeDevice(r.page, r.v(), ONLINE);
+        check(r.jobs.isEmpty(), "stale confirmation and pending entry blocked");
+
+        Rig again = new Rig(); again.signIn("alpha"); again.api.reappears = true;
+        again.p.removeDevice(again.page, again.v(), ONLINE); again.drain();
+        check(again.api.removals == 1 && again.api.reads == 2 &&
+                DirectoryMessage.REMOVED_PRESENT.equals(again.p.state().getMessage()), "relogin is not removed again");
+    }
+
+    static void removalLifetime() {
+        Rig r = new Rig(); r.signIn("alpha");
+        r.clock += AccountDirectoryPolicy.SNAPSHOT_MS;
+        r.p.removeDevice(r.page, r.v(), ONLINE);
+        check(r.jobs.isEmpty(), "expired confirmation refused");
+        r.p.refresh(r.page, r.v()); r.drain();
+        r.p.removeDevice(r.page, r.v(), ONLINE);
+        r.clock += AccountDirectoryPolicy.SNAPSHOT_MS;
+        r.drain();
+        check(r.api.removals == 0 && r.p.state().getSnapshot() == null &&
+                DirectoryMessage.REMOVE_STALE.equals(r.p.state().getMessage()), "expiry while queued");
+        r.p.refresh(r.page, r.v()); r.drain();
+        r.p.removeDevice(r.page, r.v(), ONLINE);
+        r.p.detach(r.page); r.page = new Object(); r.p.attach(r.page); r.drain();
+        check(r.api.removals == 0 && r.p.state().getPhase() == DirectoryPhase.READY &&
+                r.p.state().getSnapshot() == null, "leaving invalidates queued confirmation");
+
+        for (boolean expired : List.of(false, true)) {
+            Rig s = new Rig(); s.signIn("alpha"); Fake old = s.api; long before = s.v();
+            if (expired) old.removalError = new DirectoryActionFailure(DirectoryActionProblem.SESSION);
+            old.duringRemoval = () -> {
+                s.p.logout(s.page, s.v()); s.drain();
+                s.api = new Fake(); s.signIn("bravo");
+            };
+            s.p.removeDevice(s.page, before, ONLINE); s.drain();
+            s.p.removeDevice(s.page, before, ONLINE); s.drain();
+            check(old.reads == 1 && old.removals == 1 && s.api.removals == 0 && s.api.reads == 1 &&
+                    s.api.signouts == 0 && "bravo".equals(s.p.state().getSnapshot().getUsername()),
+                    "late success/401 cannot refresh or retire a new login");
+        }
+    }
+
+    static void removalErrors() {
+        for (DirectoryActionProblem problem : DirectoryActionProblem.values()) {
+            Rig r = new Rig(); r.signIn("alpha");
+            r.api.removalError = problem == DirectoryActionProblem.UNKNOWN ?
+                    new IllegalStateException(SECRET) : new DirectoryActionFailure(problem);
+            r.p.removeDevice(r.page, r.v(), ONLINE); r.drain();
+            check(r.api.reads == 1 && r.api.removals == 1 && r.p.state().getSnapshot() == null &&
+                    problem.getHint().equals(r.p.state().getMessage()), "no unverified rows, retries or raw errors");
+            if (problem == DirectoryActionProblem.SESSION) {
+                check(r.p.state().getPhase() == DirectoryPhase.SIGNED_OUT && r.api.signouts == 1,
+                        "current 401 retires the login");
+            } else {
+                r.p.removeDevice(r.page, r.v(), ONLINE);
+                r.p.refresh(r.page, r.v()); r.drain();
+                check(r.api.reads == 2 && r.api.removals == 1 && r.api.signouts == 0, "manual refresh only reads");
+            }
+        }
+        Rig r = new Rig(); r.signIn("alpha"); r.api.readError = SECRET;
+        r.p.removeDevice(r.page, r.v(), ONLINE); r.drain();
+        check(r.p.state().getSnapshot() == null && DirectoryMessage.REMOVED_REFRESH_FAILED.equals(r.p.state().getMessage()),
+                "confirmed removal survives a failed list request");
+        r.api.readError = null; r.p.refresh(r.page, r.v()); r.drain();
+        check(r.api.removals == 1 && r.api.reads == 3 && !r.p.state().getSnapshot().canRemove(ONLINE),
+                "manual recovery never repeats a confirmed action");
+        r.api.snapshotUser = "bravo";
+        r.p.removeDevice(r.page, r.v(), OFFLINE); r.drain();
+        check(r.p.state().getPhase() == DirectoryPhase.SIGNED_OUT && r.p.state().getSnapshot() == null,
+                "post-removal refresh checks identity");
+    }
+
     public static void main(String[] args) {
         originAndSnapshotValidation(); actionsAndExpiry(); lifecycleAndLateResults(); errorsAndRestart();
+        removeOtherLogin(); removalLifetime(); removalErrors();
+        System.out.println("PASS: other-device logout, expiry, account switch, read-only recovery and no replay.");
         System.out.println("PASS: HTTPS, snapshot validation, self/offline, ticket expiry/replay, no dial on refresh, stale Activity/login/refresh, signout/switch, safe errors and restart.");
     }
 }

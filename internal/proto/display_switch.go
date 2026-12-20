@@ -19,6 +19,8 @@ const (
 type DisplaySwitchRequest struct {
 	ID    uint32
 	Index uint32
+	// Non-zero only for CtrlStreamSize: encoded picture, not display mode.
+	Tier uint32
 }
 
 func (r DisplaySwitchRequest) Marshal() []byte {

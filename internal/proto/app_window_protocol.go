@@ -9,8 +9,9 @@ import (
 	"unicode/utf8"
 )
 
-// AppWindowsV1 is opt-in on both ends of a LAN control session. All three
-// messages use the normal blob prefix. No native handle or PID crosses the wire.
+// AppWindowsV1 is opt-in on a LAN control session. Public control requires
+// AppWindowPartsV1 and local approval; replies there are split into bounded
+// parts. No native handle or PID crosses the wire.
 const (
 	CtrlAppWindowRequest  = 60
 	CtrlAppWindowList     = 61
@@ -59,15 +60,18 @@ type AppWindow struct {
 }
 
 type AppWindowList struct {
-	TextInput bool        `json:"textInput,omitempty"`
-	Native    bool        `json:"native,omitempty"`
-	Denied    bool        `json:"denied,omitempty"`
-	Windows   []AppWindow `json:"windows,omitempty"`
+	// On WindowUnavailable only, the otherwise unused input-blocked bit
+	// distinguishes OS capture denial. Older peers keep their generic error.
+	CaptureDeniedV1 bool        `json:"captureDeniedV1,omitempty"`
+	TextInput       bool        `json:"textInput,omitempty"`
+	Native          bool        `json:"native,omitempty"`
+	Denied          bool        `json:"denied,omitempty"`
+	Windows         []AppWindow `json:"windows,omitempty"`
 }
 
 func ParseAppWindowList(b []byte) (AppWindowList, error) {
 	var l AppWindowList
-	if len(b) > MaxAppWindowList || !utf8.Valid(b) || json.Unmarshal(b, &l) != nil || len(l.Windows) > 256 || (l.Denied && (l.TextInput || l.Native || len(l.Windows) > 0)) {
+	if len(b) > MaxAppWindowList || !utf8.Valid(b) || json.Unmarshal(b, &l) != nil || len(l.Windows) > 256 || (l.Denied && (l.TextInput || l.Native || l.CaptureDeniedV1 || len(l.Windows) > 0)) {
 		return AppWindowList{}, errWindow
 	}
 	seen := map[uint64]bool{}

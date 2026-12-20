@@ -110,15 +110,18 @@ type session struct {
 	enc                    *media.Encoder
 	dispIdx                int
 	devName                string
-	capW                   int // encoder/wire dimensions; raw DXGI dimensions live in inviteFrames
+	capW                   int // encoder/wire dimensions; scalers retain the raw DXGI dimensions
 	capH                   int
 	inviteFrames           *webInviteFrames
+	streamTier             uint32 // zero: native, no explicit cap yet
+	streamScale            *streamScaler
+	lastStreamResize       time.Time
 	inviteTier             proto.InviteVideoTier // fixed before opening the encoder
 	displayRefreshHz       uint32                // immutable until the selected capture is reopened
 	vidAddr                *net.UDPAddr
 	audAddr                *net.UDPAddr
 	frameID                uint16
-	videoTailV1            uint32             // video worker only; last complete local UDP write, not an ACK
+	videoTailV1            uint32             // video worker only; last complete local write, not an ACK
 	repair                 *videoRepairSender // private to an admitted, bound LAN controller
 	seq                    uint16
 	stop                   atomic.Bool
@@ -137,6 +140,7 @@ type session struct {
 	lanDeviceID            string // display label snapshotted after admission
 	requestIDR             keyframeRequests
 	codecMask, activeCodec byte
+	publicVideo            atomic.Uint32 // first admitted reply only: 0 = legacy; otherwise 1 + decoder mask
 	codecKey               bool
 	onlyAVC                atomic.Bool
 	requestedRate          atomic.Int32
@@ -166,6 +170,8 @@ type session struct {
 	// 以及一条寄生在控制通道上的文件传输（svc）通道。
 	toolMu      sync.Mutex
 	term        *termSession
+	mux         *terminalMux
+	extraPrompt bool // protected by inputMu; disallow remote approval
 	ports       map[uint32]*portSession
 	svc         *svcBridge
 	toolsClosed bool
@@ -297,8 +303,9 @@ func (s *session) marshalEncoderReport(name string, pi ident.PeerInfo) ([]byte, 
 	// Never inherit a tail from the identity. Every encoder restart sets
 	// needsIDR until a complete new keyframe has replaced the previous tail.
 	pi.VideoTailV1 = 0
+	pi.PublicVideoV1 = s.supportsPublicVideo()
 	pi.VideoRepairV1 = s.repair != nil && s.allowVideoTail()
-	if s.allowVideoTail() && !s.needsIDR {
+	if (s.allowVideoTail() || s.publicTailEnabled()) && !s.needsIDR {
 		pi.VideoTailV1 = s.videoTailV1
 	}
 	pi.VideoRatesV1, pi.CaptureFPS10, pi.EncodeFPS10 = s.ratesReady, s.captureFPS10, s.encodeFPS10
@@ -311,6 +318,8 @@ func (s *session) marshalEncoderReport(name string, pi ident.PeerInfo) ([]byte, 
 	pi.QualityControlV1 = !s.watchOnly
 	pi.QualitySettingsV1 = !s.watchOnly
 	pi.DisplaySwitchV1 = s.displaySwitchV1
+	pi.StreamSizeV1 = s.supportsStreamSize()
+	pi.TerminalMuxV1 = s.supportsTerminalMux()
 	// Never inherit a binding from the identity or label another output with it.
 	pi.DisplaySwitchID, pi.CaptureDisplay = 0, 0
 	if s.displaySwitchV1 && s.ackedSwitchID != 0 && s.ackedDisplay == s.dispIdx {
@@ -325,7 +334,8 @@ func (s *session) marshalEncoderReport(name string, pi ident.PeerInfo) ([]byte, 
 			pi.GameTag = s.mouseScene.tag
 		}
 	}
-	pi.AppWindowsV1 = s.apps != nil
+	pi.AppWindowsV1 = s.apps != nil && s.desktop == nil
+	pi.AppWindowPartsV1 = s.apps != nil && s.desktop != nil
 	pi.LimitedAssist = s.limitedAssist
 	jb, err := json.Marshal(pi)
 	if err != nil {
@@ -909,6 +919,7 @@ func (s *session) openPipeline(device string) error {
 	}
 	encW, encH := w, h
 	var fit *webInviteFrames
+	var scaler *streamScaler
 	if s.h.webInvite {
 		d := s.displays[s.dispIdx] // the physical rect to which admitted input will be mapped
 		s.h.refreshDisplays()
@@ -923,15 +934,21 @@ func (s *session) openPipeline(device string) error {
 		}
 		encW, encH = fit.width, fit.height
 		w, h = int(d.Width), int(d.Height) // display refresh is in physical coordinates
-	} else if !proto.ValidNV12Dimensions(uint32(w), uint32(h)) {
-		c.Close()
-		return fmt.Errorf("unsupported display size: %d × %d", w, h)
+	} else {
+		encW, encH, scaler = fitStreamCapture(w, h, s.streamTier, c.SetOutputSize)
+		if encW == 0 || encH == 0 {
+			c.Close()
+			return fmt.Errorf("unsupported display size: %d × %d", w, h)
+		}
+		if scaler != nil {
+			log.Printf("Stream fit %dx%d -> %dx%d (GPU: %v)", w, h, encW, encH, scaler.gpu)
+		}
 	}
 	if err := s.openProfileEncoder(encW, encH, s.profileOpener()); err != nil {
 		c.Close()
 		return err
 	}
-	s.cap, s.inviteFrames = c, fit
+	s.cap, s.inviteFrames, s.streamScale = c, fit, scaler
 	s.displayRefreshHz = 0
 	if !s.watchOnly {
 		s.displayRefreshHz = selectedRefreshHint(device, w, h, winapi.DisplayCurrent)
@@ -941,6 +958,11 @@ func (s *session) openPipeline(device string) error {
 
 func (s *session) closePipeline() {
 	s.resetRepair()
+	if s.streamScale != nil {
+		s.streamScale.clear()
+		s.streamScale = nil
+	}
+	s.activeCodec, s.codecKey = 0, false
 	s.videoTailV1 = 0 // display switch, restore or capture loss; keep frameID continuous
 	if s.inviteFrames != nil {
 		clear(s.inviteFrames.scratch)
@@ -1102,8 +1124,10 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 		}
 		requestedIDR = s.requestIDR.take(&s.pacing) || requestedIDR
 		now := time.Now()
-		needKey := requestedIDR || s.needsIDR
-		fresh := fr.P != nil && fr.Len > 0
+		fresh := s.streamScale.accepts(fr)
+		// Don't coalesce the first BGRA acquisition after losing the NVENC
+		// surface. It may be the last desktop update before a long idle.
+		needKey := requestedIDR || s.needsIDR || fresh && s.nvenc && !fr.NV12
 		if fresh {
 			captured++
 		}
@@ -1142,7 +1166,7 @@ func (s *session) runVideoLoop(configure, restart func(videoProfile) bool) {
 			if s.videoStopped() {
 				return
 			}
-			if fr.P == nil || fr.Len <= 0 {
+			if !s.streamScale.accepts(fr) {
 				continue
 			}
 			s.pacing.cached(now)
@@ -1228,8 +1252,14 @@ func (s *session) prepareAVCRestart() bool {
 	if !s.nvenc || s.activeCodec == 0 || !s.onlyAVC.Load() {
 		return false
 	}
+	s.resetNVCodec()
+	return true
+}
+
+func (s *session) resetNVCodec() {
 	s.nvenc, s.nvencTried, s.needsIDR, s.codecKey = false, false, true, false
-	// This frame was already acquired before onlyAVC was observed. Give
+	s.activeCodec, s.idrSeen = 0, false
+	// This frame was already acquired before the switch was observed. Give
 	// it a fresh tag; neither the old stream's receipt nor the old pending
 	// tail may qualify the new encoder.
 	s.pacing.newSource()
@@ -1238,13 +1268,45 @@ func (s *session) prepareAVCRestart() bool {
 	s.videoTailV1 = 0
 	s.resetRepair()
 	s.resetVideoRates()
+}
+
+// Called after closing NVENC, including when an AVC-only restart could not
+// open its replacement. The standby MFT may have rejected the last profile.
+func (s *session) fallbackToMF(open openVideoEncoder) bool {
+	s.nvenc, s.activeCodec, s.codecKey = false, 0, false
+	s.lastEncoder, s.videoTailV1 = "", 0
+	s.pacing.disable()
+	if s.fallbackDirty {
+		if !s.reopenEncoder(s.activeProfile(), false, open) {
+			return false
+		}
+	} else {
+		s.encoderBoundary()
+	}
+	s.nvencTried = true // stay on MF until the next encoder reopen
 	return true
+}
+
+func (s *session) prepareAVCRestartForFrame(fr media.Frame) bool {
+	return fr.NV12 && s.prepareAVCRestart()
 }
 
 // encodeVideo returns the capture sequence attributed to this output, never
 // the sequence merely offered on this call. Compatibility paths do not tag.
 func (s *session) encodeVideo(fr media.Frame, forceKey bool) ([]byte, uint64) {
-	if s.prepareAVCRestart() {
+	if scale := s.streamScale; scale != nil {
+		if scale.width != s.capW || scale.height != s.capH {
+			return nil, 0
+		}
+		fr = scale.fit(fr)
+		if fr.P == nil {
+			return nil, 0
+		}
+	}
+	// BGRA means conversion failed: there is no current registered texture
+	// to restart on, even if an AVC-only request arrived on this frame.
+	restartCodec := s.prepareAVCRestartForFrame(fr) || s.preparePublicCodec(fr)
+	if restartCodec {
 		media.NvencClose()
 		forceKey = true
 	}
@@ -1272,34 +1334,28 @@ func (s *session) encodeVideo(fr media.Frame, forceKey bool) ([]byte, uint64) {
 			log.Printf("NVENC unavailable: %s (using selected MF encoder)", media.NvencErr())
 		}
 	}
-	if s.nvenc {
-		if fr.NV12 {
-			var tag uint64
-			if s.pacing.enabled {
-				tag = s.pacing.latest
-			}
-			nal, key, status, seq := media.NvencEncodeTracked(forceKey, tag)
-			s.codecKey = key
-			if status >= 0 {
-				return nal, seq
-			}
-			log.Printf("NVENC encode failed: %s", media.NvencErr())
+	if s.nvenc && fr.NV12 {
+		var tag uint64
+		if s.pacing.enabled {
+			tag = s.pacing.latest
 		}
+		nal, key, status, seq := media.NvencEncodeTracked(forceKey, tag)
+		s.codecKey = key
+		if status >= 0 {
+			return nal, seq
+		}
+		log.Printf("NVENC encode failed: %s", media.NvencErr())
+	}
+	if s.nvenc || restartCodec || s.fallbackDirty {
 		// New encoder, new reference chain. Never feed a stale NV12 texture
 		// or send MF inter frames against the preceding NVENC stream.
-		media.NvencClose()
-		s.activeCodec = 0
-		s.nvenc, s.needsIDR, forceKey = false, true, true
-		s.pacing.disable()
-		s.encoderBoundary()
-		if s.fallbackDirty {
-			// The standby MFT did not accept the last rate. Never send even one
-			// frame from it at an obsolete profile (especially on TURN).
-			if !s.reopenEncoder(s.activeProfile(), false, s.profileOpener()) {
-				return nil, 0
-			}
-			s.nvencTried = true // this backend just failed; stay on the MFT
+		if s.nvenc {
+			media.NvencClose()
 		}
+		if !s.fallbackToMF(s.profileOpener()) {
+			return nil, 0
+		}
+		forceKey = true
 		log.Printf("Switching to MF at an IDR boundary; near-static preview off")
 	}
 	// A live NVENC fallback may reach this point without a tracked
@@ -1332,7 +1388,14 @@ func (s *session) sendFragments(nal []byte) bool {
 		if s.videoStopped() {
 			return false
 		}
-		return s.desktop.sendVideo(s, nal) && !s.videoStopped()
+		id := s.frameID
+		if len(nal) == 0 || !s.desktop.sendVideo(s, nal) || s.videoStopped() {
+			return false
+		}
+		if s.publicTailEnabled() {
+			s.videoTailV1 = uint32(id) + 1
+		}
+		return true
 	}
 	var write func([]byte, *net.UDPAddr) (int, error)
 	if s.h != nil && s.h.vid != nil {
@@ -1487,6 +1550,9 @@ func (s *session) applyMode(req [3]uint32) {
 
 // switchDisplay runs on the video worker, between complete UDP frames.
 func (s *session) switchDisplay(req proto.DisplaySwitchRequest) bool {
+	if req.Tier != 0 {
+		return s.switchStreamSize(req)
+	}
 	status := proto.DisplaySwitchRejected
 	if req.Index < uint32(len(s.displays)) && int(req.Index) != s.dispIdx {
 		// A display list position is session-local. Recheck the captured DXGI
@@ -1605,7 +1671,7 @@ func (s *session) controlLoop() {
 		}
 		if s.limitedAssist && !s.watchOnly && !proto.WatchClientControl(typ) {
 			switch typ {
-			case proto.CtrlVideoAVC, proto.CtrlInputEvent, proto.CtrlTextInput, proto.CtrlStats, proto.CtrlQualityRequest, proto.CtrlQualitySettings, proto.CtrlAppWindowRequest, proto.CtrlVideoRepair:
+			case proto.CtrlVideoAVC, proto.CtrlInputEvent, proto.CtrlTextInput, proto.CtrlStats, proto.CtrlQualityRequest, proto.CtrlQualitySettings, proto.CtrlAppWindowRequest, proto.CtrlVideoRepair, proto.CtrlStreamSize:
 			default:
 				return
 			}
@@ -1716,15 +1782,22 @@ func (s *session) controlLoop() {
 			case s.dispCh <- (proto.DisplaySwitchRequest{Index: binary.LittleEndian.Uint32(b)}):
 			default:
 			}
-		case proto.CtrlDisplaySwitch:
+		case proto.CtrlDisplaySwitch, proto.CtrlStreamSize:
 			if !s.displaySwitchV1 {
 				return
 			}
-			b, err := proto.ReadN(s.c, proto.DisplaySwitchRequestSize)
+			size, parse := proto.DisplaySwitchRequestSize, proto.ParseDisplaySwitchRequest
+			if typ == proto.CtrlStreamSize {
+				if !s.supportsStreamSize() {
+					return
+				}
+				size, parse = proto.StreamSizeRequestSize, proto.ParseStreamSizeRequest
+			}
+			b, err := proto.ReadN(s.c, size)
 			if err != nil {
 				return
 			}
-			req, err := proto.ParseDisplaySwitchRequest(b)
+			req, err := parse(b)
 			if err != nil {
 				return
 			}

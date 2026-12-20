@@ -66,6 +66,9 @@ func runAppProxyFixture() error {
 				return
 			}
 			a.showPicker()
+			if a.view.Loading {
+				a.receiveList(proto.AppWindowList{Native: true, Windows: items})
+			}
 			if err := checkNativeProxy(a, left); err != nil {
 				result = err
 				return
@@ -86,13 +89,23 @@ func runAppProxyFixture() error {
 				return
 			}
 			left.cancelPoll()
+			a.present(proto.AppWindowFrame{WindowStream: left.WindowStream, Status: proto.WindowIdle}, nil)
+			if !left.view.Surface.DisplayBusy || a.view.Opened[0].Status != "调整中…" {
+				result = errors.New("idle let through input using the pre-resize geometry")
+				return
+			}
+			left.cancelPoll()
 			a.present(proto.AppWindowFrame{WindowStream: left.WindowStream, Status: proto.WindowMinimized}, nil)
-			if a.view.Opened[0].Frame != nil || a.view.Opened[1].Frame == nil {
+			if a.view.Opened[0].Frame != nil || a.view.Opened[1].Frame == nil || !a.catalogItem(left.ID).Minimized || left.view.Surface.FrameWidth != 0 {
 				result = errors.New("minimized proxy retained its last frame or cleared another preview")
 				return
 			}
 			left.cancelPoll()
 			a.present(proto.AppWindowFrame{WindowStream: left.WindowStream, Status: proto.WindowImage}, image.NewRGBA(image.Rect(0, 0, 420, 240)))
+			if a.catalogItem(left.ID).Minimized || left.view.Surface.Status != "" || a.view.Opened[0].Frame == nil || left.view.Surface.DisplayBusy {
+				result = errors.New("restored image retained a stale minimized or busy state")
+				return
+			}
 			before := left.window.Bounds()
 			right.window.Minimize()
 			a.view.ToggleLayout()
@@ -133,6 +146,9 @@ func runAppProxyFixture() error {
 			// Opening a third window must undo the old two-window layout.
 			a.view.ToggleLayout()
 			a.showPicker()
+			if a.view.Loading {
+				a.receiveList(proto.AppWindowList{Native: true, Windows: items})
+			}
 			a.open(proto.AppWindow{ID: 300, Title: "测试窗口 C", Width: 480, Height: 320})
 			third := a.windows[300]
 			if third == nil || len(a.view.Opened) != 3 || a.view.Tiled || left.window.Bounds() != before {
@@ -156,15 +172,26 @@ func runAppProxyFixture() error {
 						return
 					}
 				}
+				a.updateNative(third, &proto.NativeWindowInfo{Width: 560, Height: 280, DPI: 96})
+				a.updateNative(third, &proto.NativeWindowInfo{Width: 500, Height: 250, DPI: 96})
+				if !third.size.pending {
+					result = errors.New("new geometry applied on top of a tiled pane")
+					return
+				}
 				a.showPicker()
 				a.view.ToggleLayout()
-				if !third.window.IsMaximized() || left.window.Bounds() != before {
+				if !third.window.IsMaximized() || !third.size.pending || left.window.Bounds() != before {
 					result = errors.New("three-window layout lost maximized state or bounds")
+					return
+				}
+				third.window.Unmaximize()
+				if x, y := third.window.ContentSize(); third.size.pending || x != 500 || y != 250 {
+					result = fmt.Errorf("restoring a pane lost the latest native size: %dx%d", x, y)
 					return
 				}
 			}
 			a.present(proto.AppWindowFrame{WindowStream: third.WindowStream, Status: proto.WindowGone}, nil)
-			if !third.window.IsDestroyed() || len(a.view.Opened) != 2 || w.IsDestroyed() {
+			if !third.window.IsDestroyed() || third.video.active() || len(a.view.Opened) != 2 || w.IsDestroyed() {
 				result = errors.New("remote close did not remove only its own local task")
 				return
 			}
@@ -178,11 +205,28 @@ func runAppProxyFixture() error {
 				result = errors.New("closing one proxy closed another window")
 				return
 			}
+			a.present(proto.AppWindowFrame{WindowStream: right.WindowStream, Status: proto.WindowUnavailable}, nil)
+			if right.video.active() || right.timer != nil || right.view.Surface.OnInput != nil || a.view.Opened[0].Frame != nil {
+				result = errors.New("terminal failure retained a live route, input or preview")
+				return
+			}
 			picker := a.picker
 			w.Close()
 			if !right.window.IsDestroyed() || !picker.IsDestroyed() || len(a.windows) != 0 || len(resizingProxies) != 0 {
 				result = errors.New("desktop shutdown left a window alive")
 				return
+			}
+			closes := map[proto.WindowStream]int{}
+			for len(a.requests) > 0 {
+				if q := <-a.requests; q.Op == proto.WindowClose {
+					closes[q.WindowStream]++
+				}
+			}
+			for _, p := range []*appProxy{left, right, third} {
+				if closes[p.WindowStream] != 1 {
+					result = fmt.Errorf("expected one close per stream, got %v", closes)
+					return
+				}
 			}
 			result = nil
 		})
@@ -191,6 +235,29 @@ func runAppProxyFixture() error {
 		return err
 	}
 	return result
+}
+
+func TestAppWindowProxyBounds(t *testing.T) {
+	area := mygo.Rectangle{X: -1920, Y: -300, Width: 1920, Height: 1040}
+	for _, tc := range []struct{ source, want image.Point }{
+		{image.Pt(160, 100), image.Pt(260, 163)},
+		{image.Pt(200, 75), image.Pt(400, 150)},
+		{image.Pt(500, 250), image.Pt(500, 250)},
+		{image.Pt(3840, 2160), image.Pt(1778, 1000)},
+		{image.Pt(100, 3000), image.Pt(260, 1000)},
+	} {
+		for _, c := range []image.Point{image.Pt(-920, 170), image.Pt(3000, 8000), image.Pt(-9000, -7000)} {
+			got := proxyBounds(area, c, tc.source)
+			if image.Pt(got.Width, got.Height) != tc.want || got.X < area.X || got.Y < area.Y ||
+				got.X+got.Width > area.X+area.Width || got.Y+got.Height > area.Y+area.Height {
+				t.Errorf("%v at %v: got %v, want %v inside %v", tc.source, c, got, tc.want, area)
+			}
+		}
+	}
+	small := mygo.Rectangle{X: -200, Y: 30, Width: 215, Height: 132}
+	if got := proxyBounds(small, image.Point{}, image.Pt(300, 600)); got != small {
+		t.Fatalf("minimum size overflow on small display: %v", got)
+	}
 }
 
 func TestAppWindowTileGeometry(t *testing.T) {
@@ -243,21 +310,37 @@ func checkNativeProxy(a *appWorkspace, p *appProxy) error {
 	if q := <-a.requests; q.Op != proto.WindowPullNative || q.Width != 0 || q.Height != 0 {
 		return fmt.Errorf("auto-size echoed to host: %v", q)
 	}
-	simulateDrag := func() proto.AppWindowRequest {
-		r := windows.Rect{Left: 10, Top: 10, Right: 570, Bottom: 310}
-		send.Call(hwnd, 0x0214, 8, uintptr(unsafe.Pointer(&r)))
+	simulateDrag := func() (proto.AppWindowRequest, bool) {
+		r := windows.Rect{Left: 10, Top: 10, Right: 910, Bottom: 270}
+		send.Call(hwnd, 0x0214, 2, uintptr(unsafe.Pointer(&r))) // WMSZ_RIGHT
 		p.window.SetContentSize(560, 300)
 		send.Call(hwnd, 0x0232, 0, 0)
+		p.window.SetContentSize(530, 260) // not part of the gesture
 		a.pull(p)
-		return <-a.requests
+		return (<-a.requests).AppWindowRequest, r.Bottom != 270
 	}
-	if q := simulateDrag(); q.Width != 560 || q.Height != 300 || q.WindowStream != p.WindowStream {
+	if q, constrained := simulateDrag(); constrained || q.Width != 560 || q.Height != 300 || q.WindowStream != p.WindowStream || !p.view.Surface.DisplayBusy {
 		return fmt.Errorf("resize not relayed to correct proxy: %v", q)
 	}
-	p.size.lastSent = time.Time{}
+	b := p.window.ContentBounds()
+	a.present(proto.AppWindowFrame{WindowStream: p.WindowStream, Status: proto.WindowIdle,
+		Native: &proto.NativeWindowInfo{Width: 750, Height: 375, DPI: 144, Resizable: true}}, nil)
+	p.cancelPoll()
+	if !p.size.pending || p.view.Surface.DisplayBusy || p.window.ContentBounds() != b ||
+		a.catalogItem(p.ID).Width != 750 || a.catalogItem(p.ID).Height != 375 {
+		return errors.New("idle geometry was lost or fought an active border gesture")
+	}
+	p.size.lastGesture, p.size.lastSent = time.Time{}, time.Time{}
+	a.pull(p)
+	if q := <-a.requests; q.Width != 0 || q.Height != 0 || p.size.pending {
+		return errors.New("deferred fit was lost or echoed")
+	}
+	if got := p.window.ContentBounds(); got.X != b.X || got.Y != b.Y || got.Width != 500 || got.Height != 250 {
+		return fmt.Errorf("deferred fit shifted the anchor or lost the source aspect: %v -> %v", b, got)
+	}
 	p.view.LocalScaleOnly = true
-	if q := simulateDrag(); q.Width != 0 || q.Height != 0 {
-		return errors.New("local-only scaling changed the remote app")
+	if q, constrained := simulateDrag(); !constrained || q.Width != 0 || q.Height != 0 || p.view.Surface.DisplayBusy {
+		return errors.New("local-only scaling lost aspect or changed the remote app")
 	}
 	p.view.LocalScaleOnly = false
 	return nil

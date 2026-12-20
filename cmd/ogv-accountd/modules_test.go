@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -21,6 +22,62 @@ import (
 	"opengv/internal/invitesignal"
 	"opengv/internal/turnrelay"
 )
+
+func TestAccountServiceLoginOptions(t *testing.T) {
+	t.Setenv(turnBandwidthEnv, "")
+	os.Unsetenv(turnBandwidthEnv)
+	base := []string{"serve", "--listen=127.0.0.1:0", "--dev-http", "--data-dir=" + t.TempDir()}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := run(ctx, append(base, "--smtp-host=smtp.example.com"), nil, io.Discard); err == nil || !strings.Contains(err.Error(), "--mail-from") {
+		t.Fatal("SMTP must require a deployment-specific sender", err)
+	}
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("qr=%t", enabled), func(t *testing.T) {
+			args := base
+			if enabled {
+				// Configuring a mailer does not contact the example service.
+				args = append(args, "--enable-qr-login", "--smtp-host=smtp.example.com", "--mail-from=noreply@example.com")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			ready, done := make(readyWriter, 1), make(chan error, 1)
+			go func() { done <- run(ctx, args, nil, ready) }()
+			select {
+			case err := <-done:
+				t.Fatal("unexpected early exit", err)
+			case <-ctx.Done():
+				t.Fatal("no ready signal")
+			case line := <-ready:
+				_, address, ok := strings.Cut(line, "listening on ")
+				if !ok || !strings.HasPrefix(address, "http://127.0.0.1:") {
+					t.Fatal("missing loopback listener")
+				}
+				client, err := account.NewClient(strings.Fields(address)[0], true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ticket, err := client.StartQRLogin(ctx, account.NewSecret(), "Fixture")
+				if enabled {
+					if err != nil || client.CancelQRLogin(ctx, ticket) != nil {
+						t.Fatal("cannot create and cancel a local QR login", err)
+					}
+				} else if !errors.Is(err, account.ErrQRLoginUnavailable) {
+					t.Fatal("QR sign-in must be opt-in", err)
+				}
+			}
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("shutdown timeout")
+			}
+		})
+	}
+}
 
 func TestEmbeddedPreflight(t *testing.T) {
 	t.Setenv(turnBandwidthEnv, "")

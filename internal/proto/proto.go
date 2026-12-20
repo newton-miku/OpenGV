@@ -100,7 +100,7 @@ const (
 // watch-only scope.
 func ToolClientControl(typ uint32) bool {
 	switch typ {
-	case CtrlTerminalOpen, CtrlTerminalInput, CtrlTerminalResize, CtrlTerminalClose,
+	case CtrlTerminalOpen, CtrlTerminalInput, CtrlTerminalResize, CtrlTerminalClose, CtrlTerminalMux,
 		CtrlPortMapOpen, CtrlPortMapData, CtrlPortMapClose, CtrlSvcData:
 		return true
 	default:
@@ -111,7 +111,7 @@ func ToolClientControl(typ uint32) bool {
 // ToolHostControl reports the host->client tool messages.
 func ToolHostControl(typ uint32) bool {
 	switch typ {
-	case CtrlTerminalData, CtrlTerminalClose, CtrlPortMapData, CtrlPortMapClose, CtrlPortMapResult, CtrlSvcData:
+	case CtrlTerminalData, CtrlTerminalClose, CtrlTerminalMux, CtrlPortMapData, CtrlPortMapClose, CtrlPortMapResult, CtrlSvcData:
 		return true
 	default:
 		return false

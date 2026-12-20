@@ -315,6 +315,15 @@ inline bool av1ReadbackInter(const uint8_t* p, size_t n) {
         p[3] >= 24 && p[3] < 128 && (p[4] & 0xf0) == 0x30 && hasAV1Picture(p, n);
 }
 
+// Fit one edge exactly, rounding the other down to an even NV12 edge.
+// Validate the full Go int before narrowing to a D3D11 UINT.
+constexpr bool captureOutputSize(uint32_t sw, uint32_t sh, int64_t w, int64_t h) {
+    if (w <= 0 || h <= 0 || w > sw || h > sh || w % 2 || h % 2) return false;
+    const uint64_t byWidth = uint64_t(w) * sh, byHeight = uint64_t(h) * sw;
+    return byWidth >= byHeight ? byWidth - byHeight < 2ULL * sw
+                               : byHeight - byWidth < 2ULL * sh;
+}
+
 struct Bounds {
     uint32_t w, h;
     int32_t r[4]{};

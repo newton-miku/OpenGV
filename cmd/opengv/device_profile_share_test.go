@@ -26,6 +26,9 @@ func (f profileSendFixture) ReportDeviceProfile(c context.Context, tok string, p
 func (f profileSendFixture) ReportGuestDeviceProfile(c context.Context, tok string, key *account.ViewKey, p account.DeviceProfile) error {
 	return f(c, tok, key, p)
 }
+func (f profileSendFixture) SetDeviceProfileSharing(context.Context, string, account.ProfileSharing) (account.ProfileSharing, error) {
+	panic("diagnostic report changed directory consent")
+}
 
 func TestDeviceProfileNoCollectionForStaleOrUnboundConsent(t *testing.T) {
 	var collects, sends atomic.Int32

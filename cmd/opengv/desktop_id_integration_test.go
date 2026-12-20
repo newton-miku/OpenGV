@@ -74,7 +74,7 @@ func TestDesktopIDReceiverLoopback(t *testing.T) {
 					authCalls.Add(1)
 					return func() { released <- struct{}{} }, ctx.Err()
 				},
-				serve: func(ctx context.Context, p *nat.DesktopPeer, id, name string, _ uint32) error {
+				serve: func(ctx context.Context, p *nat.DesktopPeer, id, name string, _ uint32, _ desktopExtraConsent) error {
 					serveCalls.Add(1)
 					if id != receiver.Snapshot.DeviceID {
 						return errors.New("receiver identity mismatch")

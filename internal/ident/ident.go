@@ -36,6 +36,7 @@ type PeerInfo struct {
 	Transport       string `json:"transport,omitempty"`
 	Encryption      string `json:"encryption,omitempty"`
 	VideoRepairV1   bool   `json:"videoRepairV1,omitempty"` // bounded retransmission, LAN control only
+	StreamSizeV1    bool   `json:"streamSizeV1,omitempty"`
 	DisplaySwitchV1 bool   `json:"displaySwitchV1,omitempty"`
 	// Host-local completion times, not RTT. Omitted without enough samples.
 	VideoWriteP95US   uint32 `json:"videoWriteP95Us,omitempty"`
@@ -44,6 +45,7 @@ type PeerInfo struct {
 	EncodeFPS10       uint32 `json:"encodeFPS10,omitempty"`
 	VideoRatesV1      bool   `json:"videoRatesV1,omitempty"`
 	DesktopCodecsV1   uint8  `json:"desktopCodecsV1,omitempty"`
+	PublicVideoV1     bool   `json:"publicVideoV1,omitempty"` // host offers codec negotiation and a last-write watermark
 	TextInputV1       bool   `json:"textInputV1,omitempty"`
 	// Receive preference only. Absence keeps the legacy TCP image behavior.
 	ClipboardTextOnly bool   `json:"clipboardTextOnly,omitempty"`
@@ -52,6 +54,8 @@ type PeerInfo struct {
 	GameTag           string `json:"gameTag,omitempty"`
 	// Zero means a free pointer; positive values are one-based display slots.
 	RelativeDisplay  uint32 `json:"relativeDisplay,omitempty"`
+	TerminalMuxV1    bool   `json:"terminalMuxV1,omitempty"`
+	AppWindowPartsV1 bool   `json:"appWindowPartsV1,omitempty"` // ICE replies require bounded, ordered chunks
 	AppWindowsV1     bool   `json:"appWindowsV1,omitempty"`
 	LimitedAssist    bool   `json:"limitedAssist,omitempty"` // LAN receiver: no desktop tools or clipboard
 	MediaBindingV1   bool   `json:"mediaBindingV1,omitempty"`
@@ -74,7 +78,7 @@ type PeerInfo struct {
 	// ceiling, so a controller must not send more than that without it.
 	MaxQualityFPS uint32 `json:"maxQualityFps,omitempty"`
 
-	// VideoTailV1 is the last fully written LAN control video frame ID + 1
+	// VideoTailV1 is the last fully written control video frame ID + 1
 	// (1..65536; zero means unknown). It does not imply peer receipt.
 	VideoTailV1 uint32 `json:"videoTailV1,omitempty"`
 }

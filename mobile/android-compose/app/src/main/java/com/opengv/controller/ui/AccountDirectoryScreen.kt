@@ -3,6 +3,7 @@ package com.opengv.controller.account
 import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,6 +17,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -24,19 +29,32 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.opengv.controller.ui.*
 import kotlinx.coroutines.delay
+
+private sealed interface DirectoryPrompt {
+    object Exit : DirectoryPrompt
+    class Scan(val flow: QrLoginFlow) : DirectoryPrompt
+    class Info(val id: String) : DirectoryPrompt
+    class Remove(val device: DirectoryDevice) : DirectoryPrompt
+}
 
 @Composable
 fun AccountDirectoryScreen(
@@ -44,6 +62,7 @@ fun AccountDirectoryScreen(
     onEnterDesktop: (id: String, name: String, ticket: String) -> Unit,
 ) {
     val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val authority = AccountDirectoryRuntime.policy
     val page = remember { Any() }
     // Capture the state that actually rendered these buttons; a late click cannot adopt a newer version.
@@ -53,10 +72,28 @@ fun AccountDirectoryScreen(
         onDispose { authority.detach(page) }
     }
     var origin by remember { mutableStateOf(com.opengv.controller.BuildConfig.ACCOUNT_ORIGIN) }
-    var confirmExit by remember { mutableStateOf<Long?>(null) }
+    var prompt by remember(state.version) { mutableStateOf<DirectoryPrompt?>(null) }
     var fresh by remember(state.validUntil) { mutableStateOf(SystemClock.elapsedRealtime() < state.validUntil) }
-    LaunchedEffect(state.validUntil) {
-        if (fresh) { delay((state.validUntil - SystemClock.elapsedRealtime()).coerceAtLeast(0)); fresh = false }
+    fun available() = prompt == null && lifecycle.currentState == Lifecycle.State.RESUMED
+    DisposableEffect(lifecycle, state.version) {
+        val observer = LifecycleEventObserver { _, event ->
+            // The scanner owns its camera hand-off. Never restore a destructive prompt on resume.
+            if (event == Lifecycle.Event.ON_PAUSE && prompt !is DirectoryPrompt.Scan) prompt = null
+            if (event == Lifecycle.Event.ON_RESUME) fresh = SystemClock.elapsedRealtime() < state.validUntil
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            // The page may leave before the QR dialog's own effect is installed.
+            (prompt as? DirectoryPrompt.Scan)?.flow?.close()
+        }
+    }
+    LaunchedEffect(state.version) {
+        if (fresh) {
+            delay((state.validUntil - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+            fresh = false
+            if (prompt is DirectoryPrompt.Remove || prompt is DirectoryPrompt.Info) prompt = null
+        }
     }
 
     Column(Modifier.fillMaxSize().background(Bg).imePadding()) {
@@ -81,15 +118,38 @@ fun AccountDirectoryScreen(
                         state.snapshot?.let { Text("当前账号 · ${it.username}", color = Ink, fontSize = 14.sp) }
                         Text(state.origin, color = InkDim, fontSize = 13.sp)
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            TextButton(onClick = { authority.refresh(page, state.version) },
-                                enabled = state.phase == DirectoryPhase.READY) {
+                            TextButton(onClick = { if (available()) authority.refresh(page, state.version) },
+                                enabled = state.phase == DirectoryPhase.READY && prompt == null) {
                                 Text(if (state.phase == DirectoryPhase.REFRESHING) "正在刷新…" else "刷新设备")
                             }
-                            TextButton(onClick = { confirmExit = state.version }) { Text("退出账号") }
+                            TextButton(onClick = { if (available()) prompt = DirectoryPrompt.Exit },
+                                enabled = state.phase != DirectoryPhase.REMOVING && prompt == null) { Text("退出账号") }
+                        }
+                        if (state.phase == DirectoryPhase.READY && state.snapshot != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    if (available()) {
+                                        val flow = AccountDirectoryRuntime.openQrLogin(page, state.version)
+                                        if (flow == null) fresh = false else prompt = DirectoryPrompt.Scan(flow)
+                                    }
+                                },
+                                enabled = fresh && !state.entered && prompt == null,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text(if (fresh && !state.entered) "扫码登录电脑" else "刷新设备后可扫码登录") }
                         }
                     }
-                    DeviceCards(state, fresh) { device ->
-                        authority.issue(page, state.version, device.id)?.let { ticket ->
+                    DeviceCards(state, fresh, prompt == null, refresh = {
+                        if (available()) authority.refresh(page, state.version)
+                    }, info = { device ->
+                        if (available() && SystemClock.elapsedRealtime() < state.validUntil) {
+                            prompt = DirectoryPrompt.Info(device.id)
+                        }
+                    }, remove = { device ->
+                        if (available() && SystemClock.elapsedRealtime() < state.validUntil) {
+                            prompt = DirectoryPrompt.Remove(device)
+                        }
+                    }) { device ->
+                        if (available()) authority.issue(page, state.version, device.id)?.let { ticket ->
                             onEnterDesktop(device.id, device.name, ticket)
                         }
                     }
@@ -98,13 +158,49 @@ fun AccountDirectoryScreen(
             Spacer(Modifier.height(10.dp))
         }
     }
-    if (confirmExit == state.version && state.phase in listOf(DirectoryPhase.READY, DirectoryPhase.REFRESHING)) {
-        AlertDialog(
-            onDismissRequest = { confirmExit = null }, title = { Text("退出账号？") },
+    when (val shown = prompt) {
+        is DirectoryPrompt.Scan -> if (state.snapshot != null) {
+            key(shown.flow) {
+                AccountQrLoginDialog(shown.flow, state.snapshot.username, state.origin) {
+                    if (prompt === shown) prompt = null
+                }
+            }
+        }
+        is DirectoryPrompt.Info -> if (fresh && state.snapshot != null) {
+            state.snapshot.devices.firstOrNull { it.id == shown.id && it.id != state.snapshot.self }?.let {
+                DeviceInfoDialog(it) { prompt = null }
+            }
+        }
+        is DirectoryPrompt.Remove -> if (fresh && state.snapshot != null) {
+            val target = shown.device
+            AlertDialog(
+                onDismissRequest = { prompt = null },
+                title = { Text("让该设备退出登录？") },
+                text = {
+                    Text("账号 · ${state.snapshot.username}\n${target.name}\nID ${target.id.chunked(3).joinToString(" ")}" +
+                        "\n\n只撤销该设备的登录，不影响本机登录和本地收藏，也不会删除文件。")
+                },
+                confirmButton = { TextButton(onClick = {
+                    if (prompt === shown && lifecycle.currentState == Lifecycle.State.RESUMED) {
+                        prompt = null
+                        authority.removeDevice(page, state.version, target.id)
+                    }
+                }) { Text("确认退出", color = Bad) } },
+                dismissButton = { TextButton(onClick = { prompt = null }) { Text("取消") } },
+            )
+        }
+        DirectoryPrompt.Exit -> AlertDialog(
+            onDismissRequest = { prompt = null }, title = { Text("退出账号？") },
             text = { Text("会结束此账号的桌面会话，并尝试撤销服务端登录。之后可重新登录或切换账号。") },
-            confirmButton = { TextButton(onClick = { confirmExit = null; authority.logout(page, state.version) }) { Text("退出") } },
-            dismissButton = { TextButton(onClick = { confirmExit = null }) { Text("取消") } },
+            confirmButton = { TextButton(onClick = {
+                if (prompt === shown && lifecycle.currentState == Lifecycle.State.RESUMED) {
+                    prompt = null
+                    authority.logout(page, state.version)
+                }
+            }) { Text("退出") } },
+            dismissButton = { TextButton(onClick = { prompt = null }) { Text("取消") } },
         )
+        null -> Unit
     }
 }
 
@@ -144,10 +240,47 @@ private fun LoginForm(origin: String, onOrigin: (String) -> Unit, submit: (Strin
 }
 
 @Composable
-private fun DeviceCards(state: DirectoryState, fresh: Boolean, enter: (DirectoryDevice) -> Unit) {
+private fun DeviceInfoDialog(device: DirectoryDevice, close: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text("设备信息") },
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(device.name, color = Ink, fontWeight = FontWeight.SemiBold)
+                Text("ID ${device.id.chunked(3).joinToString(" ")} · " + if (device.online) "在线" else "离线",
+                    color = InkDim, fontSize = 13.sp)
+                device.profile?.rows?.forEach { (label, value) ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(label, modifier = Modifier.weight(1f), color = InkDim, fontSize = 13.sp)
+                        Text(value, modifier = Modifier.weight(2.4f), color = Ink, fontSize = 14.sp)
+                    }
+                }
+                Text(when {
+                    device.profile == null -> "暂无设备资料。请在对方电脑的「账户」中开启「向同账号共享设备信息」后刷新。旧版服务或客户端可能不支持。"
+                    !device.online -> "设备离线，显示的是上次共享的资料，可能已过期。"
+                    else -> "以上为该设备最近共享的资料，并非实时检测结果。"
+                }, color = InkDim, fontSize = 13.sp)
+            }
+        },
+        confirmButton = { TextButton(onClick = close) { Text("关闭") } },
+    )
+}
+
+@Composable
+private fun DeviceCards(
+    state: DirectoryState,
+    fresh: Boolean,
+    idle: Boolean,
+    refresh: () -> Unit,
+    info: (DirectoryDevice) -> Unit,
+    remove: (DirectoryDevice) -> Unit,
+    enter: (DirectoryDevice) -> Unit,
+) {
     val snapshot = state.snapshot ?: return
+    val enabled = fresh && !state.entered && idle
     if (!fresh || state.entered) {
-        Text(if (!fresh) "设备状态已过期。请刷新后再进入桌面。" else "进入请求已发出。如需再次进入，请先刷新设备。", color = Ink, fontSize = 14.sp)
+        Text(if (!fresh) "设备状态已过期，请刷新后再操作。" else "进入请求已发出，请刷新后再操作。", color = Ink, fontSize = 14.sp)
     }
     if (snapshot.devices.size == 1) Text("账号下目前只有本机。请在电脑上登录同一服务与账号，并开启远程协助接收。", color = InkDim, fontSize = 14.sp)
     val rows = snapshot.devices.sortedWith(compareBy<DirectoryDevice> { it.id == snapshot.self }.thenByDescending { it.online })
@@ -163,10 +296,33 @@ private fun DeviceCards(state: DirectoryState, fresh: Boolean, enter: (Directory
                 }
                 Pill(when { self -> "本机"; !fresh -> "待刷新"; device.online -> "在线"; else -> "离线" },
                     if (fresh && device.online && !self) Good else InkDim)
+                if (!self) {
+                    var expanded by remember(state.version, device.id, enabled) { mutableStateOf(false) }
+                    Box {
+                        IconButton(onClick = { expanded = true }, enabled = enabled,
+                            modifier = Modifier.semantics { contentDescription = "${device.name} 的更多操作" }) {
+                            TinyIcon(IconKind.More, InkDim, size = 20)
+                        }
+                        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                            DropdownMenuItem(text = { Text("刷新") }, onClick = {
+                                expanded = false
+                                refresh()
+                            })
+                            DropdownMenuItem(text = { Text("设备信息") }, onClick = {
+                                expanded = false
+                                info(device)
+                            })
+                            DropdownMenuItem(text = { Text("让设备退出登录", color = Bad) }, onClick = {
+                                expanded = false
+                                remove(device)
+                            })
+                        }
+                    }
+                }
             }
             if (!self) {
                 Spacer(Modifier.height(8.dp))
-                Button(onClick = { enter(device) }, enabled = fresh && !state.entered && device.online,
+                Button(onClick = { enter(device) }, enabled = enabled && device.online,
                     modifier = Modifier.fillMaxWidth()) { Text("进入桌面") }
             }
         }

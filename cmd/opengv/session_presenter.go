@@ -21,8 +21,10 @@ type liveSessionModel struct {
 	ended, audioReady, videoReady bool
 	displays                      []string // immutable after negotiation
 	displayIndex                  int
+	stream                        streamSizeState
 	displaySwitchV1, displayBusy  bool
 	appWindowsV1, limitedAssist   bool
+	terminalMode                  terminalMode
 	clipboardLimit                int // positive UTF-8 budget only after scope is known
 	smartMouse                    bool
 	relativeDisplay               int // one-based; zero means free pointer
@@ -89,7 +91,7 @@ type livePresenter struct {
 	toolControl func(typ uint32, data []byte) error
 	// term, ports and files belong to the optional tool windows; nil until one
 	// opens.
-	term  *terminalState
+	term  *terminalWorkspace
 	ports *portMapHub
 	files *fileWindow
 	// input is the sender queue, nil in a watching session. Key mapping lives
@@ -168,7 +170,7 @@ func (p *livePresenter) update(fn func(*liveSessionModel)) {
 func (p *livePresenter) requestDisplay(index int) bool {
 	p.mu.Lock()
 	m := &p.model
-	if p.closed || m.ended || !m.videoReady || !m.displaySwitchV1 || m.displayBusy ||
+	if p.closed || m.ended || !m.videoReady || !m.displaySwitchV1 || m.displayBusy || m.stream.pending != 0 ||
 		index < 0 || index >= len(m.displays) || index == m.displayIndex {
 		p.mu.Unlock()
 		return false
@@ -267,6 +269,7 @@ func (p *livePresenter) deliver(f liveFrame, commit *liveDisplayCommit) {
 		p.model.displayIndex = commit.index
 		p.model.displayName = p.model.displays[commit.index]
 		p.model.commitSource(commit.id, w, h)
+		p.model.stream.finish(commit.notice == "", time.Now())
 		p.model.displaySettled(commit.notice)
 	}
 	resized := p.frameW != w || p.frameH != h
@@ -401,5 +404,9 @@ func (p *livePresenter) close() {
 	p.closed = true
 	p.pending.release()
 	p.pending, p.spare = liveFrame{}, [2][]byte{}
+	term := p.term
 	p.mu.Unlock()
+	if term != nil {
+		term.close()
+	}
 }

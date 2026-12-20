@@ -38,7 +38,7 @@ Everything can be self-hosted.
 | Use case | Client | What to expect |
 |---|---|---|
 | One-time help | [Browser](docs/hosted-web-quickstart.md) | Open an invitation and enable input only after seeing the desktop. Use the side tab to release control. |
-| Desktop work | [Windows](docs/independent-window-remote.md) | Separate app windows require additional LAN permission. Full desktop typing uses the remote IME by default. |
+| Desktop work | [Windows](docs/independent-window-remote.md) | LAN assistance and internet control can open app windows with separate approval. Full desktop typing uses the remote IME by default. |
 | Phone or tablet | [Android 10+ ARM64](mobile/android-compose/README.md) | LAN and same-account connections, gestures, physical keyboards and per-game touch layouts. |
 | Mac, iPhone, iPad and HarmonyOS | [Porting status](mobile/native/README.md) | Try a compatible WebRTC browser. Native apps have not shipped. No host support. |
 
@@ -54,16 +54,18 @@ If fullscreen is unavailable or denied, expand the session to fill the browser w
 | **Device ID** | The broker assigns a 9-digit address. On the desktop, enter your partner’s ID, then enter a code or request their approval in a separate window. |
 | **Guest receive** | The host needs no account. Its ID stays visible in gray while receiving is off; a verification code is available only while receiving. The 8-character alphanumeric code ignores case and rotates every 10 minutes. |
 | **LAN mode** | Direct LAN assistance with a temporary code — no account or internet |
-| **High-quality video** | Windows desktop targets up to 4K 240 fps / 200 Mbps, subject to hardware, network and display limits. H.264 by default; compatible direct control sessions can negotiate HEVC or AV1. Browser viewer: up to 1080p60. |
+| **High-quality video** | Windows targets up to 4K 240 fps / 200 Mbps, subject to hardware, network and display limits. Internet sessions start with H.264 at up to 1080p; control sessions with compatible hardware can negotiate HEVC or AV1, falling back to H.264 if needed. Browser viewer: up to 1080p60. |
 | **Desktop keyboard settings** | Customize fullscreen, next display, title bar and disconnect under Settings → Keyboard. Saved bindings and local key echo preferences apply to new sessions. |
 | **File transfer** | Bidirectional file transfer with a dedicated window |
 | **Clipboard sync** | New text only, in full-control sessions. Windows: on after authorization; Android: opt in per session. Off for view-only and restricted assistance. [Limits](docs/video-traffic.md#剪贴板和会话流量) |
-| **Desktop Control Center** | Control quality, scaling and mouse mode from the title bar, without a second floating toolbar. Click the signal icon for the latency trend, FPS, bitrate and session video data usage. The optional readout avoids the pointer and fits into letterbox bars when possible. |
+| **Desktop Control Center** | Select a stream resolution or let Windows adapt it to window size, reduce it under load and restore it when conditions improve. Quality, local scaling and mouse mode have separate controls in the title bar. Click the signal icon for the latency trend, FPS, bitrate and session video data usage. The optional readout avoids the pointer and fits into letterbox bars when possible. |
 | **Compact invites** | Optional short invite URLs (46-char fragment) alongside the classic format |
 | **Cast preview** | Read-only LAN screen mirror — no keyboard or mouse access |
 | **Web-ID connection** | Browser enters a device ID and receives a live invite without installing anything |
 | **Desktop protocol** | Windows registry integration: `opengv://open` focuses a running instance |
 | **Self-hosted** | Account server, signal server, and web viewer are all independently self-hostable |
+
+**Current source:** QR sign-in, revoking device logins and sharing device summaries require updated clients and [account service](docs/unified-server.md). App windows, remote terminals and [stream resolution](docs/windows-stream-quality.md) require compatible Windows clients on both ends. These changes still need [two-PC internet testing](docs/p2p-roadmap.md) over both direct and TURN connections.
 
 ---
 
@@ -152,25 +154,35 @@ Update both PCs and click the picture. The desktop sends physical keys and uses 
 
 Press **Shift + Esc** to release the mouse, then click to resume. Plain Esc still reaches the remote app. For older hosts or games with custom cursors, override the default under **远控选项 → 鼠标**. [Detection, limitations and checks (Chinese)](docs/smart-desktop-input.md)
 
-**Independent app windows (Windows LAN preview)**
+**Independent app windows (Windows)**
 
-After the host accepts desktop assistance, choose **独立窗口** and request the additional permission. Open up to three remote apps as separate Windows tasks. Hover at the top center to move the local window or return to the desktop. Dragging a border asks a resizable app to reflow on the host; disable this in the floating settings menu for local scaling only.
+Connect via LAN assistance, your account or a device ID. In the desktop control session, choose **独立窗口**. The host must approve access to all shareable windows for this session. Open up to three remote apps as separate Windows tasks. Hover at the top center to move the local window or return to the desktop. Dragging a border asks a resizable app to reflow on the host; disable this in the floating settings menu for local scaling only.
 
 Click a field in the remote app to use your local input method. Only committed text is sent. Uncheck **使用本机输入法** in the floating settings menu to use physical keys instead. Older hosts stay in physical key mode. Click again after switching apps or restoring a window.
 
 Switch monitors from the title bar tabs. In fullscreen or with the title bar hidden, hover at the top center for about 0.4 s to bring it back. Release a captured game mouse first with Shift+Esc. **The full desktop remains shared**; app windows are not a privacy boundary. [Controls, usage and limitations (Chinese)](docs/independent-window-remote.md)
 
+**Remote terminal (Windows)**
+
+In an internet control session, open **Control Center → Tools → Remote Terminal**. Both clients must support the feature and the host must approve it separately, even for same-account access. Up to four PowerShell sessions run with the host’s OpenGV privileges. Closing a window does not stop its shell; end the session in the manager or disconnect the desktop. Restricted LAN assistance and view-only sessions do not offer a terminal.
+
 **Browser viewer (share by link)**
 
-1. Click **Copy & Share** in the desktop app.
-3. Send the copied message to the person assisting you. They open the link in a browser.
-4. The viewer requests access; you approve or decline from the desktop.
+1. With [web invitations configured](docs/hosted-web-quickstart.md), click **Copy & Share** in the desktop app.
+2. Send the copied message privately to the person assisting you. They open the link in a browser.
+3. The viewer requests access; you approve or decline from the desktop.
 
 **Connect by device ID**
 
-1. Register an account on the account server.
-2. Your 9-digit device ID appears in the **Assist** panel.
-3. The other person enters the ID in the browser or desktop app, then enters the temporary code you share.
+1. Enable receiving on the host and share its 9-digit ID from **Assist**. A guest host does not need an account.
+2. **Windows:** The helper signs in, enters the ID, then uses a code or requests approval.
+3. **Browser:** With Web-ID configured, the ID retrieves an active one-time invite. The host must still approve the request; the desktop code is not used.
+
+**Account and devices**
+
+- [QR sign-in](docs/qr-login.md) is off unless the server enables `--enable-qr-login`. Scan with the Android app signed in to the same service, confirm the PC, then type the phone’s six-digit code on the PC. Password sign-in remains available.
+- Windows and Android can sign out other devices on the same account. Check the device ID before confirming. This revokes the login and associated desktop grants without deleting files. An offline device must sign in again when it reconnects.
+- [Device summary sharing](docs/simple-experience.md) is off by default per device and grants no control. It excludes MAC, UUID and IP. Separately, Windows reports hardware details including a MAC and an OpenGV-generated UUID to the service administrator on sign-in, login restore or enabling guest receive.
 
 ---
 

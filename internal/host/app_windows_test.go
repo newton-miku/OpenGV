@@ -44,7 +44,7 @@ func TestAppWindowScopeAndCatalog(t *testing.T) {
 	list := a.refresh([]winapi.ShareableWindow{w, own})
 	b, _ := json.Marshal(list)
 	decoded, err := proto.ParseAppWindowList(b)
-	if err != nil || !decoded.Native || !decoded.TextInput || len(decoded.Windows) != 1 || decoded.Windows[0].Title != "文档" || decoded.Windows[0].Width != 400 || bytes.Contains(b, []byte("ProcessID")) {
+	if err != nil || !decoded.Native || !decoded.TextInput || !decoded.CaptureDeniedV1 || len(decoded.Windows) != 1 || decoded.Windows[0].Title != "文档" || decoded.Windows[0].Width != 400 || bytes.Contains(b, []byte("ProcessID")) {
 		t.Fatalf("catalog: %v %s", err, b)
 	}
 	id := list.Windows[0].ID
@@ -69,6 +69,7 @@ func TestAppWindowConsentSuspendsInputAndIsOneShot(t *testing.T) {
 		s.inputOps.text = func(string) { effects.add("text") }
 		_, s.c = watchTestPipe(t)
 		s.h = &Host{localAssistance: true}
+		s.limitedAssist = true
 		s.h.SetEnabled(true)
 		s.apps = newAppWindowHub()
 		result := make(chan bool, 1)
@@ -138,6 +139,20 @@ func TestAppWindowPrivateStream(t *testing.T) {
 	if os.Getenv("OGV_TEST_APP_WINDOW") != "1" {
 		t.Skip("requires interactive Windows with WGC")
 	}
+	privateAppStream(t, false)
+}
+
+// A separate negative integration test. Never change OS permissions or
+// downgrade an unexpected denial into a successful capture test.
+func TestAppWindowPrivateDenied(t *testing.T) {
+	if os.Getenv("OGV_TEST_APP_WINDOW_DENIED") != "1" {
+		t.Skip("requires Windows denying WGC on the fixture")
+	}
+	privateAppStream(t, true)
+}
+
+func privateAppStream(t *testing.T, denied bool) {
+	t.Helper()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	u := windows.NewLazySystemDLL("user32.dll")
@@ -151,16 +166,12 @@ func TestAppWindowPrivateStream(t *testing.T) {
 	}
 	defer u.NewProc("DestroyWindow").Call(h)
 	u.NewProc("UpdateWindow").Call(h)
-	var target winapi.ShareableWindow
-	for _, w := range winapi.ShareableWindows() {
-		if w.WindowID == h {
-			target = w
-			break
-		}
+	var pid uint32
+	tid, err := windows.GetWindowThreadProcessId(windows.HWND(h), &pid)
+	if err != nil || tid == 0 || pid != uint32(os.Getpid()) {
+		t.Fatal("missing own test window", err)
 	}
-	if target.WindowID == 0 {
-		t.Fatal("missing own test window")
-	}
+	target := winapi.ShareableWindow{WindowID: h, ProcessID: pid, ThreadID: tid}
 	viewer, server := watchTestPipe(t)
 	viewer.SetDeadline(time.Now().Add(8 * time.Second))
 	s, _ := newShutdownSession(false)
@@ -190,6 +201,19 @@ func TestAppWindowPrivateStream(t *testing.T) {
 			t.Fatal("bad reply", e)
 		}
 		return f
+	}
+	if denied {
+		f := pull()
+		if f.Status != proto.WindowUnavailable || !f.InputBlocked || len(f.JPEG) != 0 || f.Native != nil {
+			t.Fatalf("expected Windows access denial without pixels, got status=%d blocked=%v", f.Status, f.InputBlocked)
+		}
+		// The refusal is scoped to this window. The existing desktop
+		// control stream must remain responsive without an automatic retry.
+		if e := proto.WriteMsg(viewer, proto.CtrlPing, nil); e != nil {
+			t.Fatal(e)
+		}
+		readWatchTestType(t, viewer, proto.CtrlPong)
+		return
 	}
 	waitImage := func() {
 		t.Helper()

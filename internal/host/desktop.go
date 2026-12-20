@@ -21,17 +21,22 @@ import (
 // desktopMediaLink is only installed on a receiver with an already admitted
 // typed ICE peer. It has no LAN listener, media ports or auxiliary services.
 type desktopMediaLink struct {
-	ctx          context.Context
-	peer         nat.DesktopLink
-	identity     ident.PeerInfo
-	relayMaxKbps uint32    // immutable server policy delivered to the admitted receiver
-	punchOnce    sync.Once // one negotiated media path per admitted session
+	ctx             context.Context
+	peer            nat.DesktopLink
+	identity        ident.PeerInfo
+	approveApps     func(context.Context) bool
+	approveTerminal func(context.Context) bool
+	relayMaxKbps    uint32    // immutable server policy delivered to the admitted receiver
+	punchOnce       sync.Once // one negotiated media path per admitted session
 }
 
 // ServerDesktopOptions contains policy from the receiver’s authenticated grant,
 // never from controller messages or candidate descriptions. Zero is legacy.
 type ServerDesktopOptions struct {
 	RelayMaxKbps uint32
+	// Nil for headless servers and any role without a local, visible prompt.
+	ApproveAppWindows func(context.Context) bool
+	ApproveTerminal   func(context.Context) bool
 }
 
 // ServeAccountDesktop is entered by the local receiver after it acquires the
@@ -109,10 +114,16 @@ func ServeAccountDesktopWithOptions(ctx context.Context, peer *nat.DesktopPeer, 
 	defer media.StopFoundation()
 	// A negotiated punch can move media. Control stays on this admitted peer.
 	switchLink := nat.NewSwitchLink(peer, false)
-	link := &desktopMediaLink{ctx: ctx, peer: switchLink, relayMaxKbps: opts.RelayMaxKbps, identity: ident.PeerInfo{
+	link := &desktopMediaLink{ctx: ctx, peer: switchLink, relayMaxKbps: opts.RelayMaxKbps, approveApps: opts.ApproveAppWindows, approveTerminal: opts.ApproveTerminal, identity: ident.PeerInfo{
 		DeviceID: id, DeviceName: name, Version: ident.AppVersion, OS: ident.OSVersion(),
 	}}
-	s := &session{h: h, desktop: link, displays: displays, displaySwitchV1: true, smartMouse: true,
+	tier := uint32(1080) // conservative public start, including viewers without resize controls
+	if limit := opts.RelayMaxKbps; limit > 0 && limit < 4000 {
+		if route, err := link.peer.Route(); err != nil || !route.ConfirmedDirect() {
+			tier = 720
+		}
+	}
+	s := &session{h: h, desktop: link, displays: displays, displaySwitchV1: true, streamTier: tier, smartMouse: true,
 		dispCh: make(chan proto.DisplaySwitchRequest, 4), heldKey: make(map[heldKeyID]heldKey), heldBtn: make(map[int]bool),
 		inputLocalDone: ctx.Done(), inputPeerDone: switchLink.Done()}
 	defer s.closeTools()
@@ -133,6 +144,9 @@ func ServeAccountDesktopWithOptions(ctx context.Context, peer *nat.DesktopPeer, 
 	if err := peer.WriteControl(setup, proto.CtrlVideoCodecData, proto.Blob(nil)); err != nil {
 		return err
 	}
+	if s.allowAppWindows(true) && winapi.WindowCaptureSupported() {
+		s.apps = newAppWindowHub()
+	}
 	s.reportEncoder("H.264 · Media Foundation")
 	cancel()
 	var workers sync.WaitGroup
@@ -141,7 +155,19 @@ func ServeAccountDesktopWithOptions(ctx context.Context, peer *nat.DesktopPeer, 
 	}
 	workers.Go(s.videoLoop)
 	workers.Go(s.audioLoop)
+	if s.apps != nil {
+		workers.Go(s.serveAppWindows)
+	}
 	err = s.desktopControlLoop(ctx)
+	// Cancel pending approvals and shells before waiting for video teardown.
+	s.toolMu.Lock()
+	if s.mux != nil {
+		s.mux.cancel()
+	}
+	s.toolMu.Unlock()
+	if s.apps != nil {
+		close(s.apps.done)
+	}
 	s.finishStreaming(switchLink.Close, workers.Wait)
 	return err
 }
@@ -159,14 +185,33 @@ func (s *session) desktopControlLoop(ctx context.Context) error {
 				return err
 			}
 		case proto.CtrlClientInfo:
-			// Optional reply to GameLayoutV1 after setup. Never renegotiate identity or access.
+			// Optional, independent replies after setup. Never renegotiate identity or access.
 			if !s.watchOnly && bytes.Equal(m.Payload, proto.Blob([]byte(`{"gameLayoutV1":true}`))) {
 				s.gameLayout.Store(true)
+			} else {
+				s.acceptPublicVideo(m.Payload)
 			}
+		case proto.CtrlVideoAVC:
+			s.requestPublicAVC()
 		case proto.CtrlKeyframe:
 			s.requestIDR.fromPeer()
-		case proto.CtrlDisplaySwitch:
-			req, err := proto.ParseDisplaySwitchRequest(m.Payload)
+		case proto.CtrlAppWindowRequest:
+			if s.apps == nil || s.watchOnly || len(m.Payload) < 4 || binary.LittleEndian.Uint32(m.Payload) != uint32(len(m.Payload)-4) {
+				return errors.New("当前会话不支持独立窗口")
+			}
+			q, err := proto.ParseAppWindowRequest(m.Payload[4:])
+			if err != nil || !s.apps.enqueue(q) {
+				return errors.New("独立窗口请求无效或队列已满")
+			}
+		case proto.CtrlDisplaySwitch, proto.CtrlStreamSize:
+			parse := proto.ParseDisplaySwitchRequest
+			if m.Type == proto.CtrlStreamSize {
+				if !s.supportsStreamSize() {
+					return errors.New("当前会话不支持传输分辨率调节")
+				}
+				parse = proto.ParseStreamSizeRequest
+			}
+			req, err := parse(m.Payload)
 			if err != nil {
 				return err
 			}
@@ -255,7 +300,7 @@ func (s *session) desktopControlLoop(ctx context.Context) error {
 			}
 			// A rejected optional proposal must not end the ICE session.
 			_ = s.punchOffer(string(m.Payload[4:]))
-		case proto.CtrlTerminalOpen, proto.CtrlTerminalInput, proto.CtrlTerminalResize,
+		case proto.CtrlTerminalMux, proto.CtrlTerminalOpen, proto.CtrlTerminalInput, proto.CtrlTerminalResize,
 			proto.CtrlTerminalClose, proto.CtrlPortMapOpen, proto.CtrlPortMapData, proto.CtrlPortMapClose,
 			proto.CtrlSvcData:
 			// The typed transport validates the blob prefix; toolControl takes the

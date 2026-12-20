@@ -225,7 +225,7 @@ func runMyGoDesktopFixture(t *testing.T, kind string, fixture myGoDesktopFixture
 		api: api, login: desktopLogin{receiver.Token, receiver.Snapshot.DeviceID}, guest: fixture.guest, mode: mode,
 		options: options, passwords: passwords, decisions: make(chan desktopDecision, 1),
 		authorize: func(ctx context.Context) (func(), error) { return func() {}, ctx.Err() },
-		serve: func(ctx context.Context, p *nat.DesktopPeer, id, _ string, _ uint32) (err error) {
+		serve: func(ctx context.Context, p *nat.DesktopPeer, id, _ string, _ uint32, _ desktopExtraConsent) (err error) {
 			start := time.Now()
 			defer func() {
 				// Snapshot the grant cause before acceptAccountDesktop closes the peer.

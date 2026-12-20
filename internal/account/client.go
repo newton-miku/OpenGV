@@ -3,6 +3,7 @@ package account
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"opengv/internal/systemproxy"
@@ -21,6 +23,23 @@ var ErrService = errors.New("账户服务暂不可用")
 type Client struct {
 	origin string
 	http   *http.Client
+	watch  atomic.Pointer[loginWatch]
+}
+
+type loginWatch struct {
+	key     tokenHash
+	recheck chan struct{}
+}
+
+// WatchLoginRejections wakes this client's current directory poller when a
+// background request for that login returns 401. This is only a hint: a
+// receiver lease may have ended without revoking the account. The poller
+// must verify with Devices before discarding the login.
+func (c *Client) WatchLoginRejections(ctx context.Context, token string) <-chan struct{} {
+	w := &loginWatch{key: sha256.Sum256([]byte(token)), recheck: make(chan struct{}, 1)}
+	c.watch.Store(w)
+	context.AfterFunc(ctx, func() { c.watch.CompareAndSwap(w, nil) })
+	return w.recheck
 }
 
 // NewClient accepts an origin only. The cleartext exception requires an
@@ -137,6 +156,9 @@ func validSnapshot(s Snapshot) bool {
 		if d.WallpaperHash != "" && !validWallpaperHash(d.WallpaperHash) {
 			return false
 		}
+		if d.Profile != nil && (s.ProfileSharing == nil || d.ID == s.DeviceID || d.SharedProfile() == nil) {
+			return false
+		}
 		if _, dup := seen[d.ID]; dup {
 			return false
 		}
@@ -202,8 +224,11 @@ func (c *Client) callWith(ctx context.Context, method, path, token string, input
 	if res.StatusCode == http.StatusForbidden && res.Header.Get(riskPolicyHeader) == "blocked" {
 		return ErrPolicyBlocked
 	}
-	if (path == deviceProfilePath || path == guestProfileKeyPath) && (res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusMethodNotAllowed) {
+	if (path == deviceProfilePath || path == guestProfileKeyPath || path == profileSharingPath) && (res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusMethodNotAllowed) {
 		return ErrProfileUnavailable
+	}
+	if path == profileSharingPath && res.StatusCode == http.StatusConflict {
+		return ErrProfileChanged
 	}
 	if path == registerPath {
 		switch res.StatusCode {
@@ -236,6 +261,12 @@ func (c *Client) callWith(ctx context.Context, method, path, token string, input
 	case http.StatusUnauthorized:
 		if path == "/v1/login" {
 			return ErrCredentials
+		}
+		if w := c.watch.Load(); w != nil && path != "/v1/devices" && w.key == sha256.Sum256([]byte(token)) {
+			select {
+			case w.recheck <- struct{}{}:
+			default: // recheck already pending; never block signaling
+			}
 		}
 		return ErrSession
 	case http.StatusTooManyRequests:

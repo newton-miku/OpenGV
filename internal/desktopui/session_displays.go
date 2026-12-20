@@ -14,8 +14,12 @@ func (s *Session) canChooseDisplay() bool {
 	return !s.Ended && s.OnSelectDisplay != nil && len(s.Displays) > 1 && s.DisplayIndex >= 0 && s.DisplayIndex < len(s.Displays)
 }
 
+// A stream-only transition occupies the display request slot, not the
+// input channel. DisplayBusy by itself would also disarm gameplay input.
+func (s *Session) displaySwitchBusy() bool { return s.DisplayBusy || s.StreamChanging }
+
 func (s *Session) chooseDisplay(i int) {
-	if !s.canChooseDisplay() || s.DisplayBusy || i == s.DisplayIndex || i < 0 || i >= len(s.Displays) {
+	if !s.canChooseDisplay() || s.displaySwitchBusy() || i == s.DisplayIndex || i < 0 || i >= len(s.Displays) {
 		return
 	}
 	s.ResetInput()
@@ -26,7 +30,7 @@ func (s *Session) chooseDisplay(i int) {
 func (s *Session) displayChoices(m *ui.Menu) {
 	for i, label := range s.Displays {
 		m.Item(label).ID("select-display-" + strconv.Itoa(i)).Radio(s.DisplayIndex == i).
-			Disabled(s.DisplayBusy || s.DisplayIndex == i).OnClick(action(func() { s.chooseDisplay(i) }))
+			Disabled(s.displaySwitchBusy() || s.DisplayIndex == i).OnClick(action(func() { s.chooseDisplay(i) }))
 	}
 }
 
@@ -50,12 +54,12 @@ func (s *Session) displayTabs(width float32) {
 		for i := start; i < start+count; i++ {
 			selected := i == s.DisplayIndex
 			label := fmt.Sprintf("显示屏 %d", i+1)
-			tab := ui.ButtonBase().Key("display-"+strconv.Itoa(i)).Style(style.Width(tabWidth), style.Height(34), style.Align(style.Center), style.Justify(style.Center), style.Radius(8, 8, 0, 0)).Label("切换到" + label).Tooltip(s.Displays[i]).Disabled(s.modalOpen() || !selected && s.DisplayBusy)
+			tab := ui.ButtonBase().Key("display-"+strconv.Itoa(i)).Style(style.Width(tabWidth), style.Height(34), style.Align(style.Center), style.Justify(style.Center), style.Radius(8, 8, 0, 0)).Label("切换到" + label).Tooltip(s.Displays[i]).Disabled(s.modalOpen() || !selected && s.displaySwitchBusy())
 			fg := colSessTime
 			if selected {
 				tab.Style(style.Background(colWhite))
 				fg = colBlueD
-			} else if !s.DisplayBusy {
+			} else if !s.displaySwitchBusy() {
 				tab.OnClick(action(func() { s.chooseDisplay(i) })).Style(style.Hover(style.Background(colSessOn)))
 			}
 			tab.Children(func() {
@@ -84,7 +88,7 @@ func (s *Session) displayPickerButton() {
 	})
 	btn := ui.ButtonBase().Style(style.Width(28), style.Height(28), style.Align(style.Center), style.Justify(style.Center), style.Radius(8),
 		style.Hover(style.Background(colSessHover)), style.Checked(style.Background(colSessHover))).
-		Checked(open).Label("全部显示屏").Tooltip("全部显示屏").Disabled(s.DisplayBusy || s.modalOpen())
+		Checked(open).Label("全部显示屏").Tooltip("全部显示屏").Disabled(s.displaySwitchBusy() || s.modalOpen())
 	btn.PopoverMenuButton(func(m *ui.Menu) {
 		revision()
 		s.displayChoices(m)

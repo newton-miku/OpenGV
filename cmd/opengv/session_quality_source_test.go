@@ -1,12 +1,14 @@
 package main
 
 import (
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"opengv/internal/desktopui"
 	"opengv/internal/ident"
+	"opengv/internal/proto"
 )
 
 func qualitySwitchFixture(t *testing.T) (*livePresenter, *liveLink, ident.PeerInfo) {
@@ -165,6 +167,97 @@ func TestQualitySourceRejectedOrManual(t *testing.T) {
 		}
 		requireQuietQuality(t, p)
 	})
+}
+
+func TestQualitySourceStreamSizeReport(t *testing.T) {
+	for _, order := range []string{"report first", "pixels first", "restored", "manual quality"} {
+		t.Run(order, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p, l := windowQualityFixture(t, 144)
+				m, q := &p.model, &p.model.quality
+				p.displayRequests = make(chan int, 1)
+				m.displaySwitchV1, m.stream.enabled = true, true
+				m.displays = []string{"A", "B"}
+				m.stream.sources = []proto.DisplayDesc{{Width: 3840, Height: 2160}, {Width: 1920, Height: 1080}}
+				m.smartMouse, m.relativeDisplay, m.relativeUntil = true, 1, time.Now().Add(time.Second)
+				if order == "manual quality" {
+					if !p.requestSettings(4800, 60, 0) {
+						t.Fatal("manual quality refused")
+					}
+					q.acceptSettings(takeAutoSettings(t, p))
+				}
+				q.adaptive = adaptiveQuality{bad: 2, good: 7, severe: 1, displayBad: 2, base: time.Second, throughput: 7000}
+				p.requestStreamSize(1080)
+				if m.displayBusy || m.mouseDeadline().IsZero() || m.stream.pending != 1080 || len(p.displayRequests) != 1 || <-p.displayRequests != 0 {
+					t.Fatal("same-display resize stole input or was not queued")
+				}
+				if p.requestDisplay(1) || p.requestQuality(4000) || p.requestAutomaticQuality(policyFrameRate) {
+					t.Fatal("overlapping encoder transaction")
+				}
+				var view desktopui.Session
+				m.projectQuality(&view, false)
+				if !view.QualityBusy {
+					t.Fatal("quality editor enabled during resize")
+				}
+				_, _, info := autoSessionFixture()
+				info.DisplaySwitchV1, info.StreamSizeV1 = true, true
+				info.CaptureDisplay, info.DisplaySwitchID = 1, 9
+				info.ActiveVideoKbps, info.ActiveVideoFPS, info.DisplayRefreshHz = 4800, 60, 60
+				if order != "pixels first" {
+					l.applyPeerInfo(prefPeerInfo(t, info))
+					stale := info
+					stale.DisplayRefreshHz, stale.DisplaySwitchID = 120, 8
+					l.applyPeerInfo(prefPeerInfo(t, stale))
+					stale.DisplaySwitchID, stale.CaptureDisplay = 10, 2
+					l.applyPeerInfo(prefPeerInfo(t, stale))
+					if q.peerHz != 143 || q.pendingSource.id != 9 || q.pendingSource.display != 1 || m.stream.manual != 0 {
+						t.Fatalf("early report lost or applied before frame: %+v", q)
+					}
+				}
+				w, h, notice := 1920, 1080, ""
+				if order == "restored" {
+					w, h, notice = 1280, 720, "已恢复原画质"
+				}
+				p.frame(w, h, make([]byte, w*h*3/2), &liveDisplayCommit{index: 0, id: 9, notice: notice})
+				if order == "pixels first" {
+					m.observeSource(ident.PeerInfo{DisplayRefreshHz: 30, ActiveVideoKbps: 1000})
+					if q.peerHz != 143 || q.displaySwitched || q.applied != 7500 {
+						t.Fatal("untagged old capture reached new stream")
+					}
+					l.applyPeerInfo(prefPeerInfo(t, info))
+				}
+				m.projectQuality(&view, false)
+				if view.QualityBusy || strings.Contains(q.autoReason, "切换显示屏") || q.peerHz != 60 || q.applied != 4800 ||
+					q.negWidth != w || q.negHeight != h || q.sourceID != 9 || q.pendingSource.id != 0 || q.displaySwitched ||
+					m.stream.pending != 0 || (m.stream.manual == 1080) != (notice == "") {
+					t.Fatalf("wrong resize commit: %+v, %+v", q, m.stream)
+				}
+				if a := q.adaptive; a.bad != 0 || a.severe != 0 || a.good != 0 || a.displayBad != 0 || a.base != 0 || a.throughput != 0 {
+					t.Fatal("old decoder samples leaked", a)
+				}
+				if order == "manual quality" {
+					if q.automatic || q.window.retarget || q.selected != 4800 {
+						t.Fatal("manual quality lost on resize")
+					}
+				} else if !q.window.newSource || !q.window.retarget || !strings.Contains(q.autoReason, "传输分辨率") {
+					t.Fatal("resize did not re-evaluate automatic quality")
+				}
+				requireQuietQuality(t, p)
+			})
+		})
+	}
+}
+
+func TestQualitySourceWrappedStreamReport(t *testing.T) {
+	m := liveSessionModel{displaySwitchV1: true, displays: []string{"A"}}
+	m.quality.sourceID, m.stream.pending = ^uint32(0), 720
+	for _, id := range []uint32{1, ^uint32(0) - 1} {
+		m.observeSource(ident.PeerInfo{DisplaySwitchID: id, CaptureDisplay: 1, DisplayRefreshHz: 60})
+	}
+	m.commitSource(1, 1280, 720)
+	if m.quality.peerHz != 60 || m.quality.pendingSource.id != 0 {
+		t.Fatal("wrapped report was discarded or displaced")
+	}
 }
 
 func TestQualityWindowMinimizeBeforeEncoder(t *testing.T) {

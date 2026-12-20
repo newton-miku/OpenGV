@@ -20,6 +20,7 @@ void ogv_shutdown(void);
 int  ogv_displays(OgvDisplay* out, int max);
 int  ogv_cap_open(int index, unsigned int* w, unsigned int* h, char* err, int errLen);
 int  ogv_cap_open_device(const char* device, unsigned int* w, unsigned int* h, char* err, int errLen);
+int  ogv_cap_set_output_size(int64_t w, int64_t h);
 int  ogv_cap_next(unsigned char** bgra, int timeoutMs, int* len);
 int  ogv_cap_next_nv12(unsigned char** nv12, int timeoutMs, int* len, int* gpu);
 int  ogv_cap_next_damage(unsigned char** data, int timeoutMs, int* len, int* nv12, int* rect);
@@ -69,7 +70,7 @@ int  ogv_nvenc_ready(void);
 int  ogv_nvenc_bitrate(unsigned int kbps);
 int  ogv_nvenc_got_idr(void);
 int ogv_nvenc_open_format(unsigned int, unsigned int, int);
-int ogv_decoder_mask(void);
+int ogv_decoder_mask(int requireDevice);
 int ogv_dec_format(unsigned int, unsigned int, unsigned int, int, int);
 const char* ogv_nvenc_err(void);
 void ogv_nvenc_close(void);
@@ -170,7 +171,18 @@ func OpenCaptureDevice(device string) (*Capture, int, int, error) {
 	return &Capture{}, int(w), int(h), nil
 }
 
-// Next 返回一帧 BGRA。ok=false 时 timeout=true 表示这一轮没新帧；
+// SetOutputSize requests GPU downsampling for NV12 readback and NVENC. Call
+// once on the capture thread after OpenCapture or OpenCaptureDevice, before
+// any acquisition or NVENC open. Skip it for native resolution. Both edges must
+// be even, fit the original surface and preserve aspect (rounded down to even).
+// A true result means the processor is ready. Invalid or late requests return false
+// without changes. If setup or conversion fails, frames are original-size
+// BGRA until reopen, even if a previous frame was downsampled.
+func (c *Capture) SetOutputSize(w, h int) bool {
+	return c != nil && C.ogv_cap_set_output_size(C.int64_t(w), C.int64_t(h)) == 1
+}
+
+// Next 返回原始尺寸的一帧 BGRA，不受 SetOutputSize 影响。timeout=true 表示这一轮没新帧；
 // lost=true 表示需要重新打开采集（DXGI ACCESS_LOST）。
 func (c *Capture) Next(timeoutMs int) (frame []byte, timeout, lost bool) {
 	var p *C.uchar
@@ -212,7 +224,7 @@ func (c *Capture) nextFrame(timeoutMs int, a *C.OgvActivity) Frame {
 	return Frame{Timeout: r == 0, Lost: r == -1}
 }
 
-// FrameActivity describes the same complete surface returned by NextActivityFrame.
+// FrameActivity describes the original DXGI surface, even after SetOutputSize.
 // Bounds is half-open, in unrotated surface pixels, and includes dirty rectangles
 // and both ends of moves. Known=false is full priority, not a static frame.
 type FrameActivity struct {
@@ -249,7 +261,7 @@ func (c *Capture) NextActivityFrame(timeoutMs int) (Frame, FrameActivity) {
 	}
 }
 
-// NextDamageFrame is the opt-in alternative to NextFrame. A zero rectangle
+// NextDamageFrame reports damage in original DXGI pixels. A zero rectangle
 // means full priority (unknown, moving, pointer, coalesced or large damage).
 func (c *Capture) NextDamageFrame(timeoutMs int) (Frame, [4]int32) {
 	var p *C.uchar
@@ -264,7 +276,8 @@ func (c *Capture) NextDamageFrame(timeoutMs int) (Frame, [4]int32) {
 
 // LastFrame borrows the most recent frame from this capture pipeline. Call
 // only on the capture thread, after a timeout, and use it before the next
-// capture call. A newly opened pipeline has no cached pixels.
+// capture call. It preserves the delivered layout (output-size NV12 or
+// original-size BGRA). A new pipeline or a failed acquisition has no cache.
 func (c *Capture) LastFrame() Frame {
 	var p *C.uchar
 	var n, nv12 C.int
@@ -647,6 +660,16 @@ func NvencClose() { C.ogv_nvenc_close() }
 func (d *Decoder) Pending() int { return int(C.ogv_dec_pending()) }
 
 func DesktopDecoderMask() byte {
+	return desktopDecoderMask(0)
+}
+
+// The public controller only offers a modern codec when a device-backed
+// transform opened. This is not proof of output; keep the runtime watchdog.
+func PublicDecoderMask() byte {
+	return desktopDecoderMask(1)
+}
+
+func desktopDecoderMask(requireDevice C.int) byte {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	end, err := OpenCOM()
@@ -658,7 +681,7 @@ func DesktopDecoderMask() byte {
 		return 0
 	}
 	defer StopFoundation()
-	return byte(C.ogv_decoder_mask())
+	return byte(C.ogv_decoder_mask(requireDevice))
 }
 
 func (d *Decoder) ShareFrames(enable bool) {

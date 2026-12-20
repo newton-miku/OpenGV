@@ -37,6 +37,21 @@ func TestTypeTextIgnoresWatchOnlySession(t *testing.T) {
 	}
 }
 
+func TestTypeTextCannotStealAppWindowFocus(t *testing.T) {
+	s, typed := textSession(false)
+	owner := proto.WindowStream{ID: 11, Stream: 2}
+	s.inputOwner = owner
+	s.typeText("晚到的桌面提交")
+	if len(*typed) != 0 || s.inputOwner != owner || s.videoInput.Load() {
+		t.Fatal("desktop text reached or displaced an independent window")
+	}
+	s.releaseApp(owner)
+	s.typeText("桌面")
+	if len(*typed) != 1 || (*typed)[0] != "桌面" {
+		t.Fatal("desktop text did not resume after focus release")
+	}
+}
+
 func TestTypeTextIgnoresStoppedInput(t *testing.T) {
 	s, typed := textSession(false)
 	s.stopInput()

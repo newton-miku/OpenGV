@@ -5,8 +5,8 @@ import "time"
 // The 10-second wall timer is a recovery backstop, independent of the
 // encoder GOP. Replacing an already refined still with a one-frame-budget
 // IDR can make it visibly worse and trigger another burst of P pictures.
-// Only adjust this timer on a verified interactive LAN path with tail
-// reporting and negotiated repair. Explicit requests, decoder boundaries,
+// Only adjust this timer with a verified tail and negotiated recovery:
+// LAN repair or PublicVideoV1. Explicit requests, decoder boundaries,
 // the hardware GOP and the timing of user input are unaffected.
 func (s *session) periodicKeyDue(now, lastIDR time.Time, d frameDamage, input bool) bool {
 	age := now.Sub(lastIDR)
@@ -18,9 +18,14 @@ func (s *session) periodicKeyDue(now, lastIDR time.Time, d frameDamage, input bo
 		return false
 	}
 	p := &s.pacing
-	if !s.nvenc || s.repair == nil || !s.allowVideoTail() || s.videoTailV1 == 0 ||
+	if !s.nvenc || !(s.repair != nil && s.allowVideoTail() || s.publicTailEnabled()) || s.videoTailV1 == 0 ||
 		!p.enabled || !p.verified || p.pending || s.needsIDR {
 		return due
+	}
+	// Do not extend the wake exception to WAN. Only repetitive, confirmed
+	// stills qualify, never motion, an input pulse or a stream beyond 30s.
+	if s.desktop != nil {
+		return due && (age >= repaintKeyMax || input || !d.identical || !p.repeating(now))
 	}
 	// Further pointer moves cannot slide this window. choose clears it
 	// on the first desktop presentation or an explicit key request.

@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -112,8 +113,8 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		logShared := sync.OnceFunc(func() { log.Print("OpenGV shared D3D11 video") })
 		displayedIndex, width, height := -1, 0, 0
 		selectDisplay := func(index int) {
-			s.ResetInput()
 			if p.requestDisplay(index) {
+				s.ResetInput()
 				s.DisplayBusy = true
 			}
 		}
@@ -139,7 +140,7 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 			if w.IsDestroyed() {
 				return
 			}
-			if s.FrameWidth != frameW || s.FrameHeight != frameH || m.ended {
+			if m.ended || s.DisplayIndex != m.displayIndex || (s.FrameWidth != frameW || s.FrameHeight != frameH) && !m.stream.enabled {
 				s.ResetInput()
 			}
 			s.FrameWidth, s.FrameHeight = frameW, frameH
@@ -153,6 +154,11 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 			s.Conn, s.Stats, s.Ended, s.AudioReady = m.conn, m.stats, m.ended, m.audioReady
 			s.Displays, s.DisplayIndex = m.displays, m.displayIndex
 			s.DisplayBusy, s.DisplayNotice = m.displayBusy, m.displayNotice
+			s.StreamTier, s.StreamChanging, s.OnStreamSize = m.stream.manual, m.stream.pending != 0, nil
+			s.StreamSourceWidth, s.StreamSourceHeight = m.stream.source(m.displayIndex)
+			if m.stream.enabled && m.videoReady && !m.ended && !viewOnly {
+				s.OnStreamSize = p.requestStreamSize
+			}
 			s.SetMouseScene(m.smartMouse, m.mouseDeadline())
 			s.OnClipboardSync, s.ClipboardSyncOn, s.ClipboardLimit = nil, false, 0
 			s.ClipboardOverLimit = false
@@ -172,8 +178,13 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 			if m.appWindowsV1 && m.videoReady && !m.ended && !viewOnly && p.apps != nil {
 				s.OnAppWindows = p.apps.showPicker
 			}
+			p.updateTerminal(m)
 			if m.ended {
-				p.apps.close()
+				if p.apps != nil && ctx.Err() == nil {
+					p.apps.closeAfterDisconnect(w, p.apps.appFocused())
+				} else {
+					p.apps.close()
+				}
 			}
 			s.PrivacyOn = m.privacy
 			m.projectQuality(s, viewOnly)
@@ -286,6 +297,8 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 		}
 		if !viewOnly {
 			p.apps = newAppWorkspace(w, s, input)
+			w.OnRestore(p.apps.releaseDesktopPark)
+			w.OnClose(func(*mygo.CloseEvent) { p.apps.releaseDesktopPark() })
 		}
 		// Blur still releases input, but only minimizing this desktop defers video.
 		w.OnMinimize(func() { renderer.SetMinimized(true); p.setMinimized(true) })
@@ -351,6 +364,8 @@ func runLiveWindow(parent context.Context, label string, viewOnly, report, direc
 			// change the encoder directly during dragging or transitions.
 			w.OnMove(p.invalidateQualityWindow)
 			w.OnResize(p.invalidateQualityWindow)
+			layout.watchViewport(p)
+			w.OnRestore(layout.updateViewport)
 			w.OnEnterFullScreen(p.invalidateQualityWindow)
 			w.OnLeaveFullScreen(p.invalidateQualityWindow)
 			w.OnClosed(mygo.Screen.OnDisplaysChanged(p.invalidateQualityWindow))
@@ -465,6 +480,8 @@ type videoLayout struct {
 	scale nativevideo.Scale
 	dpi   float32
 	set   func(int, nativevideo.Scale, float32)
+	size  ui.Size
+	view  *livePresenter
 }
 
 func bindVideoLayout(s *desktopui.Session) *videoLayout {
@@ -477,7 +494,37 @@ func bindVideoLayout(s *desktopui.Session) *videoLayout {
 			l.set(l.top, l.scale, l.dpi)
 		}
 	}
+	s.OnVideoViewport = func(size ui.Size) {
+		l.size = size
+		l.updateViewport()
+	}
 	return l
+}
+
+func (l *videoLayout) watchViewport(p *livePresenter) {
+	l.view = p
+	l.updateViewport() // replay an initial layout mounted before the presenter
+}
+
+// Use the renderer's content DIPs and scale together. ContentSize is in
+// window DIPs and would count page zoom twice; a DPI, inset or fullscreen
+// change may also happen without a corresponding window resize.
+func (l *videoLayout) updateViewport() {
+	p := l.view
+	if p == nil {
+		return
+	}
+	w := int(math.Round(float64(l.size.Width * l.dpi)))
+	h := int(math.Round(float64(l.size.Height*l.dpi))) - l.top
+	if w <= 0 || h <= 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := &p.model.stream
+	if !p.closed && !p.minimized && (s.windowW != w || s.windowH != h) {
+		s.windowW, s.windowH, s.moved = w, h, time.Now()
+	}
 }
 
 func (l *videoLayout) attach(set func(int, nativevideo.Scale, float32)) {

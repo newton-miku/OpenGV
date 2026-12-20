@@ -70,6 +70,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		}
 		maxBPS := f.String("max-bps", defaultBPS, "每方向 B/s，内置按账号共享（默认 1500000），外部对应 coturn max-bps（默认 0 不宣告）；125000..25000000")
 		checkBandwidth := f.Bool("check-relay-bandwidth", false, "仅校验并显示中转带宽，不打开数据库或监听端口")
+		qrLogin := f.Bool("enable-qr-login", false, "启用手机确认的短期扫码登录（默认关闭）")
 		guestDesktop := f.Bool("enable-guest-desktop", true, "允许未登录客户端通过设备 ID 接收（默认开启）")
 		allowReg := f.Bool("allow-registration", false, "允许任何人自助注册账户（默认关闭；仅在受控环境中启用）")
 		captchaSceneID := f.String("captcha-scene-id", "", "阿里云验证码2.0场景ID（开启后注册接口强制要求验证码，留空则不启用）")
@@ -79,7 +80,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		smtpPort := f.Int("smtp-port", 587, "SMTP 端口：587 为 STARTTLS，465 为直接 TLS")
 		smtpUser := f.String("smtp-user", "", "SMTP 登录账号，如 Gmail 地址")
 		smtpPasswordFile := f.String("smtp-password-file", "", "SMTP 密码文件（Gmail 请用应用专用密码）")
-		mailFrom := f.String("mail-from", "OpenGV <noreply@opengv.ddxnb.cn>", "找回密码邮件的发件人")
+		mailFrom := f.String("mail-from", "", "找回密码邮件的发件人（启用 SMTP 时必填）")
 		riskProxy := f.Bool("trust-loopback-risk-proxy", false, "仅在可信回环反代覆盖 X-Real-IP 时，从该地址执行 IP 风控（默认关闭）")
 		profileProxy := f.Bool("trust-loopback-profile-proxy", false, "仅在可信回环反代覆盖 X-Real-IP 时，用该地址记录设备心跳（默认关闭）")
 		if err := parseFlags(f, args[1:]); err != nil {
@@ -103,7 +104,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			relayBandwidth: limit,
 			modules:        *modules,
 			user:           *adminUser, passwordFile: *adminPasswordFile, turnSecretFile: *turnSecretFile,
-			guestDesktop: *guestDesktop, allowRegistration: *allowReg, trustProfileLoopbackProxy: *profileProxy, trustRiskLoopbackProxy: *riskProxy,
+			qrLogin: *qrLogin, guestDesktop: *guestDesktop, allowRegistration: *allowReg, trustProfileLoopbackProxy: *profileProxy, trustRiskLoopbackProxy: *riskProxy,
 			captchaSceneID: *captchaSceneID, captchaKeyID: *captchaKeyID, captchaKeySecret: *captchaKeySecret,
 			smtpHost: *smtpHost, smtpPort: *smtpPort, smtpUser: *smtpUser, smtpPasswordFile: *smtpPasswordFile, mailFrom: *mailFrom,
 		}, out)
@@ -163,6 +164,7 @@ type adminOptions struct {
 	modules                            modules
 	user, passwordFile, turnSecretFile string
 	guestDesktop                       bool
+	qrLogin                            bool
 	allowRegistration                  bool
 	trustProfileLoopbackProxy          bool
 	trustRiskLoopbackProxy             bool
@@ -201,6 +203,11 @@ func serve(ctx context.Context, data, addr, cert, key string, dev bool, out io.W
 }
 
 func serveConfigured(ctx context.Context, data, addr, cert, key string, dev bool, admin adminOptions, out io.Writer) error {
+	// Never bake a deployment domain into the binary or use the private
+	// SMTP login as the public sender. Validate before opening storage.
+	if admin.smtpHost != "" && strings.TrimSpace(admin.mailFrom) == "" {
+		return errors.New("启用 SMTP 时请通过 --mail-from 指定已验证的发件地址")
+	}
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return fmt.Errorf("invalid listen address: %w", err)
@@ -228,6 +235,11 @@ func serveConfigured(ctx context.Context, data, addr, cert, key string, dev bool
 	defer db.Close()
 	db.TrustProfileLoopbackProxy(admin.trustProfileLoopbackProxy)
 	db.TrustRiskLoopbackProxy(admin.trustRiskLoopbackProxy)
+	if admin.qrLogin {
+		if err := db.EnableQRLogin(); err != nil {
+			return err
+		}
+	}
 	if admin.guestDesktop {
 		if err := db.EnableGuestDesktop(); err != nil {
 			return err

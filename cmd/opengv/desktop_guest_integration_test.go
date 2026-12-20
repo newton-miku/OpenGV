@@ -76,7 +76,7 @@ func TestGuestDesktopControllerLoopback(t *testing.T) {
 					authorizations.Add(1)
 					return func() { released <- struct{}{} }, ctx.Err()
 				},
-				serve: func(ctx context.Context, p *nat.DesktopPeer, id, _ string, _ uint32) error {
+				serve: func(ctx context.Context, p *nat.DesktopPeer, id, _ string, _ uint32, _ desktopExtraConsent) error {
 					started <- id
 					m, err := p.ReadControl(ctx)
 					if err != nil {

@@ -106,7 +106,62 @@ func TestOpenAccountToolOpensFileTransfer(t *testing.T) {
 	if gotID != id || gotTool != DeviceToolFiles {
 		t.Fatalf("account callback got (%q, %q)", gotID, gotTool)
 	}
-	if a.ConnectStatus != "已进入桌面并打开文件传输" {
+	if a.ConnectStatus != "正在打开文件传输" {
 		t.Fatalf("unexpected status: %q", a.ConnectStatus)
+	}
+}
+
+func TestAccountToolActionTracksControlWindow(t *testing.T) {
+	const id, other = "204958173", "204958174"
+	for _, tc := range []struct {
+		name, target   string
+		phase          DesktopWindowPhase
+		watch, enabled bool
+	}{
+		{"idle", "", DesktopWaiting, false, true},
+		{"waiting", id, DesktopWaiting, false, false},
+		{"other", other, DesktopStreaming, false, false},
+		{"watch", id, DesktopStreaming, true, false},
+		{"ended", id, DesktopEnded, false, false},
+		{"active", id, DesktopStreaming, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &App{}
+			a.Account.Configured = true
+			a.Account.SetDirectory("account", []AccountDevice{{ID: id, Online: true}, {ID: other, Online: true}})
+			if !a.SelectAccountDevice(id) {
+				t.Fatal("device")
+			}
+			calls := 0
+			a.OnAccountTool = func(target, tool string) error {
+				if target != id || !ValidDeviceTool(tool) {
+					t.Fatal("wrong device or tool")
+				}
+				calls++
+				return nil
+			}
+			v := &a.Account.Desktop
+			v.OutgoingID, v.OutgoingPhase, v.OutgoingWatch = tc.target, tc.phase, tc.watch
+			for _, k := range []deviceToolID{toolTerminal, toolFiles, toolPorts} {
+				it, why := a.availableDeviceTool(k)
+				if (it.run != nil) != tc.enabled || (why == "") != tc.enabled {
+					t.Fatalf("%s: enabled=%v reason=%q", it.label, it.run != nil, why)
+				}
+				if it.run != nil {
+					it.run()
+					v.OutgoingID = other
+					it.run()
+					v.OutgoingID = tc.target
+					a.Account.Busy = true
+					it.run()
+					a.Account.Busy = false
+				} else {
+					a.openTool(deviceToolName(k))
+				}
+			}
+			if calls != 0 && !tc.enabled || calls != 3 && tc.enabled {
+				t.Fatalf("wrong number of tool launches: %d", calls)
+			}
+		})
 	}
 }

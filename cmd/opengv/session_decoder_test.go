@@ -54,6 +54,7 @@ func (d *memoryDecoder) Pop() {
 }
 func (d *memoryDecoder) Close()               { d.closes++ }
 func (d *memoryDecoder) Path() string         { return d.path }
+func (d *memoryDecoder) ErrCount() uint32     { return 0 }
 func (d *memoryDecoder) RecoveryError() error { return d.err }
 func (d *memoryDecoder) TakeRecoveryRequest() bool {
 	if d.borrowed {

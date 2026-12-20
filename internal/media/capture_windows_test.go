@@ -7,6 +7,18 @@ import (
 	"time"
 )
 
+// No COM, DXGI or GPU: only a successful open can arm a size request.
+func TestCaptureSetOutputSizeUnopened(t *testing.T) {
+	for _, c := range []*Capture{nil, {}} {
+		if c.SetOutputSize(1280, 720) {
+			t.Fatal("accepted an output size without a capture")
+		}
+	}
+	if last := new(Capture).LastFrame(); last != (Frame{}) {
+		t.Fatal("size request produced cached pixels without a capture")
+	}
+}
+
 // These opt-in checks never save or send pixels. Run Frames on an unlocked
 // desktop with a changing picture on each display under test.
 func TestDXGINamedCapture(t *testing.T) {

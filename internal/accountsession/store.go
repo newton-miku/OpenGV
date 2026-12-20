@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -48,6 +49,10 @@ type Store struct {
 	entropy [sha256.Size]byte
 }
 
+// Multiple Store values can refer to the same slot. Serialize a conditional
+// clear with replacement; the main-instance lock covers other processes.
+var sessionSlotMu sync.Mutex
+
 // New selects a service-specific slot under dir, without reading or creating files.
 // dir should be a per-user application directory shared by installations of the client.
 func New(dir, origin string) (*Store, error) {
@@ -84,6 +89,21 @@ func (r Record) validate() error {
 // Load returns os.ErrNotExist for an empty slot (possibly wrapped), or ErrExpired
 // for an expired token. It never returns partial, corrupt, or expired credentials.
 func (s *Store) Load() (Record, error) {
+	sessionSlotMu.Lock()
+	defer sessionSlotMu.Unlock()
+	r, err := s.read()
+	if err != nil {
+		return Record{}, err
+	}
+	if err := r.validate(); err != nil {
+		return Record{}, err
+	}
+	return r, nil
+}
+
+// read authenticates the protected record but does not check its lifetime.
+// Only Load may return a credential to the caller.
+func (s *Store) read() (Record, error) {
 	f, err := os.Open(s.path)
 	if err != nil {
 		return Record{}, err
@@ -107,9 +127,6 @@ func (s *Store) Load() (Record, error) {
 	var disk diskRecord
 	if json.Unmarshal(plain, &disk) != nil || disk.Version != formatVersion {
 		return Record{}, errInvalid
-	}
-	if err := disk.validate(); err != nil {
-		return Record{}, err
 	}
 	return disk.Record, nil
 }
@@ -136,6 +153,8 @@ func (s *Store) Save(r Record) error {
 	if len(blob) == 0 || len(blob) > maxFileBytes {
 		return errInvalid
 	}
+	sessionSlotMu.Lock()
+	defer sessionSlotMu.Unlock()
 	return writeProtected(s.path, blob)
 }
 
@@ -165,6 +184,34 @@ func writeProtected(path string, blob []byte) error {
 
 // Clear removes only this origin's slot. An absent record is already cleared.
 func (s *Store) Clear() error {
+	sessionSlotMu.Lock()
+	defer sessionSlotMu.Unlock()
+	return s.remove()
+}
+
+// ClearIfToken never clears a newer login in response to a stale rejection.
+// An empty token is only for cleaning up a slot that still reports ErrExpired.
+func (s *Store) ClearIfToken(token string) error {
+	sessionSlotMu.Lock()
+	defer sessionSlotMu.Unlock()
+	r, err := s.read()
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if token == "" {
+		if !errors.Is(r.validate(), ErrExpired) {
+			return nil
+		}
+	} else if r.Token != token {
+		return nil
+	}
+	return s.remove()
+}
+
+func (s *Store) remove() error {
 	err := os.Remove(s.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

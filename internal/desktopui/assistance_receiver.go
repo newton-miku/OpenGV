@@ -13,6 +13,7 @@ type AssistanceRequest struct {
 	Peer       string
 	WatchOnly  bool
 	AppWindows bool
+	Terminal   bool
 	FilesOnly  bool
 	Public     bool
 	ByID       bool
@@ -52,7 +53,14 @@ func (a *App) activeAssistance() AssistanceStatus {
 }
 
 func (a *App) pendingAssistance() *AssistanceRequest {
-	// This is an extra permission on the active LAN session, not an inbound connection.
+	// Extra permission on the existing session, never a fresh invitation.
+	if r, s := a.accountAssistance.Request, a.accountAssistance.Session; r != nil && (r.AppWindows || r.Terminal) {
+		if s != nil && s.Public && r.Public && !s.WatchOnly && !s.FilesOnly && !s.WebInvite && !r.WatchOnly && !r.FilesOnly && !r.WebInvite &&
+			s.ByID == r.ByID && s.Peer == r.Peer && s == a.activeAssistance().Session {
+			return r
+		}
+		return nil
+	}
 	if r, s := a.assistReceiver.Request, a.assistReceiver.Session; r != nil && r.AppWindows {
 		if !a.assistBusy && s != nil && !s.WatchOnly && s == a.activeAssistance().Session && s.Peer == r.Peer {
 			return r
@@ -106,8 +114,8 @@ func (a *App) refreshAssistance(previousRequest *AssistanceRequest, previousSess
 	}
 	if request != previousRequest {
 		a.assistConsentOpen = request != nil
-		wasWindow := previousRequest != nil && previousRequest.AppWindows
-		isWindow := request != nil && request.AppWindows
+		wasWindow := previousRequest != nil && (previousRequest.AppWindows || previousRequest.Terminal)
+		isWindow := request != nil && (request.AppWindows || request.Terminal)
 		if a.OnWindowConsent != nil && wasWindow != isWindow {
 			a.OnWindowConsent(isWindow)
 		}
@@ -224,6 +232,9 @@ func (a *App) requestDialog(r *AssistanceRequest, open *ui.Signal[bool]) {
 	title, allow := "远程协助请求", "同意协助"
 	scope := "同意后，对方可查看屏幕、听取声音并操作键鼠。"
 	switch {
+	case r.Terminal:
+		title, allow = "允许终端远控？", "本次允许"
+		scope = "对方可用 OpenGV 当前用户的权限执行命令、读写文件。若以管理员运行，将具有管理员权限。仅本次连接有效。"
 	case r.AppWindows:
 		title, allow = "允许独立窗口远程？", "本次允许"
 		scope = "对方可读取窗口标题、图标和被遮挡的内容，操作应用并调整窗口大小。桌面仍在共享，仅本次有效。"

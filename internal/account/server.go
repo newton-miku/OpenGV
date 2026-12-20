@@ -4,10 +4,8 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"errors"
 	"io"
-	"maps"
 	"mime"
 	"net/http"
 	"net/netip"
@@ -54,6 +52,7 @@ type activeSession struct {
 	wallpaperPut *rate.Limiter
 	wallpaperGet *rate.Limiter
 	wallpaperRev uint64
+	shareEnables *rate.Limiter
 }
 
 // loginBucket rate-limits credential attempts per account and network peer.
@@ -161,6 +160,7 @@ func OpenServerWithRelayBandwidth(path string, limit RelayBandwidth) (*Server, e
 	s.mux.HandleFunc("POST /v1/login", s.handleLogin)
 	s.mux.HandleFunc("GET /v1/devices", s.handleDevices)
 	s.mux.HandleFunc("PUT "+deviceProfilePath, s.handleDeviceProfile)
+	s.mux.HandleFunc("PUT "+profileSharingPath, s.handleProfileSharing)
 	s.mux.HandleFunc("PUT "+wallpaperPath, s.handlePutWallpaper)
 	s.mux.HandleFunc("GET "+deviceWallpaperPath("{id}"), s.handleGetWallpaper)
 	s.mux.HandleFunc("POST "+guestProfileKeyPath, s.handleGuestProfileKey)
@@ -297,15 +297,8 @@ func (s *Server) authorize(r *http.Request, now time.Time) (tokenHash, activeSes
 	if !ok {
 		return key, activeSession{}, false
 	}
-	a, live := s.sessions[key]
-	if !live || !now.Before(a.expires) {
-		if live {
-			delete(s.sessions, key)
-			delete(s.wallpapers, key)
-		}
-		return key, activeSession{}, false
-	}
-	return key, a, true
+	a, live := s.currentLoginLocked(key, now)
+	return key, a, live
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -344,57 +337,17 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	digest := sha256.Sum256([]byte(req.Installation))
-	installKey := hex.EncodeToString(digest[:])
-	en := enrollment{username, installKey}
-	subject := riskSubject{account: username, device: stored.Devices[installKey].ID, peer: s.riskPeerIP(r)}
-	if s.risk.denied(now, subject, true) {
+	en := enrollment{username, bindingKey(req.Installation)}
+	result, status := s.issueDeviceLoginLocked(now, s.riskPeerIP(r), en, name, time.Time{})
+	if status == http.StatusForbidden {
 		writeRiskBlocked(w)
 		return
 	}
-	u := stored
-	u.Devices = maps.Clone(stored.Devices)
-	if u.Devices == nil {
-		u.Devices = make(map[string]storedDevice)
-	}
-	device, enrolled := u.Devices[installKey]
-	var victim enrollment
-	if enrolled {
-		device.Name = name
-		device.LastLogin = now.Unix()
-	} else {
-		if len(u.Devices) >= MaxDevices {
-			found := false
-			victim, found = s.selectEviction(u.Devices, username, now)
-			if !found {
-				w.WriteHeader(http.StatusConflict)
-				return
-			}
-			delete(u.Devices, victim.installation)
-		}
-		id, err := s.newAccountDeviceIDLocked()
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		device = storedDevice{ID: id, Name: name, LastLogin: now.Unix()}
-	}
-	token := NewSecret()
-	key := sha256.Sum256([]byte(token))
-	expires := now.UTC().Add(tokenLifetime)
-	device.Login = &storedLogin{TokenHash: hex.EncodeToString(key[:]), ExpiresAt: expires}
-	u.Devices[installKey] = device
-	if err := s.save(s.data.withUser(username, u)); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+	if status != http.StatusOK {
+		w.WriteHeader(status)
 		return
 	}
-	if victim.installation != "" {
-		s.dropDeviceLoginLocked(victim)
-	}
-	s.dropDeviceLoginLocked(en)
-	s.byDevice[en] = key
-	s.sessions[key] = activeSession{device: en, when: now, seen: now, expires: expires}
-	writeJSON(w, LoginResult{Token: token, ExpiresAt: expires, Snapshot: s.snapshot(username, device.ID, now)})
+	writeJSON(w, result)
 }
 
 // selectEviction finds the reclaimable enrollment: no live session, oldest
@@ -431,6 +384,7 @@ func (s *Server) enrollmentLive(en enrollment, now time.Time) bool {
 // The caller holds s.mu.
 func (s *Server) snapshot(username, selfID string, now time.Time) Snapshot {
 	u := s.data.Users[username]
+	var sharing ProfileSharing
 	out := make([]Device, 0, 8)
 	for en, key := range s.byDevice {
 		if en.username != username {
@@ -444,17 +398,23 @@ func (s *Server) snapshot(username, selfID string, now time.Time) Snapshot {
 		if !known {
 			continue
 		}
-		out = append(out, Device{
+		row := Device{
 			ID:             d.ID,
 			Name:           d.Name,
 			Online:         now.Sub(a.seen) < onlineFor,
 			ViewAvailable:  now.Before(a.viewUntil),
 			FilesAvailable: now.Before(a.filesUntil),
 			WallpaperHash:  s.wallpaperLocked(now, key, a).hash,
-		})
+		}
+		if d.ID == selfID {
+			sharing = d.ProfileSharing
+		} else if d.ProfileSharing.Enabled && !s.riskDeniesTokenLocked(now, key, a) {
+			row.Profile = d.sharedProfile()
+		}
+		out = append(out, row)
 	}
 	slices.SortFunc(out, func(a, b Device) int { return strings.Compare(a.ID, b.ID) })
-	return Snapshot{Username: username, DeviceID: selfID, Devices: out, Wallpapers: true}
+	return Snapshot{Username: username, DeviceID: selfID, Devices: out, Wallpapers: true, ProfileSharing: &sharing}
 }
 
 func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
@@ -505,10 +465,17 @@ func (s *Server) handleRemoveDevice(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	s.mu.Lock()
 	now := s.now()
-	_, a, ok := s.authorize(r, now)
+	key, a, ok := s.authorize(r, now)
 	if !ok {
 		s.mu.Unlock()
 		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	// A blocked client may still sign itself out, but cannot manage other
+	// devices, even if it has a cached directory from before the block.
+	if s.guardRequestLocked(r, now, key, a) {
+		s.mu.Unlock()
+		writeRiskBlocked(w)
 		return
 	}
 	u := s.data.Users[a.device.username]

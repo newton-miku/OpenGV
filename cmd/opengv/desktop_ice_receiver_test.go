@@ -48,7 +48,7 @@ func TestDesktopReceiverICEAfterOffer(t *testing.T) {
 					authorizations.Add(1)
 					return nil, errors.New("test must stop before admitting a remote desktop")
 				},
-				serve: func(context.Context, *nat.DesktopPeer, string, string, uint32) error {
+				serve: func(context.Context, *nat.DesktopPeer, string, string, uint32, desktopExtraConsent) error {
 					serves.Add(1)
 					return errors.New("test must stop before serving a desktop")
 				},

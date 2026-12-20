@@ -285,16 +285,16 @@ func TestAccountDeviceSignOutRequiresConfirmation(t *testing.T) {
 	a.Account.OnRemove = func(id string) { revoked = id }
 	w := newTestWindow(t, a.View, 920, 680)
 	accountClick(t, w, "让设备退出登录")
-	if revoked != "" || a.Account.confirmID != "987654321" {
+	if revoked != "" || a.Account.removal == nil || a.Account.removal.peer.id != "987654321" || !w.HasText("强制退出当前账号") {
 		t.Fatal("sign-out did not require confirmation for the selected device")
 	}
 	accountClick(t, w, "取消")
-	if revoked != "" || a.Account.confirmID != "" {
+	if revoked != "" || a.Account.removal != nil {
 		t.Fatal("cancel left a pending sign-out")
 	}
 	accountClick(t, w, "让设备退出登录")
 	accountClick(t, w, "确认退出")
-	if revoked != "987654321" || a.Account.confirmID != "" {
+	if revoked != "987654321" || a.Account.removal != nil {
 		t.Fatal("confirmed sign-out did not target the selected other device")
 	}
 }

@@ -44,11 +44,19 @@ func TestTerminalStateKeepsScrollbackBounded(t *testing.T) {
 
 func TestHandleToolRoutesTerminalAndRejectsUnknown(t *testing.T) {
 	p := &livePresenter{}
+	term := newTerminalWorkspace(func(uint32, []byte) error { return nil })
+	p.term = term
+	defer p.close()
+	term.setLink("peer", terminalLegacy, "")
+	id := term.create()
 	l := &liveLink{presenter: p}
 	if err := l.handleTool(proto.CtrlTerminalData, []byte("hello\r\nwor")); err != nil {
 		t.Fatalf("terminal data: %v", err)
 	}
-	lines, partial, _ := p.ensureTerminal().snapshot()
+	term.mu.Lock()
+	state := term.tabs[id].legacy
+	term.mu.Unlock()
+	lines, partial, _ := state.snapshot()
 	if len(lines) != 1 || lines[0] != "hello" || partial != "wor" {
 		t.Fatalf("lines = %q partial = %q", lines, partial)
 	}

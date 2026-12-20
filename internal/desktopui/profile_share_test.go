@@ -50,6 +50,9 @@ func TestDeviceProfileNoticeBeforeActions(t *testing.T) {
 					t.Fatalf("missing %q before %s: %q", key, tc.action, notice)
 				}
 			}
+			if strings.Contains(notice, profilePeers) != (tc.nav != navSettings) {
+				t.Fatalf("wrong disclosure for account vs guest-only action: %q", notice)
+			}
 			if action != "" || p.Profile.OnShare != nil || w.HasText("仅在点击时") || w.HasText("仅用于同步") || w.HasText("手动更新设备信息") {
 				t.Fatal("rendering started an action or offered a misleading choice")
 			}
@@ -99,6 +102,9 @@ func TestDeviceProfileManualConsentUI(t *testing.T) {
 			if !strings.Contains(all, label) {
 				t.Fatalf("missing consent information: %s", label)
 			}
+		}
+		if strings.Contains(all, profilePeers) == guest {
+			t.Fatalf("manual sharing audience is wrong: %q", all)
 		}
 		if calls != 0 {
 			t.Fatal("rendering collected information")
@@ -151,6 +157,99 @@ func TestDeviceProfileKeyboardConsentAtCompactWidth(t *testing.T) {
 		if calls != 1 {
 			t.Fatalf("key %v shared a second time while busy", key)
 		}
+	}
+}
+
+func TestDeviceProfileSharingSwitch(t *testing.T) {
+	a := &App{Nav: navAccount}
+	p := &a.Account
+	p.Configured = true
+	p.SetDirectory("fixture", nil)
+	live := true
+	s := &p.Profile
+	s.Automatic, s.Active = true, func() bool { return live }
+	s.OnShare = func() { t.Fatal("visibility change triggered a new report") }
+	s.Status = "已共享给服务管理员。"
+	w := newTestWindow(t, a.View, 680, 560)
+	w.SetScale(1.25)
+	w.Frame()
+	hidden := func() {
+		t.Helper()
+		if _, ok := w.AccessByRole(ui.RoleSwitch, profileToggle); ok || w.HasText(profileToggle) {
+			t.Fatal("identity without a supported account switch can change consent")
+		}
+	}
+	hidden() // old service
+	var changes []bool
+	s.OnSetShared = func(on bool) {
+		changes = append(changes, on)
+		s.SharingBusy = true
+	}
+	s.Busy = true
+	w.refresh()
+	clickMediaRect(w, mediaSwitch(t, w, profileToggle, false, true))
+	s.Busy = false
+	w.refresh()
+	r := mediaSwitch(t, w, profileToggle, false, false)
+	if len(changes) != 0 || r.X < 240 || r.X+r.W > 680 || r.Y < 48 || r.Y+r.H > 560 {
+		t.Fatalf("switch clipped or used without consent: %v, %v", r, changes)
+	}
+	clickMediaRect(w, r)
+	clickMediaRect(w, mediaSwitch(t, w, profileToggle, false, true))
+	if len(changes) != 1 || !changes[0] {
+		t.Fatalf("pending change was not single and explicit: %v", changes)
+	}
+	s.SharingBusy, s.Shared = false, true // acknowledgement
+	p.Busy = true
+	w.refresh()
+	mediaSwitch(t, w, profileToggle, true, true)
+	p.Busy, s.Busy = false, true // withdrawal during a report is allowed
+	w.refresh()
+	clickMediaRect(w, mediaSwitch(t, w, profileToggle, true, false))
+	mediaSwitch(t, w, profileToggle, true, true)
+	s.SharingBusy, s.SharingStatus = false, "共享设置未确认，请刷新后重试。"
+	w.refresh()
+	mediaSwitch(t, w, profileToggle, true, false)
+	if len(changes) != 2 || changes[1] || !w.HasText(s.SharingStatus) || !w.HasText(s.Status) {
+		t.Fatal("failed withdrawal lost the confirmed state or hid independent feedback")
+	}
+	live = false
+	w.refresh()
+	hidden()
+	live = true
+	p.SetDirectory("", nil)
+	w.refresh()
+	hidden()
+	p.Desktop.Guest = GuestDesktopControls{Enabled: true, DeviceID: "123456789"}
+	w.refresh()
+	hidden()
+	if w.HasText(s.SharingStatus) || !w.HasText("当前访客设备") {
+		t.Fatal("guest diagnostics inherited account visibility controls")
+	}
+}
+
+func TestDeviceProfileSharingKeyboard(t *testing.T) {
+	p := AccountPage{Configured: true, Username: "fixture"}
+	p.Profile.Active = func() bool { return true }
+	p.Profile.OnShare = func() { t.Fatal("wrong action") }
+	var calls int
+	p.Profile.OnSetShared = func(on bool) {
+		if !on {
+			t.Fatal("expected enable")
+		}
+		calls++
+		p.Profile.SharingBusy = true
+	}
+	w := newTestFragment(t, p.profileSharingSwitch, 240, 180)
+	w.Key(0, ui.KeyTab)
+	if sw, ok := w.AccessByRole(ui.RoleSwitch, profileToggle); !ok || !sw.Focused || calls != 0 {
+		t.Fatal("Tab must focus without changing consent")
+	}
+	w.Key(0, ui.KeySpace)
+	w.Key(0, ui.KeySpace)
+	mediaSwitch(t, w, profileToggle, false, true)
+	if calls != 1 {
+		t.Fatal("keyboard change was lost or repeated while pending")
 	}
 }
 

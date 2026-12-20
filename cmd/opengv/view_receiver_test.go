@@ -45,7 +45,7 @@ func TestAccountViewReceiverConsentLoopback(t *testing.T) {
 					controls.Add(1)
 					return nil, errors.New("view reached the control role")
 				},
-				serve: func(context.Context, *nat.DesktopPeer, string, string, uint32) error {
+				serve: func(context.Context, *nat.DesktopPeer, string, string, uint32, desktopExtraConsent) error {
 					controls.Add(1)
 					return errors.New("view reached desktop serving")
 				},

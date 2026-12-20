@@ -115,12 +115,13 @@ using G::SizeInt32;
 constexpr auto format = G::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized;
 constexpr GUID surfaceAccessID{0xa9b3d012,0x3df2,0x4ee3,{0xb8,0xd1,0x86,0x95,0xf4,0x57,0xd3,0xc1}};
 
-template<class T> bool factory(const wchar_t* name, ComPtr<T>& result) {
+template<class T> HRESULT factory(const wchar_t* name, ComPtr<T>& result) {
     HSTRING str{};
-    if (FAILED(WindowsCreateString(name, (UINT32)wcslen(name), &str))) return false;
-    HRESULT hr = RoGetActivationFactory(str, __uuidof(T), (void**)result.GetAddressOf());
+    HRESULT hr = WindowsCreateString(name, (UINT32)wcslen(name), &str);
+    if (FAILED(hr)) return hr;
+    hr = RoGetActivationFactory(str, __uuidof(T), (void**)result.GetAddressOf());
     WindowsDeleteString(str);
-    return SUCCEEDED(hr) && result;
+    return SUCCEEDED(hr) && !result ? E_POINTER : hr;
 }
 template<class T> void dispose(ComPtr<T>& object) {
     if (!object) return;
@@ -143,29 +144,42 @@ struct WindowStream {
     SizeInt32 size{};
     std::vector<uint8_t> rgba;
     ~WindowStream() { dispose(session); dispose(pool); dispose(winrt); }
-    bool open(HWND hwnd) {
+    HRESULT open(HWND hwnd, const char*& stage) {
         ComPtr<IGraphicsCaptureItemInterop> interop;
         ComPtr<GC::IDirect3D11CaptureFramePoolStatics2> pools;
-        if (!factory(L"Windows.Graphics.Capture.GraphicsCaptureItem", interop) ||
-            !factory(L"Windows.Graphics.Capture.Direct3D11CaptureFramePool", pools) ||
-            FAILED(interop->CreateForWindow(hwnd, IID_PPV_ARGS(item.GetAddressOf()))) ||
-            FAILED(item->get_Size(&size)) || !valid(size)) return false;
+        stage = "capture item factory";
+        HRESULT hr = factory(L"Windows.Graphics.Capture.GraphicsCaptureItem", interop);
+        if (FAILED(hr)) return hr;
+        stage = "frame pool factory";
+        if (FAILED(hr = factory(L"Windows.Graphics.Capture.Direct3D11CaptureFramePool", pools))) return hr;
+        stage = "CreateForWindow";
+        if (FAILED(hr = interop->CreateForWindow(hwnd, IID_PPV_ARGS(item.GetAddressOf())))) return hr;
+        stage = "capture item size";
+        if (FAILED(hr = item->get_Size(&size))) return hr;
+        if (!valid(size)) return E_INVALIDARG;
         ComPtr<IDXGIDevice> dxgi;
         ComPtr<IInspectable> bridge;
         using Wrap = HRESULT (WINAPI*)(IDXGIDevice*, IInspectable**);
+        stage = "D3D11 device";
         auto wrap = (Wrap)GetProcAddress(GetModuleHandleW(L"d3d11.dll"), "CreateDirect3D11DeviceFromDXGIDevice");
-        if (!wrap || FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)) ||
-            FAILED(device.As(&dxgi)) || FAILED(wrap(dxgi.Get(), &bridge)) || FAILED(bridge.As(&winrt)) ||
-            FAILED(pools->CreateFreeThreaded(winrt.Get(), format, 2, size, &pool)) ||
-            FAILED(pool->CreateCaptureSession(item.Get(), &session))) return false;
+        if (!wrap) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+        if (FAILED(hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context))) return hr;
+        stage = "WinRT D3D11 bridge";
+        if (FAILED(hr = device.As(&dxgi)) || FAILED(hr = wrap(dxgi.Get(), &bridge)) ||
+            FAILED(hr = bridge.As(&winrt))) return hr;
+        stage = "CreateFreeThreaded";
+        if (FAILED(hr = pools->CreateFreeThreaded(winrt.Get(), format, 2, size, &pool))) return hr;
+        stage = "CreateCaptureSession";
+        if (FAILED(hr = pool->CreateCaptureSession(item.Get(), &session))) return hr;
 #ifdef ____x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureSession2_INTERFACE_DEFINED__
         // Prefer the immediate local cursor over a second cursor baked into
         // delayed JPEG frames. Older Windows builds can still start capture.
         ComPtr<GC::IGraphicsCaptureSession2> options;
         if (SUCCEEDED(session.As(&options))) options->put_IsCursorCaptureEnabled(false);
 #endif
-        return SUCCEEDED(session->StartCapture());
+        stage = "StartCapture";
+        return session->StartCapture();
     }
     int read(int limit, int* width, int* height, uint8_t** data) {
         ComPtr<GC::IDirect3D11CaptureFrame> frame;
@@ -226,18 +240,21 @@ extern "C" int ogv_window_supported() {
     {
         ComPtr<GC::IGraphicsCaptureSessionStatics> statics;
         ComPtr<IGraphicsCaptureItemInterop> interop;
-        if (factory(L"Windows.Graphics.Capture.GraphicsCaptureSession", statics) &&
-            factory(L"Windows.Graphics.Capture.GraphicsCaptureItem", interop)) statics->IsSupported(&supported);
+        if (SUCCEEDED(factory(L"Windows.Graphics.Capture.GraphicsCaptureSession", statics)) &&
+            SUCCEEDED(factory(L"Windows.Graphics.Capture.GraphicsCaptureItem", interop))) statics->IsSupported(&supported);
     }
     RoUninitialize();
     return supported;
 }
-extern "C" void* ogv_window_open(uintptr_t handle) {
-    if (FAILED(RoInitialize(RO_INIT_MULTITHREADED))) return nullptr;
+extern "C" void* ogv_window_open(uintptr_t handle, const char** stage, int32_t* code) {
+    *stage = "RoInitialize";
+    *code = RoInitialize(RO_INIT_MULTITHREADED);
+    if (FAILED(*code)) return nullptr;
     try {
         auto stream = std::make_unique<WindowStream>();
-        if (stream->open((HWND)handle)) return stream.release();
-    } catch (...) {}
+        *code = stream->open((HWND)handle, *stage);
+        if (SUCCEEDED(*code)) return stream.release();
+    } catch (...) { *code = E_FAIL; }
     RoUninitialize();
     return nullptr;
 }
@@ -253,7 +270,9 @@ extern "C" void ogv_window_close(void* stream) { delete (WindowStream*)stream; R
 #else
 // Older MinGW builds retain normal desktop sharing without advertising WGC.
 extern "C" int ogv_window_supported() { return 0; }
-extern "C" void* ogv_window_open(uintptr_t) { return nullptr; }
+extern "C" void* ogv_window_open(uintptr_t, const char** stage, int32_t* code) {
+    *stage = "WGC headers unavailable"; *code = E_NOTIMPL; return nullptr;
+}
 extern "C" int ogv_window_read(void*, int, int*, int*, int*, int*, uint8_t**) { return -1; }
 extern "C" void ogv_window_close(void*) {}
 #endif

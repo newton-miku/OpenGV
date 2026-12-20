@@ -34,26 +34,46 @@ private object AccountInstallation {
     }
 }
 
-internal class NativeDirectory(val api: ApiClient, private val context: Context) : DirectoryConnection {
+internal class NativeDirectory(val api: ApiClient, private val context: Context, origin: String) : DirectoryConnection {
+    private val qr = QrLoginSession(origin, ::postQrLogin)
+
     override fun login(username: String, password: String) {
-        api.login(username, password, AccountInstallation.read(context), Bridge.deviceName)
-        // Login's String result is the bearer. The native client keeps its own copy; discard ours.
+        // Keep the existing login only in this instance, never in the directory snapshot or UI.
+        qr.install(api.login(username, password, AccountInstallation.read(context), Bridge.deviceName))
     }
 
+    fun openQrLogin(
+        background: (() -> Unit) -> Unit,
+        current: () -> Boolean,
+        canInspect: () -> Boolean,
+        sessionExpired: () -> Unit,
+    ) = qr.open(background, current, SystemClock::elapsedRealtime, canInspect, sessionExpired)
+
     override fun devices(): DirectorySnapshot {
-        val obj = JSONObject(api.devices())
+        val raw = qr.directoryRequest { _, _ -> api.devices() }
+        val obj = JSONObject(raw)
         val array = obj.getJSONArray("devices")
+        val self = obj.getString("deviceId")
+        val supportsProfiles = obj.optJSONObject("profileSharing") != null
         require(array.length() in 1..32) { DirectoryMessage.INVALID_SNAPSHOT }
         val devices = List(array.length()) { index ->
             val item = array.getJSONObject(index)
-            DirectoryDevice(item.getString("id"), item.getString("name"), item.get("online") as Boolean)
+            val id = item.getString("id")
+            val profile = if (supportsProfiles && id != self) {
+                item.optJSONObject("sharedProfile")?.let { DirectoryProfile.read(it::opt) }
+            } else null
+            DirectoryDevice(id, item.getString("name"), item.get("online") as Boolean, profile)
         }
-        return DirectorySnapshot(obj.getString("username"), obj.getString("deviceId"), devices)
+        return DirectorySnapshot(obj.getString("username"), self, devices)
+    }
+
+    override fun removeDevice(target: String) {
+        qr.directoryRequest { origin, token -> deleteAccountDevice(origin, token, target) }
     }
 
     override fun connectDirectory(target: String): Long = api.connect(target, "directory", "")
-    override fun logout() { api.logout() }
-    override fun close() { api.close() }
+    override fun logout() { qr.clear(); api.logout() }
+    override fun close() { qr.clear(); api.close() }
 }
 
 // One process, one authority; construction and collection are intentionally inert.
@@ -73,7 +93,17 @@ internal object AccountDirectoryRuntime {
     fun login(context: Context, page: Any, version: Long, origin: String, name: String, password: String) {
         val application = context.applicationContext
         policy.login(page, version, origin, name, password) { verifiedOrigin ->
-            NativeDirectory(Mobileapi.newClient(verifiedOrigin) ?: error(DirectoryMessage.LOGIN), application)
+            NativeDirectory(Mobileapi.newClient(verifiedOrigin) ?: error(DirectoryMessage.LOGIN), application, verifiedOrigin)
         }
+    }
+
+    fun openQrLogin(page: Any, version: Long): QrLoginFlow? {
+        val client = policy.qrClient(page, version) ?: return null
+        return client.openQrLogin(
+            background = { task -> workers.execute { task() } },
+            current = { policy.qrCurrent(page, version) },
+            canInspect = { policy.qrClient(page, version) === client },
+            sessionExpired = { policy.qrSessionExpired(page, version) },
+        )
     }
 }

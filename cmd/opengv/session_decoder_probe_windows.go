@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// One private probe per LAN control child. Only the probe owns its COM/MF
+// One private probe per control child. Only the probe owns its COM/MF
 // references and temporary transforms. Never tear them down from the session
 // worker or call global media shutdown to interrupt a stalled native call.
 type sessionDecoderProbe struct {
@@ -36,9 +36,22 @@ func (p *sessionDecoderProbe) start(ctx context.Context) {
 	})
 }
 
-// connect runs synchronously on the session worker, after window setup.
-// A nil probe is the ordinary view-only path. A timeout only changes this
-// negotiation's offer; a late completion cannot initiate another connection.
+// Take a snapshot without waiting. Public negotiation overlaps account/ICE
+// setup and never delays the first frame if the driver is slow.
+func (p *sessionDecoderProbe) readyMask() byte {
+	if p != nil {
+		select {
+		case <-p.ready:
+			return p.mask
+		default:
+		}
+	}
+	return 0
+}
+
+// connect is called by the LAN dialer or the public offer worker, never by
+// the UI, media or control reader. A timeout only changes this negotiation;
+// a late completion cannot initiate another dial or reply.
 func (p *sessionDecoderProbe) connect(ctx context.Context, dial func(byte) error) error {
 	var mask byte
 	if p != nil && ctx.Err() == nil {
@@ -50,11 +63,7 @@ func (p *sessionDecoderProbe) connect(ctx context.Context, dial func(byte) error
 		}
 		timer.Stop()
 		// Prefer a published result even if the deadline was also ready.
-		select {
-		case <-p.ready:
-			mask = p.mask
-		default:
-		}
+		mask = p.readyMask()
 	}
 	// Cancellation wins over both a completed probe and the AVC fallback.
 	if err := ctx.Err(); err != nil {

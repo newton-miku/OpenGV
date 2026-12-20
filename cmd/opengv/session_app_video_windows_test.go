@@ -79,7 +79,7 @@ func TestAppWindowVideoIndependentPulls(t *testing.T) {
 		}
 		time.Sleep(40 * time.Millisecond)
 		synctest.Wait()
-		if len(a.requests) != 1 || <-a.requests != q || posts != 0 || draws != 12 {
+		if len(a.requests) != 1 || (<-a.requests).AppWindowRequest != q || posts != 0 || draws != 12 {
 			t.Fatal("interrupt lost or duplicated the only scheduled pull")
 		}
 		a.deliverApp(idle, nil, post)
@@ -300,7 +300,7 @@ func TestAppWindowWakeTakesSteadyTimerOnce(t *testing.T) {
 			}
 			a.wakeAppNow(p) // restore
 			a.wakeAppNow(p) // focus
-			if len(a.requests) != 1 || <-a.requests != q || posts != 0 {
+			if len(a.requests) != 1 || (<-a.requests).AppWindowRequest != q || posts != 0 {
 				t.Fatalf("expected exactly one immediate pull, timer fired=%t", fired)
 			}
 			a.deliverApp(idle, nil, post)
@@ -338,7 +338,7 @@ func TestAppWindowPollSurvivesWMSizing(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 		synctest.Wait()
-		if len(a.requests) != 1 || <-a.requests != q || p.video.steady(idle, image.Point{}) {
+		if len(a.requests) != 1 || (<-a.requests).AppWindowRequest != q || p.video.steady(idle, image.Point{}) {
 			t.Fatal("resize stalled or failed to hand the next reply to the UI")
 		}
 		p.size.changed = false // UI sent an intermediate size
@@ -435,7 +435,7 @@ func TestAppWindowVideoReplacedDuringDispatch(t *testing.T) {
 			t.Fatal("stale delivery, poll or cleanup reached replacement")
 		}
 		a.pull(replacement)
-		if len(a.requests) != 1 || <-a.requests != q {
+		if len(a.requests) != 1 || (<-a.requests).AppWindowRequest != q {
 			t.Fatal("replacement lost its independent pull")
 		}
 	})

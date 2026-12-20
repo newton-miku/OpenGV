@@ -2,6 +2,7 @@ package accountsession
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"testing"
@@ -67,6 +68,66 @@ func TestProtectedSessionRestartAndOrigin(t *testing.T) {
 	}
 	if _, err := again.Load(); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("cleared session returned: %v", err)
+	}
+}
+
+func TestClearOnlyRevokedRememberedLogin(t *testing.T) {
+	dir := t.TempDir()
+	first, err := New(dir, "https://example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := New(dir, "https://EXAMPLE.test:443/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := Record{Token: "old-fixture", Username: "fixture", DeviceID: "123456789", ExpiresAt: time.Now().Add(time.Hour).UTC()}
+	if err := first.Save(old); err != nil {
+		t.Fatal(err)
+	}
+	fresh := old
+	fresh.Token = "new-fixture"
+	if err := next.Save(fresh); err != nil {
+		t.Fatal(err)
+	}
+	for _, stale := range []string{old.Token, ""} {
+		if err := first.ClearIfToken(stale); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := next.Load(); err != nil || got != fresh {
+			t.Fatal("late rejection erased a newer login for the same enrollment", err)
+		}
+	}
+	for range 2 {
+		if err := first.ClearIfToken(fresh.Token); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(next.path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("revoked login not removed", err)
+		}
+	}
+
+	// Produce a protected expired record without waiting or changing the clock.
+	old.ExpiresAt = time.Now().Add(-time.Hour)
+	body, err := json.Marshal(diskRecord{Version: formatVersion, Record: old})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err := protect(body, first.entropy[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeProtected(first.path, blob); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := first.Load(); !errors.Is(err, ErrExpired) || got != (Record{}) {
+		t.Fatal("expired record was exposed to a caller", err)
+	}
+	if err := first.ClearIfToken(""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(first.path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("expired login not removed", err)
 	}
 }
 

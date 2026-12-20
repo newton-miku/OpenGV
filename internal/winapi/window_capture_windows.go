@@ -10,13 +10,14 @@ int ogv_window_resize(uintptr_t, uint32_t, uint32_t, int, int, int, int);
 int ogv_window_state(uintptr_t, uint32_t, uint32_t);
 int ogv_window_hints(uintptr_t, uint32_t, uint32_t, int, int, int*, int*, int*);
 int ogv_window_point(uintptr_t, uint32_t, uint32_t, int, int, int, int, int, int);
-void* ogv_window_open(uintptr_t);
+void* ogv_window_open(uintptr_t, const char**, int32_t*);
 int ogv_window_read(void*, int, int*, int*, int*, int*, uint8_t**);
 void ogv_window_close(void*);
 */
 import "C"
 
 import (
+	"fmt"
 	"image"
 	"syscall"
 	"unsafe"
@@ -59,14 +60,26 @@ func (w ShareableWindow) PrepareInput(size image.Point, x, y int32, activate, ke
 type WindowCapture struct{ ptr unsafe.Pointer }
 
 func OpenWindowCapture(w ShareableWindow) *WindowCapture {
+	c, _ := TryWindowCapture(w)
+	return c
+}
+
+// TryWindowCapture reports only the failing Windows operation and HRESULT.
+// Never include window titles, handles or device data in diagnostics.
+func TryWindowCapture(w ShareableWindow) (*WindowCapture, error) {
 	if ok, mini := w.State(); !ok || mini {
-		return nil
+		return nil, fmt.Errorf("WGC: target is no longer visible")
 	}
-	p := C.ogv_window_open(C.uintptr_t(w.WindowID))
+	var stage *C.char
+	var code C.int32_t
+	p := C.ogv_window_open(C.uintptr_t(w.WindowID), &stage, &code)
 	if p == nil {
-		return nil
+		if uint32(code) == 0x80070005 { // E_ACCESSDENIED
+			return nil, fmt.Errorf("WGC %s: HRESULT 0x%08X: %w", C.GoString(stage), uint32(code), syscall.ERROR_ACCESS_DENIED)
+		}
+		return nil, fmt.Errorf("WGC %s: HRESULT 0x%08X", C.GoString(stage), uint32(code))
 	}
-	return &WindowCapture{p}
+	return &WindowCapture{p}, nil
 }
 
 // Next borrows an RGBA frame until the next read. A nil image with ok=true

@@ -146,7 +146,7 @@ func TestAccountPasswordCharset(t *testing.T) {
 }
 
 func TestBuildMailIsSafeMIME(t *testing.T) {
-	from, err := mail.ParseAddress("OpenGV <noreply@opengv.ddxnb.cn>")
+	from, err := mail.ParseAddress("OpenGV <noreply@example.com>")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestBuildMailIsSafeMIME(t *testing.T) {
 		t.Fatal(err)
 	}
 	subject, err := new(mime.WordDecoder).DecodeHeader(msg.Header.Get("Subject"))
-	if err != nil || subject != resetMailSubject || !strings.HasSuffix(msg.Header.Get("Message-ID"), "@opengv.ddxnb.cn>") {
+	if err != nil || subject != resetMailSubject || !strings.HasSuffix(msg.Header.Get("Message-ID"), "@example.com>") {
 		t.Fatalf("headers: %q %v %v", subject, msg.Header, err)
 	}
 	body, err := io.ReadAll(base64.NewDecoder(base64.StdEncoding, msg.Body))

@@ -81,7 +81,7 @@ func (s *session) inputAccepted(before uint32) bool {
 // Keep display geometry updates active so a concurrent switch cannot leave
 // stale coordinates behind after the prompt is dismissed.
 func (s *session) canInjectLocked() bool {
-	return s.inputAllowedLocked() && (s.apps == nil || !s.apps.prompt)
+	return s.inputAllowedLocked() && !s.extraPrompt && (s.apps == nil || !s.apps.prompt)
 }
 
 func (s *session) applyInput(e proto.InputEvent) {
@@ -112,7 +112,9 @@ func (s *session) applyInput(e proto.InputEvent) {
 func (s *session) typeText(text string) {
 	s.inputMu.Lock()
 	defer s.inputMu.Unlock()
-	if !s.canInjectLocked() {
+	// Unlike a desktop click, a delayed text commit has no target. It must
+	// not change ownership or type into a foreground independent window.
+	if !s.canInjectLocked() || s.inputOwner != (proto.WindowStream{}) {
 		return
 	}
 	s.injectTextLocked(text)

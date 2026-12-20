@@ -22,10 +22,10 @@ const (
 	// toolChunkBytes bounds one terminal or forwarded byte block on the wire.
 	toolChunkBytes = 8 << 10
 	// toolInputBytes keeps a pasted command under the host's 4 KiB input limit.
-	toolInputBytes   = 4000
+	toolInputBytes   = proto.MaxTerminalInput
 	toolScrollback   = 400
 	toolTerminalCols = 120
-	toolTerminalRows = 32
+	toolTerminalRows = 40
 )
 
 // sendTool wraps a tool payload the way both transports expect it: the LAN
@@ -39,10 +39,16 @@ func (l *liveLink) sendTool(typ uint32, body []byte) error {
 // blob prefix on the wire; the caller strips it so this parser sees the body.
 func (l *liveLink) handleTool(typ uint32, body []byte) error {
 	switch typ {
+	case proto.CtrlTerminalMux:
+		msg, err := proto.ParseTerminalPacket(body, false)
+		if err != nil {
+			return err
+		}
+		l.presenter.receiveTerminal(msg, false)
 	case proto.CtrlTerminalData:
-		l.presenter.terminalData(body)
+		l.presenter.receiveTerminal(proto.TerminalPacket{Op: proto.TerminalData, Data: body}, true)
 	case proto.CtrlTerminalClose:
-		l.presenter.terminalClosed()
+		l.presenter.receiveTerminal(proto.TerminalPacket{Op: proto.TerminalExited}, true)
 	case proto.CtrlPortMapResult:
 		if len(body) != 8 {
 			return fmt.Errorf("会话收到无效的端口映射结果")
@@ -73,7 +79,6 @@ type terminalState struct {
 	lines   []string
 	partial string
 	status  string
-	window  *mygo.Window
 }
 
 func (t *terminalState) appendData(data []byte) {
@@ -100,42 +105,28 @@ func (t *terminalState) appendData(data []byte) {
 	if i := strings.LastIndexByte(text, '\r'); i >= 0 {
 		text = text[i+1:]
 	}
+	// A stream of legacy output with no newline must not grow forever.
+	if len(text) > toolChunkBytes {
+		text = text[len(text)-toolChunkBytes:]
+	}
 	t.partial = text
 	if len(lines) > toolScrollback {
 		lines = append([]string(nil), lines[len(lines)-toolScrollback:]...)
 	}
 	t.lines = lines
-	w := t.window
 	t.mu.Unlock()
-	if w != nil {
-		desktopui.Invalidate(w)
-	}
 }
 
 func (t *terminalState) setStatus(status string) {
 	t.mu.Lock()
 	t.status = status
-	w := t.window
 	t.mu.Unlock()
-	if w != nil {
-		desktopui.Invalidate(w)
-	}
 }
 
 func (t *terminalState) snapshot() (lines []string, partial, status string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return append([]string(nil), t.lines...), t.partial, t.status
-}
-
-// ensureTerminal creates the scrollback holder on first use.
-func (p *livePresenter) ensureTerminal() *terminalState {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.term == nil {
-		p.term = &terminalState{status: "正在打开终端…"}
-	}
-	return p.term
 }
 
 func (p *livePresenter) setToolControl(fn func(uint32, []byte) error) {
@@ -158,7 +149,7 @@ func (p *livePresenter) scheduleTool(tool string) {
 	}
 	p.schedule(func() {
 		p.mu.Lock()
-		closed := p.closed
+		closed := p.closed || p.model.ended
 		p.mu.Unlock()
 		if closed {
 			return
@@ -189,91 +180,6 @@ func (p *livePresenter) toolSend(typ uint32, body []byte) error {
 		return fmt.Errorf("当前会话没有可用的控制通道")
 	}
 	return fn(typ, body)
-}
-
-// openTerminal opens the remote shell window. It runs on the UI thread; the
-// wire side is handed to a worker so a slow transport never blocks rendering.
-func (p *livePresenter) openTerminal() {
-	t := p.ensureTerminal()
-	t.mu.Lock()
-	if t.window != nil {
-		w := t.window
-		t.mu.Unlock()
-		w.Focus()
-		return
-	}
-	t.mu.Unlock()
-	view := &desktopui.Terminal{Title: "OpenGV · 远程终端"}
-	var w *mygo.Window
-	w = mygo.NewWindow(mygo.WindowOptions{
-		Title: "OpenGV · 远程终端", Width: 960, Height: 620, UseContentSize: true,
-		MinWidth: 640, MinHeight: 400,
-		Content: ui.View(func() {
-			view.Snapshot = func() { view.Lines, view.Partial, view.Status = t.snapshot() }
-			view.OnSubmit = func() {
-				p.submitTerminal(view.Input)
-				view.Input = ""
-			}
-			view.OnClose = func() { w.Close() }
-			view.View()
-		}),
-	})
-	t.mu.Lock()
-	t.window, t.status = w, "已连接"
-	t.mu.Unlock()
-	w.OnClosed(func() {
-		t.mu.Lock()
-		t.window = nil
-		t.mu.Unlock()
-		go func() { _ = p.toolSend(proto.CtrlTerminalClose, nil) }()
-	})
-	size := make([]byte, 8)
-	binary.LittleEndian.PutUint32(size, toolTerminalCols)
-	binary.LittleEndian.PutUint32(size[4:], toolTerminalRows)
-	go func() {
-		if err := p.toolSend(proto.CtrlTerminalOpen, size); err != nil {
-			t.setStatus("打开终端失败：" + err.Error())
-		}
-	}()
-}
-
-// submitTerminal sends the typed line. It runs on the UI thread, so the wire
-// write happens on a worker.
-func (p *livePresenter) submitTerminal(input string) {
-	t := p.ensureTerminal()
-	text := strings.TrimRight(input, "\r\n")
-	if text == "" {
-		return
-	}
-	go func() {
-		if err := p.sendTerminalInput(text + "\r"); err != nil {
-			t.setStatus("发送失败：" + err.Error())
-		}
-	}()
-}
-
-func (p *livePresenter) sendTerminalInput(text string) error {
-	data := []byte(text)
-	for len(data) > 0 {
-		n := len(data)
-		if n > toolInputBytes {
-			n = toolInputBytes
-		}
-		if err := p.toolSend(proto.CtrlTerminalInput, data[:n]); err != nil {
-			return err
-		}
-		data = data[n:]
-	}
-	return nil
-}
-
-func (p *livePresenter) terminalData(data []byte) {
-	p.ensureTerminal().appendData(data)
-}
-
-func (p *livePresenter) terminalClosed() {
-	t := p.ensureTerminal()
-	t.setStatus("被控端已结束终端会话")
 }
 
 // portMapHub owns the local listener and every forwarded connection. It is

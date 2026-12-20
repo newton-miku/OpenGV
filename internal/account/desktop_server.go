@@ -17,7 +17,9 @@ func (s *Server) setDesktopReceiver(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.withViewAuth(w, r, func(now time.Time, key tokenHash, a activeSession) viewResponse {
-		if req.Mode != a.desktopMode || req.IDKey != a.desktopIDKey {
+		// Only a continuous lease may keep pending invitations, including
+		// sealed Web-ID responses that the browser hasn't collected yet.
+		if req.Mode != a.desktopMode || req.IDKey != a.desktopIDKey || !now.Before(a.desktopUntil) {
 			s.dropReceiverInvites(key, scopeDesktop)
 		}
 		a.desktopMode, a.desktopIDKey = req.Mode, req.IDKey

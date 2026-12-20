@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"mime"
 	"net/http"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/time/rate"
 )
 
 // For account and guest, derive the write subject only from the current
@@ -34,26 +37,38 @@ type profileReport struct {
 	GuestProof string `json:"guestProof,omitempty"`
 }
 
-func readProfileReport(w http.ResponseWriter, r *http.Request) (profileReport, bool) {
-	var out profileReport
+func readProfileBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	if r.URL.RawQuery != "" || len(r.Header.Values("Origin")) != 0 {
 		w.WriteHeader(http.StatusBadRequest)
-		return out, false
+		return nil, false
 	}
 	if m, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || m != "application/json" {
 		w.WriteHeader(http.StatusUnsupportedMediaType)
-		return out, false
+		return nil, false
 	}
 	if r.ContentLength > maxProfileRequest {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
-		return out, false
+		return nil, false
 	}
 	b, err := io.ReadAll(io.LimitReader(r.Body, maxProfileRequest+1))
 	if len(b) > maxProfileRequest {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		return nil, false
+	}
+	if err != nil || !utf8.Valid(b) {
+		w.WriteHeader(http.StatusBadRequest)
+		return nil, false
+	}
+	return b, true
+}
+
+func readProfileReport(w http.ResponseWriter, r *http.Request) (profileReport, bool) {
+	var out profileReport
+	b, ok := readProfileBody(w, r)
+	if !ok {
 		return out, false
 	}
-	if err != nil || !utf8.Valid(b) || !decodeProfileReport(b, &out) {
+	if !decodeProfileReport(b, &out) {
 		w.WriteHeader(http.StatusBadRequest)
 		return profileReport{}, false
 	}
@@ -64,6 +79,80 @@ func readProfileReport(w http.ResponseWriter, r *http.Request) (profileReport, b
 	}
 	out.DeviceProfile = p
 	return out, true
+}
+
+// Sharing is not a diagnostic report: no probe, new data, guest lease or
+// diagnostic write throttle is needed to make a device private again.
+func (s *Server) handleProfileSharing(w http.ResponseWriter, r *http.Request) {
+	k, ok := bearer(r)
+	if !ok {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	s.mu.RLock()
+	_, guest, ok := s.profileSubjectLocked(k, s.now())
+	s.mu.RUnlock()
+	if !ok || guest != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	body, ok := readProfileBody(w, r)
+	if !ok {
+		return
+	}
+	change, ok := decodeProfileSharing(body)
+	if !ok {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	out, status := s.applyProfileSharing(r, k, change)
+	switch status {
+	case http.StatusOK:
+		writeJSON(w, out)
+	case http.StatusForbidden:
+		writeRiskBlocked(w)
+	default:
+		w.WriteHeader(status)
+	}
+}
+
+func (s *Server) applyProfileSharing(r *http.Request, k tokenHash, change ProfileSharing) (ProfileSharing, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	e, guest, ok := s.profileSubjectLocked(k, now) // may have changed while reading the body
+	if !ok || guest != nil {
+		return ProfileSharing{}, http.StatusUnauthorized
+	}
+	a := s.sessions[k]
+	if change.Enabled && s.guardRequestLocked(r, now, k, a) {
+		return ProfileSharing{}, http.StatusForbidden
+	}
+	u := s.data.Users[e.username]
+	d := u.Devices[e.installation]
+	if change.Revision != d.ProfileSharing.Revision {
+		return ProfileSharing{}, http.StatusConflict
+	}
+	if change.Enabled == d.ProfileSharing.Enabled {
+		return d.ProfileSharing, http.StatusOK
+	}
+	if change.Enabled {
+		if a.shareEnables == nil {
+			a.shareEnables = rate.NewLimiter(rate.Every(minProfileChangeInterval), 3)
+			s.sessions[k] = a
+		}
+		if !a.shareEnables.AllowN(now, 1) {
+			return ProfileSharing{}, http.StatusTooManyRequests
+		}
+	}
+	change.Revision++
+	d.ProfileSharing = change
+	u.Devices = maps.Clone(u.Devices)
+	u.Devices[e.installation] = d
+	if err := s.save(s.data.withUser(e.username, u)); err != nil {
+		return ProfileSharing{}, http.StatusInternalServerError
+	}
+	return change, http.StatusOK
 }
 
 // An exact allowlist with unique keys also rules out client-supplied addresses,

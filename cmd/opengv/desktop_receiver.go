@@ -57,7 +57,7 @@ type desktopReceiver struct {
 	resolveDirect func(context.Context) (nat.ProbeOptions, error)
 	decisions     chan desktopDecision
 	authorize     func(context.Context) (func(), error)
-	serve         func(context.Context, *nat.DesktopPeer, string, string, uint32) error
+	serve         desktopServeFunc
 	view          *incomingViewSource
 	files         fileExchange
 	idKey         *account.ViewKey
@@ -142,6 +142,7 @@ func (r *desktopReceiver) run(ctx context.Context, publish func(desktopReceiverS
 	var cancelAttempt context.CancelFunc
 	results := make(chan error, 1)
 	activations := make(chan *desktopActivation)
+	prompts := make(chan desktopWindowPrompt)
 	defer func() {
 		if endProfile != nil {
 			endProfile()
@@ -283,7 +284,10 @@ func (r *desktopReceiver) run(ctx context.Context, publish func(desktopReceiverS
 					if err := awaitIncomingIndicator(link, activations, session, desktopRequestLimit); err != nil {
 						return err
 					}
-					return r.serve(link, peer, grant.Receiver.ID, grant.Receiver.Name, grant.RelayMaxKbps)
+					return r.serve(link, peer, grant.Receiver.ID, grant.Receiver.Name, grant.RelayMaxKbps, desktopExtraConsent{
+						windows:  func(ask context.Context) bool { return askDesktopPermission(ask, link, session, prompts, false) },
+						terminal: func(ask context.Context) bool { return askDesktopPermission(ask, link, session, prompts, true) },
+					})
 				})
 		}()
 	}
@@ -368,6 +372,10 @@ func (r *desktopReceiver) run(ctx context.Context, publish func(desktopReceiverS
 			if ctx.Err() == nil && cancelAttempt == nil && pending.ref.id != "" && pending.ref == decision.ref && pending.canDecide(viewLease, fileLease) {
 				start(pending, decision.allow)
 			}
+		case prompt := <-prompts:
+			if state.acceptWindowPrompt(prompt) {
+				emit(nil)
+			}
 		case activation := <-activations:
 			started = time.Now()
 			state.active, state.elapsed, state.notice = activation, 0, ""
@@ -376,7 +384,7 @@ func (r *desktopReceiver) run(ctx context.Context, publish func(desktopReceiverS
 			cancelAttempt()
 			kind := activeKind
 			cancelAttempt, activeKind = nil, incomingControl
-			state.active, state.elapsed, state.notice = nil, 0, ""
+			state.active, state.elapsed, state.notice, state.request = nil, 0, "", nil
 			if errors.Is(err, account.ErrSession) {
 				return err
 			}

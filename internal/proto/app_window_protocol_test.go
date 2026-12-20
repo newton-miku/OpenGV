@@ -7,6 +7,27 @@ import (
 	"testing"
 )
 
+func TestAppWindowCaptureDenialCompatibility(t *testing.T) {
+	for _, v := range []bool{false, true} {
+		list := AppWindowList{CaptureDeniedV1: v, Native: true}
+		b, _ := json.Marshal(list)
+		if got, err := ParseAppWindowList(b); err != nil || got.CaptureDeniedV1 != v {
+			t.Fatal("lost optional permission hint")
+		}
+	}
+	if _, err := ParseAppWindowList([]byte(`{"denied":true,"captureDeniedV1":true}`)); err == nil {
+		t.Fatal("denied catalog advertised an authorized capability")
+	}
+	key := WindowStream{ID: 5, Stream: 7}
+	b := AppWindowFrame{WindowStream: key, Status: WindowUnavailable, InputBlocked: true}.Marshal()
+	if !bytes.Equal(b, key.header(WindowUnavailable|128)) {
+		t.Fatal("capture denial changed legacy framing")
+	}
+	if f, err := ParseAppWindowFrame(b); err != nil || f.Status != WindowUnavailable || !f.InputBlocked || f.Native != nil || len(f.JPEG) != 0 {
+		t.Fatal("capture denial should have no payload")
+	}
+}
+
 func TestAppWindowWire(t *testing.T) {
 	key := WindowStream{ID: 0xfabe123456789abc, Stream: 42}
 	for _, q := range []AppWindowRequest{{Op: WindowList}, {WindowStream: key, Op: WindowPull}, {WindowStream: key, Op: WindowPullNative, Width: 1280, Height: 800}, {WindowStream: key, Op: WindowClose}, {WindowStream: key, Op: WindowBlur}, {WindowStream: key, Op: WindowInput, X: 65535, Y: 421, Event: InputEvent{Type: InMouseBtn, P1: 1, P2: 1}}} {
