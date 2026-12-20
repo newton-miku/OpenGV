@@ -83,6 +83,8 @@ Android 10（API 29）及以上的 ARM64 手机或平板可通过本客户端连
 
 账号流程可单独运行 `python -B mobile/android-compose/checks/check-account-qr.py --jdk <JDK目录> --gradle-user-home <Gradle缓存目录>`，检查登录码识别、授权步骤、过期与取消、远程注销和重复操作。该检查不打开相机、不访问账号服务，不能替代真机拍摄。
 
+若已安装项目所需的 Go 工具链并缓存依赖，可追加 `--desktop-vectors`。它使用 Windows 客户端相同的二维码编码库和尺寸生成 256 张合成 PNG，通过管道交给 JVM，逐一检查四个方向和轻微倾斜的缩略图，共 1,280 次。无需联网或真实登录凭据。
+
 在仓库根目录运行 `python mobile/android-compose/checks/check-device-home --jdk <JDK目录> --gradle <Gradle目录>`，检查本机收藏、实体鼠标、输入队列、剪贴板开关和过期请求处理。脚本使用本地 JDK 和 Gradle 发行包中的 Kotlin 编译器，无需构建 APK 或启动模拟器。如果 JDK 无法写入系统临时目录，可追加 `--temp-parent <已有的可写目录>`。
 
 脚本会自动运行 `InputOutboxCheck.kt`，检查满队列时的键鼠释放顺序、快速重按、队列上限和重新授权后的输入隔离。看到 `Input outbox release checks passed` 表示该项通过。任一检查失败，脚本都会以非零退出码结束。

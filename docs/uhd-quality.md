@@ -216,6 +216,21 @@ foreach ($readback in '0','1') {
 
 补片使用 Windows 高精度计数器测量本地 RTT 和重排已用时间，以免同一时钟刻度内的延迟被当成零。剩余预算取原截止时间和高精度估算的较小值，仍为 RTT 留出 1 ms 余量，计数器不可用时回到原时钟。不扩大 3 ms 窗口。通过回环不代表屏幕刷新率达到源帧率，也不等于测过公网游戏。
 
+### 不打开客户端窗口的 4K 呈现测试
+
+[原生视频回环](../cmd/opengv/session_native_uhd_windows_test.go)用于单独检查视频管线，无需登录、运行主客户端或采集桌面。要求 Windows、NVENC、对应的硬件解码器和 DirectComposition。先在私有纹理上生成一秒运动图案并关闭编码器，再通过本机 UDP 回放。接收、解码、最新帧队列和原生渲染走客户端代码，目标是从未显示的 3840×2160 窗口。**DXGI Present 成功不代表显示器已扫描输出，也不衡量公网或同时采集、编码的性能。**
+
+在新的 PowerShell 窗口中运行：
+
+```powershell
+$env:OGV_TEST_NATIVE_UHD = '1'
+$env:OGV_TEST_UHD_FPS = '144' # 也可以测 165 或 240
+$env:OGV_DISABLE_SHARED_VIDEO = '0' # 改为 1 单测 NV12 读回
+go test -tags ogv_traffic_test -count=1 -timeout=2m -v ./cmd/opengv -run '^TestNativeUHDPlayback$'
+```
+
+默认分别测 H.264、HEVC 和 AV1。只测一种时，在正则末尾追加 `/^h264$`、`/^hevc$` 或 `/^av1$`。首秒为预热，须有首帧；后七秒分别统计接收、解码、绘制、呈现 FPS 和新图间隔。接收与呈现都须达到目标的 90%，解码工作量（含已验证的读回合并）须达到接收量的 95%。合并不计入呈现。稳态丢弃完整帧、额外请求关键帧、呈现停顿达到 100 ms、共享纹理意外回退或渲染器未释放全部提交帧都会导致测试失败。真实窗口、弱网和双机体验仍需单独验收。
+
 ### 三编码实播与反复启停
 
 可单独检查跨设备共享纹理竞争。在已安装 NVENC、FFmpeg 与 FFprobe 的机器上，设置 `OGV_TEST_NV_CODECS=1`、`OGV_TEST_SHARED=1`、`OGV_TEST_SHARED_CONTENTION=1` 后运行 `go test -count=1 ./internal/media -run '^TestNVCodecStreams$'`。只用合成图像，另一个 D3D11 设备持有一到两个旧槽，测试 HEVC 和 AV1 是否继续交付正确纹理。结束后清除这三个测试变量。PQ 分支仅检查编码输出，不代表 HDR 端到端可用。
